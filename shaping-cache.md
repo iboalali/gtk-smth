@@ -215,9 +215,6 @@ The patched Pango is published as a public fork,
 - branch `shape-cache`: upstream `main` at 9902da6, the patch (the same change as
   [pango-patches/](pango-patches/)) and a README commit explaining the fork; tracks
   `fork/shape-cache`
-- `shape-cache-demo/` in the fork: a copy of [prototype/](prototype/) (crate renamed
-  `shape-cache-demo`) with its own README explaining each app and example, as published.
-  It's a snapshot: changes here don't reach it unless copied over
 - `.tools/`: meson and ninja (not installed system-wide), ignored through
   `.git/info/exclude` like the `build*/` folders
 - `build/`: release build of the branch

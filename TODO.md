@@ -1,11 +1,7 @@
-# gtk-animation — to do
+# gtk-smth — to do
 
 What's left before `AnimatedLayout` can be the base of real apps. The rule: it has to
 match stock GTK widgets in functionality, so no shortcuts that drop features.
-
-A public copy of this list is in the Pango fork,
-[iboalali/pango TODO.md](https://github.com/iboalali/pango/blob/shape-cache/TODO.md); keep
-the two in sync.
 
 ## Text reflow cost (in progress)
 

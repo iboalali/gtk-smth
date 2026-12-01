@@ -16,9 +16,9 @@ use gtk::glib;
 use relm4::factory::{DynamicIndex, FactoryComponent, FactorySender, FactoryVecDeque, Position};
 use relm4::prelude::*;
 
-use gtk_animation_prototype::animated_layout::{AnimatedLayout, ChildLayout};
-use gtk_animation_prototype::layouts::LayoutKind;
-use gtk_animation_prototype::spring::SpringParams;
+use gtk_smth_prototype::animated_layout::{AnimatedLayout, ChildLayout};
+use gtk_smth_prototype::layouts::LayoutKind;
+use gtk_smth_prototype::spring::SpringParams;
 
 const TEXTS: [&str; 5] = [
     "Short note.",
@@ -465,7 +465,7 @@ impl SimpleComponent for App {
 
 /// Scripted run for `PROTO_SHOWCASE`: everything is sent as app messages.
 fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, path: std::path::PathBuf) {
-    use gtk_animation_prototype::record::Recorder;
+    use gtk_smth_prototype::record::Recorder;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -532,6 +532,6 @@ fn main() {
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.TilesRelm4").flags(flags).build();
     // The display exists only once the application has started.
-    app.connect_startup(|_| relm4::set_global_css(gtk_animation_prototype::demo::CSS));
+    app.connect_startup(|_| relm4::set_global_css(gtk_smth_prototype::demo::CSS));
     RelmApp::from_app(app).with_args(Vec::new()).run::<App>(());
 }

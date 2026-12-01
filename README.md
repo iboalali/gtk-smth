@@ -1,6 +1,16 @@
-# gtk-animation
+# gtk-smth
 
-Research for adding layout animations to the GTK4 / libadwaita / relm4 stack.
+Smooth GTK: animation and performance for the GTK4 / libadwaita / relm4 stack. Animated
+layout changes that can be retargeted mid-flight, and the work underneath that keeps them
+smooth on low-end hardware, down to a [Pango shaping cache](shaping-cache.md) published
+as a fork, [iboalali/pango](https://github.com/iboalali/pango).
+
+What's left: [TODO.md](TODO.md). The prototype and its demo apps:
+[prototype/](prototype/).
+
+License: LGPL-2.1-or-later (see [COPYING](COPYING)).
+
+The rest of this page is the original research.
 
 **Goal:** change a layout (move, resize, reorder or show/hide widgets), animate from the old
 state to the new one, and allow the target to change while an animation is still running.
