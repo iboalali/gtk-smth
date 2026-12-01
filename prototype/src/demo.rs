@@ -6,8 +6,10 @@
 //!   width, height). A retarget starts a new spring from the current value with the old
 //!   spring's velocity. Size changes are real (`set_size_request`), so every animation
 //!   frame re-lays out every moving tile.
-//! - `Variant::Prototype`: `AnimatedGrid`; text re-wraps every frame by default, with a
+//! - `Variant::Prototype`: `AnimatedLayout`; text re-wraps every frame by default, with a
 //!   choice of clip or full reflow.
+//!
+//! Layouts (Grid, List, Masonry, Featured) live in `layouts.rs` and are shared.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -16,7 +18,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::animated_grid::{AnimatedGrid, Placement, Rect, SizeMode, cell_rect, grid_height};
+use crate::fast_label::FastLabel;
+use crate::animated_layout::{AnimatedLayout, ChildLayout, Rect, SizeMode};
+use crate::layouts::{self, LayoutKind};
 use crate::spring::SpringParams;
 use crate::stats::FrameStats;
 
@@ -59,7 +63,7 @@ const TEXTS: [&str; 5] = [
      the tiles move.",
 ];
 
-const CSS: &str = "
+pub const CSS: &str = "
 /* Opaque base plus a tint, so overlapping tiles don't show through each other. */
 .tile { padding: 12px; background-color: var(--window-bg-color); }
 .tile.dragging { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28); }
@@ -94,10 +98,57 @@ impl Rng {
     }
 }
 
+/// A tile's text: stock `gtk::Label`, or `FastLabel` (shaped once, cheap to re-wrap).
+enum Body {
+    Gtk(gtk::Label),
+    Fast(FastLabel),
+}
+
+impl Body {
+    fn new(text: &str, fast: bool) -> Self {
+        if fast {
+            let label = FastLabel::new(text);
+            label.set_vexpand(true);
+            Body::Fast(label)
+        } else {
+            // Small max-width-chars keeps the label's natural width small, so the tile's
+            // width is decided by the container, not by the length of the text.
+            Body::Gtk(
+                gtk::Label::builder()
+                    .label(text)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .max_width_chars(10)
+                    .xalign(0.0)
+                    .yalign(0.0)
+                    .vexpand(true)
+                    .build(),
+            )
+        }
+    }
+
+    fn widget(&self) -> &gtk::Widget {
+        match self {
+            Body::Gtk(l) => l.upcast_ref(),
+            Body::Fast(l) => l.upcast_ref(),
+        }
+    }
+
+    fn set_lines(&self, lines: u32) {
+        match self {
+            Body::Gtk(l) => l.set_lines(lines as i32),
+            Body::Fast(l) => l.set_lines(lines),
+        }
+    }
+}
+
 struct Tile {
     root: gtk::Box,
+    star: gtk::ToggleButton,
     size_label: gtk::Label,
-    body: gtk::Label,
+    text: &'static str,
+    body: RefCell<Body>,
     columns: Cell<u32>,
     rows: Cell<u32>,
     // Libadwaita variant only: per axis (x, y, width, height) the drawn value, the
@@ -113,12 +164,32 @@ impl Tile {
         self.root.upcast_ref()
     }
 
+    fn child_layout(&self) -> ChildLayout {
+        ChildLayout { columns: self.columns.get(), rows: self.rows.get(), featured: self.star.is_active() }
+    }
+
     /// Set the tile's span; the content adapts (more text lines when taller).
     fn set_span(&self, columns: u32, rows: u32) {
         self.columns.set(columns);
         self.rows.set(rows);
         self.size_label.set_label(&format!("{columns}×{rows}"));
-        self.body.set_lines(if rows > 1 { 9 } else { 2 });
+        self.body.borrow().set_lines(self.lines());
+    }
+
+    fn lines(&self) -> u32 {
+        if self.rows.get() > 1 { 9 } else { 2 }
+    }
+
+    /// Swap the text widget between `gtk::Label` and `FastLabel`.
+    fn set_fast_text(&self, fast: bool) {
+        if matches!(*self.body.borrow(), Body::Fast(_)) == fast {
+            return;
+        }
+        let new = Body::new(self.text, fast);
+        new.set_lines(self.lines());
+        let old = self.body.replace(new);
+        self.body.borrow().widget().insert_after(&self.root, Some(old.widget()));
+        old.widget().unparent();
     }
 }
 
@@ -174,16 +245,10 @@ impl AdwHost {
     }
 
     /// `dragged`: this tile follows the pointer, so its x and y are left alone.
-    fn layout(&self, tiles: &[Rc<Tile>], placements: &[Placement], columns: u32, animate: bool, spec: SpringSpec, dragged: Option<&Rc<Tile>>) {
-        let width = self.width.get();
-        if width <= 0.0 {
-            return;
-        }
-        let rows = placements.iter().map(|p| p.row + p.rows).max().unwrap_or(0);
-        self.fixed.set_size_request(-1, grid_height(rows));
+    fn layout(&self, tiles: &[Rc<Tile>], rects: &[Rect], height: f64, animate: bool, spec: SpringSpec, dragged: Option<&Rc<Tile>>) {
+        self.fixed.set_size_request(-1, height.ceil() as i32);
 
-        for (tile, p) in tiles.iter().zip(placements) {
-            let r = cell_rect(*p, columns, width);
+        for (tile, r) in tiles.iter().zip(rects) {
             let target = [r.x, r.y, r.w, r.h];
             if !tile.placed.get() {
                 tile.placed.set(true);
@@ -221,7 +286,7 @@ impl AdwHost {
 
 enum Host {
     Libadwaita(AdwHost),
-    Prototype(AnimatedGrid),
+    Prototype(AnimatedLayout),
 }
 
 /// A press on a tile that may turn into a drag.
@@ -243,6 +308,9 @@ struct Demo {
     rng: Rng,
     next_number: Cell<u32>,
     drag: RefCell<Option<Drag>>,
+    /// Tiles use `FastLabel` for their text instead of `gtk::Label`.
+    fast_text: Cell<bool>,
+    layout_kind: Cell<LayoutKind>,
 }
 
 impl Demo {
@@ -254,7 +322,7 @@ impl Demo {
                 running: Rc::default(),
                 time_scale: Cell::new(1.0),
             }),
-            Variant::Prototype => Host::Prototype(AnimatedGrid::default()),
+            Variant::Prototype => Host::Prototype(AnimatedLayout::default()),
         };
         Rc::new(Self {
             host,
@@ -263,8 +331,13 @@ impl Demo {
             rng: Rng::new(),
             next_number: Cell::new(1),
             drag: RefCell::default(),
+            // Stock GtkLabel by default: FastLabel lacks GtkLabel features (RTL, selection,
+            // markup, full line breaking) and is only a measuring stick. PROTO_TEXT=fast.
+            fast_text: Cell::new(std::env::var("PROTO_TEXT").as_deref() == Ok("fast")),
+            layout_kind: Cell::new(LayoutKind::default()),
         })
     }
+
 
     fn widget(&self) -> gtk::Widget {
         match &self.host {
@@ -290,50 +363,65 @@ impl Demo {
         }
     }
 
-    /// First-fit packing: each tile goes to the first free spot, scanning row by row.
-    fn placements(&self) -> Vec<Placement> {
-        let cols = self.columns.get();
-        let mut taken: Vec<Vec<bool>> = Vec::new();
-        let mut result = Vec::new();
-        for tile in self.tiles.borrow().iter() {
-            let (w, h) = (tile.columns.get().min(cols), tile.rows.get());
-            let fits = |taken: &Vec<Vec<bool>>, row: u32, col: u32| {
-                (row..row + h).all(|r| (col..col + w).all(|c| !taken.get(r as usize).is_some_and(|line| line[c as usize])))
-            };
-            let mut row = 0;
-            let (row, col) = loop {
-                if let Some(col) = (0..=cols - w).find(|&c| fits(&taken, row, c)) {
-                    break (row, col);
-                }
-                row += 1;
-            };
-            for r in row..row + h {
-                while taken.len() <= r as usize {
-                    taken.push(vec![false; cols as usize]);
-                }
-                for c in col..col + w {
-                    taken[r as usize][c as usize] = true;
-                }
-            }
-            result.push(Placement { column: col, row, columns: w, rows: h });
+    /// The current layout's rectangle for every tile (in order) and the total height.
+    fn compute_rects(&self, width: f64) -> (Vec<Rect>, f64) {
+        let tiles = self.tiles.borrow();
+        let items: Vec<layouts::Item> = tiles
+            .iter()
+            .map(|t| t.child_layout())
+            .collect();
+        let natural = |index: usize, w: f64| self.natural_height(&tiles[index], w);
+        layouts::compute(self.layout_kind.get(), &items, self.columns.get(), width, &natural)
+    }
+
+    /// A tile's natural height at a width (Masonry). In the libadwaita variant the tile
+    /// carries its animated size as a size request, which measure would report back, so
+    /// it's lifted while measuring.
+    fn natural_height(&self, tile: &Tile, width: f64) -> f64 {
+        let widget = tile.widget();
+        let saved = matches!(self.host, Host::Libadwaita(_)).then(|| {
+            let request = widget.size_request();
+            widget.set_size_request(-1, -1);
+            request
+        });
+        let h = widget.measure(gtk::Orientation::Vertical, width as i32).1 as f64;
+        if let Some((w, h)) = saved {
+            widget.set_size_request(w, h);
         }
-        result
+        h
     }
 
     fn relayout_full(&self, animate: bool, spec: SpringSpec) {
-        let tiles = self.tiles.borrow();
-        let placements = self.placements();
         match &self.host {
             Host::Libadwaita(h) => {
+                let width = h.width.get();
+                if width <= 0.0 {
+                    return;
+                }
+                let (rects, height) = self.compute_rects(width);
+                let tiles = self.tiles.borrow();
                 let drag = self.drag.borrow();
                 let dragged = drag.as_ref().filter(|d| d.active).map(|d| &d.tile);
-                h.layout(&tiles, &placements, self.columns.get(), animate, spec, dragged);
+                h.layout(&tiles, &rects, height, animate, spec, dragged);
             }
-            Host::Prototype(grid) => {
-                grid.set_spring(SpringParams::new(spec.damping, 1.0, spec.stiffness));
-                grid.set_layout(self.columns.get(), tiles.iter().map(|t| t.widget()).zip(placements));
+            Host::Prototype(container) => {
+                // The container owns the layout: hand it the order, spans and settings.
+                container.set_spring(SpringParams::new(spec.damping, 1.0, spec.stiffness));
+                let tiles = self.tiles.borrow();
+                container.set_order(tiles.iter().map(|t| t.widget()));
+                for tile in tiles.iter() {
+                    container.set_child_layout(tile.widget(), tile.child_layout());
+                }
+                container.set_columns(self.columns.get());
+                container.set_layout_kind(self.layout_kind.get());
+                container.relayout();
             }
         }
+    }
+
+    fn set_layout_kind(&self, kind: LayoutKind) {
+        self.layout_kind.set(kind);
+        self.relayout();
     }
 
     fn relayout_with(&self, animate: bool) {
@@ -414,13 +502,9 @@ impl Demo {
 
         // Which slot is the pointer over?
         let pointer = (drag.pointer_start.0 + dx, drag.pointer_start.1 + dy);
-        let (columns, width) = (self.columns.get(), self.layout_width());
-        let placements = self.placements();
+        let (rects, _) = self.compute_rects(self.layout_width());
         let mut tiles = self.tiles.borrow_mut();
-        let hovered = tiles.iter().zip(&placements).position(|(t, p)| {
-            let r: Rect = cell_rect(*p, columns, width);
-            !Rc::ptr_eq(t, &drag.tile) && pointer.0 >= r.x && pointer.0 < r.x + r.w && pointer.1 >= r.y && pointer.1 < r.y + r.h
-        });
+        let hovered = tiles.iter().zip(&rects).position(|(t, r)| !Rc::ptr_eq(t, &drag.tile) && r.contains(pointer.0, pointer.1));
         let Some(to) = hovered else {
             drag.last_swap = None;
             return true;
@@ -466,7 +550,7 @@ impl Demo {
         tile.set_span(columns, rows);
         match &self.host {
             Host::Libadwaita(h) => h.fixed.put(tile.widget(), 0.0, 0.0),
-            Host::Prototype(grid) => grid.append(tile.widget(), Placement { column: 0, row: 0, columns: 1, rows: 1 }),
+            Host::Prototype(container) => container.append(tile.widget(), tile.child_layout()),
         }
         self.tiles.borrow_mut().push(tile);
         self.relayout();
@@ -498,6 +582,11 @@ impl Demo {
         }
         drop(tiles);
         self.relayout();
+    }
+
+    fn set_fast_text(&self, fast: bool) {
+        self.fast_text.set(fast);
+        self.tiles.borrow().iter().for_each(|t| t.set_fast_text(fast));
     }
 
     fn set_columns(&self, columns: u32) {
@@ -533,18 +622,8 @@ impl Demo {
         header.append(&title);
         header.append(&size_label);
 
-        // Small max-width-chars keeps the label's natural width small, so the tile's
-        // width is decided by the container, not by the length of the text.
-        let body = gtk::Label::builder()
-            .label(TEXTS[self.rng.below(TEXTS.len())])
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .ellipsize(gtk::pango::EllipsizeMode::End)
-            .max_width_chars(10)
-            .xalign(0.0)
-            .yalign(0.0)
-            .vexpand(true)
-            .build();
+        let text = TEXTS[self.rng.below(TEXTS.len())];
+        let body = Body::new(text, self.fast_text.get());
 
         let wider = gtk::Button::builder().label("↔").tooltip_text("Wider / narrower").css_classes(["flat"]).build();
         let taller = gtk::Button::builder().label("↕").tooltip_text("Taller / shorter").css_classes(["flat"]).build();
@@ -567,13 +646,15 @@ impl Demo {
             .css_classes(["card", "tile", &format!("tile-{}", number % 6)])
             .build();
         root.append(&header);
-        root.append(&body);
+        root.append(body.widget());
         root.append(&actions);
 
         let tile = Rc::new(Tile {
             root,
+            star: star.clone(),
             size_label,
-            body,
+            text,
+            body: RefCell::new(body),
             columns: Cell::new(1),
             rows: Cell::new(1),
             values: Default::default(),
@@ -591,6 +672,13 @@ impl Demo {
             }
         };
         wider.connect_clicked(with(|d, t| d.toggle_width(t)));
+        // Starred tiles are the featured ones in the Featured layout.
+        let d = Rc::downgrade(self);
+        star.connect_toggled(move |_| {
+            if let Some(d) = d.upgrade().filter(|d| d.layout_kind.get() == LayoutKind::Featured) {
+                d.relayout();
+            }
+        });
         taller.connect_clicked(with(|d, t| d.toggle_height(t)));
         remove.connect_clicked(with(|d, t| d.remove_tile(t)));
         tile
@@ -629,7 +717,7 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         .build();
 
     // gtk::Fixed doesn't lay out by width, so the libadwaita variant follows the
-    // viewport width itself (and snaps, like AnimatedGrid does, when it changes).
+    // viewport width itself (and snaps, like AnimatedLayout does, when it changes).
     if let Host::Libadwaita(h) = &demo.host {
         let d = Rc::downgrade(&demo);
         let fixed = h.fixed.clone();
@@ -676,6 +764,11 @@ fn build_ui(app: &adw::Application, variant: Variant) {
     demo.widget().add_controller(gesture);
 
     // Header controls, the same in both variants.
+    let layout = gtk::DropDown::from_strings(&LayoutKind::ALL.map(LayoutKind::label));
+    layout.set_tooltip_text(Some("Layout"));
+    let d = demo.clone();
+    layout.connect_selected_notify(move |dd| d.set_layout_kind(LayoutKind::ALL[(dd.selected() as usize).min(LayoutKind::ALL.len() - 1)]));
+
     let columns = gtk::SpinButton::with_range(1.0, 5.0, 1.0);
     columns.set_value(demo.columns.get() as f64);
     columns.set_tooltip_text(Some("Columns"));
@@ -699,27 +792,36 @@ fn build_ui(app: &adw::Application, variant: Variant) {
     slow.connect_toggled(move |b| d.set_time_scale(if b.is_active() { 0.2 } else { 1.0 }));
 
     let header = adw::HeaderBar::new();
-    for w in [columns.upcast_ref::<gtk::Widget>(), shuffle.upcast_ref(), add.upcast_ref(), add_many.upcast_ref()] {
+    for w in [layout.upcast_ref::<gtk::Widget>(), columns.upcast_ref(), shuffle.upcast_ref(), add.upcast_ref(), add_many.upcast_ref()] {
         header.pack_start(w);
     }
     header.pack_end(&slow);
 
+    let fast_text = gtk::ToggleButton::builder()
+        .label("Fast text")
+        .active(demo.fast_text.get())
+        .tooltip_text("Tile text as FastLabel (shaped once, cheap re-wrap) instead of GtkLabel")
+        .build();
+    let d = demo.clone();
+    fast_text.connect_toggled(move |b| d.set_fast_text(b.is_active()));
+    header.pack_end(&fast_text);
+
     if let Host::Prototype(grid) = &demo.host {
-        // Size mode: index 0 = reflow text (default), 1 = clip, 2 = reflow all.
-        const MODES: [SizeMode; 3] = [SizeMode::ReflowWidth, SizeMode::Clip, SizeMode::ReflowAll];
-        let size_mode = gtk::DropDown::from_strings(&["Reflow text", "Clip", "Reflow all"]);
+        // Size mode: index 0 = exact (default), 1 = reflow text, 2 = clip.
+        const MODES: [SizeMode; 3] = [SizeMode::ReflowAll, SizeMode::ReflowWidth, SizeMode::Clip];
+        let size_mode = gtk::DropDown::from_strings(&["Exact", "Reflow text", "Clip"]);
         size_mode.set_tooltip_text(Some(
-            "Reflow text: width resized every frame, so text re-wraps; height clipped\n\
-             Clip: sizes drawn as a clip, cheapest, text re-wraps only at the end\n\
-             Reflow all: width and height resized every frame",
+            "Exact: width and height laid out every frame; nothing jumps when tiles settle\n\
+             Reflow text: width in 12 px steps, height clipped; cheaper, small jump on settle\n\
+             Clip: sizes drawn as a clip; cheapest, content snaps into place on settle",
         ));
         size_mode.connect_selected_notify(glib::clone!(#[weak] grid, move |d| {
             grid.set_size_mode(MODES[(d.selected() as usize).min(2)]);
         }));
         header.pack_end(&size_mode);
         match std::env::var("PROTO_SIZE_MODE").as_deref() {
-            Ok("clip") => size_mode.set_selected(1),
-            Ok("all") => size_mode.set_selected(2),
+            Ok("text") => size_mode.set_selected(1),
+            Ok("clip") => size_mode.set_selected(2),
             _ => {}
         }
     }
@@ -758,11 +860,11 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         .build();
 
     if let Some(seconds) = std::env::var("PROTO_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
-        run_bench(app, &window, &demo, &stats, &columns, seconds);
+        run_bench(app, &window, &demo, &stats, &columns, &layout, seconds);
     } else if std::env::var_os("PROTO_DRAG").is_some() {
         run_drag_test(app, &window, &demo, &stats);
     } else if let Some(path) = std::env::var_os("PROTO_SHOWCASE") {
-        run_showcase(app, &window, &demo, &columns, path.into());
+        run_showcase(app, &window, &demo, &columns, &layout, path.into());
     }
     window.present();
 }
@@ -811,12 +913,20 @@ fn run_drag_test(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
     }));
 }
 
-/// `PROTO_SHOWCASE=<file.mp4>`: record a scripted ~11 s run into a video and quit:
+/// `PROTO_SHOWCASE=<file.mp4>`: record a scripted ~16 s run into a video and quit:
 /// shuffle, widen a tile, make one taller, two shuffles 150 ms apart (retarget
-/// mid-flight), 3 then 4 columns, then drag the first tile across the grid and drop it.
-fn run_showcase(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, columns: &gtk::SpinButton, path: std::path::PathBuf) {
+/// mid-flight), 3 then 4 columns, List, Masonry, star a tile and switch to Featured, back
+/// to Grid, then drag the first tile across the grid and drop it.
+fn run_showcase(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    demo: &Rc<Demo>,
+    columns: &gtk::SpinButton,
+    layout: &gtk::DropDown,
+    path: std::path::PathBuf,
+) {
     use crate::record::Recorder;
-    const DRAG_START: u64 = 7000;
+    const DRAG_START: u64 = 12000;
     const DRAG_STEPS: u32 = 150;
     const PATH: [(f64, f64); 4] = [(0.0, 0.0), (640.0, 40.0), (600.0, 420.0), (200.0, 300.0)];
 
@@ -849,6 +959,20 @@ fn run_showcase(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
     at(5000, Box::new(move || c.set_value(3.0)));
     let c = columns.clone();
     at(6000, Box::new(move || c.set_value(4.0)));
+    let select = |ms: u64, kind: LayoutKind| {
+        let l = layout.clone();
+        let index = LayoutKind::ALL.iter().position(|k| *k == kind).expect("known layout") as u32;
+        at(ms, Box::new(move || l.set_selected(index)));
+    };
+    select(7000, LayoutKind::List);
+    select(8200, LayoutKind::Masonry);
+    let d = demo.clone();
+    at(9300, Box::new(move || {
+        let tile = d.tiles.borrow()[4].clone();
+        tile.star.set_active(true);
+    }));
+    select(9400, LayoutKind::Featured);
+    select(10700, LayoutKind::Grid);
 
     let d = demo.clone();
     at(DRAG_START, Box::new(move || {
@@ -896,10 +1020,18 @@ fn capture(window: &adw::ApplicationWindow, path: &std::path::Path) {
 /// `PROTO_BENCH=<seconds>`: add 20 tiles, then every 120 ms shuffle, change the column
 /// count or resize a random tile (so most changes land mid-animation), print the stats
 /// and quit. `PROTO_CAPTURE=<dir>` also saves a few mid-animation frames as PNGs.
-fn run_bench(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, stats: &Rc<FrameStats>, columns: &gtk::SpinButton, seconds: u64) {
+fn run_bench(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    demo: &Rc<Demo>,
+    stats: &Rc<FrameStats>,
+    columns: &gtk::SpinButton,
+    layout: &gtk::DropDown,
+    seconds: u64,
+) {
     let step = Rc::new(Cell::new(0u32));
     let (d, s) = (demo.clone(), stats.clone());
-    glib::timeout_add_local_once(Duration::from_millis(500), glib::clone!(#[weak] window, #[weak] columns, move || {
+    glib::timeout_add_local_once(Duration::from_millis(500), glib::clone!(#[weak] window, #[weak] columns, #[weak] layout, move || {
         (0..20).for_each(|_| d.add_random_tile());
         s.reset();
         glib::timeout_add_local(Duration::from_millis(120), move || {
@@ -909,7 +1041,9 @@ fn run_bench(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
                 0 => d.shuffle(),
                 1 => d.toggle_width(&d.random_tile().expect("tiles")),
                 2 => d.toggle_height(&d.random_tile().expect("tiles")),
-                _ => columns.set_value(2.0 + ((n / 4) % 3) as f64),
+                // Alternate a column change and a layout change.
+                _ if (n / 4).is_multiple_of(2) => columns.set_value(2.0 + ((n / 8) % 3) as f64),
+                _ => layout.set_selected(((n / 8) % LayoutKind::ALL.len() as u32 + 1) % LayoutKind::ALL.len() as u32),
             }
             if let Some(dir) = std::env::var_os("PROTO_CAPTURE").filter(|_| n < 4) {
                 let path = std::path::Path::new(&dir).join(format!("frame-{n}.png"));

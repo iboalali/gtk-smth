@@ -201,7 +201,7 @@ Only fork when the prototype hits a wall. Likely walls:
 
 [prototype/](prototype/) has a tile demo (tiles with text, buttons and a toggle that change
 size, reorder and change column count) built twice: `tiles-libadwaita` uses stock
-`AdwSpringAnimation` in a `gtk::Fixed`, `tiles-prototype` uses the new `AnimatedGrid`.
+`AdwSpringAnimation` in a `gtk::Fixed`, `tiles-prototype` uses the new `AnimatedGrid` (since generalized into `AnimatedLayout`).
 Both retarget mid-flight with the current velocity.
 
 Benchmark: 34 tiles, a shuffle, resize or column change every 120 ms for 6 s, in a headless
@@ -247,7 +247,8 @@ is re-snapshotted completely (4.6 ms of snapshot per frame for 34 tiles, ~0.14 m
 while a child that only moves or is clipped keeps its cached render nodes (0.5 ms). That
 also answers the old question: yes, a transform-only change reuses the child's drawing.
 
-The prototype now has three size modes, with **reflow text** as the default:
+The prototype got three size modes; reflow text was the default at first (but see the
+settle jump below, which made **exact** the default):
 
 | Mode | What happens | GPU, full CPU | Cairo, 50% of one core |
 |---|---|---|---|
@@ -268,16 +269,111 @@ software-rendering setup, a scripted 2.4 s drag across the grid ran at 56 fps wi
 dropped frames and 15.6 ms/frame on stock libadwaita, against 60 fps, 10 dropped and
 8.3 ms/frame on the prototype. With the GPU and full CPU both are smooth.
 
+**FastLabel: text that re-wraps cheaply** (added later). Turning parts of a tile off one at
+a time showed the body label was ~85% of the re-snapshot cost of a resized tile. A
+micro-benchmark ([prototype/examples/pango_cost.rs](prototype/examples/pango_cost.rs)) put
+the cause in Pango: a new width on a `PangoLayout` re-itemizes and re-shapes the whole text,
+**~100 µs** for a 150-character paragraph, while drawing it costs ~4 µs and the same width
+again ~0.1 µs. Compose avoids this the way Android's `PrecomputedText` does: shape once, and
+on a width change only re-run line breaking. `FastLabel` does the same for the demo: it
+shapes the text once as one line, keeps each word's x range, breaks lines with arithmetic,
+draws each line as a clipped slice of the one shaped line, and builds that line's render
+node once. Limits: left-to-right only, breaks after whitespace only (Pango's break table
+isn't in the Rust bindings), no selection or markup.
+
+This is a real finding for the "which layer" question: **continuous text reflow is cheap
+only if shaping is cached across widths**. GTK/Pango don't do that today; a `GtkLabel`
+(or Pango) that keeps the shaped runs and only re-breaks lines would make every resizing
+animation with text cheaper, in any container.
+
+**Layout variants** (added later): the container became `AnimatedLayout`, which animates
+to whatever rectangles a layout function returns. The demo now has Grid, List, Masonry
+(content heights, shortest column) and Featured (starred tiles large on top), shared by
+both binaries. Switching layout mid-animation retargets like any other change.
+
+**Results with FastLabel and layout changes.** Benchmark as before, now alternating column
+and layout changes, 8 s, release build, headless GNOME Shell at 60 Hz:
+
+| Variant | GPU, full CPU | Cairo, 50% of one core | Cairo, 25% of one core |
+|---|---|---|---|
+| stock libadwaita, `GtkLabel` | 5.1 ms/frame | 27 fps, 258 dropped | 13 fps |
+| stock libadwaita, `FastLabel` | 2.2 ms/frame | 31 fps, 201 dropped | |
+| prototype reflow text, `GtkLabel` | 3.4 ms/frame | 56 fps, 80 dropped | |
+| **prototype reflow text, `FastLabel`** | **2.0 ms/frame** | **59 fps, 35 dropped** | **33 fps** |
+| prototype clip, `FastLabel` | 1.4 ms/frame | 59 fps, 26 dropped | 30 fps |
+| prototype reflow all, `FastLabel` | 2.2 ms/frame | 59 fps, 35 dropped | |
+
+With `FastLabel`, re-wrapping text costs almost nothing extra: reflow text, reflow all and
+clip are within a few tenths of a millisecond. On the stock variant `FastLabel` halves the
+GPU frame time but barely helps under software rendering, where its per-frame resizing
+(`set_size_request` on 4 values per tile) and repainting dominate. At 25% of a core nothing
+holds 60 fps yet; the prototype stays at 2.5× the stock frame rate.
+
+**Settle jump** (found in the relm4 video). In reflow-text and clip mode a moving tile is
+laid out *bigger* than what's visible: up to one 12 px width step wider, and at its old
+height while it shrinks, with the clip hiding the extra. Right-aligned content (the size
+label, ✕) and bottom-aligned content (the button row) therefore sit under the clip during
+the animation and snap into place on the frame the tile settles, about 8 px in the List
+change, and text can re-wrap on that frame too. It reads as a final "re-layout". Frame
+differencing of the recording shows the jump, and shows it gone with **exact** mode (exact
+in-between width and height every frame, like Compose), which is now the default; what's
+left at the end is only the spring's last sub-pixel movement.
+
+Exact costs more with `GtkLabel`, because every frame re-shapes the text of every resizing
+tile. Benchmark as above (column and layout changes, 34 tiles):
+
+| Prototype size mode, `GtkLabel` | GPU, full CPU | Cairo, 50% of one core |
+|---|---|---|
+| **Exact (default)** | 5.3 ms/frame | 41 fps, 125 dropped |
+| Reflow text | 3.6 ms/frame | 55 fps, 83 dropped |
+| Clip | 1.8 ms/frame | 59 fps, 25 dropped |
+| Exact with `FastLabel` (measuring stick) | | 58 fps, 47 dropped |
+| (stock libadwaita) | 5.0 ms/frame | 26 fps |
+
+Exact is well inside a 60 Hz frame on this laptop's GPU. On the low-end setup, the line
+with `FastLabel` is what a Pango/`GtkLabel` shaping cache would give: exact layout at the
+cost of the jumpy modes. That makes the shaping cache the top performance item.
+
+**Shadow pop.** Every moving tile used to be drawn through a rounded clip at its current
+size. The clip also cut off the libadwaita `.card` shadow (it is drawn outside the tile),
+so the shadows popped back in when the tiles settled, and the drag shadow never showed in
+the prototype. Now a tile only gets the clip when it is allocated bigger than it is drawn
+(reflow-text and clip modes, or a new tile below its minimum size). In exact mode moving
+tiles are drawn unclipped, with their shadow. The cheaper modes still cut the shadow.
+
+**Matching stock widgets.** This is meant to become the base of real desktop apps, so every
+building block has to match the stock GTK/libadwaita widgets in functionality. That rules
+out `FastLabel` for real use (it stays as a measuring stick; tiles use `GtkLabel` again) and
+makes the Pango/GTK shaping cache the real fix for text reflow cost. For `AnimatedLayout`:
+
+| Stock-container behaviour | Status |
+|---|---|
+| Child order = layout order = GTK sibling order (focus order follows the screen) | done |
+| Hidden children take no space | done, not tested yet |
+| Right-to-left: layout mirrors | done, not tested yet |
+| relm4 factory parent (`FactoryView`), `#[watch]`able properties | done, `tiles-relm4` |
+| GObject properties (`layout-kind`, `columns`) and `.ui` / `GtkBuildable` support | to do |
+| Accessible role (list/grid semantics) and keyboard reordering (e.g. Ctrl+arrows) | to do |
+| Scroll a focused child into view | to do |
+| Proper size measurement (currently widest child + padding) | to do |
+
+**relm4** (added later): `tiles-relm4` is the same demo as a relm4 app, with a
+`FactoryVecDeque` of tile components inside `AnimatedLayout`. Factory moves, inserts and
+removes animate; spans are the factory position; layout and columns are watched properties.
+It works without changes to relm4.
+
 ## Next steps
 
-1. Make a resized child cheaper to re-snapshot: only its labels really need it, but GTK
-   redraws the whole tile. Look at where the 0.14 ms per tile goes (Sysprof).
-2. Cut drawing cost on software rendering: cache a moving tile as a texture while it
-   animates, and keep the damaged area small.
-3. Per-tile size mode, and a crossfade option for content that changes.
-4. Animate removal (keep the widget drawn while it shrinks away).
-5. Retest on a real low-end device (Raspberry Pi or an old laptop).
-6. Then decide what belongs in libadwaita (an animated layout container, a multi-value
+1. Cut drawing cost on software rendering (the 25%-core case): cache a moving tile as a
+   texture while it animates, and keep the damaged area small.
+2. Text reflow cost at the right layer: find where a shaping cache could live in
+   Pango/`GtkLabel` (re-break lines on a width change without re-shaping), check what
+   current Pango already offers, and measure against `FastLabel`.
+3. Close the `AnimatedLayout` parity gaps in the table above.
+4. Per-tile size mode, and a crossfade option for content that changes.
+5. Animate removal (keep the widget drawn while it shrinks away).
+6. Retest on a real low-end device (Raspberry Pi or an old laptop).
+7. Then decide what belongs in libadwaita (an animated layout container, a multi-value
    spring) and whether anything needs GTK itself.
 
 ## Sources

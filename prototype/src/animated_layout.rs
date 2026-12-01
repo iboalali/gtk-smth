@@ -1,11 +1,15 @@
-//! `AnimatedGrid`: a tile grid that animates its children to their new place whenever
-//! the layout changes, and retargets smoothly if it changes again mid-flight.
+//! `AnimatedLayout`: a container that animates its children to wherever its layout puts
+//! them, and retargets smoothly if the layout changes again mid-flight.
 //!
-//! Children are placed on a grid of homogeneous cells (`Placement`: column, row and
-//! spans), like `gtk::Grid` with homogeneous rows and columns. The difference is what
-//! happens when a placement or the column count changes:
+//! The container owns its layout like any GTK container: a layout kind (Grid, List,
+//! Masonry, Featured; see `layouts.rs`), a column count, and per child a `ChildLayout`
+//! (span, featured). The child order *is* the layout order, and the GTK sibling order is
+//! kept equal to it, so keyboard focus follows what's on screen. Hidden children take no
+//! space, and the layout mirrors for right-to-left text direction. Moving, inserting or
+//! re-spanning a child animates everything that changes place. This follows the
+//! "lookahead + approach" model from Jetpack Compose:
 //!
-//! - lookahead: `compute_layout` gives every child its final rectangle;
+//! - lookahead: the layout function gives every child its final rectangle;
 //! - approach: each child has four springs (x, y, width, height) heading for that
 //!   rectangle, and is drawn at the springs' current values.
 //!
@@ -13,51 +17,53 @@
 //! - `Clip`: a child is allocated once at its final size (or the larger of old and new
 //!   while it shrinks) and its size animates as a rounded clip. Frames do no layout inside
 //!   the child and GTK reuses its cached drawing, but text doesn't re-wrap mid-animation.
-//! - `ReflowWidth` (default): the child gets its in-between *width*, so text re-wraps while
+//! - `ReflowWidth`: the child gets its in-between *width*, so text re-wraps while
 //!   it animates; height stays on the clip. Wrapping only depends on width, so height-only
 //!   changes keep the cheap path. The width is stepped: it changes in `REFLOW_STEP` px
-//!   steps, rounded up, while the clip shows the exact edge. Text only re-wraps between
-//!   words anyway, the extra width is at most the tile padding, and each step costs a
-//!   full re-snapshot of the child, so this cuts the cost to a few re-snapshots per
-//!   animation. Every child's step grid is offset differently, so they don't all
+//!   steps, rounded up, while the clip shows the exact edge. The extra width is at most
+//!   the tile padding, and every child's step grid is offset differently, so they don't all
 //!   re-snapshot in the same frame.
-//! - `ReflowAll`: in-between width and height every frame, like resizing for real.
+//! - `ReflowAll` (default): exact in-between width and height every frame, like Compose.
+//!   The only mode without a jump when a child settles: `ReflowWidth` and `Clip` lay the
+//!   child out bigger than what's visible (up to a width step wider, or at the old height
+//!   while shrinking), so right- and bottom-aligned content sits under the clip and snaps
+//!   into place on the settle frame.
 //!
-//! Profiling showed the cost of reflowing is mostly painting, not layout: a child whose
-//! size changes is re-snapshotted completely, while a child that only moves or is clipped
-//! keeps its cached render nodes.
+//! Only a child allocated bigger than it is drawn goes through the clip. A clip also cuts
+//! off what the child draws outside its bounds, like the `.card` shadow, which would then
+//! pop in on the settle frame. In `ReflowAll` a child is allocated at its drawn size, so it
+//! is drawn unclipped, shadow included (except while a new child is still smaller than its
+//! minimum size).
+//!
+//! Profiling showed the cost of reflowing is painting, not layout: a child whose size
+//! changes is re-snapshotted completely, while a child that only moves or is clipped
+//! keeps its cached render nodes. With `gtk::Label` most of that is Pango re-shaping the
+//! text at every new width; see `FastLabel`.
 
 use std::cell::{Cell, RefCell};
+
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
+use crate::layouts::{self, LayoutKind};
 use crate::spring::{Spring, SpringParams};
 
-pub const SPACING: i32 = 12;
-pub const PADDING: i32 = 12;
-pub const ROW_HEIGHT: i32 = 150;
+/// Per-child layout data: span in grid cells, and whether the child is featured.
+pub type ChildLayout = layouts::Item;
+
 /// Width step for `SizeMode::ReflowWidth`; matches the tiles' padding, so the part of a
 /// child cut off by the clip is padding, not content.
 const REFLOW_STEP: f64 = 12.0;
 
-/// Corner radius of the clip while a tile animates; matches libadwaita's `.card`.
+/// Corner radius of the clip while a child animates; matches libadwaita's `.card`.
 const CLIP_RADIUS: f32 = 12.0;
 
 /// How a child's size is drawn while it animates (see the module docs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SizeMode {
     Clip,
-    #[default]
     ReflowWidth,
+    #[default]
     ReflowAll,
-}
-
-/// Where a child sits on the grid, in cells.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Placement {
-    pub column: u32,
-    pub row: u32,
-    pub columns: u32,
-    pub rows: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -68,29 +74,15 @@ pub struct Rect {
     pub h: f64,
 }
 
-/// Final rectangle of a placement on a grid `width` pixels wide. Shared with the
-/// libadwaita variant of the demo so both put tiles in exactly the same spots.
-pub fn cell_rect(p: Placement, columns: u32, width: f64) -> Rect {
-    let cols = columns.max(1) as f64;
-    let (pad, gap, row_h) = (PADDING as f64, SPACING as f64, ROW_HEIGHT as f64);
-    let cell_w = ((width - 2.0 * pad - gap * (cols - 1.0)) / cols).floor().max(1.0);
-    Rect {
-        x: pad + p.column as f64 * (cell_w + gap),
-        y: pad + p.row as f64 * (row_h + gap),
-        w: p.columns as f64 * cell_w + (p.columns as f64 - 1.0) * gap,
-        h: p.rows as f64 * row_h + (p.rows as f64 - 1.0) * gap,
+impl Rect {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
-}
-
-/// Total height of a grid whose lowest tile ends at `rows`.
-pub fn grid_height(rows: u32) -> i32 {
-    let rows = rows as i32;
-    rows * ROW_HEIGHT + SPACING * (rows - 1).max(0) + 2 * PADDING
 }
 
 struct Item {
     widget: gtk::Widget,
-    placement: Placement,
+    layout: ChildLayout,
     x: Spring,
     y: Spring,
     w: Spring,
@@ -101,16 +93,20 @@ struct Item {
     /// Where the child is drawn right now (parent coordinates).
     current: Rect,
     settled: bool,
+    /// Allocated bigger than `current` (cheaper size modes, or a child's minimum size),
+    /// so it is drawn through a clip. A clip also cuts off the child's shadow, so it is
+    /// only used when needed.
+    clipped: bool,
     placed: bool,
-    /// While dragged: drawn at this position, on top, instead of its grid slot.
+    /// While dragged: drawn at this position, on top, instead of its slot.
     pinned: Option<(f64, f64)>,
 }
 
 impl Item {
-    fn new(widget: gtk::Widget, placement: Placement) -> Self {
+    fn new(widget: gtk::Widget, layout: ChildLayout) -> Self {
         Self {
             widget,
-            placement,
+            layout,
             x: Spring::at_rest(0.0),
             y: Spring::at_rest(0.0),
             w: Spring::at_rest(0.0),
@@ -119,6 +115,7 @@ impl Item {
             alloc_h: 0.0,
             current: Rect::default(),
             settled: true,
+            clipped: false,
             placed: false,
             pinned: None,
         }
@@ -149,8 +146,9 @@ impl Item {
 mod imp {
     use super::*;
 
-    pub struct AnimatedGrid {
+    pub struct AnimatedLayout {
         pub(super) items: RefCell<Vec<Item>>,
+        pub(super) kind: Cell<LayoutKind>,
         pub(super) columns: Cell<u32>,
         pub(super) size_mode: Cell<SizeMode>,
         pub(super) time_scale: Cell<f64>,
@@ -166,11 +164,12 @@ mod imp {
         pub(super) snapshot_us: Cell<(u64, u64)>,
     }
 
-    impl Default for AnimatedGrid {
+    impl Default for AnimatedLayout {
         fn default() -> Self {
             Self {
                 items: RefCell::default(),
-                columns: Cell::new(3),
+                kind: Cell::new(LayoutKind::default()),
+                columns: Cell::new(4),
                 size_mode: Cell::new(SizeMode::default()),
                 time_scale: Cell::new(1.0),
                 params: Cell::new(SpringParams::new(0.75, 1.0, 300.0)),
@@ -185,13 +184,13 @@ mod imp {
     }
 
     #[glib::object_subclass]
-    impl ObjectSubclass for AnimatedGrid {
-        const NAME: &'static str = "ProtoAnimatedGrid";
-        type Type = super::AnimatedGrid;
+    impl ObjectSubclass for AnimatedLayout {
+        const NAME: &'static str = "ProtoAnimatedLayout";
+        type Type = super::AnimatedLayout;
         type ParentType = gtk::Widget;
     }
 
-    impl ObjectImpl for AnimatedGrid {
+    impl ObjectImpl for AnimatedLayout {
         fn dispose(&self) {
             if let Some(id) = self.tick.take() {
                 id.remove();
@@ -202,34 +201,33 @@ mod imp {
         }
     }
 
-    impl WidgetImpl for AnimatedGrid {
+    impl WidgetImpl for AnimatedLayout {
         fn request_mode(&self) -> gtk::SizeRequestMode {
-            gtk::SizeRequestMode::ConstantSize
+            gtk::SizeRequestMode::HeightForWidth
         }
 
-        fn measure(&self, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
-            let items = self.items.borrow();
-            let cols = self.columns.get() as i32;
-            let size = match orientation {
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            match orientation {
                 gtk::Orientation::Horizontal => {
-                    // Widest cell any child needs, times the column count.
-                    let (mut min, mut nat) = (0, 0);
-                    for item in items.iter() {
-                        let (m, n, _, _) = item.widget.measure(gtk::Orientation::Horizontal, -1);
-                        let span = item.placement.columns as i32;
-                        let gaps = SPACING * (span - 1);
-                        min = min.max((m - gaps + span - 1) / span);
-                        nat = nat.max((n - gaps + span - 1) / span);
-                    }
-                    let extra = SPACING * (cols - 1) + 2 * PADDING;
-                    (min * cols + extra, nat * cols + extra)
+                    // The widest child, plus some margin; the layout decides the rest.
+                    // One column of the widest child, plus padding.
+                    let min = self
+                        .items
+                        .borrow()
+                        .iter()
+                        .filter(|i| i.widget.should_layout())
+                        .map(|i| i.widget.measure(gtk::Orientation::Horizontal, -1).0)
+                        .max()
+                        .unwrap_or(0);
+                    let pad = (2.0 * layouts::PADDING) as i32;
+                    (min + pad, min + pad, -1, -1)
                 }
                 _ => {
-                    let h = grid_height(items.iter().map(|i| i.placement.row + i.placement.rows).max().unwrap_or(0));
-                    (h, h)
+                    let width = if for_size < 0 { self.last_width.get().max(400) } else { for_size };
+                    let h = self.compute_layout(width as f64).1.ceil() as i32;
+                    (h, h, -1, -1)
                 }
-            };
-            (size.0, size.1, -1, -1)
+            }
         }
 
         fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
@@ -246,14 +244,15 @@ mod imp {
         }
     }
 
-    impl AnimatedGrid {
+    impl AnimatedLayout {
         fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
-            // Tiles at rest first, then moving ones, then the dragged one on top.
+            // Children at rest first, then moving ones, then the dragged one on top.
             let items = self.items.borrow();
             let layer = |i: &Item| if i.pinned.is_some() { 2 } else if i.settled { 0 } else { 1 };
-            for item in (0..3).flat_map(|l| items.iter().filter(move |i| layer(i) == l)) {
-                if item.settled {
+            let visible = |i: &&Item| i.widget.should_layout();
+            for item in (0..3).flat_map(|l| items.iter().filter(visible).filter(move |i| layer(i) == l)) {
+                if item.settled || !item.clipped {
                     obj.snapshot_child(&item.widget, snapshot);
                     continue;
                 }
@@ -264,13 +263,21 @@ mod imp {
                 snapshot.pop();
             }
         }
-    }
 
-    impl AnimatedGrid {
-        /// Lookahead: the final rectangle of every child for `width`.
-        fn compute_layout(&self, width: f64) -> Vec<Rect> {
-            let columns = self.columns.get();
-            self.items.borrow().iter().map(|i| cell_rect(i.placement, columns, width)).collect()
+        /// Lookahead: the final rectangle of every child for `width` (in child order;
+        /// `None` for hidden children) and the total height.
+        pub(super) fn compute_layout(&self, width: f64) -> (Vec<Option<Rect>>, f64) {
+            let items = self.items.borrow();
+            let shown: Vec<usize> = (0..items.len()).filter(|&n| items[n].widget.should_layout()).collect();
+            let infos: Vec<ChildLayout> = shown.iter().map(|&n| items[n].layout).collect();
+            let natural = |k: usize, w: f64| items[shown[k]].widget.measure(gtk::Orientation::Vertical, w as i32).1 as f64;
+            let (rects, height) = layouts::compute(self.kind.get(), &infos, self.columns.get(), width, &natural);
+            let rtl = self.obj().direction() == gtk::TextDirection::Rtl;
+            let mut result = vec![None; items.len()];
+            for (n, r) in shown.into_iter().zip(rects) {
+                result[n] = Some(if rtl { Rect { x: width - r.x - r.w, ..r } } else { r });
+            }
+            (result, height)
         }
 
         /// Approach: retarget springs that got a new target, then place every child.
@@ -282,11 +289,16 @@ mod imp {
             let animate = animations_enabled && !width_changed;
             let size_mode = self.size_mode.get();
 
-            let targets = self.compute_layout(width as f64);
+            let targets = self.compute_layout(width as f64).0;
             let mut any_moving = false;
             let mut items = self.items.borrow_mut();
 
             for (index, (item, slot)) in items.iter_mut().zip(targets).enumerate() {
+                let Some(slot) = slot else {
+                    // Hidden: takes no space. Shown again later, it grows in like a new child.
+                    item.placed = false;
+                    continue;
+                };
                 // A dragged child sits where the pointer put it, not in its slot. When it is
                 // let go, the next layout retargets it from there to its slot.
                 let t = match item.pinned {
@@ -331,25 +343,23 @@ mod imp {
                 item.current = cur;
 
                 let (aw, ah) = match size_mode {
-                    _ if item.settled => (item.alloc_w.ceil(), item.alloc_h.ceil()),
-                    SizeMode::Clip => (item.alloc_w.ceil(), item.alloc_h.ceil()),
-                    // Real in-between width (never below what the child can take); the
-                    // height only grows if the narrower text needs more lines.
+                    _ if item.settled => (item.alloc_w, item.alloc_h),
+                    SizeMode::Clip => (item.alloc_w, item.alloc_h),
+                    // Real in-between width in steps; the height stays on the clip.
                     SizeMode::ReflowWidth => {
-                        let min_w = item.widget.measure(gtk::Orientation::Horizontal, -1).0 as f64;
                         let offset = (index * 5) as f64 % REFLOW_STEP;
                         let stepped = ((cur.w - offset) / REFLOW_STEP).ceil() * REFLOW_STEP + offset;
-                        let aw = stepped.max(cur.w).max(min_w).ceil();
-                        let min_h = item.widget.measure(gtk::Orientation::Vertical, aw as i32).0 as f64;
-                        (aw, item.alloc_h.max(min_h).ceil())
+                        (stepped.max(cur.w), item.alloc_h)
                     }
-                    SizeMode::ReflowAll => {
-                        let min_w = item.widget.measure(gtk::Orientation::Horizontal, -1).0 as f64;
-                        let aw = cur.w.max(min_w).round();
-                        let min_h = item.widget.measure(gtk::Orientation::Vertical, aw as i32).0 as f64;
-                        (aw, cur.h.max(min_h).round())
-                    }
+                    SizeMode::ReflowAll => (cur.w, cur.h),
                 };
+                // Never below what the child can take (layouts may ask for less).
+                let min_w = item.widget.measure(gtk::Orientation::Horizontal, -1).0 as f64;
+                let aw = aw.max(min_w).ceil();
+                let min_h = item.widget.measure(gtk::Orientation::Vertical, aw as i32).0 as f64;
+                let ah = ah.max(min_h).ceil();
+                // Allocations are whole pixels; less than one pixel over is not worth a clip.
+                item.clipped = aw - cur.w >= 1.0 || ah - cur.h >= 1.0;
                 let transform = gsk::Transform::new().translate(&graphene::Point::new(cur.x as f32, cur.y as f32));
                 item.widget.allocate(aw as i32, ah as i32, -1, Some(transform));
             }
@@ -366,7 +376,7 @@ mod imp {
                 return;
             }
             self.last_frame_time.set(None);
-            let id = self.obj().add_tick_callback(|grid, clock| grid.imp().on_tick(clock));
+            let id = self.obj().add_tick_callback(|layout, clock| layout.imp().on_tick(clock));
             self.tick.replace(Some(id));
         }
 
@@ -376,7 +386,6 @@ mod imp {
                 self.last_frame_time.set(None);
                 return glib::ControlFlow::Break;
             }
-
             let frame_time = clock.frame_time();
             if let Some(last) = self.last_frame_time.get() {
                 let dt_us = (frame_time - last).max(0);
@@ -392,22 +401,102 @@ mod imp {
 }
 
 glib::wrapper! {
-    pub struct AnimatedGrid(ObjectSubclass<imp::AnimatedGrid>)
+    pub struct AnimatedLayout(ObjectSubclass<imp::AnimatedLayout>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
-impl Default for AnimatedGrid {
+impl Default for AnimatedLayout {
     fn default() -> Self {
         glib::Object::new()
     }
 }
 
-impl AnimatedGrid {
-    pub fn append(&self, widget: &impl IsA<gtk::Widget>, placement: Placement) {
-        widget.set_parent(self);
-        self.imp().items.borrow_mut().push(Item::new(widget.clone().upcast(), placement));
+impl AnimatedLayout {
+    pub fn append(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) {
+        let last = self.imp().items.borrow().last().map(|i| i.widget.clone());
+        self.insert_after(widget, layout, last.as_ref());
+    }
+
+    /// Insert `widget` after `sibling` (`None`: at the start).
+    pub fn insert_after(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout, sibling: Option<&gtk::Widget>) {
+        let widget = widget.as_ref();
+        widget.insert_after(self, sibling);
+        let mut items = self.imp().items.borrow_mut();
+        let at = sibling.and_then(|s| items.iter().position(|i| &i.widget == s)).map_or(0, |n| n + 1);
+        items.insert(at, Item::new(widget.clone(), layout));
+        drop(items);
         self.queue_resize();
+    }
+
+    /// Move `widget` after `sibling` (`None`: to the start); it animates to its new place.
+    pub fn move_after(&self, widget: &impl IsA<gtk::Widget>, sibling: Option<&gtk::Widget>) {
+        let widget = widget.as_ref();
+        let mut items = self.imp().items.borrow_mut();
+        let Some(from) = items.iter().position(|i| &i.widget == widget) else { return };
+        let item = items.remove(from);
+        let at = sibling.and_then(|s| items.iter().position(|i| &i.widget == s)).map_or(0, |n| n + 1);
+        items.insert(at, item);
+        drop(items);
+        // Keep GTK's sibling order (focus order) equal to the layout order.
+        widget.insert_after(self, sibling);
+        self.queue_resize();
+    }
+
+    /// Put the children in this order (all must be children already).
+    pub fn set_order<'a>(&self, order: impl IntoIterator<Item = &'a gtk::Widget>) {
+        let mut previous: Option<gtk::Widget> = None;
+        for widget in order {
+            let current = self.imp().items.borrow().iter().position(|i| &i.widget == widget);
+            let wanted = previous.as_ref().and_then(|p| self.imp().items.borrow().iter().position(|i| &i.widget == p)).map_or(0, |n| n + 1);
+            if current.is_some() && current != Some(wanted) {
+                self.move_after(widget, previous.as_ref());
+            }
+            previous = Some(widget.clone());
+        }
+    }
+
+    pub fn set_child_layout(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) {
+        let widget = widget.as_ref();
+        if let Some(item) = self.imp().items.borrow_mut().iter_mut().find(|i| &i.widget == widget) {
+            if item.layout == layout {
+                return;
+            }
+            item.layout = layout;
+        }
+        self.queue_resize();
+    }
+
+    pub fn set_layout_kind(&self, kind: LayoutKind) {
+        if self.imp().kind.replace(kind) != kind {
+            self.queue_resize();
+        }
+    }
+
+    pub fn layout_kind(&self) -> LayoutKind {
+        self.imp().kind.get()
+    }
+
+    pub fn set_columns(&self, columns: u32) {
+        if self.imp().columns.replace(columns.max(1)) != columns.max(1) {
+            self.queue_resize();
+        }
+    }
+
+    pub fn columns(&self) -> u32 {
+        self.imp().columns.get()
+    }
+
+    /// Children in layout order.
+    pub fn layout_children(&self) -> Vec<gtk::Widget> {
+        self.imp().items.borrow().iter().map(|i| i.widget.clone()).collect()
+    }
+
+    /// The child whose final slot (not where it's drawn now) contains the point.
+    pub fn child_at_slot(&self, x: f64, y: f64) -> Option<gtk::Widget> {
+        let (rects, _) = self.imp().compute_layout(self.width() as f64);
+        let items = self.imp().items.borrow();
+        items.iter().zip(rects).find(|(_, r)| r.is_some_and(|r| r.contains(x, y))).map(|(i, _)| i.widget.clone())
     }
 
     pub fn remove(&self, widget: &impl IsA<gtk::Widget>) {
@@ -421,17 +510,9 @@ impl AnimatedGrid {
         }
     }
 
-    /// Set the column count and every child's placement in one go; the children
-    /// animate from where they are to where they now belong.
-    pub fn set_layout<'a>(&self, columns: u32, placements: impl IntoIterator<Item = (&'a gtk::Widget, Placement)>) {
-        self.imp().columns.set(columns.max(1));
-        let mut items = self.imp().items.borrow_mut();
-        for (widget, placement) in placements {
-            if let Some(item) = items.iter_mut().find(|i| &i.widget == widget) {
-                item.placement = placement;
-            }
-        }
-        drop(items);
+    /// Something the layout depends on changed (e.g. a child's natural height):
+    /// animate every child to its new rectangle.
+    pub fn relayout(&self) {
         self.queue_resize();
     }
 
