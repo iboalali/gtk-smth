@@ -364,17 +364,8 @@ It works without changes to relm4.
 
 ## Next steps
 
-1. Cut drawing cost on software rendering (the 25%-core case): cache a moving tile as a
-   texture while it animates, and keep the damaged area small.
-2. Text reflow cost at the right layer: find where a shaping cache could live in
-   Pango/`GtkLabel` (re-break lines on a width change without re-shaping), check what
-   current Pango already offers, and measure against `FastLabel`.
-3. Close the `AnimatedLayout` parity gaps in the table above.
-4. Per-tile size mode, and a crossfade option for content that changes.
-5. Animate removal (keep the widget drawn while it shrinks away).
-6. Retest on a real low-end device (Raspberry Pi or an old laptop).
-7. Then decide what belongs in libadwaita (an animated layout container, a multi-value
-   spring) and whether anything needs GTK itself.
+The to-do list is in [TODO.md](TODO.md). Work on the text reflow cost (Pango shaping
+cache) is in [shaping-cache.md](shaping-cache.md).
 
 ## Sources
 

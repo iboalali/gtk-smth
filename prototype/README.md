@@ -17,7 +17,11 @@ most of `GtkLabel` (RTL, full line breaking, selection, markup), and these widge
 match stock GTK in functionality. `FastLabel` shapes its text once and re-wraps with arithmetic, like Android's
 `PrecomputedText`; `gtk::Label` makes Pango re-shape the whole text at every new width.
 [examples/pango_cost.rs](examples/pango_cost.rs) measures the difference
-(`cargo run --release --example pango_cost`).
+(`cargo run --release --example pango_cost`), and
+[examples/pango_breakdown.rs](examples/pango_breakdown.rs) splits a re-layout into its stages
+(see [shaping-cache.md](../shaping-cache.md)), and
+[examples/pango_cache_check.rs](examples/pango_cache_check.rs) checks a patched Pango's
+shaping cache against fresh layouts.
 
 ## Run
 
