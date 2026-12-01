@@ -42,6 +42,23 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 - [ ] Animate removal (keep the widget drawn while it shrinks away)
 - [ ] Per-tile size mode, and a crossfade option for content that changes
+- [ ] **Shared element transitions**, like Android: an element (a card, an image, a
+      title) moves and morphs from one screen or container into another, e.g. a tile
+      opening into a detail page and back, instead of the old view cutting to the new one
+  - [ ] Research the Android View system: the transition framework (`ChangeBounds`,
+        `ChangeTransform`, `ChangeImageTransform`, `ChangeClipBounds`), shared element
+        transitions between activities and fragments (`transitionName`,
+        `postponeEnterTransition`), and how views are drawn in the overlay during the
+        transition
+  - [ ] Research Jetpack Compose: `SharedTransitionLayout`, `Modifier.sharedElement` and
+        `sharedBounds`, `rememberSharedContentState`, `boundsTransform`, the resize modes
+        (scale to bounds vs re-measure to bounds), overlay rendering, and how it builds on
+        lookahead layout and `AnimatedVisibility` / `AnimatedContent`
+  - [ ] Take the best ideas from both and design it for GTK4 / libadwaita: matching
+        elements by key across widget trees, drawing the element above both views while it
+        moves, interruption and retargeting with springs like the rest of the prototype,
+        and how it fits `AnimatedLayout`, `AdwNavigationView` and relm4
+  - [ ] Build it into the demo (a tile opening into a detail view and back)
 
 ## Performance
 
