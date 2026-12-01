@@ -3,6 +3,10 @@
 What's left before `AnimatedLayout` can be the base of real apps. The rule: it has to
 match stock GTK widgets in functionality, so no shortcuts that drop features.
 
+A public copy of this list is in the Pango fork,
+[iboalali/pango TODO.md](https://github.com/iboalali/pango/blob/shape-cache/TODO.md); keep
+the two in sync.
+
 ## Text reflow cost (in progress)
 
 Details and numbers: [shaping-cache.md](shaping-cache.md).
@@ -64,11 +68,17 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 - [ ] Benchmark the patched Pango on an idle machine (fps on the low-end setup; the
       2026-12-01 runs had other builds and an emulator competing, so only CPU time per
-      frame is usable from them)
-- [ ] Upstream the Pango patch: remove the measuring switches, open an issue on
-      GNOME/pango with the numbers, offer it as a merge request. Until then it stays a
-      local branch (`wip/shape-cache` in `~/Documents/projects/pango`) and
-      [pango-patches/](pango-patches/)
+      frame is usable from them). Publish the results in the "Numbers" section of the
+      fork's README ([iboalali/pango](https://github.com/iboalali/pango), branch
+      `shape-cache`) as well as in [shaping-cache.md](shaping-cache.md)
+- [ ] Let upstream know: once the open items are done, post a short note on GNOME/pango
+      (an issue or a comment) that the fork exists, what it changes and the numbers,
+      disclosing AI assistance. No merge request (decided 2026-12-01): GTK's rules expect
+      the author to explain every line and answer review personally. The user writes the
+      note by hand (GTK's rules reject comments that read as AI-written); I can collect
+      the facts. The change lives in the public fork
+      [iboalali/pango](https://github.com/iboalali/pango) (branch `shape-cache`, working
+      copy `~/Documents/projects/pango`) and [pango-patches/](pango-patches/)
 
 ## Then
 

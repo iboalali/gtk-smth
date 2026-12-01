@@ -199,17 +199,25 @@ like a hang.
 Next:
 
 1. ~~Close the gaps in the correctness check (vertical text, copies, font changes).~~ Done.
-2. Upstream (deferred for now): remove the switches and open an issue on GNOME/pango with
-   these numbers; offer the patch as a merge request.
+2. Upstream: no merge request (decided 2026-12-01; the author can't explain every line in
+   review as GTK's AI rules require). Once the open items are done, a hand-written note on
+   GNOME/pango points to the fork, with these numbers and an AI-assistance disclosure.
 3. Look at the remaining line breaking cost (17–22 µs against a few µs in `FastLabel`).
 
 ## Local clone
 
-The patched Pango lives outside this repo, in `~/Documents/projects/pango` (a full clone of
-`https://gitlab.gnome.org/GNOME/pango.git`):
+The patched Pango is published as a public fork,
+[github.com/iboalali/pango](https://github.com/iboalali/pango) (default branch
+`shape-cache`, tag `shape-cache-1`; its README explains the fork). The working copy is
+`~/Documents/projects/pango`, a full clone with remotes `origin` (GNOME's GitLab) and
+`fork` (the GitHub fork):
 
-- branch `wip/shape-cache`: the patch, one commit on top of `main` at 9902da6; the same
-  commit as [pango-patches/](pango-patches/)
+- branch `shape-cache`: upstream `main` at 9902da6, the patch (the same change as
+  [pango-patches/](pango-patches/)) and a README commit explaining the fork; tracks
+  `fork/shape-cache`
+- `shape-cache-demo/` in the fork: a copy of [prototype/](prototype/) (crate renamed
+  `shape-cache-demo`) with its own README explaining each app and example, as published.
+  It's a snapshot: changes here don't reach it unless copied over
 - `.tools/`: meson and ninja (not installed system-wide), ignored through
   `.git/info/exclude` like the `build*/` folders
 - `build/`: release build of the branch
