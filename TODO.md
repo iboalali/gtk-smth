@@ -28,15 +28,25 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 ## Match stock widgets
 
-- [ ] GObject properties (layout kind, columns, spring) usable from `.ui` files and bindings
-- [ ] Accessibility: list/grid roles, item positions, keyboard reorder
-- [ ] Scroll the focused tile into view
-- [ ] Proper `measure` (min/natural for any width), so it works outside a scrolled window
-- [ ] Test right-to-left and hidden children (handled in code, never tried)
+- [x] GObject properties (layout kind, columns, size mode, spring) usable from `.ui` files
+      and bindings; span and featured as properties of each child's `AnimatedLayoutItem`
+- [x] Accessibility: list / list-item roles, item positions, keyboard reorder
+      (Alt+Shift+arrows), announced; checked over AT-SPI
+- [x] Scroll the focused tile into view (its final place, also while it moves)
+- [x] Proper `measure` (min/natural for any width), so it works outside a scrolled window
+- [x] Test right-to-left and hidden children: drag in right-to-left used the demo's own
+      unmirrored rectangles and counted hidden tiles, now it asks the container
+- [ ] Selection (single and multiple, rubber band) and single-click activation, like
+      `GtkFlowBox`
+- [ ] A list-model API (`bind_model`, like `GtkFlowBox` / `GtkListBox`) for apps that
+      don't use relm4
 
 ## Animation features
 
-- [ ] Animate removal (keep the widget drawn while it shrinks away)
+- [x] Animate removal: a picture of the removed child fades and shrinks away, the
+      others close the gap, adding it back mid-fade turns it around (also through relm4)
+- [ ] Animate hiding a child (GTK unmaps it at once, so there is nothing to draw; would need
+      a picture taken before it hides)
 - [ ] Per-tile size mode, and a crossfade option for content that changes
 - [ ] **Shared element transitions**, like Android: an element (a card, an image, a
       title) moves and morphs from one screen or container into another, e.g. a tile

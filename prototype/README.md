@@ -26,7 +26,7 @@ and the same controls. They differ in how the animation is done.
 | Binary | How layout changes animate |
 |---|---|
 | `tiles-libadwaita` | What an app can do with stock libadwaita today: the cards sit in a `gtk::Fixed`, each with four `AdwSpringAnimation`s (x, y, width, height). A change in the middle of an animation starts new springs from the current value and velocity. |
-| `tiles-prototype` | `AnimatedLayout` ([src/animated_layout.rs](src/animated_layout.rs)), a container that owns the layout and animates every child that moves or resizes: one frame clock callback for the whole container, closed-form springs ([src/spring.rs](src/spring.rs)), position through the allocation transform. Child order is layout order and focus order; hidden children take no space; the layout mirrors for right-to-left. |
+| `tiles-prototype` | `AnimatedLayout` ([src/animated_layout.rs](src/animated_layout.rs)), a container that owns the layout and animates every child that moves or resizes: one frame clock callback for the whole container, closed-form springs ([src/spring.rs](src/spring.rs)), position through the allocation transform. Child order is layout order and focus order; hidden children take no space; the layout mirrors for right-to-left. It measures like a stock container (height-for-width), has GObject properties, accessible roles and keyboard reordering, and fades removed children out ([below](#animatedlayout-as-a-container)). |
 | `tiles-relm4` | The same as `tiles-prototype`, written as a [relm4](https://relm4.org) app: a `FactoryVecDeque` of card components (stock widgets only) inside an `AnimatedLayout` ([src/relm4_support.rs](src/relm4_support.rs) implements relm4's `FactoryView`). Shuffling and drag to reorder are plain factory operations. |
 
 What to try:
@@ -42,6 +42,15 @@ What to try:
   bouncier one (damping ratio 0.75).
 - **Slow** runs animations at 20% speed, to watch the text re-wrap.
 - **Fast text** swaps every card's `GtkLabel` for `FastLabel` (see below).
+- **✕** on a card fades it out while the others close the gap; **Undo** in the toast puts
+  the same card back, and if it is still fading, it turns around mid-way.
+- Keyboard: Tab to a card (the card itself takes focus, then its buttons), then
+  **Alt+Shift+←→↑↓** moves it, **Alt+Shift+Home/End** to the start or end. Screen readers
+  hear the new position. Focusing a card off screen scrolls it into view.
+- In `tiles-prototype`, the **⋮** menu: **Right to left** (the layout and drag mirror),
+  **Hide every third tile** (hidden tiles take no space; try it mid-animation), and
+  **Scrolled** (off: the container sits directly in the window, which takes the
+  container's measured size).
 - In `tiles-prototype`, the size mode:
   - **Exact** (default): each moving card gets its exact in-between width and height every
     frame, so text re-wraps continuously and nothing jumps when the card settles. This is
@@ -105,6 +114,8 @@ To compare the two parts of the Pango change separately, switch one off with
 | `PROTO_DRAG=1` | Drags the first card along a path across the grid for 2.4 s, drops it, prints the stats and quits. |
 | `PROTO_SHOWCASE=<file.mp4>` | Records a scripted ~13 s run (shuffle, resize, column changes, List, Masonry, Featured, back to Grid, drag and drop) into a video and quits; needs `ffmpeg`. Every painted frame is rendered inside the app onto a 60 fps timeline, so the video plays at real speed. Recording costs frame time: judge motion from the video and speed from `PROTO_BENCH`. |
 | `PROTO_CAPTURE=<dir>` | With a bench or drag run, saves a few mid-animation frames as PNGs. |
+| `PROTO_FEATURES=<file.mp4>` | `tiles-prototype`: records the container features (removal and Undo mid-fade, hiding and showing mid-animation, keyboard reordering, scrolling a focused card into view, right to left), then switches to the unscrolled window and prints the measured sizes. With `PROTO_CAPTURE`, saves PNGs of each step. The relm4 showcase also removes two cards and moves one with the keyboard at the end. |
+| `PROTO_RTL=1` | Starts right to left (`gtk::Widget::set_default_direction`); `PROTO_DRAG` mirrors its path. |
 | `PROTO_SEED=<n>` | Fixes the random cards and choices, so different binaries and Pango builds run the same sequence. |
 | `PROTO_SIZE_MODE=text` or `clip` | Starts `tiles-prototype` in that size mode (default: exact). |
 | `PROTO_TEXT=fast` | Starts with `FastLabel` instead of `GtkLabel`. |
@@ -141,11 +152,64 @@ details are in [shaping-cache.md](../shaping-cache.md) and the fork's README.
   → 17.8 ms). There `FastLabel` doesn't do better, so the rest of the frame is rendering,
   not text.
 
+## AnimatedLayout as a container
+
+What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
+
+- **Size.** Height-for-width. The minimum width gives every child at least its minimum
+  width in its cell for the column count, the natural width its natural width, and the
+  height at a width is the layout's height there; rows grow so no child gets less than its
+  minimum height. It works in a `GtkScrolledWindow`, a box, a window or a pane.
+- **Items.** Every child is wrapped in an `AnimatedLayoutItem`, like `GtkFlowBoxChild`.
+  Methods take the app's widget or its item; `layout_children()` returns the app's widgets.
+  API: `append`, `prepend`, `insert`, `insert_after`, `move_after`, `move_to`, `set_order`,
+  `remove`, `remove_all`, `item_for`, `child_at_index`, `child_at_pos`, `scroll_to`.
+- **Properties** (notify, `.ui` files, bindings, relm4 `#[watch]`): `layout-kind`,
+  `columns`, `size-mode`, `spring-damping-ratio`, `spring-mass`, `spring-stiffness`,
+  `time-scale`; on each item `column-span`, `row-span`, `featured`. In a `.ui` file a plain
+  `<child>` is wrapped; a `ProtoAnimatedLayoutItem` child keeps its span:
+
+  ```xml
+  <object class="ProtoAnimatedLayout">
+    <property name="layout-kind">masonry</property>
+    <property name="columns">3</property>
+    <child><object class="GtkLabel"><property name="label">One cell</property></object></child>
+    <child>
+      <object class="ProtoAnimatedLayoutItem">
+        <property name="column-span">2</property>
+        <child><object class="GtkLabel"><property name="label">Two cells</property></object></child>
+      </object>
+    </child>
+  </object>
+  ```
+
+  (Call `AnimatedLayout::static_type()` and `AnimatedLayoutItem::static_type()` before
+  building, so GtkBuilder knows the names.)
+- **Accessibility.** Roles `list` and `list-item`, with position in set and set size
+  (`posinset` / `setsize` over AT-SPI), and the reorder shortcuts as `keyshortcuts`.
+- **Keyboard.** Items are focusable (focus ring `animatedlayoutitem:focus-visible`, at the
+  lowest style priority so themes override it); Enter or Space emit `child-activated`.
+  Alt+Shift+arrows, Home and End emit `reorder(item, position) -> bool`: return true when
+  the app moved the child in its own model (the demos do), otherwise the container moves
+  it. The new position is announced (GTK ≥ 4.14) and scrolled into view.
+- **Scrolling to focus.** When an item (or something in it) gets focus, the nearest
+  scrollable ancestor scrolls to the item's final place, so this also works while it moves.
+  A `GtkViewport` with `scroll-to-focus` off is respected.
+- **Removal.** `remove` unparents the child at once, as stock containers do, so it can go
+  elsewhere straight away; a picture of it fades and shrinks out while the others close
+  the gap. Adding the same widget back mid-fade continues from the picture's state.
+- **Hidden children** take no space and leave the accessibility tree; showing one grows it
+  in like a new child.
+
+Tests: `cargo test` runs the layout and spring unit tests and `tests/widget.rs`, which
+drives the real widget (measure in a box and a window, a `.ui` file, notify and bindings,
+keyboard reordering with and without a `reorder` handler, right to left, removal and
+re-adding, hidden children). It needs a display and skips itself without one.
+
 ## Status
 
-A research prototype, not a library: `AnimatedLayout` doesn't yet have everything a stock
-GTK container has (GObject properties for `.ui` files, accessibility roles and keyboard
-reordering, scrolling the focused child into view, full size measurement), and there is
-no removal animation yet. What's left is in [TODO.md](../TODO.md).
+A research prototype, not a library. `AnimatedLayout` covers the stock container
+behaviour above; still missing compared with `GtkFlowBox`: selection, single-click
+activation and a list-model API. What's left is in [TODO.md](../TODO.md).
 
 License: LGPL-2.1-or-later, like the rest of this repository.

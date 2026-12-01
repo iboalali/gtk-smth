@@ -359,13 +359,41 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | Stock-container behaviour | Status |
 |---|---|
 | Child order = layout order = GTK sibling order (focus order follows the screen) | done |
-| Hidden children take no space | done, not tested yet |
-| Right-to-left: layout mirrors | done, not tested yet |
+| Hidden children take no space | done; tested hiding and showing mid-animation, and hiding the focused child |
+| Right-to-left: layout mirrors | done; tested with drag, keyboard reordering (Left moves forward) and switching direction mid-run |
 | relm4 factory parent (`FactoryView`), `#[watch]`able properties | done, `tiles-relm4` |
-| GObject properties (`layout-kind`, `columns`) and `.ui` / `GtkBuildable` support | to do |
-| Accessible role (list/grid semantics) and keyboard reordering (e.g. Ctrl+arrows) | to do |
-| Scroll a focused child into view | to do |
-| Proper size measurement (currently widest child + padding) | to do |
+| GObject properties (`layout-kind`, `columns`, `size-mode`, `spring-*`, `time-scale`; `column-span`, `row-span`, `featured` per item) with notify, `.ui` / `GtkBuildable` support, bindings | done; tested from a `.ui` file and with bindings |
+| Children wrapped in an item widget, like `GtkFlowBoxChild`: focusable, Enter/Space emit `child-activated` | done |
+| Accessible roles (`list` / `list-item`), position in set, key shortcuts; keyboard reordering (Alt+Shift+arrows, Home, End) through a `reorder` signal, announced | done; checked over AT-SPI |
+| Scroll a focused child into view (its final place, also while it moves) | done |
+| Proper size measurement (height-for-width; no child below its minimum) | done; works in a box, a window, a pane |
+| Removal animation (a picture of the child fades out; adding it back mid-fade turns it around) | done, also through relm4's factory |
+
+Details for the last round (2026-12-02):
+
+- **Measure.** The minimum width gives every child at least its minimum width in its
+  cell (for the fixed column count), the natural width its natural width; the height at a
+  width is the layout's height there. Grid rows grow (all alike, like a homogeneous
+  `GtkGrid`) so that no child gets less than its minimum height; list rows and featured
+  children too. Without a scrolled window the window follows the container's size.
+- **Items.** Each child sits in an `AnimatedLayoutItem` (CSS name `animatedlayoutitem`),
+  which carries the span as properties, the `list-item` role and a focus ring. Methods take
+  either the app's widget or its item, and `layout_children()` returns the app's widgets.
+- **Roles.** `list` / `list-item` rather than `GtkFlowBox`'s `grid` / `grid-cell`: grid
+  cells need row and column indices, which Masonry and Featured don't have, while "item 3
+  of 14" works for every layout kind and is what a reorder changes.
+- **Keyboard reordering** goes through the `reorder(item, position) -> bool` signal (like
+  `GtkLabel::activate-link`): an app that owns the order (the demo's list, a relm4
+  factory) moves the child in its model and returns true; otherwise the container moves
+  it. Once the move has landed, the new position is announced (`gtk_accessible_announce`,
+  GTK 4.14) and the item's final place is scrolled into view.
+- **Removal.** A removed child is unparented at once, like in any stock container, so the
+  app can reuse it right away. The container keeps drawing a still image of it
+  (`GtkWidgetPaintable`) that fades and shrinks to 80 % where it was, with a non-bouncy
+  version of the container's spring, while the others close the gap.
+- **Cost.** `PROTO_SEED=7 PROTO_BENCH=6`, 5 interleaved runs each, CPU per frame: system
+  Pango 4.72 → 4.85 ms (about +3 %, the extra item widget per tile), the Pango fork 3.35 →
+  3.33 ms (no change).
 
 **relm4** (added later): `tiles-relm4` is the same demo as a relm4 app, with a
 `FactoryVecDeque` of tile components inside `AnimatedLayout`. Factory moves, inserts and

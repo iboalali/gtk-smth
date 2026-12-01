@@ -24,7 +24,8 @@ shaping cache in `shaping-cache.md` and `pango-patches/`, and what's left in `TO
 
 - Rust lives in `~/.cargo/bin`; add it to `PATH` if `cargo` isn't found.
 - `cargo clippy --release --all-targets` should stay at zero warnings; `cargo test` covers
-  the springs.
+  the springs, the layouts and the `AnimatedLayout` widget (`tests/widget.rs`, needs a
+  display; it skips itself without one).
 - A locked screen stops frame callbacks: run benchmarks and recordings in a headless GNOME
   Shell (see `prototype/README.md`).
 - The display is 60 Hz; the frame stats count frames drawn, not presented.
