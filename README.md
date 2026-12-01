@@ -8,8 +8,8 @@ The animation then has to head for the new target from where it is right now, wi
 It has to stay smooth on low-end hardware too (see
 [Smooth on low-end devices](#smooth-on-low-end-devices)).
 
-Status: research only, no code yet. Checked against GTK 4.22.4 and libadwaita 1.9.1 (installed
-on this laptop, 2026-12-01).
+Status: research done, first prototype in [prototype/](prototype/) (2026-12-01). Checked
+against GTK 4.22.4 and libadwaita 1.9.1 (installed on this laptop).
 
 ## What the goal needs
 
@@ -197,17 +197,88 @@ Only fork when the prototype hits a wall. Likely walls:
   children in an `AnimatedBox`. A relm4 change would only make sense for sugar like a
   `#[animate]` attribute.
 
+## Prototype results
+
+[prototype/](prototype/) has a tile demo (tiles with text, buttons and a toggle that change
+size, reorder and change column count) built twice: `tiles-libadwaita` uses stock
+`AdwSpringAnimation` in a `gtk::Fixed`, `tiles-prototype` uses the new `AnimatedGrid`.
+Both retarget mid-flight with the current velocity.
+
+Benchmark: 34 tiles, a shuffle, resize or column change every 120 ms for 6 s, in a headless
+GNOME Shell (60 Hz virtual monitor), release build. Two runs per low-end row; the numbers
+are noisy, look at the size of the gaps rather than the exact values.
+
+| Setup | libadwaita (stock) | prototype (transform + clip) | prototype (reflow) |
+|---|---|---|---|
+| GL, full CPU | 57 fps, 20 dropped, 7.1 ms/frame | 58 fps, 17 dropped, **2.9 ms/frame** | 58 fps, 9 dropped, 7.0 ms/frame |
+| Cairo, 50% of one core | 12–18 fps, 44–54 ms/frame | **46–57 fps**, 10–17 ms/frame | 38–46 fps, 18–33 ms/frame |
+| Cairo, 25% of one core | 5–11 fps, 121–131 ms/frame | 10–17 fps, 50–58 ms/frame | 10–22 fps, 40–94 ms/frame |
+
+ms/frame is wall-clock time from the start of the frame's update phase to the end of
+painting, so under a CPU cap it includes time spent waiting for CPU.
+
+Findings:
+
+- **Retargeting works with stock libadwaita too.** `AdwSpringAnimation` exposes `velocity`
+  and takes `initial-velocity`, so "new spring from the current value and speed" is enough.
+  The weak part of stock libadwaita is not retargeting, it's the cost of drawing the
+  in-between layout.
+- **Transform + clip is about 2.5× cheaper per frame** than real resizing (both the stock
+  variant and reflow mode), because frames do no layout inside the tiles. On the 50% core
+  setup that is the difference between smooth and not.
+- **At 25% of a core with software rendering nothing is smooth.** Layout is no longer the
+  bottleneck there: cairo re-rasterises most of the window every frame because moving tiles
+  damage most of it. Getting further needs cheaper drawing, not cheaper layout (next steps).
+- **One tick callback beats one animation object per value.** The stock variant runs 4
+  `AdwAnimation`s per moving tile, each with its own tick callback and its own
+  `set_size_request`/`move` calls. The prototype evaluates all springs in one pass.
+- **Clip trade-off is visible.** While a tile grows, its content appears from the top; while
+  it narrows, text is cut instead of re-wrapping until the tile settles. Fixed by the
+  "reflow text" mode below, now the default.
+- **`gtk::Fixed` pitfall.** It measures itself from its children, so tiles moving past the
+  right edge widened the scrolled window, which changed the layout width every frame and
+  made GTK give up with "layout continuously requested". The stock variant needs
+  `PolicyType::External` on the scrolled window. A purpose-built container avoids this.
+
+**Text reflow during the animation** (added later). Compose and macOS re-wrap text while a
+box changes size; clip mode didn't. Profiling the prototype's reflow mode showed the cost
+is not text layout (0.9 ms vs 0.2 ms per frame) but painting: a child whose size changes
+is re-snapshotted completely (4.6 ms of snapshot per frame for 34 tiles, ~0.14 ms per tile),
+while a child that only moves or is clipped keeps its cached render nodes (0.5 ms). That
+also answers the old question: yes, a transform-only change reuses the child's drawing.
+
+The prototype now has three size modes, with **reflow text** as the default:
+
+| Mode | What happens | GPU, full CPU | Cairo, 50% of one core |
+|---|---|---|---|
+| Clip | size is a clip; text re-wraps only at the end | 1.7 ms/frame | 57 fps, 16 dropped |
+| Reflow all | real width and height every frame | 6.7 ms/frame | 35 fps, 146 dropped |
+| **Reflow text** | real width in 12 px steps, staggered per tile; height on the clip | **4.2 ms/frame** | **48 fps, ~73 dropped** |
+| (stock libadwaita) | real width and height every frame | 6.1 ms/frame | 24 fps, 222 dropped |
+
+Reflow text: wrapping depends only on width, so height changes stay on the cheap path. The
+real width changes in 12 px steps (rounded up, with the clip drawing the exact edge); text
+only re-wraps between words anyway, and 12 px is the tile padding, so the clip never cuts
+content. Each tile's step grid is offset so they don't all re-snapshot in the same frame.
+This benchmark is the worst case (a column change every 480 ms keeps every tile changing
+width); on this laptop's GPU it stays far inside the 16.7 ms of a 60 Hz frame.
+
+**Drag to reorder** (added after the first results): both variants. Under the 50%-core,
+software-rendering setup, a scripted 2.4 s drag across the grid ran at 56 fps with 53
+dropped frames and 15.6 ms/frame on stock libadwaita, against 60 fps, 10 dropped and
+8.3 ms/frame on the prototype. With the GPU and full CPU both are smooth.
+
 ## Next steps
 
-1. Read Compose's `animateBounds` / `ApproachLayoutModifierNode` source and the libadwaita
-   spring implementation (`adw-spring-animation.c`).
-2. Read Clutter's transition retargeting in GNOME Shell's Mutter tree.
-3. Prototype `AnimatedBox` in Rust: a vertical list where items can be reordered, added and
-   removed. Test retargeting by clicking quickly while it moves.
-4. Run the prototype under the low-end limits above. Measure A + C against B with heavy
-   children (labels with wrapping text), and check whether transform-only changes reuse the
-   child's render node.
-5. Decide whether anything needs a fork.
+1. Make a resized child cheaper to re-snapshot: only its labels really need it, but GTK
+   redraws the whole tile. Look at where the 0.14 ms per tile goes (Sysprof).
+2. Cut drawing cost on software rendering: cache a moving tile as a texture while it
+   animates, and keep the damaged area small.
+3. Per-tile size mode, and a crossfade option for content that changes.
+4. Animate removal (keep the widget drawn while it shrinks away).
+5. Retest on a real low-end device (Raspberry Pi or an old laptop).
+6. Then decide what belongs in libadwaita (an animated layout container, a multi-value
+   spring) and whether anything needs GTK itself.
 
 ## Sources
 

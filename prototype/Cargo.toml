@@ -1,0 +1,12 @@
+[package]
+name = "gtk-animation-prototype"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
+
+[profile.dev]
+opt-level = 1
