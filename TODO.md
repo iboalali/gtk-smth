@@ -17,11 +17,11 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       ~7 → ~4.5 ms
 - [x] Correctness check against fresh layouts
       ([pango_cache_check.rs](prototype/examples/pango_cache_check.rs)) and Pango's tests
-- [ ] Extend the check: vertical text, `pango_layout_copy`, font changes without a context
-      change
-- [ ] Re-measure the low-end setup on an idle machine
-- [ ] Remove the measuring switches, open an issue on GNOME/pango with the numbers, offer
-      the patch as a merge request
+- [x] Extend the check: vertical text, `pango_layout_copy`, context and font map changes,
+      each layout setter on its own, with negative controls
+- [x] Re-measure the low-end setup: the machine was busy, so the bench now counts CPU time
+      per frame; the patch saves ~3 ms (20.5 → 17.8 ms), and text is no longer the limit
+      there (`FastLabel` doesn't do better)
 - [ ] Remaining cost: line breaking itself (17–22 µs vs a few µs in `FastLabel`)
 - [ ] Check GtkLabel's own work per new width (measure + allocate is still ~11 µs with the
       patch); see whether GTK needs a matching change
@@ -41,8 +41,9 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 ## Performance
 
-- [ ] Software rendering: cache a moving tile as a texture while it animates; keep the
-      damaged area small
+- [ ] **Next for low end.** ~13 of ~18 ms of CPU per frame is now outside text: layout
+      plus rendering, most likely Cairo rendering. Measure the split, then cache a moving
+      tile as a texture while it animates and keep the damaged area small
 - [ ] Count presented frames, not drawn frames (the display is 60 Hz)
 - [ ] Retest on a real low-end device (Raspberry Pi or an old laptop)
 
@@ -58,6 +59,16 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [x] Exact size mode as default: no settle jump
 - [x] No clip on moving tiles unless needed: card and drag shadows no longer pop in
 - [x] Pango shaping cache, local patch (see above)
+
+## Deferred
+
+- [ ] Benchmark the patched Pango on an idle machine (fps on the low-end setup; the
+      2026-12-01 runs had other builds and an emulator competing, so only CPU time per
+      frame is usable from them)
+- [ ] Upstream the Pango patch: remove the measuring switches, open an issue on
+      GNOME/pango with the numbers, offer it as a merge request. Until then it stays a
+      local branch (`wip/shape-cache` in `~/Documents/projects/pango`) and
+      [pango-patches/](pango-patches/)
 
 ## Then
 

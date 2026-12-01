@@ -1,6 +1,9 @@
 //! Frame statistics measured the same way for both demo variants, from the frame clock:
 //! frames drawn while animating, frames missed, and how long each frame took (wall
 //! clock) from the start of the update phase (animation callbacks) to the end of painting.
+//! It also counts the CPU time the GTK thread spent in those frames: unlike wall-clock
+//! time, that barely changes when other programs compete for the CPU, so it compares runs
+//! on a busy machine.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -14,6 +17,8 @@ pub struct Stats {
     pub dropped: u64,
     pub fps: f64,
     pub work_us: u64,
+    /// CPU time of the GTK thread inside frames.
+    pub cpu_us: u64,
 }
 
 impl Stats {
@@ -21,20 +26,34 @@ impl Stats {
         if self.frames == 0 { 0.0 } else { self.work_us as f64 / self.frames as f64 / 1000.0 }
     }
 
+    pub fn avg_cpu_ms(&self) -> f64 {
+        if self.frames == 0 { 0.0 } else { self.cpu_us as f64 / self.frames as f64 / 1000.0 }
+    }
+
     pub fn summary(&self) -> String {
         format!(
-            "{:.0} fps · {} animated frames · {} dropped · {:.2} ms/frame",
+            "{:.0} fps · {} animated frames · {} dropped · {:.2} ms/frame · cpu {:.2} ms/frame",
             self.fps,
             self.frames,
             self.dropped,
-            self.avg_work_ms()
+            self.avg_work_ms(),
+            self.avg_cpu_ms()
         )
     }
 }
 
+/// CPU time this thread has run, in µs (Linux; 0 elsewhere).
+fn thread_cpu_us() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
+        .map_or(0, |ns| ns / 1000)
+}
+
 pub struct FrameStats {
     stats: Cell<Stats>,
-    frame_start: Cell<Option<Instant>>,
+    /// Wall clock and thread CPU time at the start of the current frame.
+    frame_start: Cell<Option<(Instant, u64)>>,
     last_frame_time: Cell<Option<i64>>,
 }
 
@@ -54,7 +73,7 @@ impl FrameStats {
                     this.frame_start.set(None);
                     return;
                 }
-                this.frame_start.set(Some(Instant::now()));
+                this.frame_start.set(Some((Instant::now(), thread_cpu_us())));
                 let frame_time = clock.frame_time();
                 let mut s = this.stats.get();
                 if let Some(last) = this.last_frame_time.get() {
@@ -72,10 +91,11 @@ impl FrameStats {
             let w = weak.clone();
             clock.connect_after_paint(move |_| {
                 let Some(this) = w.upgrade() else { return };
-                if let Some(start) = this.frame_start.take() {
+                if let Some((start, cpu_start)) = this.frame_start.take() {
                     let mut s = this.stats.get();
                     s.frames += 1;
                     s.work_us += start.elapsed().as_micros() as u64;
+                    s.cpu_us += thread_cpu_us().saturating_sub(cpu_start);
                     this.stats.set(s);
                 }
             });

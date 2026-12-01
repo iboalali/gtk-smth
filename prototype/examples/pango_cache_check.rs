@@ -1,10 +1,20 @@
 //! Correctness check for a Pango shaping cache across width changes.
 //!
 //! For many texts, one `PangoLayout` is re-used across a sweep of widths (and wrap,
-//! ellipsize and height changes), the way a label is during an animation. At every step
-//! its full output (lines, runs, glyphs, positions) is compared with a fresh layout that
-//! has the same settings. Any difference means the cache returned stale shaping.
-//! Run against a Pango build: `LD_LIBRARY_PATH=…/pango/build/pango cargo run --release --example pango_cache_check`
+//! ellipsize, height, indent and justify changes), the way a label is during an animation.
+//! At every step its full output (lines, runs, fonts, positions, glyphs) is compared with a
+//! fresh layout that has the same settings. Any difference means the cache returned stale
+//! shaping. Scenarios on top of the sweep:
+//!
+//! - `layout`: text, markup, font, tabs, auto-dir and single-paragraph changes on the layout
+//! - `vertical`: the same with vertical text (context gravity east)
+//! - `context`: font, language, matrix, base direction and glyph rounding changed on the
+//!   *context*, without telling the layout (it has to notice through the context serial)
+//! - `copy`: `pango_layout_copy` of the re-used layout, and sweeping on the copy
+//! - `fontmap`: `pango_font_map_changed` in between (as when fonts are installed)
+//!
+//! Run against a Pango build:
+//! `LD_LIBRARY_PATH=…/pango/build/pango cargo run --release --example pango_cache_check`
 
 use gtk::{pango, prelude::*};
 
@@ -53,74 +63,196 @@ fn output(layout: &pango::Layout) -> String {
     out
 }
 
-fn main() {
-    gtk::init().expect("gtk");
-    println!("Pango {}", pango::version_string());
-    let label = gtk::Label::new(None);
-    let context = label.pango_context();
+/// Layout-level state at step `k` of a sweep: text, font, tabs, direction, paragraphs.
+#[derive(Clone, PartialEq)]
+struct LayoutState {
+    text: (&'static str, bool),
+    font: Option<&'static str>,
+    tabs: bool,
+    auto_dir: bool,
+    single_paragraph: bool,
+}
 
-    let configs: &[(pango::WrapMode, pango::EllipsizeMode, i32)] = &[
-        (pango::WrapMode::Word, pango::EllipsizeMode::None, -1),
-        (pango::WrapMode::WordChar, pango::EllipsizeMode::None, -1),
-        (pango::WrapMode::Char, pango::EllipsizeMode::None, -1),
-        (pango::WrapMode::WordChar, pango::EllipsizeMode::End, -2),
-        (pango::WrapMode::WordChar, pango::EllipsizeMode::End, -1),
-        (pango::WrapMode::Word, pango::EllipsizeMode::Middle, -3),
-        (pango::WrapMode::Word, pango::EllipsizeMode::Start, -2),
-    ];
+impl LayoutState {
+    fn at(text: usize, k: usize, changes: bool) -> Self {
+        let own = TEXTS[text];
+        if !changes {
+            return Self { text: own, font: None, tabs: false, auto_dir: true, single_paragraph: false };
+        }
+        Self {
+            text: if k % 9 == 4 { TEXTS[(text + 3) % TEXTS.len()] } else { own },
+            font: (k % 6 == 3).then_some("Serif Bold 13"),
+            tabs: k % 10 >= 7,
+            auto_dir: k % 14 < 11,
+            single_paragraph: k % 16 == 9,
+        }
+    }
 
-    let (mut checked, mut failed) = (0, 0);
-    for (text, markup) in TEXTS {
-        let alt = TEXTS[(TEXTS.iter().position(|t| t.0 == *text).unwrap() + 3) % TEXTS.len()];
-        // Every few steps the text or the font changes too: the cache must be dropped then.
-        let set_step = |l: &pango::Layout, k: usize| {
-            let (t, m) = if k % 9 == 4 { alt } else { (*text, *markup) };
+    /// Set everything (on a fresh layout).
+    fn apply(&self, l: &pango::Layout) {
+        self.apply_changes(l, None);
+    }
+
+    /// Call only the setters whose value differs from `previous`, so each setter is tested
+    /// on its own (`set_text` alone would already drop the cache).
+    fn apply_changes(&self, l: &pango::Layout, previous: Option<&Self>) {
+        let changed = |f: fn(&Self) -> bool| previous.is_none_or(|p| f(p) != f(self));
+        if previous.is_none_or(|p| p.text != self.text) {
             // set_text keeps the attributes set_markup left behind, so clear them first.
             l.set_attributes(None);
-            if m { l.set_markup(t) } else { l.set_text(t) }
-            let font = (k % 6 == 3).then(|| pango::FontDescription::from_string("Serif Bold 13"));
-            l.set_font_description(font.as_ref());
-        };
-        let set = |l: &pango::Layout| set_step(l, 0);
-        let reused = pango::Layout::new(&context);
-        set(&reused);
-        // Sweep up and down, switching settings in between, so the cache sees every kind
-        // of change it is kept across.
+            if self.text.1 { l.set_markup(self.text.0) } else { l.set_text(self.text.0) }
+        }
+        if previous.is_none_or(|p| p.font != self.font) {
+            l.set_font_description(self.font.map(pango::FontDescription::from_string).as_ref());
+        }
+        if changed(|s| s.tabs) {
+            let tabs = self.tabs.then(|| {
+                let mut t = pango::TabArray::new(2, true);
+                t.set_tab(0, pango::TabAlign::Left, 30);
+                t.set_tab(1, pango::TabAlign::Left, 75);
+                t
+            });
+            l.set_tabs(tabs.as_ref());
+        }
+        if changed(|s| s.auto_dir) {
+            l.set_auto_dir(self.auto_dir);
+        }
+        if changed(|s| s.single_paragraph) {
+            l.set_single_paragraph_mode(self.single_paragraph);
+        }
+    }
+}
+
+const CONFIGS: &[(pango::WrapMode, pango::EllipsizeMode, i32)] = &[
+    (pango::WrapMode::Word, pango::EllipsizeMode::None, -1),
+    (pango::WrapMode::WordChar, pango::EllipsizeMode::None, -1),
+    (pango::WrapMode::Char, pango::EllipsizeMode::None, -1),
+    (pango::WrapMode::WordChar, pango::EllipsizeMode::End, -2),
+    (pango::WrapMode::WordChar, pango::EllipsizeMode::End, -1),
+    (pango::WrapMode::Word, pango::EllipsizeMode::Middle, -3),
+    (pango::WrapMode::Word, pango::EllipsizeMode::Start, -2),
+];
+
+/// The line-breaking settings at step `k` (what the cache is kept across).
+fn apply_settings(l: &pango::Layout, k: usize, width: i32) {
+    let (wrap, ellipsize, height) = CONFIGS[k % CONFIGS.len()];
+    l.set_wrap(wrap);
+    l.set_ellipsize(ellipsize);
+    l.set_height(height);
+    l.set_width(width * pango::SCALE);
+    l.set_indent(if k.is_multiple_of(5) { 10 * pango::SCALE } else { 0 });
+    l.set_justify(k.is_multiple_of(4));
+}
+
+/// Context-level state at step `k`, for the `context` scenario.
+fn apply_context(c: &pango::Context, k: usize) {
+    let font = if k % 7 == 2 { "Serif 14" } else { "Sans 11" };
+    c.set_font_description(&pango::FontDescription::from_string(font));
+    c.set_language(Some(&pango::Language::from_string(if k % 11 == 5 { "ja" } else { "en" })));
+    c.set_round_glyph_positions(k % 8 < 5);
+    let scale = if k % 9 == 6 { 1.5 } else { 1.0 };
+    c.set_matrix(Some(&pango::Matrix::new(scale, 0.0, 0.0, scale, 0.0, 0.0)));
+    c.set_base_dir(if k % 13 == 7 { pango::Direction::Rtl } else { pango::Direction::Ltr });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    Layout,
+    Vertical,
+    Context,
+    Copy,
+    FontMap,
+}
+
+/// One sweep per text; returns (checked, differing).
+fn run(label: &gtk::Label, scenario: Scenario) -> (usize, usize) {
+    let (mut checked, mut failed) = (0, 0);
+    let layout_changes = matches!(scenario, Scenario::Layout | Scenario::Vertical);
+    for text in 0..TEXTS.len() {
+        let context = label.create_pango_context();
+        if scenario == Scenario::Vertical {
+            context.set_base_gravity(pango::Gravity::East);
+            context.set_gravity_hint(pango::GravityHint::Natural);
+        }
+        if scenario == Scenario::Context {
+            apply_context(&context, 0);
+        }
+        let mut reused = pango::Layout::new(&context);
+        LayoutState::at(text, 0, layout_changes).apply(&reused);
+        let mut previous = LayoutState::at(text, 0, layout_changes);
+
+        // Sweep up and down.
         let widths: Vec<i32> = (15..420).step_by(7).chain((15..420).rev().step_by(11)).collect();
         for (k, &w) in widths.iter().enumerate() {
-            let (wrap, ellipsize, height) = configs[k % configs.len()];
-            if std::env::var_os("CHECK_TRACE").is_some() {
-                eprintln!("{:?} width {w} {wrap:?} {ellipsize:?} height {height}", &text[..text.char_indices().nth(20).map_or(text.len(), |c| c.0)]);
+            match scenario {
+                Scenario::Context => apply_context(&context, k),
+                Scenario::FontMap if k % 5 == 3 => context.font_map().expect("font map").changed(),
+                Scenario::Copy if k % 7 == 3 => {
+                    let _ = reused.line_count();
+                    reused = reused.copy();
+                }
+                _ => {}
             }
-            let l = &reused;
-            // Only touch text and font when they change, like a label does.
-            if k % 9 == 4 || k % 9 == 5 || k % 6 == 3 || k % 6 == 4 {
-                set_step(l, k);
+            // Only touch text, font and the rest when they change, like a label does.
+            let state = LayoutState::at(text, k, layout_changes);
+            if state != previous {
+                state.apply_changes(&reused, Some(&previous));
+                previous = state.clone();
             }
-            l.set_wrap(wrap);
-            l.set_ellipsize(ellipsize);
-            l.set_height(height);
-            l.set_width(w * pango::SCALE);
-            l.set_indent(if k % 5 == 0 { 10 * pango::SCALE } else { 0 });
-            l.set_justify(k % 4 == 0);
-            let fresh = pango::Layout::new(&context);
-            set_step(&fresh, k);
-            fresh.set_wrap(wrap);
-            fresh.set_ellipsize(ellipsize);
-            fresh.set_height(height);
-            fresh.set_width(w * pango::SCALE);
-            fresh.set_indent(if k % 5 == 0 { 10 * pango::SCALE } else { 0 });
-            fresh.set_justify(k % 4 == 0);
+            apply_settings(&reused, k, w);
 
-            checked += 1;
-            if output(&reused) != output(&fresh) {
-                failed += 1;
-                if failed <= 5 {
-                    eprintln!("MISMATCH: {:?} width {w} {wrap:?} {ellipsize:?} height {height}", &text[..text.char_indices().nth(20).map_or(text.len(), |c| c.0)]);
+            let fresh = pango::Layout::new(&context);
+            state.apply(&fresh);
+            apply_settings(&fresh, k, w);
+
+            let mut layouts = vec![reused.clone()];
+            if scenario == Scenario::Copy {
+                layouts.push(reused.copy());
+            }
+            for l in layouts {
+                checked += 1;
+                if output(&l) != output(&fresh) {
+                    failed += 1;
+                    if failed <= 3 {
+                        let t = state.text.0;
+                        let short = &t[..t.char_indices().nth(20).map_or(t.len(), |c| c.0)];
+                        eprintln!("  MISMATCH: {short:?} step {k} width {w}");
+                    }
                 }
             }
         }
     }
-    println!("{checked} layouts checked, {failed} differ");
-    std::process::exit(if failed == 0 { 0 } else { 1 });
+    (checked, failed)
+}
+
+fn main() {
+    gtk::init().expect("gtk");
+    println!("Pango {}", pango::version_string());
+    let label = gtk::Label::new(None);
+
+    // Sanity: the vertical context really lays text out differently.
+    let cjk = TEXTS[6].0;
+    let horizontal = pango::Layout::new(&label.create_pango_context());
+    let vertical_ctx = label.create_pango_context();
+    vertical_ctx.set_base_gravity(pango::Gravity::East);
+    let vertical = pango::Layout::new(&vertical_ctx);
+    for l in [&horizontal, &vertical] {
+        l.set_text(cjk);
+        l.set_width(200 * pango::SCALE);
+    }
+    assert_ne!(output(&horizontal), output(&vertical), "gravity east made no difference");
+
+    let mut total_failed = 0;
+    for (name, scenario) in [
+        ("layout", Scenario::Layout),
+        ("vertical", Scenario::Vertical),
+        ("context", Scenario::Context),
+        ("copy", Scenario::Copy),
+        ("fontmap", Scenario::FontMap),
+    ] {
+        let (checked, failed) = run(&label, scenario);
+        println!("{name:<9} {checked} layouts checked, {failed} differ");
+        total_failed += failed;
+    }
+    std::process::exit(if total_failed == 0 { 0 } else { 1 });
 }

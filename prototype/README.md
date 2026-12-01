@@ -51,7 +51,9 @@ cargo run --release --bin tiles-prototype
   pointer keeps moving. Buttons, shuffle and column changes keep the bouncier default
   spring (damping ratio 0.75).
 - Bottom bar: frame stats while something animates (fps, frames, dropped frames, ms per
-  frame from the start of the update phase to the end of painting, wall clock).
+  frame from the start of the update phase to the end of painting, wall clock, and the
+  CPU time the GTK thread spent in those frames, which stays comparable when other
+  programs load the machine).
 
 ## relm4
 
