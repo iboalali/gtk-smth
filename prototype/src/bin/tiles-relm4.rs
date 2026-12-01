@@ -16,7 +16,7 @@ use gtk::glib;
 use relm4::factory::{DynamicIndex, FactoryComponent, FactorySender, FactoryVecDeque, Position};
 use relm4::prelude::*;
 
-use gtk_smth_prototype::animated_layout::{AnimatedLayout, ChildLayout};
+use gtk_smth_prototype::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout};
 use gtk_smth_prototype::layouts::LayoutKind;
 use gtk_smth_prototype::spring::SpringParams;
 
@@ -134,7 +134,7 @@ impl FactoryComponent for Tile {
             .build()
     }
 
-    fn init_widgets(&mut self, index: &DynamicIndex, root: Self::Root, _returned: &gtk::Widget, sender: FactorySender<Self>) -> Self::Widgets {
+    fn init_widgets(&mut self, index: &DynamicIndex, root: Self::Root, _returned: &AnimatedLayoutItem, sender: FactorySender<Self>) -> Self::Widgets {
         relm4::view! {
             #[local_ref]
             root -> gtk::Box {
@@ -210,11 +210,13 @@ impl FactoryComponent for Tile {
             TileMsg::Star(on) => self.starred = on,
         }
         self.update_view(widgets, sender);
-        // relm4 only re-sends positions when the order changes, so tell the container
-        // about the new span ourselves; it animates every tile that moves because of it.
-        if let Some(container) = widgets.root.parent().and_downcast::<AnimatedLayout>() {
-            container.set_spring(normal_spring());
-            container.set_child_layout(&widgets.root, self.child_layout());
+        // relm4 only re-sends positions when the order changes, so set the new span on
+        // the tile's item ourselves; the container animates every tile that moves.
+        if let Some(item) = widgets.root.parent().and_downcast::<AnimatedLayoutItem>() {
+            if let Some(container) = item.parent().and_downcast::<AnimatedLayout>() {
+                container.set_spring(normal_spring());
+            }
+            item.set_child_layout(self.child_layout());
         }
     }
 
@@ -256,6 +258,10 @@ enum AppMsg {
     Shuffle,
     Add,
     Remove(DynamicIndex),
+    /// Scripted runs: remove the tile at this index.
+    RemoveAt(usize),
+    /// Keyboard reordering (`AnimatedLayout::reorder`): the factory owns the order.
+    Move(usize, usize),
     /// Scripted runs: send a message to the tile at this index.
     Tile(usize, TileMsg),
     DragBegin(f64, f64),
@@ -280,14 +286,14 @@ impl App {
         Iterator::position(&mut self.container().layout_children().iter(), |w| w == widget)
     }
 
-    /// The tile (container child) under a point, if any.
+    /// The tile (the component root in a container item) under a point, if any.
     fn tile_at(&self, x: f64, y: f64) -> Option<gtk::Widget> {
         let container: gtk::Widget = self.container().clone().upcast();
         let mut widget = container.pick(x, y, gtk::PickFlags::DEFAULT)?;
         while widget.parent().as_ref() != Some(&container) {
             widget = widget.parent()?;
         }
-        Some(widget)
+        widget.downcast::<AnimatedLayoutItem>().ok()?.child()
     }
 }
 
@@ -379,6 +385,17 @@ impl SimpleComponent for App {
         gesture.connect_cancel(move |_, _| s.input(AppMsg::DragEnd));
         tiles_container.add_controller(gesture);
 
+        // Keyboard reordering (Alt+Shift+arrows on a focused tile): the factory owns the
+        // order, so move the tile there; the container animates it when relm4 tells it.
+        let s = sender.clone();
+        tiles_container.connect_reorder(move |layout, item, position| {
+            let from = Iterator::position(&mut layout.layout_children().iter(), |w| Some(w) == item.child().as_ref());
+            if let Some(from) = from {
+                s.input(AppMsg::Move(from, position as usize));
+            }
+            true
+        });
+
         if let Some(path) = std::env::var_os("PROTO_SHOWCASE") {
             run_showcase(&root, &sender, path.into());
         }
@@ -407,6 +424,18 @@ impl SimpleComponent for App {
             AppMsg::Remove(index) => {
                 self.container().set_spring(normal_spring());
                 self.tiles.guard().remove(index.current_index());
+            }
+            AppMsg::RemoveAt(index) => {
+                if index < self.tiles.len() {
+                    self.container().set_spring(normal_spring());
+                    self.tiles.guard().remove(index);
+                }
+            }
+            AppMsg::Move(from, to) => {
+                if from < self.tiles.len() && to < self.tiles.len() {
+                    self.container().set_spring(normal_spring());
+                    self.tiles.guard().move_to(from, to);
+                }
             }
             AppMsg::Tile(index, msg) => {
                 if index < self.tiles.len() {
@@ -516,8 +545,28 @@ fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, 
             glib::ControlFlow::Continue
         });
     }));
+    // Removal: the tiles fade out while the others close the gap.
+    send(DRAG_START + 2700, || AppMsg::RemoveAt(0));
+    send(DRAG_START + 2900, || AppMsg::RemoveAt(3));
+    // Keyboard reordering of the focused tile, through the factory.
     let w = window.clone();
-    at(DRAG_START + 2400 + 1300, Box::new(move || {
+    at(DRAG_START + 3800, Box::new(move || {
+        w.set_focus_visible(true);
+        let layout = find_layout(w.upcast_ref());
+        if let Some(item) = layout.as_ref().and_then(|l| l.child_at_index(0)) {
+            item.grab_focus();
+        }
+    }));
+    for (n, action) in ["move-right", "move-right", "move-down"].into_iter().enumerate() {
+        let w = window.clone();
+        at(DRAG_START + 4200 + 500 * n as u64, Box::new(move || {
+            if let Some(layout) = find_layout(w.upcast_ref()) {
+                let _ = layout.activate_action(&format!("animated-layout.{action}"), None);
+            }
+        }));
+    }
+    let w = window.clone();
+    at(DRAG_START + 6200, Box::new(move || {
         if let (Some(rec), Some(clock)) = (recorder.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }
@@ -527,11 +576,31 @@ fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, 
     }));
 }
 
+/// The `AnimatedLayout` in a widget tree.
+fn find_layout(widget: &gtk::Widget) -> Option<AnimatedLayout> {
+    if let Some(layout) = widget.downcast_ref::<AnimatedLayout>() {
+        return Some(layout.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(found) = find_layout(&c) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 fn main() {
     let scripted = std::env::var_os("PROTO_SHOWCASE").is_some();
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.TilesRelm4").flags(flags).build();
     // The display exists only once the application has started.
-    app.connect_startup(|_| relm4::set_global_css(gtk_smth_prototype::demo::CSS));
+    app.connect_startup(|_| {
+        relm4::set_global_css(gtk_smth_prototype::demo::CSS);
+        if std::env::var_os("PROTO_RTL").is_some() {
+            gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
+        }
+    });
     RelmApp::from_app(app).with_args(Vec::new()).run::<App>(());
 }

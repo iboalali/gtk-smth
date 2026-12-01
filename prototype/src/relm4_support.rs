@@ -1,17 +1,19 @@
 //! relm4 support: `AnimatedLayout` as a factory parent, so a `FactoryVecDeque` can drive it.
 //!
-//! The factory's order becomes the layout order (inserts and moves animate), and the
-//! factory "position" is the child's `ChildLayout` (span, featured), the same way
-//! `gtk::Grid` uses `GridPosition`. relm4 only re-sends positions when the order changes,
-//! so a component that changes its own span calls `AnimatedLayout::set_child_layout` on its
-//! root from `update_with_view` (see `tiles-relm4`).
+//! The factory's order becomes the layout order (inserts and moves animate, removals fade
+//! out), and the factory "position" is the child's `ChildLayout` (span, featured), the same
+//! way `gtk::Grid` uses `GridPosition`. Like `gtk::FlowBox` returns its `FlowBoxChild`,
+//! the returned widget is the `AnimatedLayoutItem` holding the component's root. relm4 only
+//! re-sends positions when the order changes, so a component that changes its own span
+//! sets it on its item (the root's parent) from `update_with_view` (see `tiles-relm4`).
 
+use gtk::prelude::*;
 use relm4::factory::FactoryView;
 
-use crate::animated_layout::{AnimatedLayout, ChildLayout};
+use crate::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout};
 
 impl FactoryView for AnimatedLayout {
-    type ReturnedWidget = gtk::Widget;
+    type ReturnedWidget = AnimatedLayoutItem;
     type Children = gtk::Widget;
     type Position = ChildLayout;
 
@@ -20,15 +22,11 @@ impl FactoryView for AnimatedLayout {
     }
 
     fn factory_append(&self, widget: impl AsRef<Self::Children>, position: &ChildLayout) -> Self::ReturnedWidget {
-        let widget = widget.as_ref();
-        self.append(widget, *position);
-        widget.clone()
+        self.append(widget.as_ref(), *position).expect("factory widgets have no parent")
     }
 
     fn factory_prepend(&self, widget: impl AsRef<Self::Children>, position: &ChildLayout) -> Self::ReturnedWidget {
-        let widget = widget.as_ref();
-        self.insert_after(widget, *position, None);
-        widget.clone()
+        self.prepend(widget.as_ref(), *position).expect("factory widgets have no parent")
     }
 
     fn factory_insert_after(
@@ -37,13 +35,11 @@ impl FactoryView for AnimatedLayout {
         position: &ChildLayout,
         other: &Self::ReturnedWidget,
     ) -> Self::ReturnedWidget {
-        let widget = widget.as_ref();
-        self.insert_after(widget, *position, Some(other));
-        widget.clone()
+        self.insert_after(widget.as_ref(), *position, Some(other)).expect("factory widgets have no parent")
     }
 
     fn returned_widget_to_child(returned_widget: &Self::ReturnedWidget) -> Self::Children {
-        returned_widget.clone()
+        returned_widget.child().unwrap_or_else(|| returned_widget.clone().upcast())
     }
 
     fn factory_move_after(&self, widget: &Self::ReturnedWidget, other: &Self::ReturnedWidget) {
@@ -51,10 +47,10 @@ impl FactoryView for AnimatedLayout {
     }
 
     fn factory_move_start(&self, widget: &Self::ReturnedWidget) {
-        self.move_after(widget, None);
+        self.move_after(widget, None::<&gtk::Widget>);
     }
 
     fn factory_update_position(&self, widget: &Self::ReturnedWidget, position: &ChildLayout) {
-        self.set_child_layout(widget, *position);
+        widget.set_child_layout(*position);
     }
 }

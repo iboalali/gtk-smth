@@ -10,11 +10,18 @@
 pub struct SpringParams {
     omega0: f64,
     zeta: f64,
+    mass: f64,
+    stiffness: f64,
 }
 
 impl SpringParams {
     pub fn new(damping_ratio: f64, mass: f64, stiffness: f64) -> Self {
-        Self { omega0: (stiffness / mass).sqrt(), zeta: damping_ratio }
+        Self { omega0: (stiffness / mass).sqrt(), zeta: damping_ratio, mass, stiffness }
+    }
+
+    /// Damping ratio, mass and stiffness, as given to `new`.
+    pub fn parts(&self) -> (f64, f64, f64) {
+        (self.zeta, self.mass, self.stiffness)
     }
 
     /// Spring described by how long it feels, like SwiftUI's `spring(duration:bounce:)`:

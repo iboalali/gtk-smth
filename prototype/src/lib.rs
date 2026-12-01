@@ -3,6 +3,7 @@
 //! that runs either on stock libadwaita animations or on `AnimatedLayout`.
 
 pub mod animated_layout;
+pub mod animated_layout_item;
 pub mod demo;
 pub mod fast_label;
 pub mod layouts;

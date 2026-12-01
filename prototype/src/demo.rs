@@ -144,6 +144,7 @@ impl Body {
 }
 
 struct Tile {
+    number: u32,
     root: gtk::Box,
     star: gtk::ToggleButton,
     size_label: gtk::Label,
@@ -162,6 +163,10 @@ struct Tile {
 impl Tile {
     fn widget(&self) -> &gtk::Widget {
         self.root.upcast_ref()
+    }
+
+    fn title(&self) -> String {
+        format!("Tile {}", self.number)
     }
 
     fn child_layout(&self) -> ChildLayout {
@@ -311,6 +316,10 @@ struct Demo {
     /// Tiles use `FastLabel` for their text instead of `gtk::Label`.
     fast_text: Cell<bool>,
     layout_kind: Cell<LayoutKind>,
+    /// Tiles hidden by "Hide every third tile".
+    hidden: RefCell<Vec<Rc<Tile>>>,
+    /// Where removal toasts (with Undo) go.
+    toasts: adw::ToastOverlay,
 }
 
 impl Demo {
@@ -335,6 +344,8 @@ impl Demo {
             // markup, full line breaking) and is only a measuring stick. PROTO_TEXT=fast.
             fast_text: Cell::new(std::env::var("PROTO_TEXT").as_deref() == Ok("fast")),
             layout_kind: Cell::new(LayoutKind::default()),
+            hidden: RefCell::default(),
+            toasts: adw::ToastOverlay::new(),
         })
     }
 
@@ -370,25 +381,25 @@ impl Demo {
             .iter()
             .map(|t| t.child_layout())
             .collect();
-        let natural = |index: usize, w: f64| self.natural_height(&tiles[index], w);
-        layouts::compute(self.layout_kind.get(), &items, self.columns.get(), width, &natural)
+        let height = |index: usize, w: f64| self.height_range(&tiles[index], w);
+        layouts::compute(self.layout_kind.get(), &items, self.columns.get(), width, &height)
     }
 
-    /// A tile's natural height at a width (Masonry). In the libadwaita variant the tile
+    /// A tile's minimum and natural height at a width. In the libadwaita variant the tile
     /// carries its animated size as a size request, which measure would report back, so
     /// it's lifted while measuring.
-    fn natural_height(&self, tile: &Tile, width: f64) -> f64 {
+    fn height_range(&self, tile: &Tile, width: f64) -> (f64, f64) {
         let widget = tile.widget();
         let saved = matches!(self.host, Host::Libadwaita(_)).then(|| {
             let request = widget.size_request();
             widget.set_size_request(-1, -1);
             request
         });
-        let h = widget.measure(gtk::Orientation::Vertical, width as i32).1 as f64;
+        let (min, nat, _, _) = widget.measure(gtk::Orientation::Vertical, width as i32);
         if let Some((w, h)) = saved {
             widget.set_size_request(w, h);
         }
-        h
+        (min as f64, nat as f64)
     }
 
     fn relayout_full(&self, animate: bool, spec: SpringSpec) {
@@ -454,6 +465,10 @@ impl Demo {
         while widget.parent().as_ref() != Some(&container) {
             widget = widget.parent()?;
         }
+        // AnimatedLayout wraps each tile in an item.
+        if let Some(item) = widget.downcast_ref::<crate::animated_layout::AnimatedLayoutItem>() {
+            widget = item.child()?;
+        }
         self.tiles.borrow().iter().find(|t| t.widget() == &widget).cloned()
     }
 
@@ -500,11 +515,20 @@ impl Demo {
             Host::Prototype(grid) => grid.set_pinned(drag.tile.widget(), Some((x, y))),
         }
 
-        // Which slot is the pointer over?
+        // Which slot is the pointer over? AnimatedLayout knows its own slots (mirrored for
+        // right-to-left, none for hidden tiles); the libadwaita variant computes them.
         let pointer = (drag.pointer_start.0 + dx, drag.pointer_start.1 + dy);
-        let (rects, _) = self.compute_rects(self.layout_width());
+        let hovered_widget = match &self.host {
+            Host::Prototype(grid) => grid.child_at_slot(pointer.0, pointer.1),
+            Host::Libadwaita(_) => {
+                let (rects, _) = self.compute_rects(self.layout_width());
+                let tiles = self.tiles.borrow();
+                tiles.iter().zip(&rects).find(|(_, r)| r.contains(pointer.0, pointer.1)).map(|(t, _)| t.widget().clone())
+            }
+        };
         let mut tiles = self.tiles.borrow_mut();
-        let hovered = tiles.iter().zip(&rects).position(|(t, r)| !Rc::ptr_eq(t, &drag.tile) && r.contains(pointer.0, pointer.1));
+        let hovered =
+            hovered_widget.and_then(|w| tiles.iter().position(|t| t.widget() == &w && !Rc::ptr_eq(t, &drag.tile)));
         let Some(to) = hovered else {
             drag.last_swap = None;
             return true;
@@ -550,7 +574,9 @@ impl Demo {
         tile.set_span(columns, rows);
         match &self.host {
             Host::Libadwaita(h) => h.fixed.put(tile.widget(), 0.0, 0.0),
-            Host::Prototype(container) => container.append(tile.widget(), tile.child_layout()),
+            Host::Prototype(container) => {
+                container.append(tile.widget(), tile.child_layout());
+            }
         }
         self.tiles.borrow_mut().push(tile);
         self.relayout();
@@ -561,8 +587,9 @@ impl Demo {
         self.add_tile(c, r);
     }
 
-    fn remove_tile(&self, tile: &Rc<Tile>) {
-        self.tiles.borrow_mut().retain(|t| !Rc::ptr_eq(t, tile));
+    fn remove_tile(self: &Rc<Self>, tile: &Rc<Tile>) {
+        let Some(index) = self.tiles.borrow().iter().position(|t| Rc::ptr_eq(t, tile)) else { return };
+        self.tiles.borrow_mut().remove(index);
         match &self.host {
             Host::Libadwaita(h) => {
                 (0..4).for_each(|axis| {
@@ -573,6 +600,72 @@ impl Demo {
             Host::Prototype(grid) => grid.remove(tile.widget()),
         }
         self.relayout();
+
+        // Undo puts the same widget back; in AnimatedLayout, mid-fade it turns around.
+        let toast = adw::Toast::builder()
+            .title(format!("{} removed", tile.title()))
+            .button_label("Undo")
+            .timeout(4)
+            .build();
+        let (d, t) = (Rc::downgrade(self), tile.clone());
+        toast.connect_button_clicked(move |_| {
+            if let Some(d) = d.upgrade() {
+                d.restore_tile(&t, index);
+            }
+        });
+        self.toasts.add_toast(toast);
+    }
+
+    /// Put a removed tile back at `index`.
+    fn restore_tile(&self, tile: &Rc<Tile>, index: usize) {
+        if self.tiles.borrow().iter().any(|t| Rc::ptr_eq(t, tile)) {
+            return;
+        }
+        let index = index.min(self.tiles.borrow().len());
+        self.tiles.borrow_mut().insert(index, tile.clone());
+        match &self.host {
+            Host::Libadwaita(h) => {
+                tile.placed.set(false);
+                h.fixed.put(tile.widget(), 0.0, 0.0);
+            }
+            Host::Prototype(grid) => {
+                grid.insert(tile.widget(), index as i32, tile.child_layout());
+            }
+        }
+        self.relayout();
+    }
+
+    /// Keyboard reordering in the prototype: the demo owns the order, so it moves the tile
+    /// in its own list and hands the container the new order.
+    fn move_tile(&self, widget: &gtk::Widget, position: usize) {
+        let mut tiles = self.tiles.borrow_mut();
+        let Some(from) = tiles.iter().position(|t| t.widget() == widget) else { return };
+        let tile = tiles.remove(from);
+        let at = position.min(tiles.len());
+        tiles.insert(at, tile);
+        drop(tiles);
+        self.relayout();
+    }
+
+    /// Hide every third tile, or show the hidden ones again. Hidden tiles take no space.
+    fn set_hide_some(&self, hide: bool) {
+        if hide {
+            let tiles = self.tiles.borrow();
+            let mut hidden = self.hidden.borrow_mut();
+            for tile in tiles.iter().skip(2).step_by(3) {
+                tile.root.set_visible(false);
+                hidden.push(tile.clone());
+            }
+        } else {
+            for tile in self.hidden.take() {
+                tile.root.set_visible(true);
+            }
+        }
+        self.relayout();
+    }
+
+    fn tile_at_index(&self, index: usize) -> Option<Rc<Tile>> {
+        self.tiles.borrow().get(index).cloned()
     }
 
     fn shuffle(&self) {
@@ -650,6 +743,7 @@ impl Demo {
         root.append(&actions);
 
         let tile = Rc::new(Tile {
+            number,
             root,
             star: star.clone(),
             size_label,
@@ -663,7 +757,7 @@ impl Demo {
             placed: Cell::new(false),
         });
         let (demo, weak_tile): (Weak<Demo>, Weak<Tile>) = (Rc::downgrade(self), Rc::downgrade(&tile));
-        let with = move |f: fn(&Demo, &Rc<Tile>)| {
+        let with = move |f: fn(&Rc<Demo>, &Rc<Tile>)| {
             let (demo, tile) = (demo.clone(), weak_tile.clone());
             move |_: &gtk::Button| {
                 if let (Some(demo), Some(tile)) = (demo.upgrade(), tile.upgrade()) {
@@ -691,7 +785,7 @@ pub fn run(variant: Variant) -> glib::ExitCode {
         Variant::Prototype => "org.example.TilesPrototype",
     };
     // Scripted runs must not hand off to an already open instance of the same app.
-    let scripted = ["PROTO_BENCH", "PROTO_DRAG", "PROTO_SHOWCASE"].iter().any(|v| std::env::var_os(v).is_some());
+    let scripted = ["PROTO_BENCH", "PROTO_DRAG", "PROTO_SHOWCASE", "PROTO_FEATURES"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id(id).flags(flags).build();
     app.connect_startup(|_| {
@@ -706,6 +800,9 @@ pub fn run(variant: Variant) -> glib::ExitCode {
 }
 
 fn build_ui(app: &adw::Application, variant: Variant) {
+    if std::env::var_os("PROTO_RTL").is_some() {
+        gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
+    }
     let demo = Demo::new(variant);
     let scrolled = gtk::ScrolledWindow::builder()
         // External: the viewport width never follows the content's width. gtk::Fixed
@@ -733,6 +830,18 @@ fn build_ui(app: &adw::Application, variant: Variant) {
 
     for _ in 0..14 {
         demo.add_random_tile();
+    }
+
+    // Keyboard reordering (Alt+Shift+arrows on a focused tile): the demo keeps its own
+    // tile order, so it does the move and tells the container that it did.
+    if let Host::Prototype(grid) = &demo.host {
+        let d = Rc::downgrade(&demo);
+        grid.connect_reorder(move |_, item, position| {
+            if let (Some(d), Some(child)) = (d.upgrade(), item.child()) {
+                d.move_tile(&child, position as usize);
+            }
+            true
+        });
     }
 
     // Drag a tile to move it. Presses on the tile's buttons stay with the buttons.
@@ -806,7 +915,41 @@ fn build_ui(app: &adw::Application, variant: Variant) {
     fast_text.connect_toggled(move |b| d.set_fast_text(b.is_active()));
     header.pack_end(&fast_text);
 
+    // Content: the tiles in a scrolled window, or directly in the window ("Scrolled" off,
+    // prototype only), where the window follows the container's measured size.
+    let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    holder.append(&scrolled);
+    let mut view_menu = None;
     if let Host::Prototype(grid) = &demo.host {
+        let rtl = gtk::CheckButton::with_label("Right to left");
+        rtl.connect_toggled(|b| {
+            gtk::Widget::set_default_direction(if b.is_active() { gtk::TextDirection::Rtl } else { gtk::TextDirection::Ltr });
+        });
+        let hide = gtk::CheckButton::with_label("Hide every third tile");
+        let d = demo.clone();
+        hide.connect_toggled(move |b| d.set_hide_some(b.is_active()));
+        let scroll = gtk::CheckButton::builder().label("Scrolled").active(true).build();
+        scroll.connect_toggled(glib::clone!(#[weak] grid, #[weak] scrolled, #[weak] holder, move |b| {
+            if b.is_active() {
+                holder.remove(&grid);
+                scrolled.set_child(Some(&grid));
+                holder.append(&scrolled);
+            } else {
+                scrolled.set_child(None::<&gtk::Widget>);
+                holder.remove(&scrolled);
+                grid.set_vexpand(true);
+                holder.append(&grid);
+            }
+        }));
+        let menu = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
+        for w in [&rtl, &hide, &scroll] {
+            menu.append(w);
+        }
+        let popover = gtk::Popover::builder().child(&menu).build();
+        let button = gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("View").popover(&popover).build();
+        header.pack_end(&button);
+        view_menu = Some((rtl, hide, scroll));
+
         // Size mode: index 0 = exact (default), 1 = reflow text, 2 = clip.
         const MODES: [SizeMode; 3] = [SizeMode::ReflowAll, SizeMode::ReflowWidth, SizeMode::Clip];
         let size_mode = gtk::DropDown::from_strings(&["Exact", "Reflow text", "Clip"]);
@@ -835,6 +978,13 @@ fn build_ui(app: &adw::Application, variant: Variant) {
     reset.connect_clicked(move |_| s.reset());
     let bottom = gtk::Box::builder().spacing(6).margin_start(12).margin_end(12).margin_top(3).margin_bottom(3).build();
     bottom.append(&stats_label);
+    if matches!(demo.host, Host::Prototype(_)) {
+        let hint = gtk::Label::builder()
+            .label("Alt+Shift+arrows move the focused tile")
+            .css_classes(["caption", "dim-label"])
+            .build();
+        bottom.append(&hint);
+    }
     bottom.append(&reset);
     let (d, s) = (Rc::downgrade(&demo), stats.clone());
     glib::timeout_add_local(Duration::from_millis(250), glib::clone!(#[weak] stats_label, #[upgrade_or] glib::ControlFlow::Break, move || {
@@ -843,9 +993,10 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         glib::ControlFlow::Continue
     }));
 
+    demo.toasts.set_child(Some(&holder));
     let view = adw::ToolbarView::new();
     view.add_top_bar(&header);
-    view.set_content(Some(&scrolled));
+    view.set_content(Some(&demo.toasts));
     view.add_bottom_bar(&bottom);
 
     let window = adw::ApplicationWindow::builder()
@@ -865,6 +1016,8 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         run_drag_test(app, &window, &demo, &stats);
     } else if let Some(path) = std::env::var_os("PROTO_SHOWCASE") {
         run_showcase(app, &window, &demo, &columns, &layout, path.into());
+    } else if let (Some(path), Some(menu)) = (std::env::var_os("PROTO_FEATURES"), view_menu) {
+        run_features(app, &window, &demo, menu, path.into());
     }
     window.present();
 }
@@ -880,7 +1033,10 @@ fn run_drag_test(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
     glib::timeout_add_local_once(Duration::from_millis(800), glib::clone!(#[weak] app, #[weak] window, move || {
         let tile = d.tiles.borrow()[0].clone();
         let (x, y) = d.tile_position(&tile);
-        d.drag_begin(x + 40.0, y + 20.0);
+        // Right to left: the first tile is on the right, so the path is mirrored.
+        let rtl = d.widget().direction() == gtk::TextDirection::Rtl;
+        let sign = if rtl { -1.0 } else { 1.0 };
+        d.drag_begin(if rtl { x + tile.root.width() as f64 - 40.0 } else { x + 40.0 }, y + 20.0);
         s.reset();
         let step = Rc::new(Cell::new(0u32));
         glib::timeout_add_local(Duration::from_millis(STEP_MS), move || {
@@ -894,7 +1050,7 @@ fn run_drag_test(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
                 let t = n as f64 / STEPS as f64 * (PATH.len() - 1) as f64;
                 let (i, f) = ((t as usize).min(PATH.len() - 2), t.fract());
                 let (a, b) = (PATH[i], PATH[i + 1]);
-                d.drag_update(a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+                d.drag_update(sign * (a.0 + (b.0 - a.0) * f), a.1 + (b.1 - a.1) * f);
                 return glib::ControlFlow::Continue;
             }
             if n == STEPS {
@@ -1003,6 +1159,136 @@ fn run_showcase(
         }
         app.quit();
     }));
+}
+
+/// `PROTO_FEATURES=<file.mp4>` (`tiles-prototype`): record the container features that
+/// aren't about layout changes, then quit. `PROTO_CAPTURE=<dir>` also saves PNGs.
+/// Removal (one tile fades out, another is put back mid-fade with Undo), hiding and
+/// showing tiles mid-animation, keyboard reordering of a focused tile, scrolling a focused
+/// tile into view, right to left, and the container outside a scrolled window.
+fn run_features(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    demo: &Rc<Demo>,
+    (rtl, hide, scroll): (gtk::CheckButton, gtk::CheckButton, gtk::CheckButton),
+    path: std::path::PathBuf,
+) {
+    use crate::record::Recorder;
+    let Host::Prototype(grid) = &demo.host else { return };
+    let at = |ms: u64, f: Box<dyn Fn()>| {
+        glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
+    };
+    let shot = |ms: u64, name: &'static str| {
+        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+            let w = window.clone();
+            at(ms, Box::new(move || capture(&w, &std::path::Path::new(&dir).join(name))));
+        }
+    };
+    let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
+    let (r, w) = (recorder.clone(), window.clone());
+    at(0, Box::new(move || match Recorder::start(&w, &path) {
+        Ok(rec) => *r.borrow_mut() = Some(rec),
+        Err(err) => eprintln!("can't start ffmpeg: {err}"),
+    }));
+
+    // Removal: tile 2 fades away; tile 5 too, but Undo brings it back 150 ms later.
+    let removed: Rc<RefCell<Option<Rc<Tile>>>> = Rc::default();
+    let d = demo.clone();
+    at(500, Box::new(move || d.remove_tile(&d.tile_at_index(1).expect("tiles"))));
+    shot(650, "remove-1-fading.png");
+    let (d, rm) = (demo.clone(), removed.clone());
+    at(1600, Box::new(move || {
+        let tile = d.tile_at_index(4).expect("tiles");
+        d.remove_tile(&tile);
+        rm.replace(Some(tile));
+    }));
+    let (d, rm) = (demo.clone(), removed.clone());
+    at(1750, Box::new(move || {
+        if let Some(tile) = rm.take() {
+            d.restore_tile(&tile, 4);
+        }
+    }));
+    shot(1800, "remove-2-undo.png");
+
+    // Hidden tiles take no space; hide, show and hide again while they move.
+    for (ms, on) in [(2800, true), (2950, false), (3150, true), (4200, false)] {
+        let h = hide.clone();
+        at(ms, Box::new(move || h.set_active(on)));
+    }
+    shot(3300, "hide-mid-animation.png");
+
+    // Keyboard: focus a tile and move it with Alt+Shift+arrows (the actions they trigger).
+    let (g, w) = (grid.clone(), window.clone());
+    at(5200, Box::new(move || {
+        w.set_focus_visible(true);
+        if let Some(item) = g.child_at_index(0) {
+            item.grab_focus();
+        }
+    }));
+    let keys = [(5700, "right"), (6200, "right"), (6700, "down"), (7200, "down"), (7700, "left")];
+    for (ms, direction) in keys {
+        let (g, w) = (grid.clone(), window.clone());
+        at(ms, Box::new(move || {
+            w.set_focus_visible(true);
+            let _ = g.activate_action(&format!("animated-layout.move-{direction}"), None);
+        }));
+    }
+    shot(7250, "keyboard-move.png");
+    // Focus the last tile (off screen): it scrolls into view. Then move it to the start:
+    // the view follows it to the top.
+    let (g, w) = (grid.clone(), window.clone());
+    at(8600, Box::new(move || {
+        // A key press would turn focus rings back on (GTK hides them after a while).
+        w.set_focus_visible(true);
+        if let Some(item) = g.child_at_index(g.layout_children().len() - 1) {
+            item.grab_focus();
+        }
+    }));
+    shot(8900, "focus-scrolled-into-view.png");
+    let (g, w) = (grid.clone(), window.clone());
+    at(9800, Box::new(move || {
+        w.set_focus_visible(true);
+        let _ = g.activate_action("animated-layout.move-start", None);
+    }));
+    shot(10300, "moved-to-start.png");
+
+    // Right to left: the layout mirrors, and Left moves forward.
+    let r = rtl.clone();
+    at(11200, Box::new(move || r.set_active(true)));
+    shot(12200, "rtl.png");
+    let (g, w) = (grid.clone(), window.clone());
+    at(12600, Box::new(move || {
+        w.set_focus_visible(true);
+        let _ = g.activate_action("animated-layout.move-left", None);
+    }));
+    shot(12800, "rtl-move-left.png");
+    let r = rtl.clone();
+    at(13800, Box::new(move || r.set_active(false)));
+
+    // Outside a scrolled window (after the video: the window changes size). Narrow, so the
+    // container's height-for-width shows.
+    let (r, w, sc) = (recorder, window.clone(), scroll.clone());
+    at(15000, Box::new(move || {
+        if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
+            rec.finish(clock.frame_time());
+        }
+        sc.set_active(false);
+    }));
+    shot(15600, "unscrolled.png");
+    let (g, w) = (grid.clone(), window.clone());
+    at(15700, Box::new(move || {
+        let (min, nat, _, _) = g.measure(gtk::Orientation::Horizontal, -1);
+        let (h_min, _, _, _) = g.measure(gtk::Orientation::Vertical, g.width());
+        println!(
+            "unscrolled: container min width {min}, natural {nat}, allocated {}x{}, height for that width {h_min}; window {}x{}",
+            g.width(),
+            g.height(),
+            w.width(),
+            w.height()
+        );
+    }));
+    let app = app.clone();
+    at(16000, Box::new(move || app.quit()));
 }
 
 /// Render the window as it looks right now into a PNG.

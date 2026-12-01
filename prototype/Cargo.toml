@@ -5,9 +5,13 @@ edition = "2024"
 publish = false
 
 [dependencies]
-gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
 relm4 = { version = "0.11", features = ["libadwaita", "macros"] }
 
 [profile.dev]
 opt-level = 1
+
+[[test]]
+name = "widget"
+harness = false
