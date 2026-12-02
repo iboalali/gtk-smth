@@ -42,13 +42,16 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [x] A list-model API (`bind_model`, like `GtkFlowBox`) for apps that don't use relm4:
       removals fade, insertions grow in, an item removed and re-added in one change (or one
       main loop turn) moves with its selection and focus; `tiles-model` demo
-- [ ] The rest of `GtkFlowBox`: filter and sort functions (`set_filter_func`,
-      `set_sort_func`, `invalidate_*`; filtering should animate like hiding),
-      `homogeneous`, `min/max-children-per-line`, `row-spacing` / `column-spacing`
-      properties (spacing and padding are constants in `layouts.rs` now)
-- [ ] Drag to reorder is app code in all three demos (`request_reorder` makes it go through
-      `reorder`); decide whether the container should offer it, with `GtkDragSource` /
-      `GtkDropTarget` for drags between containers
+- [x] The rest of `GtkFlowBox`: filter and sort functions (animated; ignored with a
+      warning when a model is bound, as in `GtkFlowBox`), `homogeneous`,
+      `min/max-children-per-line` (with `columns` 0), `row-spacing` / `column-spacing`
+      (animated); padding is CSS. Filtered children checked over AT-SPI
+- [x] Drag to reorder in the container (`reorderable`, opt-in, through `reorder`):
+      autoscroll, right to left, Escape, touch via long press; the demos use it
+- [ ] Drags between containers (`GtkDragSource` / `GtkDropTarget`, a content provider for
+      the item), e.g. moving a tile from one `AnimatedLayout` to another
+- [ ] Decide: Grid with `homogeneous` off could size each row on its own, like
+      `GtkFlowBox`'s lines; kept as before (all rows alike) so existing grids don't change
 - [ ] Accessibility: GTK implements the AT-SPI `Selection` interface only for its own
       widget types (`gtkatspiselection.c`), so screen readers get per-item `selected`
       states but can't select through AT-SPI; needs a `GtkAccessible` hook upstream

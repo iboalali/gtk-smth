@@ -28,8 +28,8 @@ cards come from.
 |---|---|
 | `tiles-libadwaita` | What an app can do with stock libadwaita today: the cards sit in a `gtk::Fixed`, each with four `AdwSpringAnimation`s (x, y, width, height). A change in the middle of an animation starts new springs from the current value and velocity. |
 | `tiles-prototype` | `AnimatedLayout` ([src/animated_layout.rs](src/animated_layout.rs)), a container that owns the layout and animates every child that moves or resizes: one frame clock callback for the whole container, closed-form springs ([src/spring.rs](src/spring.rs)), position through the allocation transform. Child order is layout order and focus order; hidden children take no space; the layout mirrors for right-to-left. It measures like a stock container (height-for-width), has GObject properties, accessible roles and keyboard reordering, and fades removed children out ([below](#animatedlayout-as-a-container)). |
-| `tiles-relm4` | The same as `tiles-prototype`, written as a [relm4](https://relm4.org) app: a `FactoryVecDeque` of card components (stock widgets only) inside an `AnimatedLayout` ([src/relm4_support.rs](src/relm4_support.rs) implements relm4's `FactoryView`). Shuffling and drag to reorder are plain factory operations; the trash button removes the selected cards from the factory. |
-| `tiles-model` | `AnimatedLayout` driven by a `gio::ListStore` of `TileObject`s through `bind_model`, for apps without relm4 ([src/bin/tiles-model.rs](src/bin/tiles-model.rs)). Every button changes the store: shuffle and sort (one `splice`), move the first card to the end (remove + insert), insert, remove the selected. Spans are object properties bound to the items. Keyboard reordering and dragging move the item in the store, through `reorder`. |
+| `tiles-relm4` | The same as `tiles-prototype`, written as a [relm4](https://relm4.org) app: a `FactoryVecDeque` of card components (stock widgets only) inside an `AnimatedLayout` ([src/relm4_support.rs](src/relm4_support.rs) implements relm4's `FactoryView`). Shuffling, sorting and drag to reorder (the container's, `reorderable`, through `reorder`) are plain factory operations; the filter is the container's filter function; homogeneous and spacing are `#[watch]`ed properties; the trash button removes the selected cards from the factory. |
+| `tiles-model` | `AnimatedLayout` driven by a `gio::ListStore` of `TileObject`s through `bind_model`, for apps without relm4 ([src/bin/tiles-model.rs](src/bin/tiles-model.rs)). Every button changes the store: shuffle and sort (one `splice`), move the first card to the end (remove + insert), insert, remove the selected. Spans are object properties bound to the items. Keyboard reordering and dragging (the container's, `reorderable`) move the item in the store, through `reorder`. The search field and sort drop-down use a `GtkFilterListModel` over a `GtkSortListModel` over the store, as `GtkFlowBox` wants it with a model. |
 
 What to try:
 
@@ -39,9 +39,24 @@ What to try:
   they turn towards the new target and keep their speed.
 - Column count, **shuffle**, add one card or **+20**.
 - On a card: **↔** wider or narrower, **↕** taller or shorter, **★** star, **✕** remove.
-- **Drag a card** by its text or background. The others make room. Drag uses a spring
-  defined like SwiftUI's `spring(duration: 0.4, bounce: 0.05)`; everything else uses a
-  bouncier one (damping ratio 0.75).
+- **Drag a card** anywhere on it (buttons too, once the pointer moves past the drag
+  threshold). The others make room; past the bottom of the view it scrolls; Escape puts
+  the card back; a drag from a gap draws a rubber band instead. In `AnimatedLayout` this
+  is the container's own drag (`reorderable`); the libadwaita variant has no container,
+  so there it is app code. Drag uses a spring defined like SwiftUI's
+  `spring(duration: 0.4, bounce: 0.05)`; everything else uses a bouncier one (damping
+  ratio 0.75).
+- **Filter** (the search button in `tiles-prototype`, the search field in `tiles-model`
+  and `tiles-relm4`): cards that don't match fade and shrink away, the others close the
+  gap; clearing it grows them back in (also mid-fade).
+- **Sort** (`tiles-prototype`: ⋮ menu; `tiles-model`: drop-down; `tiles-relm4`: sort
+  button): by number or by size; the cards move to their sorted places. While a sort
+  decides the order, dragging and Alt+Shift+arrows are refused (the keyboard rings the
+  error bell).
+- **⋮ menu** (`tiles-prototype`, `tiles-model`): **Homogeneous**, row and column
+  **spacing**, and the **minimum** and **maximum children per line**, which switch the
+  column count to **Fit** (0): as many columns as fit, like `GtkFlowBox`. `tiles-relm4`
+  has homogeneous and spacing, and column count 0 fits. Changes animate.
 - **Slow** runs animations at 20% speed, to watch the text re-wrap.
 - **Fast text** swaps every card's `GtkLabel` for `FastLabel` (see below).
 - **✕** on a card fades it out while the others close the gap; **Undo** in the toast puts
@@ -128,6 +143,7 @@ To compare the two parts of the Pango change separately, switch one off with
 | `PROTO_CAPTURE=<dir>` | With a bench or drag run, saves a few mid-animation frames as PNGs. |
 | `PROTO_FEATURES=<file.mp4>` | `tiles-prototype`: records the container features (removal and Undo mid-fade, hiding and showing mid-animation, keyboard reordering, scrolling a focused card into view, right to left), then switches to the unscrolled window and prints the measured sizes. With `PROTO_CAPTURE`, saves PNGs of each step. The relm4 showcase also removes two cards and moves one with the keyboard at the end, then selects with a rubber band and Ctrl+click, shuffles and removes the selected. |
 | `PROTO_SELECTION=<file.mp4>` | `tiles-prototype`: records selection (Ctrl and Shift clicks, rubber bands with and without Shift, the selection riding along through a shuffle, a drag and keyboard reordering, keyboard selection, Ctrl+A, removing a selected card and Undo, right to left, a rubber band that autoscrolls). With `PROTO_CAPTURE`, saves PNGs of each step. |
+| `PROTO_FLOWBOX=<file.mp4>` | `tiles-prototype`: records what came from `GtkFlowBox`: filtering (and turning around mid-fade), sorting by number and size and back, homogeneous Masonry, spacing, children per line, a drag to reorder that autoscrolls and is cancelled with Escape. With `PROTO_CAPTURE`, saves PNGs of each step. The `tiles-model` and `tiles-relm4` scripted runs also filter, sort, and change homogeneous and spacing. |
 | `PROTO_SELECTION_MODE=none\|single\|browse\|multiple` | `tiles-prototype`: start in that selection mode (default multiple). |
 | `PROTO_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step prints whether the container matches the store. |
 | `PROTO_RTL=1` | Starts right to left (`gtk::Widget::set_default_direction`); `PROTO_DRAG` mirrors its path. |
@@ -181,8 +197,12 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   `remove`, `remove_all`, `item_for`, `child_at_index`, `child_at_pos`, `scroll_to`,
   `layout_children_items`, and the selection and model API below.
 - **Properties** (notify, `.ui` files, bindings, relm4 `#[watch]`): `layout-kind`,
-  `columns`, `size-mode`, `spring-damping-ratio`, `spring-mass`, `spring-stiffness`,
-  `time-scale`; on each item `column-span`, `row-span`, `featured`. In a `.ui` file a plain
+  `columns` (0: as many as fit), `min-children-per-line`, `max-children-per-line`,
+  `homogeneous`, `row-spacing`, `column-spacing`, `reorderable`, `size-mode`,
+  `spring-damping-ratio`, `spring-mass`, `spring-stiffness`,
+  `reorder-spring-damping-ratio`, `reorder-spring-mass`, `reorder-spring-stiffness`,
+  `time-scale`, `selection-mode`, `activate-on-single-click`; on each item
+  `column-span`, `row-span`, `featured`. In a `.ui` file a plain
   `<child>` is wrapped; a `ProtoAnimatedLayoutItem` child keeps its span:
 
   ```xml
@@ -248,6 +268,39 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   store; with another model the app does. `request_reorder(widget, position)` sends an
   app's own drag the same way. There is no `GtkSelectionModel`: the selection stays on the
   items as in `GtkFlowBox` (see the repository README for why).
+- **Filter and sort functions**, like `GtkFlowBox`: `set_filter_func`,
+  `unset_filter_func`, `invalidate_filter`, `set_sort_func`, `unset_sort_func`,
+  `invalidate_sort`, and `AnimatedLayoutItem::changed()` to re-check one child. Children
+  filtered out fade and shrink away (the removal animation) and grow back in; they keep
+  their selection, as in `GtkFlowBox`, but keyboard navigation, `select_all`, the rubber
+  band and the accessibility tree skip them (position in the set counts shown children).
+  New children go where the sort puts them. While a sort is set, `move_to`, `move_after`,
+  `set_order` and unhandled `reorder`s are refused. With a bound model both are ignored
+  with a warning, as in `GtkFlowBox`: use `GtkFilterListModel` / `GtkSortListModel`.
+- **Lines.** `columns` (default 4) fixes the column count, as before. `columns` 0 fits as
+  many as `GtkFlowBox` would (each cell as wide as the widest child's natural width per
+  cell), between `min-children-per-line` and `max-children-per-line` (default 7);
+  setting either sets `columns` to 0. `columns_in_use()` says how many there are now. The
+  minimum width asks for the minimum count, the natural width for the maximum.
+- **Homogeneous.** List: every row as tall as the tallest. Masonry: every child the same
+  height per row of span (a packed grid). Featured: the featured children all as tall as
+  the tallest. Grid is homogeneous either way, as it always was (rows all alike, cells
+  equal): `GtkFlowBox` without `homogeneous` sizes each line on its own, which would
+  change how every existing grid looks. Columns are always equal cells, because children
+  span cells (see `layouts.rs` for why `GtkFlowBox`'s unequal columns don't fit spans).
+- **Spacing.** `row-spacing` and `column-spacing` (default 12) animate when they change.
+  The padding around the children is CSS: `animatedlayout { padding: 12px; }` at the
+  lowest priority, so an app or theme sets its own.
+- **Drag to reorder** (`reorderable`, default off: no stock container reorders by
+  itself, so an app opts in): a drag on a child past the drag threshold lifts it (style class `dragging`, a
+  bigger shadow), it follows the pointer, and when it hovers over another child it takes
+  that place through `reorder`, so a relm4 factory, a bound `GListStore` (also under a
+  `GtkFilterListModel` or a `GtkSortListModel` without a sorter) or the container moves
+  it. Past the view's edge it scrolls; it mirrors for right to left; Escape puts the
+  child back; the drop settles with the reorder spring. A drag from a gap still draws the
+  rubber band. Touch: a swipe scrolls, a long press then drag reorders (the scrolled
+  window gives the drag up after a long press). Drags between containers
+  (`GtkDragSource` / `GtkDropTarget`) are not part of it (see TODO).
 
 Tests: `cargo test` runs the layout, spring, keyboard-target and rubber-band unit tests
 and `tests/widget.rs`, which drives the real widget (measure in a box and a window, a `.ui`
@@ -256,15 +309,16 @@ to left, removal and re-adding, hidden children; selection in every mode with cl
 modifiers and keys, through moves, reordering, removal and right to left; the rubber band
 with each modifier, cancelled, in right to left; model binding with inserts, removals,
 splice moves, remove + insert moves, keyboard reordering into a `GListStore`, a handler
-taking over, another model type, unbinding). Clicks and rubber bands go through the same
+taking over, another model type, unbinding; filter and sort functions with selection,
+keyboard, accessibility and the warnings with a model; `.ui` properties for
+homogeneous, spacing and children per line; spacing animating; drag to reorder with the
+threshold, Escape, a gap, right to left, a sort set and a bound store). Clicks and rubber bands go through the same
 code as the gestures (`script_click`, `script_rubberband_*`; GTK 4 can't synthesize
 pointer events). It needs a display and skips itself without one.
 
 ## Status
 
 A research prototype, not a library. `AnimatedLayout` covers the stock container
-behaviour above; still missing compared with `GtkFlowBox`: filter and sort functions,
-`homogeneous`, children-per-line limits and spacing properties. What's left is in
-[TODO.md](../TODO.md).
+behaviour above, `GtkFlowBox`'s included. What's left is in [TODO.md](../TODO.md).
 
 License: LGPL-2.1-or-later, like the rest of this repository.

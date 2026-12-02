@@ -372,7 +372,9 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | Rubber band selection (stock `rubberband` CSS node, Shift adds, Ctrl toggles, Escape cancels, autoscroll past the view's edge) | done; by area like `GtkGridView` rather than `GtkFlowBox`'s child-order range (see below) |
 | Accessible selection: `selected` / `selectable` on items, `multiselectable` on the container | done; checked over AT-SPI. The AT-SPI `Selection` interface is not possible: GTK implements it only for its own widget types |
 | List model: `bind_model(model, create_widget_func)` like `GtkFlowBox::bind_model`, following `items-changed` | done; insertions grow in, removals fade out, an item removed and re-added in one change or one main loop turn moves (same widget, selection and focus kept); keyboard reordering moves the item in a bound `GListStore` |
-| Filter and sort functions, `homogeneous`, `min/max-children-per-line`, spacing properties (`GtkFlowBox`) | not yet (TODO) |
+| Filter and sort functions (`set_filter_func`, `set_sort_func`, `invalidate_*`, `AnimatedLayoutItem::changed`) like `GtkFlowBox`; with a bound model ignored with `GtkFlowBox`'s warning | done; filtering animates like removal (fade out, grow back in, turns around mid-fade), sorting moves; filtered-out children keep their selection and leave keyboard navigation, the rubber band and the accessibility tree (checked over AT-SPI) |
+| `homogeneous`, `min/max-children-per-line` (with `columns` 0: `GtkFlowBox`'s line length), `row-spacing` / `column-spacing` | done; spacing changes animate. Grid is always homogeneous (its existing look); columns are always equal cells because children span cells (see below) |
+| Drag to reorder (`reorderable`, opt-in) | done; through `reorder` (factory, bound `GListStore`, or the container), autoscroll, right to left, Escape, rubber band from the gaps, touch via long press; all demos use it. Drags between containers: not yet (TODO) |
 
 Details for the last round (2026-12-02):
 
@@ -399,6 +401,58 @@ Details for the last round (2026-12-02):
 - **Cost.** `PROTO_SEED=7 PROTO_BENCH=6`, 5 interleaved runs each, CPU per frame: system
   Pango 4.72 → 4.85 ms (about +3 %, the extra item widget per tile), the Pango fork 3.35 →
   3.33 ms (no change).
+
+Details for the rest of `GtkFlowBox` and drag to reorder (2026-12-02):
+
+- **Filter and sort** are `GtkFlowBox`'s (`gtkflowbox.c` from GTK 4.22): the filter runs
+  for every child when set, for each child added, on `invalidate_filter` and when an item
+  says it `changed()`; the sort puts new children in their place (ties after equals) and
+  re-sorts on `invalidate_sort` and `changed()`. What `GtkFlowBox` does with a bound model
+  is copied too: both are ignored with the same warning ("… with a model will ignore sort
+  and filter functions"), and the app filters or sorts the model, whose changes the
+  container animates. Filtering animates like removal: a picture of the child fades and
+  shrinks away, letting it back in grows it, and that turns around mid-fade. Filtered
+  children stay selected, as in `GtkFlowBox`, but keyboard navigation, `select_all` and
+  the rubber band skip them, and they get the accessible hidden state (`GtkFlowBox` hides
+  them with `child-visible`, which screen readers don't see): over AT-SPI the list shows
+  only the shown children, numbered 1…n of n. While a sort is set the container refuses
+  moves and unhandled reorders, since the next sort would undo them.
+- **Lines.** `columns` stays (default 4, fixed). `columns` 0 is `GtkFlowBox`'s behaviour:
+  as many columns as fit at the widest natural width per cell, between
+  `min-children-per-line` and `max-children-per-line` (default 7); setting either switches
+  to 0. Measure follows `GtkFlowBox` too, including its height for an unknown width (the
+  height at the natural width; asking for the minimum width's height made GTK warn while a
+  window was sized).
+- **Homogeneous and columns.** Columns are always equal cells: a tile spans cells, so a
+  2-wide tile has to be two cells and the spacing. `GtkFlowBox` without `homogeneous` sizes
+  each column to its widest child (it has no spans); with spans that makes a column of
+  2-wide children narrower than a column of 1-wide ones, so a 2-wide tile could be
+  narrower than two 1-wide ones (tried, and visible in the captures). For the same reason
+  the Grid stays as it was, every row as tall as the tallest needs, which is
+  `homogeneous` already; per-line heights would change every existing grid.
+  `homogeneous` changes the layouts where children have their own sizes: List rows all
+  alike, Masonry children all one height per row of span, Featured's featured children all
+  alike.
+- **Spacing and padding.** `row-spacing` and `column-spacing` replace the constants and
+  animate. The padding is CSS now (`animatedlayout { padding: 12px; }` at the lowest
+  priority), like stock containers, so `width()` is the content box.
+- **Drag to reorder** moved into the container (`reorderable`, off by default, as no stock
+  container reorders on its own). Each place the dragged child takes goes through
+  `reorder`, so a relm4 factory, a bound `GListStore` (also under a `GtkFilterListModel`,
+  or a `GtkSortListModel` without a sorter: the item moves in the store) or the container
+  itself moves it; the demos lost their own drag code (only the libadwaita variant keeps
+  it, as it has no container). It keeps what the demos did (the dragged child follows the
+  pointer, the others make room, the SwiftUI-like spring, the drop settles from where it
+  was let go) and adds autoscroll past the view's edge, right to left, Escape to put it
+  back, a `dragging` style class with a bigger shadow, and refusal while sorted. It starts
+  past the drag threshold anywhere on a child, buttons included (like `GtkDragSource`); a
+  drag from a gap is still the rubber band. On a touchscreen a swipe scrolls and a long
+  press starts it. Drags between containers would need `GtkDragSource` /
+  `GtkDropTarget`; that is a separate item.
+- **Cost.** `PROTO_SEED=7 PROTO_BENCH=6`, 6 interleaved runs each against the previous
+  commit, CPU per frame (median): system Pango 4.15 → 4.21 ms, the Pango fork 2.95 →
+  2.87 ms; the spread between runs was ±0.2 ms, so no change. Nothing runs per frame for
+  filter, sort or drag unless they change something.
 
 Details for selection and list models (2026-12-02):
 
