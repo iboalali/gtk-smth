@@ -5,10 +5,17 @@
 //! Everything changes the store, never the container: shuffle and sort replace the whole
 //! store in one `splice` (one `items-changed`, every tile moves), "move first to last"
 //! removes and inserts (two `items-changed`, still a move), add inserts, remove takes out.
-//! A tile's span lives on its object and is bound to its `AnimatedLayoutItem`. Keyboard
-//! reordering (Alt+Shift+arrows) needs no code here: with a bound `GListStore` the
-//! container moves the item in the store. Dragging a tile asks the same way
-//! (`request_reorder`). Selection is the container's (multiple, double click activates).
+//! A tile's span lives on its object and is bound to its `AnimatedLayoutItem`. Reordering
+//! needs no code here: the container is `reorderable`, and keyboard reordering
+//! (Alt+Shift+arrows) and dragging a tile both go through `reorder`, whose default moves
+//! the item in the `GListStore` under the bound model. Selection is the container's
+//! (multiple, double click activates).
+//!
+//! Filtering and sorting are done by the model, as `GtkFlowBox` wants it with a model: the
+//! container shows a `GtkFilterListModel` (the search field) over a `GtkSortListModel`
+//! (store order, by number, by size) over the store. Tiles the filter drops fade out, a
+//! new sort order moves them. Reordering works through the filter (the item moves in the
+//! store) and is refused while a sorter decides the order.
 //!
 //! `PROTO_FEATURES=<file.mp4>` records a scripted run (`PROTO_CAPTURE=<dir>`: PNGs too) and
 //! checks that the container's order matches the store after every step.
@@ -32,8 +39,6 @@ const TEXTS: [&str; 5] = [
     "This tile is a TileObject in a gio::ListStore; its widget comes from bind_model.",
     "Shuffle and sort replace the whole store in one splice; every tile moves.",
 ];
-
-const DRAG_THRESHOLD: f64 = 8.0;
 
 mod imp {
     use super::*;
@@ -100,26 +105,16 @@ impl Rng {
     }
 }
 
-/// The card inside a tile's item (it carries the `.dragging` style).
-fn card_of(item: &gtk::Widget) -> gtk::Widget {
-    item.first_child().unwrap_or_else(|| item.clone())
-}
-
-struct Drag {
-    /// The tile's `AnimatedLayoutItem`.
-    widget: gtk::Widget,
-    tile_start: (f64, f64),
-    pointer_start: (f64, f64),
-    active: bool,
-    last_swap: Option<gtk::Widget>,
-}
-
 struct Demo {
     store: gio::ListStore,
+    /// Between the store and the container: the sort (by the drop-down), then the filter
+    /// (by the search field).
+    sorted: gtk::SortListModel,
+    filter: gtk::CustomFilter,
+    query: RefCell<String>,
     layout: AnimatedLayout,
     rng: Rng,
     next_number: Cell<u32>,
-    drag: RefCell<Option<Drag>>,
 }
 
 impl Demo {
@@ -170,14 +165,39 @@ impl Demo {
         self.store.insert(at, &self.random_object());
     }
 
-    /// Remove the selected tiles from the store (positions from the container: its child
-    /// order is the store's order), from the end so the positions stay valid.
+    /// Remove the selected tiles from the store. The container's child order is the bound
+    /// model's (filtered and sorted), so its positions give the objects, and the store has
+    /// them where it has them.
     fn remove_selected(&self) {
         self.normal_spring();
-        let items = self.layout.layout_children_items();
-        for n in (0..items.len()).rev().filter(|&n| items[n].is_selected()) {
-            self.store.remove(n as u32);
+        let (Some(model), items) = (self.layout.model(), self.layout.layout_children_items()) else { return };
+        let objects: Vec<glib::Object> = (0..items.len()).filter(|&n| items[n].is_selected()).filter_map(|n| model.item(n as u32)).collect();
+        for object in objects {
+            if let Some(n) = self.store.find(&object) {
+                self.store.remove(n);
+            }
         }
+    }
+
+    /// Filter by the search text (title or text): through the model, so the container
+    /// fades out the tiles it drops.
+    fn set_query(&self, query: &str) {
+        self.normal_spring();
+        self.query.replace(query.to_lowercase());
+        self.filter.changed(gtk::FilterChange::Different);
+    }
+
+    /// 0: store order (no sorter), 1: by number, 2: by size (largest first).
+    fn set_sort(&self, which: u32) {
+        self.normal_spring();
+        let number = |o: &glib::Object| o.downcast_ref::<TileObject>().map_or(0, |t| t.number());
+        let size = |o: &glib::Object| o.downcast_ref::<TileObject>().map_or(0, |t| t.column_span() * t.row_span());
+        let sorter = match which {
+            1 => Some(gtk::CustomSorter::new(move |a, b| number(a).cmp(&number(b)).into())),
+            2 => Some(gtk::CustomSorter::new(move |a, b| size(b).cmp(&size(a)).then(number(a).cmp(&number(b))).into())),
+            _ => None,
+        };
+        self.sorted.set_sorter(sorter.as_ref());
     }
 
     fn remove(&self, object: &TileObject) {
@@ -257,72 +277,10 @@ impl Demo {
         item.upcast()
     }
 
-    /// The tile card under a point (not on its buttons).
-    fn tile_at(&self, x: f64, y: f64) -> Option<gtk::Widget> {
-        let picked = self.layout.pick(x, y, gtk::PickFlags::DEFAULT)?;
-        if std::iter::successors(Some(picked.clone()), |w| w.parent()).any(|w| w.is::<gtk::Button>()) {
-            return None;
-        }
-        std::iter::successors(Some(picked), |w| w.parent()).find(|w| w.is::<AnimatedLayoutItem>())
-    }
-
-    fn drag_begin(&self, x: f64, y: f64) {
-        let drag = self.tile_at(x, y).map(|widget| Drag {
-            tile_start: self.layout.position_of(&widget).unwrap_or_default(),
-            widget,
-            pointer_start: (x, y),
-            active: false,
-            last_swap: None,
-        });
-        self.drag.replace(drag);
-    }
-
-    /// Returns true once the press has turned into a drag. Over another tile's slot the
-    /// dragged tile asks to take its place: `request_reorder` goes through `reorder`, and
-    /// the container moves it in the store.
-    fn drag_update(&self, dx: f64, dy: f64) -> bool {
-        let mut guard = self.drag.borrow_mut();
-        let Some(drag) = guard.as_mut() else { return false };
-        if !drag.active {
-            if dx.hypot(dy) < DRAG_THRESHOLD {
-                return false;
-            }
-            drag.active = true;
-            card_of(&drag.widget).add_css_class("dragging");
-        }
-        self.layout.set_pinned(&drag.widget, Some((drag.tile_start.0 + dx, drag.tile_start.1 + dy)));
-        let pointer = (drag.pointer_start.0 + dx, drag.pointer_start.1 + dy);
-        let hovered = self.layout.child_at_slot(pointer.0, pointer.1).filter(|w| w != &drag.widget);
-        let Some(hovered) = hovered else {
-            drag.last_swap = None;
-            return true;
-        };
-        if drag.last_swap.as_ref() == Some(&hovered) {
-            return true;
-        }
-        drag.last_swap = Some(hovered.clone());
-        let widget = drag.widget.clone();
-        drop(guard);
-        let to = self.layout.layout_children().iter().position(|w| w == &hovered);
-        if let Some(to) = to {
-            self.layout.set_spring(SpringParams::with_duration(0.4, 0.05));
-            self.layout.request_reorder(&widget, to as u32);
-        }
-        true
-    }
-
-    fn drag_end(&self) {
-        let Some(drag) = self.drag.take() else { return };
-        if drag.active {
-            card_of(&drag.widget).remove_css_class("dragging");
-            self.layout.set_spring(SpringParams::with_duration(0.4, 0.05));
-            self.layout.set_pinned(&drag.widget, None);
-        }
-    }
-
-    /// The container shows the store, in order.
+    /// The container shows the bound model (the store, sorted and filtered), in order.
     fn in_sync(&self) -> bool {
-        let numbers: Vec<u32> = self.objects().iter().map(|o| o.number()).collect();
+        let Some(model) = self.layout.model() else { return false };
+        let numbers: Vec<u32> = (0..model.n_items()).filter_map(|n| model.item(n).and_downcast::<TileObject>()).map(|o| o.number()).collect();
         let shown: Vec<u32> = self
             .layout
             .layout_children_items()
@@ -340,53 +298,37 @@ fn build_ui(app: &adw::Application) {
     let layout = AnimatedLayout::new();
     layout.set_selection_mode(gtk::SelectionMode::Multiple);
     layout.set_activate_on_single_click(false);
+    // Drag a tile to move it (in the store, through `reorder`); from the gaps: rubber band.
+    layout.set_reorderable(true);
+    let store = gio::ListStore::new::<TileObject>();
+    let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
+    let filter = gtk::CustomFilter::new(|_| true);
+    let filtered = gtk::FilterListModel::new(Some(sorted.clone()), Some(filter.clone()));
     let demo = Rc::new(Demo {
-        store: gio::ListStore::new::<TileObject>(),
+        store,
+        sorted,
+        filter: filter.clone(),
+        query: RefCell::default(),
         layout: layout.clone(),
         rng: Rng::new(),
         next_number: Cell::new(1),
-        drag: RefCell::default(),
+    });
+    let d = Rc::downgrade(&demo);
+    filter.set_filter_func(move |o| {
+        let (Some(d), Some(t)) = (d.upgrade(), o.downcast_ref::<TileObject>()) else { return true };
+        let q = d.query.borrow();
+        q.is_empty() || format!("tile {} {}", t.number(), t.text()).to_lowercase().contains(q.as_str())
     });
     for _ in 0..14 {
         demo.store.append(&demo.random_object());
     }
     let d = Rc::downgrade(&demo);
-    layout.bind_model(Some(&demo.store), move |object| {
+    layout.bind_model(Some(&filtered), move |object| {
         let (Some(d), Some(object)) = (d.upgrade(), object.downcast_ref::<TileObject>()) else {
             return gtk::Label::new(None).upcast();
         };
         d.create_widget(object)
     });
-
-    // Drag to reorder, in the capture phase: a drag from a tile is ours before the
-    // container's rubber band sees it; from the gaps it selects.
-    let gesture = gtk::GestureDrag::new();
-    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let d = Rc::downgrade(&demo);
-    gesture.connect_drag_begin(move |_, x, y| {
-        if let Some(d) = d.upgrade() {
-            d.drag_begin(x, y);
-        }
-    });
-    let d = Rc::downgrade(&demo);
-    gesture.connect_drag_update(move |g, dx, dy| {
-        if d.upgrade().is_some_and(|d| d.drag_update(dx, dy)) {
-            g.set_state(gtk::EventSequenceState::Claimed);
-        }
-    });
-    let d = Rc::downgrade(&demo);
-    gesture.connect_drag_end(move |_, _, _| {
-        if let Some(d) = d.upgrade() {
-            d.drag_end();
-        }
-    });
-    let d = Rc::downgrade(&demo);
-    gesture.connect_cancel(move |_, _| {
-        if let Some(d) = d.upgrade() {
-            d.drag_end();
-        }
-    });
-    layout.add_controller(gesture);
 
     // Header.
     let kind = gtk::DropDown::from_strings(&LayoutKind::ALL.map(LayoutKind::label));
@@ -419,6 +361,37 @@ fn build_ui(app: &adw::Application) {
     remove_selected.set_sensitive(false);
     header.pack_end(&remove_selected);
 
+    // Filter and sort through the model.
+    let search = gtk::SearchEntry::builder().placeholder_text("Filter").width_chars(6).build();
+    search.connect_search_changed(glib::clone!(#[weak] demo, move |e| demo.set_query(&e.text())));
+    let sort = gtk::DropDown::from_strings(&["Store order", "By number", "By size"]);
+    sort.set_tooltip_text(Some("Sort model (reordering is refused while sorted)"));
+    sort.connect_selected_notify(glib::clone!(#[weak] demo, move |dd| demo.set_sort(dd.selected())));
+
+    // GtkFlowBox's layout properties, bound to the container's GObject properties.
+    let menu = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
+    let homogeneous = gtk::CheckButton::with_label("Homogeneous");
+    layout.bind_property("homogeneous", &homogeneous, "active").bidirectional().sync_create().build();
+    menu.append(&homogeneous);
+    for (label, property, lo, hi) in [
+        ("Row spacing", "row-spacing", 0.0, 64.0),
+        ("Column spacing", "column-spacing", 0.0, 64.0),
+        ("Columns (0: fit)", "columns", 0.0, 6.0),
+        ("Min. per line", "min-children-per-line", 0.0, 8.0),
+        ("Max. per line", "max-children-per-line", 1.0, 8.0),
+    ] {
+        let row = gtk::Box::builder().spacing(6).build();
+        row.append(&gtk::Label::builder().label(label).xalign(0.0).hexpand(true).build());
+        let spin = gtk::SpinButton::with_range(lo, hi, if property.ends_with("spacing") { 4.0 } else { 1.0 });
+        layout.bind_property(property, &spin.adjustment(), "value").bidirectional().sync_create().build();
+        row.append(&spin);
+        menu.append(&row);
+    }
+    let more = gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("Layout").popover(&gtk::Popover::builder().child(&menu).build()).build();
+    header.pack_end(&more);
+    header.pack_end(&sort);
+    header.pack_end(&search);
+
     // Status: store size, selection, the last activated tile.
     let status = gtk::Label::builder()
         .xalign(0.0)
@@ -436,7 +409,7 @@ fn build_ui(app: &adw::Application) {
         if !activated.borrow().is_empty() {
             text.push_str(&format!(" · activated {}", activated.borrow()));
         }
-        text.push_str(" · Alt+Shift+arrows move the focused tile (in the store)");
+        text.push_str(" · drag or Alt+Shift+arrows move a tile (in the store)");
         status.set_label(&text);
     });
     update();
@@ -503,13 +476,14 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
         let Some(second) = layout.child_at_index(1) else { return };
         let (x, y) = layout.position_of(&second).unwrap_or_default();
         let to = (x + 30.0, y + 30.0);
-        layout.script_rubberband_begin((4.0, 4.0), gdk::ModifierType::empty());
+        // From the padding (CSS, so outside the content box: negative coordinates).
+        layout.script_rubberband_begin((-8.0, -8.0), gdk::ModifierType::empty());
         let n = Rc::new(Cell::new(0u32));
         glib::timeout_add_local(Duration::from_millis(16), move || {
             let k = n.get();
             n.set(k + 1);
             let f = (k as f64 / 40.0).min(1.0);
-            layout.script_rubberband_to((4.0 + (to.0 - 4.0) * f, 4.0 + (to.1 - 4.0) * f));
+            layout.script_rubberband_to((-8.0 + (to.0 + 8.0) * f, -8.0 + (to.1 + 8.0) * f));
             if k >= 50 {
                 layout.script_rubberband_end(true);
                 return glib::ControlFlow::Break;
@@ -548,25 +522,10 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
         }));
     }
     shot(7650, "6-keyboard-reorder.png");
-    // Drag the first tile across: request_reorder, the same path.
+    // Drag the first tile across: the container's own drag, through `reorder`, into the
+    // store.
     let d = demo.clone();
-    at(8600, Box::new(move || {
-        let Some(item) = d.layout.child_at_index(0) else { return };
-        let (x, y) = d.layout.position_of(&item).unwrap_or_default();
-        d.drag_begin(x + 40.0, y + 30.0);
-        let (d, n) = (d.clone(), Rc::new(Cell::new(0u32)));
-        glib::timeout_add_local(Duration::from_millis(16), move || {
-            let k = n.get();
-            n.set(k + 1);
-            if k >= 90 {
-                d.drag_end();
-                println!("drag: container in sync with the store: {}", d.in_sync());
-                return glib::ControlFlow::Break;
-            }
-            d.drag_update(k as f64 * 6.5, k as f64 * 2.5);
-            glib::ControlFlow::Continue
-        });
-    }));
+    at(8600, Box::new(move || drag(&d, 0, (6.5, 2.5), 90)));
     shot(9600, "7-drag.png");
     step(11000, "add", Demo::add);
     step(11150, "add", Demo::add);
@@ -583,14 +542,75 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
         }
     }));
     shot(13800, "10-span-from-object.png");
+    // Filter through the model: tiles mentioning "wrap" stay, the rest fade out. Then
+    // reorder in the filtered view (the item moves in the store under the filter).
+    let d = demo.clone();
+    at(14600, Box::new(move || {
+        d.set_query("wrap");
+        println!("filter \"wrap\": {} shown of {} in the store; in sync: {}", d.layout.layout_children().len(), d.store.n_items(), d.in_sync());
+    }));
+    shot(14750, "11-filter-fading.png");
+    shot(15600, "12-filtered.png");
+    let d = demo.clone();
+    at(16000, Box::new(move || drag(&d, 0, (7.0, 0.0), 60)));
+    shot(16700, "13-drag-filtered.png");
+    let d = demo.clone();
+    at(17600, Box::new(move || d.set_query("")));
+    shot(17750, "14-filter-cleared.png");
+    // Sort through the model: by size, by number; reordering is refused while sorted.
+    let d = demo.clone();
+    at(18600, Box::new(move || {
+        d.set_sort(2);
+        println!("sort by size: in sync: {}", d.in_sync());
+    }));
+    shot(18750, "15-sort-by-size-moving.png");
+    shot(19600, "16-sorted-by-size.png");
+    let d = demo.clone();
+    at(20000, Box::new(move || {
+        let first = d.layout.layout_children()[0].clone();
+        println!("reorder while sorted: refused: {}", !d.layout.request_reorder(&first, 3));
+    }));
+    let d = demo.clone();
+    at(20400, Box::new(move || d.set_sort(1)));
+    shot(21300, "17-sorted-by-number.png");
+    let d = demo.clone();
+    at(21700, Box::new(move || d.set_sort(0)));
+    // Homogeneous, spacing and fitting columns, through the GObject properties.
+    let d = demo.clone();
+    at(22500, Box::new(move || {
+        d.layout.set_property("row-spacing", 30u32);
+        d.layout.set_property("max-children-per-line", 6u32);
+    }));
+    shot(23500, "18-spacing-children-per-line.png");
     let (r, w, app, d) = (recorder, window.clone(), app.clone(), demo.clone());
-    at(15000, Box::new(move || {
+    at(24200, Box::new(move || {
         println!("end: {} items, container in sync with the store: {}", d.store.n_items(), d.in_sync());
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }
         app.quit();
     }));
+}
+
+/// A scripted drag of the tile at `index`, `step` px per frame for `frames` frames, let go.
+fn drag(d: &Rc<Demo>, index: usize, step: (f64, f64), frames: u32) {
+    let layout = d.layout.clone();
+    let Some(item) = layout.child_at_index(index) else { return };
+    let (x, y) = layout.position_of(&item).unwrap_or_default();
+    let start = (x + 40.0, y + 30.0);
+    layout.script_drag_begin(start);
+    let (d, n) = (d.clone(), Rc::new(Cell::new(0u32)));
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let k = n.get();
+        n.set(k + 1);
+        if k >= frames {
+            layout.script_drag_end(true);
+            println!("drag: container in sync with the model: {}", d.in_sync());
+            return glib::ControlFlow::Break;
+        }
+        layout.script_drag_to((start.0 + k as f64 * step.0, start.1 + k as f64 * step.1));
+        glib::ControlFlow::Continue
+    });
 }
 
 fn main() -> glib::ExitCode {
