@@ -130,6 +130,16 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       animations, selection and accessibility of the non-virtual container: live
       arrivals grow in, deletes fade, filter changes and moves animate, rows keep being
       recycled
+    - [ ] Try first: animate a stock `GtkListView` / `GtkGridView` from outside, the way
+          Android's `ItemAnimator` animates a `RecyclerView`. A wrapper widget per row
+          remembers each item's last on-screen position (keyed by item, not by row
+          widget, since rows are recycled) and springs a transform from old to new
+          place after each layout; new items grow in; removed items are drawn as
+          snapshot ghosts on an overlay above the list. GTK keeps doing the
+          virtualization, scrolling, selection and accessibility. Find out where it
+          breaks (rows created mid-animation, scrolling during a move, items moving
+          off-screen, sections, keyboard focus) before building a virtualized
+          `AnimatedContainer` of our own
 - [x] **Springs on their own.** `gtk_smth::spring`: `Spring` (one number),
       `SpringValue<T>` stepped by time for canvases that drive many values from one
       tick, `SpringAnimation<T>` on a widget's frame clock with value-changed and settled
