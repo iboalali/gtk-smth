@@ -111,6 +111,7 @@ mod fast_label;
 mod flow;
 mod layout_manager;
 mod layouts;
+pub mod motion;
 mod pane_layout;
 #[cfg(feature = "relm4")]
 mod relm4_support;
@@ -151,6 +152,7 @@ pub fn init() {
 /// Traits for calling methods on this crate's objects: `use gtk_smth::prelude::*;`.
 pub mod prelude {
     pub use crate::layout_manager::AnimatedLayoutManagerExt;
+    pub use crate::spring::Animatable;
     pub use crate::tile_layouts::TileLayoutExt;
 }
 

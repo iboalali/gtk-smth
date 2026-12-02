@@ -1287,8 +1287,10 @@ mod imp {
             SpringParams::new(damping.max(1.0), mass, stiffness)
         }
 
+        /// Moves animate only at full motion (`gtk-enable-animations` on, no reduced
+        /// motion asked for); otherwise children go straight to their places.
         fn animations_enabled(&self) -> bool {
-            self.obj().settings().is_gtk_enable_animations()
+            crate::motion::level(&*self.obj()) == crate::motion::MotionLevel::Full
         }
 
         pub(super) fn index_of(&self, widget: &gtk::Widget) -> Option<usize> {
@@ -3190,6 +3192,21 @@ impl AnimatedLayout {
     /// otherwise the `spring-*` one.
     pub fn spring(&self) -> SpringParams {
         self.imp().params()
+    }
+
+    /// The spring for children moving while a child is dragged, and for the drop. Sets
+    /// the three `reorder-spring-*` properties.
+    pub fn set_reorder_spring(&self, params: SpringParams) {
+        let _guard = self.freeze_notify();
+        let (damping, mass, stiffness) = params.parts();
+        self.set_reorder_spring_damping_ratio(damping);
+        self.set_reorder_spring_mass(mass);
+        self.set_reorder_spring_stiffness(stiffness);
+    }
+
+    /// The spring for drag to reorder and the drop.
+    pub fn reorder_spring(&self) -> SpringParams {
+        self.imp().reorder_params()
     }
 
     /// Pin a child at a position (an app's own drag), or `None` to let it settle into its

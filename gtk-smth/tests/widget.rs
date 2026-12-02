@@ -1400,6 +1400,88 @@ fn panes_become_a_snapping_row_when_narrow() {
     window.destroy();
 }
 
+fn spring_animation_on_the_frame_clock() {
+    use gtk_smth::motion::Preset;
+    use gtk_smth::spring::SpringAnimation;
+    let area = gtk::DrawingArea::builder().width_request(100).height_request(100).build();
+    let window = gtk::Window::builder().child(&area).build();
+    window.present();
+    wait_for("mapping", || area.is_mapped());
+    let anim = SpringAnimation::new(&area, 0.0_f64);
+    anim.set_params(Preset::StandardSpatialDefault);
+    let changes = Rc::new(Cell::new(0));
+    let settled = Rc::new(RefCell::new(Vec::new()));
+    let (c, s) = (changes.clone(), settled.clone());
+    anim.connect_value_changed(move |_| c.set(c.get() + 1));
+    anim.connect_settled(move |v| s.borrow_mut().push(*v));
+    anim.animate_to(100.0);
+    if area.settings().is_gtk_enable_animations() {
+        assert!(anim.is_animating());
+        wait_for("moving", || anim.value() > 10.0);
+        // Retarget mid-flight: no jump back to the start, still moving.
+        let before = anim.value();
+        anim.animate_to(-50.0);
+        assert_eq!(anim.value(), before);
+        assert!(anim.velocity() > 0.0, "keeps its speed for now");
+        wait_for("settling", || !anim.is_animating());
+        assert!(changes.get() > 3, "a change per frame");
+    }
+    assert_eq!(anim.value(), anim.target(), "settled exactly on the target");
+    assert_eq!(settled.borrow().last().copied(), Some(anim.target()));
+    // Unmapped: it jumps, as AdwAnimation does.
+    window.set_visible(false);
+    anim.animate_to(7.0);
+    assert!(!anim.is_animating());
+    assert_eq!(anim.value(), 7.0);
+    // Dropping the last handle stops it.
+    window.set_visible(true);
+    wait_for("mapping again", || area.is_mapped());
+    anim.animate_to(70.0);
+    drop(anim);
+    iterate(50);
+    window.destroy();
+}
+
+fn reduced_motion_jumps() {
+    use gtk_smth::motion::{self, MotionLevel};
+    use gtk_smth::spring::SpringAnimation;
+    let settings = gtk::Settings::default().unwrap();
+    let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") else {
+        println!("  (no gtk-interface-reduced-motion before GTK 4.20: skipped)");
+        return;
+    };
+    if !settings.is_gtk_enable_animations() {
+        return;
+    }
+    let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+    let before = settings.property_value("gtk-interface-reduced-motion");
+    let (window, layout) = named_window(&["a", "b", "c", "d"]);
+    assert_eq!(motion::level(&layout), MotionLevel::Full);
+    let level = Rc::new(Cell::new(MotionLevel::Full));
+    let l = level.clone();
+    motion::connect_level_changed(&layout, move |new| l.set(new));
+    settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+    assert_eq!(motion::level(&layout), MotionLevel::Reduced);
+    assert_eq!(level.get(), MotionLevel::Reduced, "told about the change");
+    // The container moves children straight to their places.
+    tiles(&layout).set_columns(1);
+    iterate(50);
+    assert!(!layout.is_animating());
+    let d = layout.layout_children()[3].clone();
+    assert_eq!(layout.position_of(&d).map(|(x, y)| (x as i32, y as i32)), layout.final_rects()[3].map(|r| (r.x as i32, r.y as i32)));
+    // A spring animation jumps.
+    let anim = SpringAnimation::new(&layout, 0.0_f64);
+    anim.animate_to(10.0);
+    assert!(!anim.is_animating());
+    assert_eq!(anim.value(), 10.0);
+    anim.set_follow_motion(false);
+    anim.animate_to(20.0);
+    assert!(anim.is_animating(), "not following motion: animates anyway");
+    settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+    assert_eq!(motion::level(&layout), MotionLevel::Full);
+    window.destroy();
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the widget tests");
@@ -1413,7 +1495,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 18] = [
+    let tests: [(&str, fn()); 20] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -1432,9 +1514,16 @@ fn main() {
         ("roles_follow_the_layout_while_shown", roles_follow_the_layout_while_shown),
         ("flow_layout_matches_gtk_flowbox", flow_layout_matches_gtk_flowbox),
         ("panes_become_a_snapping_row_when_narrow", panes_become_a_snapping_row_when_narrow),
+        ("spring_animation_on_the_frame_clock", spring_animation_on_the_frame_clock),
+        ("reduced_motion_jumps", reduced_motion_jumps),
     ];
     for (name, test) in tests {
-        let complaints = gtk_complaints(test);
+        let mut complaints = gtk_complaints(test);
+        if name == "reduced_motion_jumps" {
+            // Changing a GtkSettings property reloads the theme; a theme whose resources
+            // aren't installed in a headless session (Yaru's) complains then. Not ours.
+            complaints.retain(|c| !c.contains("Theme parser error"));
+        }
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
     }
