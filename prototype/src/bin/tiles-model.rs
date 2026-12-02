@@ -28,7 +28,9 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib, subclass::prelude::*};
 
 use gtk_smth_prototype::animated_layout::{AnimatedLayout, AnimatedLayoutItem};
+use gtk_smth_prototype::layout_manager::AnimatedLayoutManager;
 use gtk_smth_prototype::layouts::LayoutKind;
+use gtk_smth_prototype::tile_layouts::TileLayout;
 use gtk_smth_prototype::spring::SpringParams;
 
 const TEXTS: [&str; 5] = [
@@ -330,19 +332,28 @@ fn build_ui(app: &adw::Application) {
         d.create_widget(object)
     });
 
-    // Header.
+    // Header. One layout object per arrangement; the Grid's settings are the ones the
+    // menu changes, and the other tile layouts follow them.
+    let layouts: Vec<AnimatedLayoutManager> = LayoutKind::ALL.iter().map(|k| k.create()).collect();
+    let master = layouts[0].clone().downcast::<TileLayout>().expect("grid");
+    for other in &layouts[1..] {
+        for property in ["columns", "min-children-per-line", "max-children-per-line", "homogeneous", "row-spacing", "column-spacing"] {
+            master.bind_property(property, other, property).sync_create().build();
+        }
+    }
+    layout.set_layout(&layouts[0]);
     let kind = gtk::DropDown::from_strings(&LayoutKind::ALL.map(LayoutKind::label));
     kind.set_tooltip_text(Some("Layout"));
     kind.connect_selected_notify(glib::clone!(#[weak] layout, move |dd| {
         layout.set_spring(SpringParams::new(0.75, 1.0, 300.0));
-        layout.set_layout_kind(LayoutKind::ALL[(dd.selected() as usize).min(LayoutKind::ALL.len() - 1)]);
+        layout.set_layout(&layouts[(dd.selected() as usize).min(layouts.len() - 1)]);
     }));
     let columns = gtk::SpinButton::with_range(1.0, 5.0, 1.0);
     columns.set_tooltip_text(Some("Columns"));
-    columns.set_value(layout.columns() as f64);
-    columns.connect_value_changed(glib::clone!(#[weak] layout, move |s| {
+    columns.set_value(master.columns() as f64);
+    columns.connect_value_changed(glib::clone!(#[weak] layout, #[weak] master, move |s| {
         layout.set_spring(SpringParams::new(0.75, 1.0, 300.0));
-        layout.set_columns(s.value() as u32);
+        master.set_columns(s.value() as u32);
     }));
     let header = adw::HeaderBar::new();
     header.pack_start(&kind);
@@ -368,10 +379,10 @@ fn build_ui(app: &adw::Application) {
     sort.set_tooltip_text(Some("Sort model (reordering is refused while sorted)"));
     sort.connect_selected_notify(glib::clone!(#[weak] demo, move |dd| demo.set_sort(dd.selected())));
 
-    // GtkFlowBox's layout properties, bound to the container's GObject properties.
+    // GtkFlowBox's layout properties, bound to the layout object's GObject properties.
     let menu = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
     let homogeneous = gtk::CheckButton::with_label("Homogeneous");
-    layout.bind_property("homogeneous", &homogeneous, "active").bidirectional().sync_create().build();
+    master.bind_property("homogeneous", &homogeneous, "active").bidirectional().sync_create().build();
     menu.append(&homogeneous);
     for (label, property, lo, hi) in [
         ("Row spacing", "row-spacing", 0.0, 64.0),
@@ -383,7 +394,7 @@ fn build_ui(app: &adw::Application) {
         let row = gtk::Box::builder().spacing(6).build();
         row.append(&gtk::Label::builder().label(label).xalign(0.0).hexpand(true).build());
         let spin = gtk::SpinButton::with_range(lo, hi, if property.ends_with("spacing") { 4.0 } else { 1.0 });
-        layout.bind_property(property, &spin.adjustment(), "value").bidirectional().sync_create().build();
+        master.bind_property(property, &spin.adjustment(), "value").bidirectional().sync_create().build();
         row.append(&spin);
         menu.append(&row);
     }
@@ -575,11 +586,13 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
     shot(21300, "17-sorted-by-number.png");
     let d = demo.clone();
     at(21700, Box::new(move || d.set_sort(0)));
-    // Homogeneous, spacing and fitting columns, through the GObject properties.
+    // Homogeneous, spacing and fitting columns, through the layout object's GObject
+    // properties.
     let d = demo.clone();
     at(22500, Box::new(move || {
-        d.layout.set_property("row-spacing", 30u32);
-        d.layout.set_property("max-children-per-line", 6u32);
+        let layout = d.layout.layout();
+        layout.set_property("row-spacing", 30u32);
+        layout.set_property("max-children-per-line", 6u32);
     }));
     shot(23500, "18-spacing-children-per-line.png");
     let (r, w, app, d) = (recorder, window.clone(), app.clone(), demo.clone());

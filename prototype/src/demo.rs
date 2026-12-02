@@ -22,7 +22,9 @@ use gtk::glib;
 
 use crate::fast_label::FastLabel;
 use crate::animated_layout::{AnimatedLayout, ChildLayout, Rect, SizeMode};
+use crate::layout_manager::{AnimatedLayoutManager, AnimatedLayoutManagerExt};
 use crate::layouts::{self, LayoutKind};
+use crate::tile_layouts::{FlowLayout, GridLayout, TileLayout, TileLayoutExt};
 use crate::spring::SpringParams;
 use crate::stats::FrameStats;
 
@@ -321,6 +323,12 @@ struct Demo {
     /// Tiles use `FastLabel` for their text instead of `gtk::Label`.
     fast_text: Cell<bool>,
     layout_kind: Cell<LayoutKind>,
+    /// Prototype: the layout objects the drop-down picks from (Grid, List, Masonry,
+    /// Featured, Flow, then any the binary adds, like its own `RadialLayout`), and which
+    /// one is in use. Grid's settings (homogeneous, spacing, children per line) are the
+    /// ones the menu changes; the other tile layouts follow them.
+    layouts: Vec<(String, AnimatedLayoutManager)>,
+    layout_index: Cell<usize>,
     /// Tiles hidden by "Hide every third tile".
     hidden: RefCell<Vec<Rc<Tile>>>,
     /// Where removal toasts (with Undo) go.
@@ -331,7 +339,24 @@ struct Demo {
 }
 
 impl Demo {
-    fn new(variant: Variant) -> Rc<Self> {
+    fn new(variant: Variant, extra: Vec<(String, AnimatedLayoutManager)>) -> Rc<Self> {
+        let layouts: Vec<(String, AnimatedLayoutManager)> = match variant {
+            Variant::Libadwaita => Vec::new(),
+            Variant::Prototype => {
+                let tiles: Vec<(String, AnimatedLayoutManager)> = LayoutKind::ALL.iter().map(|k| (k.label().to_string(), k.create())).collect();
+                let master = tiles[0].1.clone().downcast::<TileLayout>().expect("grid");
+                for (_, other) in &tiles[1..] {
+                    for property in ["columns", "min-children-per-line", "max-children-per-line", "homogeneous", "row-spacing", "column-spacing"] {
+                        master.bind_property(property, other, property).sync_create().build();
+                    }
+                }
+                let flow = FlowLayout::new();
+                for property in ["homogeneous", "row-spacing", "column-spacing"] {
+                    master.bind_property(property, &flow, property).sync_create().build();
+                }
+                tiles.into_iter().chain([("Flow".to_string(), flow.upcast())]).chain(extra).collect()
+            }
+        };
         let host = match variant {
             Variant::Libadwaita => Host::Libadwaita(AdwHost {
                 fixed: gtk::Fixed::builder().hexpand(true).build(),
@@ -353,6 +378,8 @@ impl Demo {
             // markup, full line breaking) and is only a measuring stick. PROTO_TEXT=fast.
             fast_text: Cell::new(std::env::var("PROTO_TEXT").as_deref() == Ok("fast")),
             layout_kind: Cell::new(LayoutKind::default()),
+            layouts,
+            layout_index: Cell::new(0),
             hidden: RefCell::default(),
             toasts: adw::ToastOverlay::new(),
             search: RefCell::default(),
@@ -435,16 +462,40 @@ impl Demo {
                 for tile in tiles.iter() {
                     container.set_child_layout(tile.widget(), tile.child_layout());
                 }
-                container.set_columns(self.columns.get());
-                container.set_layout_kind(self.layout_kind.get());
+                let columns = self.columns.get();
+                let master = self.master_layout().expect("prototype layouts");
+                master.set_columns(columns);
+                // Flow has no column count: a count is that many children per line.
+                if let Some(flow) = self.layouts.iter().find_map(|(_, l)| l.downcast_ref::<FlowLayout>()) {
+                    let (min, max) = if columns == 0 { (master.min_children_per_line(), master.max_children_per_line()) } else { (columns, columns) };
+                    flow.set_min_children_per_line(min);
+                    flow.set_max_children_per_line(max);
+                }
+                let (_, layout) = &self.layouts[self.layout_index.get().min(self.layouts.len() - 1)];
+                container.set_layout(layout);
                 container.relayout();
             }
         }
     }
 
-    fn set_layout_kind(&self, kind: LayoutKind) {
-        self.layout_kind.set(kind);
+    /// Pick a layout by its place in the drop-down (the first four are the
+    /// `LayoutKind`s, in both variants).
+    fn set_layout_index(&self, index: usize) {
+        self.layout_index.set(index);
+        if let Some(&kind) = LayoutKind::ALL.get(index) {
+            self.layout_kind.set(kind);
+        }
         self.relayout();
+    }
+
+    /// The Grid layout, whose settings the other tile layouts follow (prototype only).
+    fn master_layout(&self) -> Option<GridLayout> {
+        self.layouts.first().and_then(|(_, l)| l.clone().downcast::<GridLayout>().ok())
+    }
+
+    /// The layout in use is Featured.
+    fn featured_in_use(&self) -> bool {
+        self.layout_index.get() == 3
     }
 
     fn relayout_with(&self, animate: bool) {
@@ -807,7 +858,7 @@ impl Demo {
         // Starred tiles are the featured ones in the Featured layout.
         let d = Rc::downgrade(self);
         star.connect_toggled(move |_| {
-            if let Some(d) = d.upgrade().filter(|d| d.layout_kind.get() == LayoutKind::Featured) {
+            if let Some(d) = d.upgrade().filter(|d| d.featured_in_use()) {
                 d.relayout();
             }
         });
@@ -818,13 +869,19 @@ impl Demo {
 }
 
 pub fn run(variant: Variant) -> glib::ExitCode {
+    run_with_layouts(variant, Vec::new())
+}
+
+/// The demo with more layouts in the drop-down, after the built-in ones: how an app adds
+/// its own `AnimatedLayoutManager` (the `tiles-prototype` binary adds `RadialLayout`).
+pub fn run_with_layouts(variant: Variant, extra: Vec<(String, AnimatedLayoutManager)>) -> glib::ExitCode {
     let id = match variant {
         Variant::Libadwaita => "org.example.TilesLibadwaita",
         Variant::Prototype => "org.example.TilesPrototype",
     };
     // Scripted runs must not hand off to an already open instance of the same app.
     let scripted =
-        ["PROTO_BENCH", "PROTO_DRAG", "PROTO_SHOWCASE", "PROTO_FEATURES", "PROTO_SELECTION", "PROTO_FLOWBOX"].iter().any(|v| std::env::var_os(v).is_some());
+        ["PROTO_BENCH", "PROTO_DRAG", "PROTO_SHOWCASE", "PROTO_FEATURES", "PROTO_SELECTION", "PROTO_FLOWBOX", "PROTO_LAYOUTS"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id(id).flags(flags).build();
     app.connect_startup(|_| {
@@ -834,15 +891,15 @@ pub fn run(variant: Variant) -> glib::ExitCode {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
     });
-    app.connect_activate(move |app| build_ui(app, variant));
+    app.connect_activate(move |app| build_ui(app, variant, extra.clone()));
     app.run_with_args::<&str>(&[])
 }
 
-fn build_ui(app: &adw::Application, variant: Variant) {
+fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, AnimatedLayoutManager)>) {
     if std::env::var_os("PROTO_RTL").is_some() {
         gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
     }
-    let demo = Demo::new(variant);
+    let demo = Demo::new(variant, extra);
     let scrolled = gtk::ScrolledWindow::builder()
         // External: the viewport width never follows the content's width. gtk::Fixed
         // measures itself from its children, so with Never a tile moving past the right
@@ -921,10 +978,14 @@ fn build_ui(app: &adw::Application, variant: Variant) {
     }
 
     // Header controls, the same in both variants.
-    let layout = gtk::DropDown::from_strings(&LayoutKind::ALL.map(LayoutKind::label));
+    let names: Vec<String> = match demo.host {
+        Host::Libadwaita(_) => LayoutKind::ALL.iter().map(|k| k.label().to_string()).collect(),
+        Host::Prototype(_) => demo.layouts.iter().map(|(name, _)| name.clone()).collect(),
+    };
+    let layout = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
     layout.set_tooltip_text(Some("Layout"));
-    let d = demo.clone();
-    layout.connect_selected_notify(move |dd| d.set_layout_kind(LayoutKind::ALL[(dd.selected() as usize).min(LayoutKind::ALL.len() - 1)]));
+    let (d, n) = (demo.clone(), names.len());
+    layout.connect_selected_notify(move |dd| d.set_layout_index((dd.selected() as usize).min(n - 1)));
 
     // The prototype also has 0: as many columns as fit (children per line, in the ⋮ menu).
     let lowest = if matches!(demo.host, Host::Prototype(_)) { 0.0 } else { 1.0 };
@@ -1012,13 +1073,15 @@ fn build_ui(app: &adw::Application, variant: Variant) {
 
         // Like GtkFlowBox: homogeneous, spacing, children per line (columns 0), all
         // container properties (bound here, so they also show changes made elsewhere).
+        // On the Grid layout object, which the other tile layouts follow.
+        let master = demo.master_layout().expect("prototype layouts");
         let homogeneous = gtk::CheckButton::with_label("Homogeneous");
-        grid.bind_property("homogeneous", &homogeneous, "active").bidirectional().sync_create().build();
+        master.bind_property("homogeneous", &homogeneous, "active").bidirectional().sync_create().build();
         let spin = |label: &str, property: &str, lo: f64, hi: f64, step: f64| {
             let row = gtk::Box::builder().spacing(6).build();
             row.append(&gtk::Label::builder().label(label).xalign(0.0).hexpand(true).build());
             let spin = gtk::SpinButton::with_range(lo, hi, step);
-            grid.bind_property(property, &spin.adjustment(), "value").bidirectional().sync_create().build();
+            master.bind_property(property, &spin.adjustment(), "value").bidirectional().sync_create().build();
             row.append(&spin);
             (row, spin)
         };
@@ -1027,9 +1090,10 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         let (min_line, _) = spin("Min. per line", "min-children-per-line", 0.0, 8.0, 1.0);
         let (max_line, _) = spin("Max. per line", "max-children-per-line", 1.0, 8.0, 1.0);
         // Changing the children per line switches the container to fitting columns.
-        grid.connect_columns_notify(glib::clone!(#[weak] demo, #[weak] columns, move |g| {
+        master.connect_columns_notify(glib::clone!(#[weak] demo, #[weak] columns, move |g| {
             demo.columns.set(g.columns());
             columns.set_value(g.columns() as f64);
+            demo.relayout();
         }));
         menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         for w in [homogeneous.upcast_ref::<gtk::Widget>(), row_spacing.upcast_ref(), column_spacing.upcast_ref(), min_line.upcast_ref(), max_line.upcast_ref()] {
@@ -1222,6 +1286,8 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         run_selection(app, &window, &demo, rtl, path.into());
     } else if let Some(path) = std::env::var_os("PROTO_FLOWBOX") {
         run_flowbox(app, &window, &demo, &columns, &layout, path.into());
+    } else if let Some(path) = std::env::var_os("PROTO_LAYOUTS") {
+        run_layouts(app, &window, &demo, &layout, path.into());
     }
     window.present();
 }
@@ -1680,6 +1746,87 @@ fn run_selection(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
     }));
 }
 
+/// `PROTO_LAYOUTS=<file.mp4>` (`tiles-prototype`): swap the one container through every
+/// layout in the drop-down, the app's own ones too, then quit. `PROTO_CAPTURE=<dir>` also
+/// saves PNGs: each swap mid-animation and settled. On a layout that follows the
+/// selection (the Ring), select a few tiles in turn so it turns, once mid-turn.
+fn run_layouts(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    demo: &Rc<Demo>,
+    layout: &gtk::DropDown,
+    path: std::path::PathBuf,
+) {
+    use crate::record::Recorder;
+    let Host::Prototype(grid) = &demo.host else { return };
+    let at = |ms: u64, f: Box<dyn Fn()>| {
+        glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
+    };
+    let shot = |ms: u64, name: String| {
+        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+            let w = window.clone();
+            at(ms, Box::new(move || capture(&w, &std::path::Path::new(&dir).join(&name))));
+        }
+    };
+    let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
+    let (r, w) = (recorder.clone(), window.clone());
+    at(0, Box::new(move || match Recorder::start(&w, &path) {
+        Ok(rec) => *r.borrow_mut() = Some(rec),
+        Err(err) => eprintln!("can't start ffmpeg: {err}"),
+    }));
+    let n = layout.model().map(|m| m.n_items()).unwrap_or(0);
+    let mut t = 300;
+    for i in (1..n).chain([0]) {
+        let l = layout.clone();
+        at(t, Box::new(move || l.set_selected(i)));
+        shot(t + 150, format!("{i}-swap.png"));
+        shot(t + 1200, format!("{i}-settled.png"));
+        let (g, d) = (grid.clone(), demo.clone());
+        at(t + 1300, Box::new(move || {
+            let lm = g.layout();
+            println!(
+                "{}: {}, roles {:?}/{:?}, features {:?}, {} placed",
+                d.layouts[i as usize].0,
+                lm.type_().name(),
+                lm.accessible_role(),
+                lm.child_accessible_role(),
+                lm.features(),
+                g.final_rects().len()
+            );
+        }));
+        t += 1500;
+        if d_is_ring(demo, i as usize) {
+            for (k, child) in [3usize, 7, 1].into_iter().enumerate() {
+                let g = grid.clone();
+                at(t, Box::new(move || {
+                    if let Some(c) = g.child_at_index(child) {
+                        g.select_child(&c);
+                    }
+                }));
+                if k == 1 {
+                    shot(t + 200, format!("{i}-turning.png"));
+                }
+                shot(t + 1200, format!("{i}-front-{child}.png"));
+                t += 1500;
+            }
+            let g = grid.clone();
+            at(t, Box::new(move || g.unselect_all()));
+        }
+    }
+    let (r, w, app) = (recorder, window.clone(), app.clone());
+    at(t + 300, Box::new(move || {
+        if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
+            rec.finish(clock.frame_time());
+        }
+        app.quit();
+    }));
+}
+
+/// Whether drop-down entry `i` is a layout that follows the selection (the demo's Ring).
+fn d_is_ring(demo: &Demo, i: usize) -> bool {
+    demo.layouts.get(i).is_some_and(|(_, l)| l.find_property("turn").is_some())
+}
+
 /// `PROTO_FLOWBOX=<file.mp4>` (`tiles-prototype`): record what came from `GtkFlowBox`, then
 /// quit. `PROTO_CAPTURE=<dir>` also saves PNGs. Filtering by text (tiles fade out, the rest
 /// close the gap; cleared mid-fade they turn around), sorting by number and by size and
@@ -1760,28 +1907,29 @@ fn run_flowbox(
     let index = LayoutKind::ALL.iter().position(|k| *k == LayoutKind::Masonry).expect("masonry") as u32;
     at(9800, Box::new(move || l.set_selected(index)));
     shot(10800, "9-masonry.png");
-    let g = grid.clone();
+    let master = demo.master_layout().expect("prototype layouts");
+    let g = master.clone();
     at(11100, Box::new(move || g.set_homogeneous(true)));
     shot(12000, "10-masonry-homogeneous.png");
-    let g = grid.clone();
+    let g = master.clone();
     at(12400, Box::new(move || g.set_homogeneous(false)));
     let l = layout.clone();
     at(13200, Box::new(move || l.set_selected(0)));
     // Spacing, animated.
-    let g = grid.clone();
+    let g = master.clone();
     at(14200, Box::new(move || {
         g.set_row_spacing(36);
         g.set_column_spacing(36);
     }));
     shot(14330, "11-spacing-moving.png");
     shot(15200, "12-spacing-36.png");
-    let g = grid.clone();
+    let g = master.clone();
     at(15600, Box::new(move || {
         g.set_row_spacing(12);
         g.set_column_spacing(12);
     }));
     // Children per line: as many as fit, between 2 and 6.
-    let g = grid.clone();
+    let g = master.clone();
     at(16600, Box::new(move || {
         g.set_min_children_per_line(2);
         g.set_max_children_per_line(6);

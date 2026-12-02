@@ -5,9 +5,11 @@
 //! one). The item:
 //!
 //! - holds the child's layout data as properties (`column-span`, `row-span`,
-//!   `featured`), so they can be set from `.ui` files, bound and notified;
-//! - has the `list-item` accessible role and gets its position in the set from the
-//!   container, so screen readers announce "item 3 of 14";
+//!   `featured`), so they can be set from `.ui` files, bound and notified; layouts that
+//!   use spans read them, others ignore them;
+//! - has the accessible role its container's layout gives children (`list-item` by
+//!   default) and, with list semantics, its position in the set, so screen readers
+//!   announce "item 3 of 14";
 //! - is focusable, so keyboard focus can rest on the item as a whole (to move it with the
 //!   container's reorder shortcuts, or to activate it with Enter or Space, which emits
 //!   `AnimatedLayout::child-activated`); Tab then continues into the child's widgets;
@@ -109,6 +111,10 @@ mod imp {
         pub(super) selected: Cell<bool>,
         /// Filtered out by the container's filter function.
         pub(super) filtered: Cell<bool>,
+        /// What the container's layout wants (selection, reordering).
+        pub(super) features: Cell<crate::layout_manager::LayoutFeatures>,
+        /// The role the container's layout gives it.
+        pub(super) role: Cell<gtk::AccessibleRole>,
         pub(super) visible_handler: RefCell<Option<glib::SignalHandlerId>>,
     }
 
@@ -121,6 +127,8 @@ mod imp {
                 featured: Cell::new(false),
                 selected: Cell::new(false),
                 filtered: Cell::new(false),
+                features: Cell::new(crate::layout_manager::LayoutFeatures::all()),
+                role: Cell::new(gtk::AccessibleRole::ListItem),
                 visible_handler: RefCell::default(),
             }
         }
@@ -131,7 +139,7 @@ mod imp {
         const NAME: &'static str = "ProtoAnimatedLayoutItem";
         type Type = super::AnimatedLayoutItem;
         type ParentType = gtk::Widget;
-        type Interfaces = (gtk::Buildable,);
+        type Interfaces = (gtk::Buildable, gtk::Accessible);
 
         fn class_init(klass: &mut Self::Class) {
             klass.set_layout_manager_type::<gtk::BinLayout>();
@@ -170,8 +178,18 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
             obj.set_focusable(true);
+            // Leaving the window: GTK unrealizes the widget's own accessible context after
+            // the `unroot` virtual method, before notifying `root`; only then can the role
+            // go back on it.
+            obj.connect_notify_local(Some("root"), |obj, _| {
+                if obj.root().is_none() {
+                    crate::a11y::unrooted(obj.upcast_ref(), obj.imp().role.get());
+                }
+            });
             // Selectable, like `GtkFlowBoxChild`: the state is always there, false or true.
             obj.update_state(&[gtk::accessible::State::Selected(Some(false))]);
+            // Reorderable by default (the layout may say otherwise).
+            obj.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_layout::REORDER_SHORTCUTS)]);
             if let Some(display) = gdk::Display::default() {
                 ensure_css(&display);
             }
@@ -179,10 +197,17 @@ mod imp {
 
         fn dispose(&self) {
             self.set_child(None);
+            crate::a11y::forget(self.obj().upcast_ref());
         }
     }
 
     impl WidgetImpl for AnimatedLayoutItem {}
+
+    impl AccessibleImpl for AnimatedLayoutItem {
+        fn at_context(&self) -> Option<gtk::ATContext> {
+            crate::a11y::context_override(self.obj().upcast_ref()).or_else(|| self.parent_at_context())
+        }
+    }
 
     impl BuildableImpl for AnimatedLayoutItem {
         fn add_child(&self, builder: &gtk::Builder, child: &glib::Object, type_: Option<&str>) {
@@ -212,6 +237,10 @@ mod imp {
                 let id = child.connect_visible_notify(glib::clone!(#[weak] obj, move |_| {
                     obj.imp().update_child_visible();
                     obj.queue_resize();
+                    // Showing or hiding a child changes the arrangement, not only sizes.
+                    if let Some(parent) = obj.parent().and_downcast::<crate::animated_layout::AnimatedLayout>() {
+                        parent.relayout();
+                    }
                 }));
                 self.visible_handler.replace(Some(id));
                 self.child.replace(Some(child.clone()));
@@ -229,6 +258,20 @@ mod imp {
             // `child-visible` alone keeps a widget in the accessibility tree
             // (`gtk_accessible_should_present` only looks at `visible`): say it's hidden.
             obj.update_state(&[gtk::accessible::State::Hidden(!shown)]);
+        }
+
+        /// Its own accessible state, on a new accessible object (role change).
+        pub(super) fn reapply_accessible(&self) {
+            let obj = self.obj();
+            let features = self.features.get();
+            let selectable = features.contains(crate::layout_manager::LayoutFeatures::SELECTION);
+            obj.update_state(&[
+                gtk::accessible::State::Selected(selectable.then_some(self.selected.get())),
+                gtk::accessible::State::Disabled(!obj.is_sensitive()),
+            ]);
+            if features.contains(crate::layout_manager::LayoutFeatures::REORDER) {
+                obj.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_layout::REORDER_SHORTCUTS)]);
+            }
         }
 
         fn set_column_span(&self, span: u32) {
@@ -254,8 +297,8 @@ mod imp {
 
         /// The item's own size doesn't change, but its slot does: lay the container out.
         fn layout_changed(&self) {
-            if let Some(parent) = self.obj().parent() {
-                parent.queue_resize();
+            if let Some(parent) = self.obj().parent().and_downcast::<crate::animated_layout::AnimatedLayout>() {
+                parent.relayout();
             }
         }
     }
@@ -321,8 +364,44 @@ impl AnimatedLayoutItem {
         } else {
             self.unset_state_flags(gtk::StateFlags::SELECTED);
         }
-        self.update_state(&[gtk::accessible::State::Selected(Some(selected))]);
+        let selectable = self.imp().features.get().contains(crate::layout_manager::LayoutFeatures::SELECTION);
+        self.update_state(&[gtk::accessible::State::Selected(selectable.then_some(selected))]);
         true
+    }
+
+    /// What the container's layout wants: selectable or not (the accessible `selected`
+    /// state is there only for selectable items), the reorder shortcuts announced or not.
+    pub(crate) fn set_layout_features(&self, features: crate::layout_manager::LayoutFeatures) {
+        use crate::layout_manager::LayoutFeatures;
+        let old = self.imp().features.replace(features);
+        if old == features {
+            return;
+        }
+        if old.contains(LayoutFeatures::SELECTION) != features.contains(LayoutFeatures::SELECTION) {
+            let selectable = features.contains(LayoutFeatures::SELECTION);
+            self.update_state(&[gtk::accessible::State::Selected(selectable.then_some(self.is_selected()))]);
+        }
+        if old.contains(LayoutFeatures::REORDER) != features.contains(LayoutFeatures::REORDER) {
+            if features.contains(LayoutFeatures::REORDER) {
+                self.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_layout::REORDER_SHORTCUTS)]);
+            } else {
+                self.reset_property(gtk::AccessibleProperty::KeyShortcuts);
+            }
+        }
+    }
+
+    /// Take the accessible role the container's layout gives children.
+    pub(crate) fn apply_role(&self, role: gtk::AccessibleRole) {
+        let imp = self.imp();
+        if imp.role.replace(role) == role && (self.root().is_some() || self.accessible_role() == role) {
+            return;
+        }
+        crate::a11y::set_role(self.upcast_ref(), role, self.is_laid_out(), &|| imp.reapply_accessible());
+    }
+
+    /// Shown large in the Featured layout (the `featured` property).
+    pub fn is_featured(&self) -> bool {
+        self.imp().featured.get()
     }
 
     /// Marks the item as changed, so the container sorts and filters it again (like

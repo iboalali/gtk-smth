@@ -31,6 +31,8 @@ use relm4::prelude::*;
 
 use gtk_smth_prototype::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout};
 use gtk_smth_prototype::layouts::LayoutKind;
+use gtk_smth_prototype::layout_manager::AnimatedLayoutManager;
+use gtk_smth_prototype::tile_layouts::TileLayout;
 use gtk_smth_prototype::spring::SpringParams;
 
 const TEXTS: [&str; 5] = [
@@ -250,6 +252,8 @@ struct App {
     next_number: u32,
     homogeneous: bool,
     spacing: u32,
+    /// One layout object per kind (in `LayoutKind::ALL` order), kept across switches.
+    layouts: Vec<TileLayout>,
     /// The filter text (lower case); the container's filter function reads it.
     query: std::rc::Rc<std::cell::RefCell<String>>,
     /// How many tiles are selected (from `selected-children-changed`).
@@ -284,6 +288,17 @@ enum AppMsg {
 }
 
 impl App {
+    /// The layout for the current kind with the model's settings (for `#[watch]`; setting
+    /// a property to the value it has does nothing, so this is cheap to call every update).
+    fn layout(&self) -> AnimatedLayoutManager {
+        let layout = &self.layouts[kind_index(self.kind) as usize];
+        layout.set_columns(self.columns);
+        layout.set_homogeneous(self.homogeneous);
+        layout.set_row_spacing(self.spacing);
+        layout.set_column_spacing(self.spacing);
+        layout.clone().upcast()
+    }
+
     fn container(&self) -> &AnimatedLayout {
         self.tiles.widget()
     }
@@ -418,16 +433,9 @@ impl SimpleComponent for App {
                         set_activate_on_single_click: false,
                         // Drag a tile to move it (through `reorder`, into the factory).
                         set_reorderable: true,
+                        // The layout object for the kind, with the model's settings.
                         #[watch]
-                        set_layout_kind: model.kind,
-                        #[watch]
-                        set_columns: model.columns,
-                        #[watch]
-                        set_homogeneous: model.homogeneous,
-                        #[watch]
-                        set_row_spacing: model.spacing,
-                        #[watch]
-                        set_column_spacing: model.spacing,
+                        set_layout: model.layout(),
                     },
                 },
             },
@@ -446,6 +454,7 @@ impl SimpleComponent for App {
             next_number: 1,
             homogeneous: false,
             spacing: 12,
+            layouts: LayoutKind::ALL.iter().map(|k| k.create().downcast::<TileLayout>().expect("tile layout")).collect(),
             query: Default::default(),
             n_selected: 0,
             activated: None,

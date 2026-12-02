@@ -10,7 +10,15 @@ use std::time::{Duration, Instant};
 
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk_smth_prototype::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout, SizeMode};
+use gtk_smth_prototype::layout_manager::AnimatedLayoutManager;
 use gtk_smth_prototype::layouts::{LayoutKind, PADDING, ROW_HEIGHT, SPACING};
+use gtk_smth_prototype::pane_layout::PaneLayout;
+use gtk_smth_prototype::tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout, TileLayoutExt};
+
+/// The container's tile layout (the default is a `GridLayout`).
+fn tiles(layout: &AnimatedLayout) -> TileLayout {
+    layout.layout().downcast().expect("a tile layout")
+}
 
 /// A child with a fixed minimum and natural size.
 fn block(w: i32, h: i32) -> gtk::Widget {
@@ -41,7 +49,7 @@ fn iterate(ms: u64) {
 
 fn measure_works_without_a_scrolled_window() {
     let layout = AnimatedLayout::new();
-    layout.set_columns(2);
+    tiles(&layout).set_columns(2);
     for _ in 0..3 {
         layout.append(&block(100, 50), span(1, 1));
     }
@@ -52,10 +60,10 @@ fn measure_works_without_a_scrolled_window() {
     let two_rows = (2.0 * PADDING + 2.0 * ROW_HEIGHT + SPACING) as i32;
     assert_eq!(layout.measure(gtk::Orientation::Vertical, min_w).0, two_rows);
     // Height-for-width: one column is taller.
-    layout.set_columns(1);
+    tiles(&layout).set_columns(1);
     let three_rows = (2.0 * PADDING + 3.0 * ROW_HEIGHT + 2.0 * SPACING) as i32;
     assert_eq!(layout.measure(gtk::Orientation::Vertical, 400).0, three_rows);
-    layout.set_columns(2);
+    tiles(&layout).set_columns(2);
 
     // A child that needs more than a row: every row grows (Grid is homogeneous whatever
     // the property says). The padding is CSS, and measure includes it.
@@ -63,9 +71,9 @@ fn measure_works_without_a_scrolled_window() {
     layout.append(&tall, span(1, 1));
     let h = layout.measure(gtk::Orientation::Vertical, min_w).0;
     assert_eq!(h, (2.0 * PADDING + 2.0 * 260.0 + SPACING) as i32);
-    layout.set_homogeneous(true);
+    tiles(&layout).set_homogeneous(true);
     assert_eq!(layout.measure(gtk::Orientation::Vertical, min_w).0, h);
-    layout.set_homogeneous(false);
+    tiles(&layout).set_homogeneous(false);
 
     // In a vertical box in a window: allocated at least its minimum, and the window
     // can't get narrower than that.
@@ -97,11 +105,15 @@ fn builder_and_properties() {
     // Types must be registered before GtkBuilder sees their names.
     AnimatedLayout::static_type();
     AnimatedLayoutItem::static_type();
+    MasonryLayout::static_type();
     let ui = r#"
 <interface>
   <object class="ProtoAnimatedLayout" id="layout">
-    <property name="layout-kind">masonry</property>
-    <property name="columns">3</property>
+    <property name="layout">
+      <object class="ProtoMasonryLayout" id="masonry">
+        <property name="columns">3</property>
+      </object>
+    </property>
     <property name="size-mode">clip</property>
     <property name="spring-damping-ratio">1.0</property>
     <property name="spring-stiffness">500</property>
@@ -122,8 +134,10 @@ fn builder_and_properties() {
 </interface>"#;
     let builder = gtk::Builder::from_string(ui);
     let layout: AnimatedLayout = builder.object("layout").expect("layout");
-    assert_eq!(layout.layout_kind(), LayoutKind::Masonry);
-    assert_eq!(layout.columns(), 3);
+    let masonry: MasonryLayout = builder.object("masonry").expect("masonry");
+    assert_eq!(layout.layout(), masonry.clone().upcast::<AnimatedLayoutManager>());
+    assert_eq!(tiles(&layout).kind(), LayoutKind::Masonry);
+    assert_eq!(masonry.columns(), 3);
     assert_eq!(layout.size_mode(), SizeMode::Clip);
     assert_eq!(layout.spring_damping_ratio(), 1.0);
     assert_eq!(layout.spring_stiffness(), 500.0);
@@ -141,9 +155,9 @@ fn builder_and_properties() {
     // Notify once per real change.
     let notified = Rc::new(Cell::new(0));
     let n = notified.clone();
-    layout.connect_columns_notify(move |_| n.set(n.get() + 1));
-    layout.set_columns(4);
-    layout.set_columns(4);
+    masonry.connect_columns_notify(move |_| n.set(n.get() + 1));
+    tiles(&layout).set_columns(4);
+    tiles(&layout).set_columns(4);
     assert_eq!(notified.get(), 1);
     let n = notified.clone();
     wide.connect_column_span_notify(move |_| n.set(n.get() + 1));
@@ -152,14 +166,17 @@ fn builder_and_properties() {
 
     // Property bindings, e.g. from a spin button's adjustment.
     let adjustment = gtk::Adjustment::new(2.0, 1.0, 6.0, 1.0, 1.0, 0.0);
-    adjustment.bind_property("value", &layout, "columns").transform_to(|_, v: f64| Some(v as u32)).sync_create().build();
-    assert_eq!(layout.columns(), 2);
+    adjustment.bind_property("value", &masonry, "columns").transform_to(|_, v: f64| Some(v as u32)).sync_create().build();
+    assert_eq!(masonry.columns(), 2);
     adjustment.set_value(5.0);
-    assert_eq!(layout.columns(), 5);
+    assert_eq!(masonry.columns(), 5);
+    // Another layout object: `notify::layout`, once.
     let kind_from: Rc<RefCell<Vec<LayoutKind>>> = Rc::default();
     let k = kind_from.clone();
-    layout.connect_layout_kind_notify(move |l| k.borrow_mut().push(l.layout_kind()));
-    layout.set_property("layout-kind", LayoutKind::Featured);
+    layout.connect_layout_notify(move |l| k.borrow_mut().push(tiles(l).kind()));
+    let featured = FeaturedLayout::new();
+    layout.set_property("layout", &featured);
+    layout.set_layout(featured.upcast_ref::<AnimatedLayoutManager>()); // the same one again: no notify
     assert_eq!(*kind_from.borrow(), vec![LayoutKind::Featured]);
 
     // Accessible roles, like a list: the container a list, every item a list item.
@@ -170,7 +187,7 @@ fn builder_and_properties() {
 
 fn keyboard_reorder() {
     let layout = AnimatedLayout::new();
-    layout.set_columns(3);
+    tiles(&layout).set_columns(3);
     let children: Vec<gtk::Widget> = (0..6).map(|_| block(60, 40)).collect();
     for c in &children {
         layout.append(c, span(1, 1));
@@ -281,7 +298,7 @@ fn removal_fades_out_and_can_come_back() {
 /// and the children.
 fn grid_window(n: usize) -> (gtk::Window, AnimatedLayout, Vec<gtk::Widget>) {
     let layout = AnimatedLayout::new();
-    layout.set_columns(3);
+    tiles(&layout).set_columns(3);
     let children: Vec<gtk::Widget> = (0..n).map(|_| block(60, 40)).collect();
     for c in &children {
         layout.append(c, span(1, 1));
@@ -521,7 +538,7 @@ fn store_of(names: &[&str]) -> gio::ListStore {
 
 fn model_binding() {
     let layout = AnimatedLayout::new();
-    layout.set_columns(3);
+    tiles(&layout).set_columns(3);
     layout.set_selection_mode(gtk::SelectionMode::Multiple);
     let store = store_of(&["a", "b", "c", "d", "e"]);
     let created = Rc::new(Cell::new(0));
@@ -628,7 +645,7 @@ fn model_binding() {
 /// Labels named after their index, 60×40, in a 3-column window; settled.
 fn named_window(names: &[&str]) -> (gtk::Window, AnimatedLayout) {
     let layout = AnimatedLayout::new();
-    layout.set_columns(3);
+    tiles(&layout).set_columns(3);
     for n in names {
         layout.append(&gtk::Label::builder().label(*n).width_request(60).height_request(40).build(), span(1, 1));
     }
@@ -765,7 +782,7 @@ fn filter_and_sort_models() {
     let filter = gtk::CustomFilter::new(|_| true);
     let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
     let layout = AnimatedLayout::new();
-    layout.set_columns(3);
+    tiles(&layout).set_columns(3);
     layout.bind_model(Some(&filtered), |object| {
         let s = object.downcast_ref::<gtk::StringObject>().unwrap().string();
         gtk::Label::builder().label(s.as_str()).width_request(60).height_request(40).build().upcast()
@@ -830,14 +847,19 @@ fn filter_and_sort_models() {
 
 fn flowbox_properties() {
     AnimatedLayout::static_type();
+    GridLayout::static_type();
     let ui = r#"
 <interface>
   <object class="ProtoAnimatedLayout" id="layout">
-    <property name="homogeneous">true</property>
-    <property name="row-spacing">4</property>
-    <property name="column-spacing">20</property>
-    <property name="min-children-per-line">2</property>
-    <property name="max-children-per-line">5</property>
+    <property name="layout">
+      <object class="ProtoGridLayout">
+        <property name="homogeneous">true</property>
+        <property name="row-spacing">4</property>
+        <property name="column-spacing">20</property>
+        <property name="min-children-per-line">2</property>
+        <property name="max-children-per-line">5</property>
+      </object>
+    </property>
     <property name="reorderable">true</property>
     <child><object class="GtkLabel"><property name="label">A</property><property name="width-request">80</property></object></child>
     <child><object class="GtkLabel"><property name="label">B</property><property name="width-request">80</property></object></child>
@@ -846,10 +868,11 @@ fn flowbox_properties() {
 </interface>"#;
     let builder = gtk::Builder::from_string(ui);
     let layout: AnimatedLayout = builder.object("layout").unwrap();
-    assert!(layout.homogeneous());
-    assert_eq!((layout.row_spacing(), layout.column_spacing()), (4, 20));
-    assert_eq!((layout.min_children_per_line(), layout.max_children_per_line()), (2, 5));
-    assert_eq!(layout.columns(), 0, "children per line switch columns to fitting");
+    let grid = tiles(&layout);
+    assert!(grid.homogeneous());
+    assert_eq!((grid.row_spacing(), grid.column_spacing()), (4, 20));
+    assert_eq!((grid.min_children_per_line(), grid.max_children_per_line()), (2, 5));
+    assert_eq!(grid.columns(), 0, "children per line switch columns to fitting");
     assert!(layout.reorderable());
     // Minimum: 2 per line; natural: 5 per line (like GtkFlowBox, not capped by the count).
     let (min, nat, _, _) = layout.measure(gtk::Orientation::Horizontal, -1);
@@ -859,31 +882,31 @@ fn flowbox_properties() {
     let window = gtk::Window::builder().child(&layout).default_width((2.0 * PADDING + 3.0 * 80.0 + 2.0 * 20.0) as i32 + 30).build();
     window.present();
     wait_for("allocation", || layout.width() > 0);
-    assert_eq!(layout.columns_in_use(), 3);
+    assert_eq!(grid.columns_in_use(), 3);
     window.set_child(None::<&gtk::Widget>);
     window.destroy();
     // `columns` back to a number fixes the count again.
-    layout.set_columns(1);
-    assert_eq!(layout.columns_in_use(), 1);
+    tiles(&layout).set_columns(1);
+    assert_eq!(grid.columns_in_use(), 1);
     assert_eq!(layout.measure(gtk::Orientation::Horizontal, -1).0, (2.0 * PADDING + 80.0) as i32);
 
     // Notify once per change; bindings work.
     let notified = Rc::new(Cell::new(0));
     let n = notified.clone();
-    layout.connect_row_spacing_notify(move |_| n.set(n.get() + 1));
-    layout.set_row_spacing(8);
-    layout.set_row_spacing(8);
+    grid.connect_notify_local(Some("row-spacing"), move |_, _| n.set(n.get() + 1));
+    tiles(&layout).set_row_spacing(8);
+    tiles(&layout).set_row_spacing(8);
     assert_eq!(notified.get(), 1);
     let toggle = gtk::CheckButton::new();
-    toggle.bind_property("active", &layout, "homogeneous").sync_create().build();
-    assert!(!layout.homogeneous());
+    toggle.bind_property("active", &grid, "homogeneous").sync_create().build();
+    assert!(!grid.homogeneous());
 }
 
 fn spacing_animates() {
     let (window, layout) = named_window(&["a", "b", "c", "d"]);
     let second = layout.layout_children()[1].clone();
     let before = layout.position_of(&second).unwrap().0;
-    layout.set_column_spacing(60);
+    tiles(&layout).set_column_spacing(60);
     // The cells get narrower, the spacing wider: the second column starts later, and gets
     // there with the springs (not in one jump).
     let animations = layout.settings().is_gtk_enable_animations();
@@ -985,7 +1008,7 @@ fn drag_to_reorder() {
     // Bound to a GListStore, the drag moves the item in the store.
     let store = store_of(&["p", "q", "r", "s"]);
     let layout = AnimatedLayout::new();
-    layout.set_columns(3);
+    tiles(&layout).set_columns(3);
     layout.set_reorderable(true);
     layout.bind_model(Some(&store), |object| {
         let s = object.downcast_ref::<gtk::StringObject>().unwrap().string();
@@ -1005,12 +1028,429 @@ fn drag_to_reorder() {
     window.destroy();
 }
 
+// The layout interface: any layout object, swapped at run time.
+
+/// A test layout written like an app's own: children down a diagonal (child `k` at
+/// `k * 20`), child 1 turned 45 degrees, child 2 off to the side and half transparent,
+/// child 0 drawn on top unless `flip_z`. `Right` jumps two children. Its features and roles
+/// are set from the test.
+mod stack {
+    use super::*;
+    use gtk::subclass::prelude::*;
+    use gtk_smth_prototype::layout_manager::{
+        AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, AnimatedLayoutManagerImplExt, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures, Navigation,
+        NavigationContext, Rect,
+    };
+
+    mod imp {
+        use super::*;
+
+        pub struct StackLayout {
+            pub flip_z: Cell<bool>,
+            pub features: Cell<LayoutFeatures>,
+            pub role: Cell<gtk::AccessibleRole>,
+            pub child_role: Cell<gtk::AccessibleRole>,
+        }
+
+        impl Default for StackLayout {
+            fn default() -> Self {
+                Self {
+                    flip_z: Cell::new(false),
+                    features: Cell::new(LayoutFeatures::all()),
+                    role: Cell::new(gtk::AccessibleRole::List),
+                    child_role: Cell::new(gtk::AccessibleRole::ListItem),
+                }
+            }
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for StackLayout {
+            const NAME: &'static str = "TestStackLayout";
+            type Type = super::StackLayout;
+            type ParentType = AnimatedLayoutManager;
+        }
+
+        impl ObjectImpl for StackLayout {}
+
+        impl AnimatedLayoutManagerImpl for StackLayout {
+            fn request_mode(&self) -> gtk::SizeRequestMode {
+                gtk::SizeRequestMode::ConstantSize
+            }
+
+            fn measure(&self, _children: &LayoutChildren, _orientation: gtk::Orientation, _for_size: i32) -> (i32, i32) {
+                (400, 400)
+            }
+
+            fn allocate(&self, children: &LayoutChildren, _width: i32, _height: i32) -> Arrangement {
+                let n = children.len();
+                let placements = (0..n)
+                    .map(|k| {
+                        let at = if k == 2 { Rect::new(300.0, 0.0, 100.0, 100.0) } else { Rect::new(k as f64 * 20.0, k as f64 * 20.0, 100.0, 100.0) };
+                        let mut p = ChildPlacement::new(at).with_z(if self.flip_z.get() { k as i32 } else { (n - k) as i32 });
+                        if k == 1 {
+                            p = p.with_transform(ChildTransform::rotated(45.0));
+                        }
+                        if k == 2 {
+                            p = p.with_opacity(0.5);
+                        }
+                        p
+                    })
+                    .collect();
+                Arrangement::new(placements)
+            }
+
+            fn navigate(&self, cx: &NavigationContext, from: usize, step: Navigation) -> Option<usize> {
+                match step {
+                    Navigation::Right => Some((from + 2).min(cx.rects.len() - 1)).filter(|&to| to != from),
+                    _ => self.parent_navigate(cx, from, step),
+                }
+            }
+
+            fn features(&self) -> LayoutFeatures {
+                self.features.get()
+            }
+
+            fn accessible_role(&self) -> gtk::AccessibleRole {
+                self.role.get()
+            }
+
+            fn child_accessible_role(&self) -> gtk::AccessibleRole {
+                self.child_role.get()
+            }
+        }
+    }
+
+    glib::wrapper! {
+        pub struct StackLayout(ObjectSubclass<imp::StackLayout>) @extends AnimatedLayoutManager;
+    }
+
+    impl StackLayout {
+        pub fn new() -> Self {
+            glib::Object::new()
+        }
+        pub fn set_flip_z(&self, flip: bool) {
+            self.imp().flip_z.set(flip);
+            self.layout_changed();
+        }
+        pub fn set_features(&self, features: LayoutFeatures) {
+            self.imp().features.set(features);
+            self.features_changed();
+        }
+        pub fn set_roles(&self, role: gtk::AccessibleRole, child: gtk::AccessibleRole) {
+            self.imp().role.set(role);
+            self.imp().child_role.set(child);
+            self.features_changed();
+        }
+    }
+
+    pub use gtk_smth_prototype::layout_manager::LayoutFeatures as Features;
+}
+
+use stack::{Features, StackLayout};
+
+/// GTK's warnings and criticals while `f` runs.
+fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
+    logged("Gtk", f)
+}
+
+/// Every warning and critical logged, as "domain: message" (see `main`).
+static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The warnings and criticals logged in `domain` while `f` runs.
+fn logged(domain: &str, f: impl FnOnce()) -> Vec<String> {
+    let before = LOGGED.lock().unwrap().len();
+    f();
+    let all = LOGGED.lock().unwrap();
+    all[before..].iter().filter(|m| m.starts_with(&format!("{domain}: "))).cloned().collect()
+}
+
+fn layout_swap_animates() {
+    let (window, layout) = named_window(&["a", "b", "c", "d"]);
+    let d = layout.layout_children()[3].clone();
+    let before = layout.position_of(&d).unwrap();
+    let list = ListLayout::new();
+    layout.set_layout(list.upcast_ref::<AnimatedLayoutManager>());
+    let animations = layout.settings().is_gtk_enable_animations();
+    wait_for("the first frame", || layout.position_of(&d).unwrap() != before);
+    assert!(layout.is_animating() || !animations, "a new layout moves the children with the springs");
+    wait_for("settling", || !layout.is_animating());
+    // One per row now: d is below c, at the left.
+    let rects = layout.final_rects();
+    let (c, d_rect) = (rects[2].unwrap(), rects[3].unwrap());
+    assert!(d_rect.y > c.y && d_rect.x == c.x, "{c:?} {d_rect:?}");
+    assert_ne!(layout.position_of(&d).unwrap(), before);
+    // A layout serves one container at a time.
+    let other = AnimatedLayout::new();
+    let complaints = logged("AnimatedLayout", || other.set_layout(list.upcast_ref::<AnimatedLayoutManager>()));
+    assert_eq!(complaints.len(), 1, "{complaints:?}");
+    assert_ne!(other.layout(), list.clone().upcast::<AnimatedLayoutManager>(), "already in use: refused");
+    window.destroy();
+}
+
+fn custom_layout_places_transforms_and_draws_in_order() {
+    let layout = AnimatedLayout::new();
+    let stack = StackLayout::new();
+    layout.set_layout(stack.upcast_ref::<AnimatedLayoutManager>());
+    let children: Vec<gtk::Widget> = (0..3).map(|_| block(10, 10)).collect();
+    for c in &children {
+        layout.append(c, span(1, 1));
+    }
+    let window = gtk::Window::builder().child(&layout).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    let item = |k: usize| layout.item_for(&children[k]).unwrap();
+    // Measure comes from the layout.
+    assert_eq!(layout.measure(gtk::Orientation::Horizontal, -1).0, 400 + 2 * PADDING as i32);
+    // Transform, opacity, drawing order.
+    let p1 = layout.drawn_placement(&children[1]).unwrap();
+    assert_eq!(p1.transform.rotation, 45.0);
+    assert_eq!(layout.drawn_placement(&children[2]).unwrap().opacity, 0.5);
+    assert!(layout.drawn_placement(&children[0]).unwrap().z > p1.z);
+    let r = p1.rect;
+    // Where 0 and 1 overlap, 0 is on top.
+    assert_eq!(layout.child_at_pos(r.x + 40.0, r.y + 40.0), Some(item(0)));
+    // Picking follows the drawn shape: below child 1's box but inside the turned square.
+    assert_eq!(layout.child_at_pos(r.x + 50.0, r.y + 108.0), Some(item(1)));
+    // In its box's corner but outside the turned square: nothing there.
+    assert_eq!(layout.child_at_pos(r.x + 98.0, r.y + 98.0), None);
+    // The drawing order changes with the layout.
+    stack.set_flip_z(true);
+    let z = |k: usize| layout.drawn_placement(&children[k]).unwrap().z;
+    wait_for("the new order", || z(1) > z(0));
+    assert_eq!(layout.child_at_pos(r.x + 40.0, r.y + 40.0), Some(item(1)));
+
+    // The layout's navigation: Right jumps two.
+    item(0).grab_focus();
+    layout.activate_action("animated-layout.move-right", None).unwrap();
+    let order: Vec<usize> = layout.layout_children().iter().map(|w| children.iter().position(|c| c == w).unwrap()).collect();
+    assert_eq!(order, [1, 2, 0]);
+    window.destroy();
+}
+
+fn features_are_up_to_the_layout() {
+    let (window, layout, children) = grid_window(6);
+    layout.set_selection_mode(gtk::SelectionMode::Multiple);
+    let stack = StackLayout::new();
+    stack.set_features(Features::REORDER);
+    layout.set_layout(stack.upcast_ref::<AnimatedLayoutManager>());
+    wait_for("settling", || !layout.is_animating());
+    // No selection: selecting does nothing, nor does the rubber band.
+    layout.select_child(&layout.item_for(&children[0]).unwrap());
+    assert!(layout.selected_children().is_empty());
+    layout.script_rubberband_begin((-PADDING / 2.0, -PADDING / 2.0), NONE);
+    layout.script_rubberband_to(center(&layout, &children[1]));
+    layout.script_rubberband_end(true);
+    assert!(layout.selected_children().is_empty());
+    // Selection back on: it works; dropped again: the selection is cleared.
+    stack.set_features(Features::SELECTION | Features::REORDER);
+    layout.select_child(&layout.item_for(&children[0]).unwrap());
+    assert_eq!(selected(&layout, &children), [0]);
+    stack.set_features(Features::REORDER);
+    assert!(layout.selected_children().is_empty());
+    // No reordering: the move actions do nothing.
+    stack.set_features(Features::SELECTION);
+    layout.item_for(&children[0]).unwrap().grab_focus();
+    let _ = layout.activate_action("animated-layout.move-right", None);
+    assert_eq!(layout.layout_children(), children);
+    // List semantics off: the items have no position in a set.
+    window.destroy();
+}
+
+fn roles_follow_the_layout_while_shown() {
+    let (window, layout, children) = grid_window(3);
+    let item = layout.item_for(&children[0]).unwrap();
+    let role = |w: &gtk::Widget| w.at_context().accessible_role();
+    assert_eq!(role(layout.upcast_ref()), gtk::AccessibleRole::List);
+    assert_eq!(role(item.upcast_ref()), gtk::AccessibleRole::ListItem);
+    let stack = StackLayout::new();
+    stack.set_roles(gtk::AccessibleRole::Grid, gtk::AccessibleRole::GridCell);
+    let complaints = gtk_complaints(|| {
+        layout.set_layout(stack.upcast_ref::<AnimatedLayoutManager>());
+        wait_for("settling", || !layout.is_animating());
+        assert_eq!(role(layout.upcast_ref()), gtk::AccessibleRole::Grid);
+        assert_eq!(role(item.upcast_ref()), gtk::AccessibleRole::GridCell);
+        // The layout changes its mind.
+        stack.set_roles(gtk::AccessibleRole::Group, gtk::AccessibleRole::Group);
+        assert_eq!(role(layout.upcast_ref()), gtk::AccessibleRole::Group);
+        assert_eq!(role(item.upcast_ref()), gtk::AccessibleRole::Group);
+        // Out of the window and back: GTK's own context takes the role.
+        window.set_child(None::<&gtk::Widget>);
+        assert_eq!(role(layout.upcast_ref()), gtk::AccessibleRole::Group);
+        window.set_child(Some(&layout));
+        layout.set_layout(GridLayout::new().upcast_ref::<AnimatedLayoutManager>());
+        assert_eq!(role(layout.upcast_ref()), gtk::AccessibleRole::List);
+        assert_eq!(role(item.upcast_ref()), gtk::AccessibleRole::ListItem);
+    });
+    assert!(complaints.is_empty(), "{complaints:?}");
+    window.destroy();
+}
+
+fn flow_layout_matches_gtk_flowbox() {
+    // The same children in a GtkFlowBox and in the container with `FlowLayout`, side by
+    // side at the same width: every child gets the same box (relative to the first).
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&format!("flowbox.parity {{ padding: {PADDING}px; }} flowboxchild {{ padding: 0; }}"));
+    gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_USER);
+    let texts = ["Short", "A label that is quite a bit longer than the others", "Mid length text", "x", "Another fairly long label to wrap", "Two words"];
+    let make = || -> Vec<gtk::Widget> {
+        texts
+            .iter()
+            .map(|t| gtk::Label::builder().label(*t).wrap(true).max_width_chars(20).build().upcast())
+            .collect()
+    };
+    for (homogeneous, spacing) in [(false, 6), (true, 10)] {
+        let flowbox = gtk::FlowBox::builder()
+            .homogeneous(homogeneous)
+            .row_spacing(spacing)
+            .column_spacing(spacing)
+            .selection_mode(gtk::SelectionMode::None)
+            .valign(gtk::Align::Start)
+            .css_classes(["parity"])
+            .build();
+        for c in make() {
+            flowbox.append(&c);
+        }
+        let flow = FlowLayout::new();
+        flow.set_homogeneous(homogeneous);
+        flow.set_row_spacing(spacing);
+        flow.set_column_spacing(spacing);
+        let layout = AnimatedLayout::new();
+        layout.set_valign(gtk::Align::Start);
+        layout.set_layout(flow.upcast_ref::<AnimatedLayoutManager>());
+        for c in make() {
+            layout.append(&c, span(1, 1));
+        }
+        let row = gtk::Box::builder().homogeneous(true).build();
+        row.append(&flowbox);
+        row.append(&layout);
+        let window = gtk::Window::builder().child(&row).default_width(900).build();
+        window.present();
+        wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+        assert_eq!(layout.width(), flowbox.width(), "the same content width");
+        for width in [900, 600, 420] {
+            window.set_default_size(width, -1);
+            wait_for("resize", || row.width() <= width && !layout.is_animating());
+            iterate(30);
+            let fb: Vec<gtk::graphene::Rect> =
+                (0..texts.len()).map(|k| flowbox.child_at_index(k as i32).unwrap().compute_bounds(&flowbox).unwrap()).collect();
+            let ours = layout.final_rects();
+            let (fx, fy) = (fb[0].x() as f64, fb[0].y() as f64);
+            let (ox, oy) = (ours[0].unwrap().x, ours[0].unwrap().y);
+            for k in 0..texts.len() {
+                let (f, o) = (fb[k], ours[k].unwrap());
+                let want = (f.x() as f64 - fx, f.y() as f64 - fy, f.width() as f64, f.height() as f64);
+                let got = (o.x - ox, o.y - oy, o.w, o.h);
+                assert_eq!(got, want, "child {k} at width {width} (homogeneous {homogeneous})");
+            }
+            assert_eq!(flow.children_per_line(), {
+                let y0 = fb[0].y();
+                fb.iter().filter(|r| r.y() == y0).count() as u32
+            });
+        }
+        window.destroy();
+    }
+    gtk::style_context_remove_provider_for_display(&gdk::Display::default().unwrap(), &provider);
+}
+
+fn panes_become_a_snapping_row_when_narrow() {
+    let layout = AnimatedLayout::new();
+    let panes = PaneLayout::new();
+    layout.set_layout(panes.upcast_ref::<AnimatedLayoutManager>());
+    for _ in 0..3 {
+        layout.append(&block(100, 200), span(1, 1));
+    }
+    let scrolled = gtk::ScrolledWindow::builder()
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .halign(gtk::Align::Start)
+        .width_request(1200)
+        .child(&layout)
+        .build();
+    let window = gtk::Window::builder().child(&scrolled).default_width(1300).default_height(400).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    assert!(!panes.narrow());
+    let rects = layout.final_rects();
+    assert!(rects.iter().all(|r| r.unwrap().w >= 320.0));
+    let scrolled_on = |s: &gtk::ScrolledWindow| s.hadjustment().upper() > s.hadjustment().page_size() + 1.0;
+    assert!(!scrolled_on(&scrolled));
+    // Narrow: a row of panes, each one view wide, that scrolls sideways.
+    scrolled.set_width_request(500);
+    wait_for("the row", || panes.narrow() && !layout.is_animating());
+    let view = scrolled.hadjustment().page_size();
+    let rects = layout.final_rects();
+    for r in &rects {
+        assert!((r.unwrap().w - view + 2.0 * PADDING).abs() <= 1.0 || (r.unwrap().w - view).abs() <= 1.0, "{r:?} for a view of {view}");
+    }
+    assert!(scrolled_on(&scrolled));
+    // Focus the third: it scrolls there (sideways).
+    layout.layout_children_items()[2].grab_focus();
+    wait_for("scrolling to the third", || scrolled.hadjustment().value() > rects[1].unwrap().x);
+    // Let go between two panes: it snaps to one.
+    scrolled.hadjustment().set_value(rects[1].unwrap().x * 0.8);
+    let starts: Vec<f64> = rects.iter().map(|r| r.unwrap().x).collect();
+    wait_for("snapping", || {
+        let v = scrolled.hadjustment().value();
+        starts.iter().any(|s| (v - s).abs() < 1.5 || (v - (s + PADDING)).abs() < 1.5)
+    });
+    // Wide again: side by side.
+    scrolled.set_width_request(1200);
+    wait_for("side by side", || !panes.narrow() && !layout.is_animating());
+    wait_for("no sideways scrolling", || !scrolled_on(&scrolled));
+    assert!(layout.final_rects().iter().all(|r| r.unwrap().w < 500.0));
+    window.destroy();
+}
+
+#[path = "../src/bin/tiles-prototype/radial.rs"]
+#[allow(dead_code)]
+mod radial;
+
+fn the_demos_own_layout() {
+    // The tiles-prototype demo's `RadialLayout`, written with the public interface only.
+    let layout = AnimatedLayout::new();
+    let ring = radial::RadialLayout::new();
+    layout.set_layout(ring.upcast_ref::<AnimatedLayoutManager>());
+    layout.set_selection_mode(gtk::SelectionMode::Multiple);
+    let children: Vec<gtk::Widget> = (0..8).map(|_| block(80, 60)).collect();
+    for c in &children {
+        layout.append(c, span(1, 1));
+    }
+    let window = gtk::Window::builder().child(&layout).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    let front = |l: &AnimatedLayout| (0..8).max_by_key(|&k| l.drawn_placement(&children[k]).unwrap().z).unwrap();
+    assert_eq!(front(&layout), 0);
+    // Selecting a child turns the ring: it comes to the front, sharp and full size.
+    layout.select_child(&layout.item_for(&children[5]).unwrap());
+    wait_for("turning", || front(&layout) == 5);
+    wait_for("settling", || !layout.is_animating());
+    let p = layout.drawn_placement(&children[5]).unwrap();
+    assert!((p.opacity - 1.0).abs() < 0.01 && (p.transform.scale_x - 1.0).abs() < 0.01, "{p:?}");
+    // The one opposite is small, faint and at the back.
+    let back = layout.drawn_placement(&children[1]).unwrap();
+    assert!(back.opacity < 0.4 && back.transform.scale_x < 0.6, "{back:?}");
+    // With several selected, the newly selected one comes to the front.
+    layout.select_child(&layout.item_for(&children[2]).unwrap());
+    wait_for("turning to the newly selected", || front(&layout) == 2);
+    assert_eq!(layout.selected_children().len(), 2);
+    assert!(ring.radius() > 0.0);
+    window.destroy();
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the widget tests");
         return;
     }
-    let tests: [(&str, fn()); 12] = [
+    // Keep warnings and criticals (GTK logs structured, so a writer, not a handler).
+    glib::log_set_writer_func(|level, fields| {
+        if matches!(level, glib::LogLevel::Warning | glib::LogLevel::Critical) {
+            let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default().to_string();
+            LOGGED.lock().unwrap().push(format!("{}: {}", field("GLIB_DOMAIN"), field("MESSAGE")));
+        }
+        glib::log_writer_default(level, fields)
+    });
+    let tests: [(&str, fn()); 19] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -1023,9 +1463,17 @@ fn main() {
         ("flowbox_properties", flowbox_properties),
         ("spacing_animates", spacing_animates),
         ("drag_to_reorder", drag_to_reorder),
+        ("layout_swap_animates", layout_swap_animates),
+        ("custom_layout_places_transforms_and_draws_in_order", custom_layout_places_transforms_and_draws_in_order),
+        ("features_are_up_to_the_layout", features_are_up_to_the_layout),
+        ("roles_follow_the_layout_while_shown", roles_follow_the_layout_while_shown),
+        ("flow_layout_matches_gtk_flowbox", flow_layout_matches_gtk_flowbox),
+        ("panes_become_a_snapping_row_when_narrow", panes_become_a_snapping_row_when_narrow),
+        ("the_demos_own_layout", the_demos_own_layout),
     ];
     for (name, test) in tests {
-        test();
+        let complaints = gtk_complaints(test);
+        assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
     }
 }

@@ -1,12 +1,17 @@
 //! `AnimatedLayout`: a container that animates its children to wherever its layout puts
 //! them, and retargets smoothly if the layout changes again mid-flight.
 //!
-//! The container owns its layout like any GTK container: a layout kind (Grid, List,
-//! Masonry, Featured; see `layouts.rs`), a column count, and per child a span and a
-//! featured flag. All of them are GObject properties (`layout-kind`, `columns`, and
-//! `column-span`, `row-span`, `featured` on each `AnimatedLayoutItem`), so they work from
-//! `.ui` files, with property bindings and relm4's `#[watch]`. Every child sits in an
-//! `AnimatedLayoutItem`, like `GtkFlowBox` wraps its children in `GtkFlowBoxChild`.
+//! The arrangement is a separate, public object, the container's `layout` (an
+//! `AnimatedLayoutManager`, see `layout_manager.rs`): the built-in `GridLayout` (the
+//! default), `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout` and
+//! `PaneLayout`, or an app's own subclass. It can be swapped at run time, and the swap
+//! animates like any other change. The layout measures (both orientations), places each
+//! child with a box, a transform, an opacity and a drawing order, answers keyboard
+//! navigation and the accessible roles, and says which tile features it wants
+//! (selection, rubber band, reordering, list semantics). Settings that belong to one
+//! layout (columns, homogeneous, spacing, ...) are properties of that layout object;
+//! per-child data the tile layouts read (`column-span`, `row-span`, `featured`) stays on
+//! each `AnimatedLayoutItem`, which wraps every child like `GtkFlowBoxChild` does.
 //!
 //! The child order *is* the layout order, and the GTK sibling order is kept equal to it,
 //! so keyboard focus follows what's on screen. Hidden children take no space, and the
@@ -18,11 +23,13 @@
 //! - approach: each child has four springs (x, y, width, height) heading for that
 //!   rectangle, and is drawn at the springs' current values.
 //!
-//! Size: the container measures like a stock container (height-for-width). Its minimum
-//! width gives every child at least its minimum width in its cell, its natural width
-//! every child its natural width, and its height at a width is the height of the layout
-//! there; rows grow so that no child gets less than its minimum height. So it works in a
-//! `GtkScrolledWindow` as well as directly in a box, a window or a pane.
+//! Size: the container measures like a stock container, through its layout (the tile
+//! layouts are height-for-width: the minimum width gives every child at least its
+//! minimum width in its cell, the height at a width is the layout's height there). It
+//! works in a `GtkScrolledWindow` (scrolling either way) as well as directly in a box, a
+//! window or a pane. A resize the layout doesn't decide itself (the width, for
+//! height-for-width) puts children in their new places without animating, like any stock
+//! container, unless the layout's arrangement changes with it.
 //!
 //! Removal: a removed child is unparented right away, like in any stock container (the app
 //! can put it somewhere else at once), but the container keeps drawing a still image of
@@ -52,8 +59,11 @@
 //! is drawn unclipped, shadow included (except while a new child is still smaller than its
 //! minimum size).
 //!
-//! Accessibility and keyboard: the container has the `list` role and its items
-//! `list-item`, with their position in the set. Alt+Shift+arrow keys (and Alt+Shift+Home
+//! Accessibility and keyboard: the roles come from the layout (default `list` and
+//! `list-item`, with their position in the set). GTK fixes a widget's role once screen
+//! readers have seen it, so when a swap changes a role on a shown container, the
+//! container and its items get a new accessible object with the new role (the old one is
+//! announced as gone, the new one as added; see `a11y.rs`). Alt+Shift+arrow keys (and Alt+Shift+Home
 //! / End) move the focused item; the move goes through the `reorder` signal, so an app that
 //! keeps its own order (a model, a relm4 factory) can do it there, and is announced to
 //! screen readers. When focus moves to an item, or the focused item moves, the nearest
@@ -115,8 +125,14 @@ use std::rc::Rc;
 use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 pub use crate::animated_layout_item::AnimatedLayoutItem;
-use crate::layouts::{self, Columns, LayoutKind};
+pub use crate::layout_manager::Rect;
+use crate::layout_manager::{
+    AnimatedLayoutManager, AnimatedLayoutManagerExt, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures,
+    Navigation, NavigationContext,
+};
+use crate::layouts;
 use crate::spring::{Spring, SpringParams};
+use crate::tile_layouts::GridLayout;
 
 /// Per-child layout data: span in grid cells, and whether the child is featured.
 pub type ChildLayout = layouts::Item;
@@ -135,7 +151,7 @@ const SHOWN: f64 = 100.0;
 const EXIT_SCALE: f64 = 0.8;
 
 /// Keyboard reordering, also announced as each item's key shortcuts.
-const REORDER_SHORTCUTS: &str =
+pub(crate) const REORDER_SHORTCUTS: &str =
     "Alt+Shift+ArrowLeft Alt+Shift+ArrowRight Alt+Shift+ArrowUp Alt+Shift+ArrowDown Alt+Shift+Home Alt+Shift+End";
 
 /// How a child's size is drawn while it animates (see the module docs).
@@ -146,100 +162,6 @@ pub enum SizeMode {
     ReflowWidth,
     #[default]
     ReflowAll,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub w: f64,
-    pub h: f64,
-}
-
-impl Rect {
-    pub fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
-    }
-}
-
-/// Keyboard reordering directions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Move {
-    Left,
-    Right,
-    Up,
-    Down,
-    Start,
-    End,
-}
-
-/// Where the item in `rects[from]` goes for a keyboard move (an index into `rects`, which
-/// has `None` for hidden children), or `None` if it can't move that way. Left and right
-/// step through the order (mirrored for right-to-left); up and down go to the nearest
-/// child above or below, preferring one that overlaps horizontally.
-fn reorder_target(rects: &[Option<Rect>], from: usize, direction: Move, rtl: bool) -> Option<usize> {
-    let shown: Vec<usize> = (0..rects.len()).filter(|&n| rects[n].is_some()).collect();
-    let k = shown.iter().position(|&n| n == from)?;
-    let back = |d| matches!((d, rtl), (Move::Left, false) | (Move::Right, true));
-    let to = match direction {
-        Move::Start => shown[0],
-        Move::End => *shown.last()?,
-        Move::Left | Move::Right if back(direction) => shown[k.checked_sub(1)?],
-        Move::Left | Move::Right => *shown.get(k + 1)?,
-        Move::Up | Move::Down => {
-            let cur = rects[from]?;
-            let overlap = |r: &Rect| r.x < cur.x + cur.w && cur.x < r.x + r.w;
-            let center_dx = |r: &Rect| ((r.x + r.w / 2.0) - (cur.x + cur.w / 2.0)).abs();
-            shown
-                .iter()
-                .filter(|&&n| n != from)
-                .filter_map(|&n| {
-                    let r = rects[n]?;
-                    let gap = if direction == Move::Up { cur.y - (r.y + r.h) } else { r.y - (cur.y + cur.h) };
-                    (gap > -0.5).then_some((n, (!overlap(&r), gap.round() as i64, center_dx(&r).round() as i64)))
-                })
-                .min_by_key(|(_, key)| *key)?
-                .0
-        }
-    };
-    (to != from).then_some(to)
-}
-
-/// Where the keyboard cursor goes from `rects[from]` (an index into `rects`, `None` for
-/// hidden children) for one `move-cursor` step, or `None` if it can't. Positions step
-/// through the order (mirrored for right-to-left), lines go to the nearest child above or
-/// below, pages to the furthest child at most `page` above or below (at least one line),
-/// buffer ends to the first or last child.
-fn cursor_target(rects: &[Option<Rect>], from: usize, step: gtk::MovementStep, count: i32, rtl: bool, page: f64) -> Option<usize> {
-    let shown: Vec<usize> = (0..rects.len()).filter(|&n| rects[n].is_some()).collect();
-    match step {
-        gtk::MovementStep::BufferEnds => return if count < 0 { shown.first().copied() } else { shown.last().copied() },
-        gtk::MovementStep::Pages => {
-            let cur = rects[from]?;
-            let up = count < 0;
-            let within = |r: &Rect| if up { r.y < cur.y - 0.5 && r.y >= cur.y - page } else { r.y > cur.y + 0.5 && r.y <= cur.y + page };
-            let center_dx = |r: &Rect| ((r.x + r.w / 2.0) - (cur.x + cur.w / 2.0)).abs().round() as i64;
-            let far = shown
-                .iter()
-                .filter_map(|&n| rects[n].filter(within).map(|r| (n, r)))
-                .min_by_key(|(_, r)| ((if up { r.y } else { -r.y }).round() as i64, center_dx(r)))
-                .map(|(n, _)| n);
-            return far.or_else(|| reorder_target(rects, from, if up { Move::Up } else { Move::Down }, rtl));
-        }
-        _ => {}
-    }
-    let direction = match (step, count < 0) {
-        (gtk::MovementStep::DisplayLines, true) => Move::Up,
-        (gtk::MovementStep::DisplayLines, false) => Move::Down,
-        // Visual positions are screen directions; `reorder_target` mirrors them.
-        (_, true) => Move::Left,
-        (_, false) => Move::Right,
-    };
-    let mut at = from;
-    for _ in 0..count.unsigned_abs().max(1) {
-        at = reorder_target(rects, at, direction, rtl)?;
-    }
-    Some(at)
 }
 
 /// What a rubber band does to the selection when it is let go, like `GtkFlowBox`: without
@@ -265,6 +187,38 @@ fn range_between(len: usize, a: Option<usize>, b: Option<usize>) -> std::ops::Ra
     a.min(b)..=a.max(b)
 }
 
+/// The animated parts of a child's placement besides its box: its transform (without the
+/// pivot, which isn't animated) and its opacity, in units where the springs' settle
+/// threshold (0.1) is fine enough: degrees ×10, scale and opacity ×1000.
+const N_TF: usize = 11;
+const TF_UNITS: [f64; N_TF] = [1.0, 1.0, 10.0, 1000.0, 1000.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1000.0];
+
+fn tf_values(p: &ChildPlacement) -> [f64; N_TF] {
+    let t = &p.transform;
+    let raw = [t.translate_x, t.translate_y, t.rotation, t.scale_x, t.scale_y, t.skew_x, t.skew_y, t.rotation_x, t.rotation_y, t.perspective, p.opacity];
+    std::array::from_fn(|i| raw[i] * TF_UNITS[i])
+}
+
+/// The transform and opacity for channel values (in units), with a pivot.
+fn tf_from(values: [f64; N_TF], origin: (f64, f64)) -> (ChildTransform, f64) {
+    let v: [f64; N_TF] = std::array::from_fn(|i| values[i] / TF_UNITS[i]);
+    let t = ChildTransform {
+        translate_x: v[0],
+        translate_y: v[1],
+        rotation: v[2],
+        scale_x: v[3],
+        scale_y: v[4],
+        skew_x: v[5],
+        skew_y: v[6],
+        rotation_x: v[7],
+        rotation_y: v[8],
+        perspective: v[9].max(0.0),
+        origin_x: origin.0,
+        origin_y: origin.1,
+    };
+    (t, v[10].clamp(0.0, 1.0))
+}
+
 struct Slot {
     item: AnimatedLayoutItem,
     /// The widget the app added: the item's child if the container wrapped it, or the item.
@@ -278,12 +232,23 @@ struct Slot {
     /// Visibility in percent (see `SHOWN`): below 100 only for a child added back while
     /// its ghost was fading out.
     shown: Spring,
+    /// The layout's transform and opacity (see `N_TF`).
+    tf: [Spring; N_TF],
+    /// The transform's pivot, and the drawing order (neither animated).
+    origin: (f64, f64),
+    z: i32,
     /// Allocation size used in transform + clip mode.
     alloc_w: f64,
     alloc_h: f64,
     /// Where the child is drawn right now (parent coordinates), and how visible.
     current: Rect,
     current_shown: f64,
+    /// The layout's transform and opacity right now.
+    current_tf: ChildTransform,
+    current_opacity: f64,
+    /// The whole transform from the item to the container when it isn't a plain move
+    /// (then `current` alone says where the child is), for hit testing.
+    hit: Option<gsk::Transform>,
     settled: bool,
     /// Allocated bigger than `current` (cheaper size modes, or a child's minimum size),
     /// so it is drawn through a clip. A clip also cuts off the child's shadow, so it is
@@ -298,6 +263,7 @@ struct Slot {
 
 impl Slot {
     fn new(item: AnimatedLayoutItem, widget: gtk::Widget, wrapped: bool) -> Self {
+        let identity = tf_values(&ChildPlacement::new(Rect::default()));
         Self {
             item,
             widget,
@@ -307,10 +273,16 @@ impl Slot {
             w: Spring::at_rest(0.0),
             h: Spring::at_rest(0.0),
             shown: Spring::at_rest(SHOWN),
+            tf: identity.map(Spring::at_rest),
+            origin: (0.5, 0.5),
+            z: 0,
             alloc_w: 0.0,
             alloc_h: 0.0,
             current: Rect::default(),
             current_shown: SHOWN,
+            current_tf: ChildTransform::IDENTITY,
+            current_opacity: 1.0,
+            hit: None,
             settled: true,
             clipped: false,
             placed: false,
@@ -319,8 +291,8 @@ impl Slot {
         }
     }
 
-    fn springs_mut(&mut self) -> [&mut Spring; 5] {
-        [&mut self.x, &mut self.y, &mut self.w, &mut self.h, &mut self.shown]
+    fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
+        [&mut self.x, &mut self.y, &mut self.w, &mut self.h, &mut self.shown].into_iter().chain(self.tf.iter_mut())
     }
 
     fn rect_at(&self, now: f64) -> Rect {
@@ -331,17 +303,52 @@ impl Slot {
         Rect { x: self.x.target(), y: self.y.target(), w: self.w.target(), h: self.h.target() }
     }
 
-    fn snap_to(&mut self, t: Rect) {
+    fn snap_to(&mut self, p: &ChildPlacement) {
+        let t = p.rect;
         self.x = Spring::at_rest(t.x);
         self.y = Spring::at_rest(t.y);
         self.w = Spring::at_rest(t.w);
         self.h = Spring::at_rest(t.h);
+        self.tf = tf_values(p).map(Spring::at_rest);
         self.alloc_w = t.w;
         self.alloc_h = t.h;
     }
 
+    /// Head for the transform and opacity of `p` (true if anything changed).
+    fn retarget_tf(&mut self, params: SpringParams, now: f64, p: &ChildPlacement) -> bool {
+        let targets = tf_values(p);
+        let mut changed = false;
+        for (spring, target) in self.tf.iter_mut().zip(targets) {
+            changed |= spring.retarget(params, now, target);
+        }
+        changed
+    }
+
     fn matches(&self, widget: &gtk::Widget) -> bool {
         &self.widget == widget || self.item.upcast_ref::<gtk::Widget>() == widget
+    }
+
+    /// Where the child is drawn, as a box in the container (the bounds of its transformed
+    /// box when it has a transform).
+    fn drawn_bounds(&self) -> Rect {
+        match &self.hit {
+            None => self.current,
+            Some(t) => {
+                let b = t.transform_bounds(&graphene::Rect::new(0.0, 0.0, self.current.w as f32, self.current.h as f32));
+                Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64)
+            }
+        }
+    }
+
+    /// Whether the child is drawn at a point of the container.
+    fn drawn_at(&self, x: f64, y: f64) -> bool {
+        match &self.hit {
+            None => self.current.contains(x, y),
+            Some(t) => t.clone().invert().ok().is_some_and(|inv| {
+                let p = inv.transform_point(&graphene::Point::new(x as f32, y as f32));
+                Rect::new(0.0, 0.0, self.current.w, self.current.h).contains(p.x() as f64, p.y() as f64)
+            }),
+        }
     }
 }
 
@@ -355,6 +362,12 @@ struct Ghost {
     w: f64,
     h: f64,
     shown: Spring,
+    /// The layout's transform and opacity when it went (they stay as they were).
+    tf: [Spring; N_TF],
+    origin: (f64, f64),
+    transform: ChildTransform,
+    opacity: f64,
+    z: i32,
     current: Rect,
     current_shown: f64,
 }
@@ -424,8 +437,29 @@ struct ReorderDrag {
 /// (negative: up), and its tick.
 #[derive(Default)]
 struct Autoscroll {
-    speed: f64,
+    /// Horizontal and vertical.
+    speed: (f64, f64),
     tick: Option<gtk::TickCallbackId>,
+}
+
+/// Snap scrolling: the adjustment watched, a pending check after scrolling stops, and a
+/// running settle animation.
+#[derive(Default)]
+pub(super) struct SnapState {
+    /// The direction and the children's start edges in it (container coordinates; the
+    /// end edges in right to left).
+    axis: Option<gtk::Orientation>,
+    edges: Vec<f64>,
+    watched: Option<(gtk::Adjustment, glib::SignalHandlerId)>,
+    timeout: Option<glib::SourceId>,
+    anim: Option<(Spring, gtk::TickCallbackId)>,
+    /// The value the animation last set (its own value changes don't restart the wait).
+    setting: Option<f64>,
+    /// Watches presses on the scrolled window (its scrollbars too): no snapping while a
+    /// button or finger is down, even when the view stands still under it.
+    held: Option<(gtk::Widget, gtk::EventController)>,
+    /// Buttons and touches down now.
+    pressed: u32,
 }
 
 impl RubberBand {
@@ -435,6 +469,9 @@ impl RubberBand {
         Rect { x: x0.min(x1), y: y0.min(y1), w: (x1 - x0).abs(), h: (y1 - y0).abs() }
     }
 }
+
+/// How long scrolling has to stop before a snapping layout settles on a child.
+const SNAP_DELAY_MS: u64 = 150;
 
 /// Rubber band autoscroll, like `GtkFlowBox`: past the view's edge it scrolls a tenth of
 /// a step per frame (`AUTOSCROLL_FACTOR`), more than `AUTOSCROLL_FAST_DISTANCE` past it
@@ -480,6 +517,16 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
+/// Keyboard reordering: the action names, the steps, the keys (with Alt+Shift).
+const REORDER_MOVES: [(&str, Navigation, [gdk::Key; 2]); 6] = [
+    ("left", Navigation::Left, [gdk::Key::Left, gdk::Key::KP_Left]),
+    ("right", Navigation::Right, [gdk::Key::Right, gdk::Key::KP_Right]),
+    ("up", Navigation::Up, [gdk::Key::Up, gdk::Key::KP_Up]),
+    ("down", Navigation::Down, [gdk::Key::Down, gdk::Key::KP_Down]),
+    ("start", Navigation::Start, [gdk::Key::Home, gdk::Key::KP_Home]),
+    ("end", Navigation::End, [gdk::Key::End, gdk::Key::KP_End]),
+];
+
 /// Opacity and scale for a visibility in percent.
 fn fade(shown: f64) -> (f64, f64) {
     let p = (shown / SHOWN).clamp(0.0, 1.0);
@@ -499,32 +546,10 @@ mod imp {
     pub struct AnimatedLayout {
         pub(super) slots: RefCell<Vec<Slot>>,
         pub(super) ghosts: RefCell<Vec<Ghost>>,
-        /// How children are arranged.
-        #[property(get, set = Self::set_layout_kind, explicit_notify, builder(LayoutKind::Grid))]
-        pub(super) layout_kind: Cell<LayoutKind>,
-        /// Number of columns (Grid, Masonry, Featured). 0: as many as fit, between
-        /// `min-children-per-line` and `max-children-per-line` (like `GtkFlowBox`).
-        #[property(get, set = Self::set_columns, minimum = 0, maximum = 64, default = 4, explicit_notify)]
-        pub(super) columns: Cell<u32>,
-        /// With `columns` 0: the fewest columns, like `GtkFlowBox:min-children-per-line`.
-        /// Setting it sets `columns` to 0.
-        #[property(get, set = Self::set_min_children_per_line, minimum = 0, maximum = 64, default = 0, explicit_notify)]
-        pub(super) min_children_per_line: Cell<u32>,
-        /// With `columns` 0: the most columns, like `GtkFlowBox:max-children-per-line`.
-        /// Setting it sets `columns` to 0.
-        #[property(get, set = Self::set_max_children_per_line, minimum = 1, maximum = 64, default = layouts::DEFAULT_MAX_CHILDREN_PER_LINE, explicit_notify)]
-        pub(super) max_children_per_line: Cell<u32>,
-        /// Every child the same size, like `GtkFlowBox:homogeneous`: List rows, Masonry
-        /// and the featured children of Featured. Grid is homogeneous either way (see
-        /// `layouts.rs`).
-        #[property(get, set = Self::set_homogeneous, default = false, explicit_notify)]
-        pub(super) homogeneous: Cell<bool>,
-        /// Space between rows, like `GtkFlowBox:row-spacing`. Changes animate.
-        #[property(get, set = Self::set_row_spacing, minimum = 0, maximum = 10000, default = 12, explicit_notify)]
-        pub(super) row_spacing: Cell<u32>,
-        /// Space between columns, like `GtkFlowBox:column-spacing`. Changes animate.
-        #[property(get, set = Self::set_column_spacing, minimum = 0, maximum = 10000, default = 12, explicit_notify)]
-        pub(super) column_spacing: Cell<u32>,
+        /// The arrangement: a built-in layout (`GridLayout` by default) or an app's own
+        /// `AnimatedLayoutManager`. Swapping it animates.
+        #[property(get, set = Self::set_layout, explicit_notify)]
+        pub(super) layout: RefCell<AnimatedLayoutManager>,
         /// A child can be dragged to a new place (through `reorder`).
         #[property(get, set = Self::set_reorderable, default = false, explicit_notify)]
         pub(super) reorderable: Cell<bool>,
@@ -578,12 +603,37 @@ mod imp {
         pub(super) batch: Cell<Option<bool>>,
         pub(super) binding: RefCell<Option<Binding>>,
         pub(super) recent: RefCell<Vec<Recent>>,
+        /// What the layout wants (cached when it is set or says it changed).
+        pub(super) features: Cell<LayoutFeatures>,
+        /// The roles applied to the container and the items.
+        pub(super) role: Cell<gtk::AccessibleRole>,
+        pub(super) child_role: Cell<gtk::AccessibleRole>,
+        /// Something in the content changed since the last layout pass (children, order,
+        /// spans, the layout's settings), as opposed to only the size.
+        pub(super) content_dirty: Cell<bool>,
+        /// The layout object was swapped since the last layout pass.
+        pub(super) layout_swapped: Cell<bool>,
+        /// The last arrangement's key, and whether a change of arrangement is still
+        /// animating (resizes keep animating until it settles).
+        pub(super) arrangement_key: Cell<Option<u64>>,
+        pub(super) resize_animating: Cell<bool>,
+        /// What the scrolling view showed when the layout last measured (horizontal,
+        /// vertical), for layouts that size by it.
+        pub(super) measure_extent: Cell<[Option<f64>; 2]>,
+        pub(super) measuring: Cell<bool>,
+        /// The scrolling view's adjustments, watched for a new page size while the layout
+        /// sizes by the view (GTK doesn't measure or allocate a child again when only its
+        /// parent's size changes and its own allocation stays the same).
+        pub(super) extent_watch: RefCell<Vec<(gtk::Adjustment, glib::SignalHandlerId)>>,
+        /// Snap scrolling (see `Arrangement::snap`).
+        pub(super) snap: RefCell<SnapState>,
         /// Animation clock in seconds. Advances only while something moves.
         pub(super) now: Cell<f64>,
         pub(super) last_frame_time: Cell<Option<i64>>,
         pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
         pub(super) moving: Cell<bool>,
-        pub(super) last_width: Cell<i32>,
+        /// The content box size at the last layout pass.
+        pub(super) last_size: Cell<Option<(i32, i32)>>,
         /// Items as last told to accessibility (position in set, set size).
         pub(super) a11y_items: RefCell<Vec<AnimatedLayoutItem>>,
         /// Item moved with the keyboard, to announce once it is in its new place.
@@ -597,13 +647,7 @@ mod imp {
             Self {
                 slots: RefCell::default(),
                 ghosts: RefCell::default(),
-                layout_kind: Cell::new(LayoutKind::default()),
-                columns: Cell::new(4),
-                min_children_per_line: Cell::new(0),
-                max_children_per_line: Cell::new(layouts::DEFAULT_MAX_CHILDREN_PER_LINE),
-                homogeneous: Cell::new(false),
-                row_spacing: Cell::new(layouts::SPACING as u32),
-                column_spacing: Cell::new(layouts::SPACING as u32),
+                layout: RefCell::new(GridLayout::new().upcast()),
                 reorderable: Cell::new(false),
                 reorder_spring_damping_ratio: Cell::new(0.95),
                 reorder_spring_mass: Cell::new(1.0),
@@ -630,11 +674,22 @@ mod imp {
                 batch: Cell::new(None),
                 binding: RefCell::default(),
                 recent: RefCell::default(),
+                features: Cell::new(LayoutFeatures::all()),
+                role: Cell::new(gtk::AccessibleRole::List),
+                child_role: Cell::new(gtk::AccessibleRole::ListItem),
+                content_dirty: Cell::new(false),
+                layout_swapped: Cell::new(false),
+                arrangement_key: Cell::new(None),
+                resize_animating: Cell::new(false),
+                measure_extent: Cell::new([None, None]),
+                measuring: Cell::new(false),
+                extent_watch: RefCell::default(),
+                snap: RefCell::default(),
                 now: Cell::new(0.0),
                 last_frame_time: Cell::new(None),
                 tick: RefCell::default(),
                 moving: Cell::new(false),
-                last_width: Cell::new(-1),
+                last_size: Cell::new(None),
                 a11y_items: RefCell::default(),
                 pending_move: RefCell::default(),
                 snapshot_us: Cell::new((0, 0)),
@@ -647,20 +702,12 @@ mod imp {
         const NAME: &'static str = "ProtoAnimatedLayout";
         type Type = super::AnimatedLayout;
         type ParentType = gtk::Widget;
-        type Interfaces = (gtk::Buildable,);
+        type Interfaces = (gtk::Buildable, gtk::Accessible);
 
         fn class_init(klass: &mut Self::Class) {
             klass.set_css_name("animatedlayout");
             klass.set_accessible_role(gtk::AccessibleRole::List);
-            let moves = [
-                ("left", Move::Left, [gdk::Key::Left, gdk::Key::KP_Left]),
-                ("right", Move::Right, [gdk::Key::Right, gdk::Key::KP_Right]),
-                ("up", Move::Up, [gdk::Key::Up, gdk::Key::KP_Up]),
-                ("down", Move::Down, [gdk::Key::Down, gdk::Key::KP_Down]),
-                ("start", Move::Start, [gdk::Key::Home, gdk::Key::KP_Home]),
-                ("end", Move::End, [gdk::Key::End, gdk::Key::KP_End]),
-            ];
-            for (name, direction, keys) in moves {
+            for (name, direction, keys) in REORDER_MOVES {
                 let action = format!("animated-layout.move-{name}");
                 klass.install_action(&action, None, move |layout, _, _| layout.imp().keyboard_move(direction));
                 for key in keys {
@@ -804,9 +851,20 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
             obj.update_property(&[gtk::accessible::Property::MultiSelectable(false)]);
+            // Leaving the window: GTK unrealizes the widget's own accessible context after
+            // the `unroot` virtual method, before notifying `root`; only then can the role
+            // go back on it.
+            obj.connect_notify_local(Some("root"), |obj, _| {
+                if obj.root().is_none() {
+                    crate::a11y::unrooted(obj.upcast_ref(), obj.imp().role.get());
+                }
+            });
             if let Some(display) = gdk::Display::default() {
                 crate::animated_layout_item::ensure_css(&display);
             }
+            // The default layout (a `.ui` file or the constructor may set another).
+            let layout = self.layout.borrow().clone();
+            self.attach_layout(&layout);
 
             // Click: select and activate, like `GtkFlowBox` (primary button, bubble phase).
             let click = gtk::GestureClick::new();
@@ -852,7 +910,7 @@ mod imp {
                 if imp.reorder_drag_begin(x, y) {
                     return;
                 }
-                if imp.selection_mode.get() != gtk::SelectionMode::Multiple {
+                if !imp.rubberband_allowed() {
                     g.set_state(gtk::EventSequenceState::Denied);
                 }
             }));
@@ -919,6 +977,12 @@ mod imp {
             if let Some(id) = self.tick.take() {
                 id.remove();
             }
+            self.set_snap(None, Vec::new());
+            for (adjustment, handler) in self.extent_watch.take() {
+                adjustment.disconnect(handler);
+            }
+            self.layout.borrow().set_container(None);
+            crate::a11y::forget(self.obj().upcast_ref());
             self.rubberband_end(false);
             self.reorder_drag_end(true);
             self.filter.take();
@@ -939,32 +1003,20 @@ mod imp {
 
     impl WidgetImpl for AnimatedLayout {
         fn request_mode(&self) -> gtk::SizeRequestMode {
-            gtk::SizeRequestMode::HeightForWidth
+            self.layout.borrow().request_mode()
         }
 
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            let (min_w, nat_w) = self.width_range();
-            match orientation {
-                // The column count is fixed, so the width needed doesn't depend on height.
-                gtk::Orientation::Horizontal => (min_w.ceil() as i32, nat_w.ceil() as i32, -1, -1),
-                _ if for_size >= 0 => {
-                    let h = self.compute_layout(for_size.max(min_w as i32) as f64).1.ceil() as i32;
-                    (h, h, -1, -1)
-                }
-                _ => {
-                    // No width given: the height at the natural width, like `GtkFlowBox`
-                    // ("Return the height for the natural width"). The height at the
-                    // minimum width would be taller (fewer children per line, more
-                    // wrapping), and GTK's windows measure their width for their current
-                    // height, which mustn't be below this minimum.
-                    let h = self.compute_layout(nat_w).1.ceil() as i32;
-                    (h, h, -1, -1)
-                }
-            }
+            let layout = self.layout.borrow().clone();
+            self.measuring.set(true);
+            let (min, nat) = self.with_children(|children| layout.measure(children, orientation, for_size));
+            self.measuring.set(false);
+            (min.max(0), nat.max(min).max(0), -1, -1)
         }
 
-        fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
-            self.layout_and_place(width);
+        fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            self.layout_and_place(width, height);
+            self.check_measure_extent();
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -999,6 +1051,13 @@ mod imp {
             self.stop_autoscroll();
             self.parent_unmap();
         }
+
+    }
+
+    impl AccessibleImpl for AnimatedLayout {
+        fn at_context(&self) -> Option<gtk::ATContext> {
+            crate::a11y::context_override(self.obj().upcast_ref()).or_else(|| self.parent_at_context())
+        }
     }
 
     impl BuildableImpl for AnimatedLayout {
@@ -1015,58 +1074,101 @@ mod imp {
     }
 
     impl AnimatedLayout {
-        fn set_layout_kind(&self, kind: LayoutKind) {
-            if self.layout_kind.replace(kind) != kind {
-                self.obj().queue_resize();
-                self.obj().notify_layout_kind();
+        fn set_layout(&self, layout: AnimatedLayoutManager) {
+            if *self.layout.borrow() == layout {
+                return;
+            }
+            if layout.container().is_some_and(|c| c != *self.obj()) {
+                glib::g_critical!("AnimatedLayout", "A layout serves one AnimatedLayout; this one is set on another");
+                return;
+            }
+            // Gestures the new layout may not want end here (a drag drops in place).
+            self.rubberband_end(false);
+            self.reorder_drag_end(true);
+            let old = self.layout.replace(layout.clone());
+            old.set_container(None);
+            self.measure_extent.set([None, None]);
+            self.attach_layout(&layout);
+            self.layout_swapped.set(true);
+            self.content_changed();
+            self.obj().notify_layout();
+        }
+
+        /// `layout` serves this container now: apply what it wants.
+        pub(super) fn attach_layout(&self, layout: &AnimatedLayoutManager) {
+            layout.set_container(Some(&self.obj()));
+            self.apply_layout_features();
+        }
+
+        /// The selection mode in effect: none when the layout doesn't want selection.
+        pub(super) fn effective_selection_mode(&self) -> gtk::SelectionMode {
+            if self.features.get().contains(LayoutFeatures::SELECTION) {
+                self.selection_mode.get()
+            } else {
+                gtk::SelectionMode::None
             }
         }
 
-        fn set_columns(&self, columns: u32) {
-            if self.columns.replace(columns) != columns {
-                self.obj().queue_resize();
-                self.obj().notify_columns();
-            }
+        pub(super) fn rubberband_allowed(&self) -> bool {
+            self.features.get().contains(LayoutFeatures::RUBBERBAND) && self.effective_selection_mode() == gtk::SelectionMode::Multiple
         }
 
-        fn set_min_children_per_line(&self, n: u32) {
-            let _guard = self.obj().freeze_notify();
-            self.set_columns(0);
-            if self.min_children_per_line.replace(n) != n {
-                self.obj().queue_resize();
-                self.obj().notify_min_children_per_line();
+        /// Apply the layout's features and accessible roles (when it is set, or says they
+        /// changed).
+        pub(super) fn apply_layout_features(&self) {
+            let layout = self.layout.borrow().clone();
+            let features = layout.features();
+            let old = self.features.replace(features);
+            let obj = self.obj();
+            if old.contains(LayoutFeatures::SELECTION) && !features.contains(LayoutFeatures::SELECTION) {
+                // As when the selection mode goes to none: the selection is cleared.
+                let dirty = self.items().iter().fold(false, |dirty, item| item.set_selected(false) | dirty);
+                self.anchor.take();
+                if dirty {
+                    self.selection_changed();
+                }
             }
+            if !self.rubberband_allowed() {
+                self.rubberband_end(false);
+            }
+            let reorder = features.contains(LayoutFeatures::REORDER);
+            if !reorder {
+                self.reorder_drag_end(false);
+            }
+            for (name, _, _) in REORDER_MOVES {
+                obj.action_set_enabled(&format!("animated-layout.move-{name}"), reorder);
+            }
+            obj.update_property(&[gtk::accessible::Property::MultiSelectable(self.effective_selection_mode() == gtk::SelectionMode::Multiple)]);
+
+            let role = layout.accessible_role();
+            if self.role.replace(role) != role {
+                crate::a11y::set_role(obj.upcast_ref(), role, obj.is_visible(), &|| self.reapply_accessible());
+            }
+            let child_role = layout.child_accessible_role();
+            let child_role_changed = self.child_role.replace(child_role) != child_role;
+            for item in self.items() {
+                item.set_layout_features(features);
+                if child_role_changed {
+                    item.apply_role(child_role);
+                }
+            }
+            // Positions in the set are told again on the next layout pass.
+            self.a11y_items.borrow_mut().clear();
+            self.content_changed();
         }
 
-        fn set_max_children_per_line(&self, n: u32) {
-            let n = n.max(1);
-            let _guard = self.obj().freeze_notify();
-            self.set_columns(0);
-            if self.max_children_per_line.replace(n) != n {
-                self.obj().queue_resize();
-                self.obj().notify_max_children_per_line();
-            }
+        /// The container's own accessible state, on a new accessible object.
+        fn reapply_accessible(&self) {
+            let obj = self.obj();
+            obj.update_property(&[gtk::accessible::Property::MultiSelectable(self.effective_selection_mode() == gtk::SelectionMode::Multiple)]);
+            obj.update_state(&[gtk::accessible::State::Disabled(!obj.is_sensitive())]);
         }
 
-        fn set_homogeneous(&self, homogeneous: bool) {
-            if self.homogeneous.replace(homogeneous) != homogeneous {
-                self.obj().queue_resize();
-                self.obj().notify_homogeneous();
-            }
-        }
-
-        fn set_row_spacing(&self, spacing: u32) {
-            if self.row_spacing.replace(spacing) != spacing {
-                self.obj().queue_resize();
-                self.obj().notify_row_spacing();
-            }
-        }
-
-        fn set_column_spacing(&self, spacing: u32) {
-            if self.column_spacing.replace(spacing) != spacing {
-                self.obj().queue_resize();
-                self.obj().notify_column_spacing();
-            }
+        /// Something the layout depends on changed besides the size: lay out again, and
+        /// animate even if the size changes with it.
+        pub(super) fn content_changed(&self) {
+            self.content_dirty.set(true);
+            self.obj().queue_resize();
         }
 
         fn set_reorderable(&self, reorderable: bool) {
@@ -1093,22 +1195,6 @@ mod imp {
         fn set_reorder_spring_stiffness(&self, value: f64) {
             if self.reorder_spring_stiffness.replace(value) != value {
                 self.obj().notify_reorder_spring_stiffness();
-            }
-        }
-
-        /// The layout settings, for `layouts`. The padding is CSS, so 0 here.
-        pub(super) fn config(&self) -> layouts::Config {
-            let columns = match self.columns.get() {
-                0 => Columns::Fit { min: self.min_children_per_line.get(), max: self.max_children_per_line.get() },
-                n => Columns::Fixed(n),
-            };
-            layouts::Config {
-                kind: self.layout_kind.get(),
-                columns,
-                homogeneous: self.homogeneous.get(),
-                row_spacing: self.row_spacing.get() as f64,
-                column_spacing: self.column_spacing.get() as f64,
-                padding: 0.0,
             }
         }
 
@@ -1155,11 +1241,11 @@ mod imp {
                 self.anchor.take();
             }
             self.selection_mode.set(mode);
-            if mode != gtk::SelectionMode::Multiple {
+            if !self.rubberband_allowed() {
                 self.rubberband_end(false);
             }
             let obj = self.obj();
-            obj.update_property(&[gtk::accessible::Property::MultiSelectable(mode == gtk::SelectionMode::Multiple)]);
+            obj.update_property(&[gtk::accessible::Property::MultiSelectable(self.effective_selection_mode() == gtk::SelectionMode::Multiple)]);
             obj.notify_selection_mode();
             if dirty {
                 self.selection_changed();
@@ -1230,7 +1316,9 @@ mod imp {
         fn insert_slot(&self, mut slot: Slot, at: usize) {
             let obj = self.obj();
             let (item, widget) = (slot.item.clone(), slot.widget.clone());
-            item.update_property(&[gtk::accessible::Property::KeyShortcuts(REORDER_SHORTCUTS)]);
+            // What the layout wants, before it joins (its role can still be set then).
+            item.set_layout_features(self.features.get());
+            item.apply_role(self.child_role.get());
 
             // Added back while its ghost is still fading: carry on from there (unless the
             // filter hides it, then the ghost fades on).
@@ -1246,7 +1334,7 @@ mod imp {
             slots.insert(at, slot);
             drop(slots);
             item.insert_after(&*obj, sibling.as_ref());
-            obj.queue_resize();
+            self.content_changed();
         }
 
         /// Move the child at `from` to index `to` (in the order after taking it out).
@@ -1266,7 +1354,7 @@ mod imp {
             drop(slots);
             // Keep GTK's sibling order (focus order) equal to the layout order.
             item.insert_after(&*self.obj(), sibling.as_ref());
-            self.obj().queue_resize();
+            self.content_changed();
         }
 
         /// Take the child at `index` out (it fades away). A child its model took out is
@@ -1329,7 +1417,7 @@ mod imp {
             if had_focus {
                 self.focus_near(index);
             }
-            obj.queue_resize();
+            self.content_changed();
         }
 
         /// Focus the first shown item from `index` on (or the last before it): where
@@ -1364,6 +1452,11 @@ mod imp {
                 w: item.width() as f64,
                 h: item.height() as f64,
                 shown,
+                tf: slot.tf,
+                origin: slot.origin,
+                transform: slot.current_tf,
+                opacity: slot.current_opacity,
+                z: slot.z,
                 current: slot.current,
                 current_shown: slot.current_shown,
             });
@@ -1386,12 +1479,17 @@ mod imp {
             slot.y = ghost.y;
             slot.w = Spring::at_rest(ghost.w);
             slot.h = Spring::at_rest(ghost.h);
+            slot.tf = ghost.tf;
+            slot.origin = ghost.origin;
+            slot.z = ghost.z;
             slot.alloc_w = ghost.w;
             slot.alloc_h = ghost.h;
             slot.shown = ghost.shown;
             slot.shown.retarget(self.fade_params(), now, SHOWN);
             slot.current = ghost.current;
             slot.current_shown = ghost.current_shown;
+            slot.current_tf = ghost.transform;
+            slot.current_opacity = ghost.opacity;
             slot.placed = true;
             slot.settled = false;
         }
@@ -1400,13 +1498,18 @@ mod imp {
             let obj = self.obj();
             // Ghosts are drawn first, under everything else.
             for ghost in self.ghosts.borrow().iter() {
-                let (opacity, scale) = fade(ghost.current_shown);
+                let (fade_opacity, scale) = fade(ghost.current_shown);
+                let opacity = fade_opacity * ghost.opacity;
                 if opacity <= 0.0 {
                     continue;
                 }
                 let r = ghost.current;
                 snapshot.save();
-                snapshot.translate(&graphene::Point::new((r.x + ghost.w / 2.0) as f32, (r.y + ghost.h / 2.0) as f32));
+                snapshot.translate(&graphene::Point::new(r.x as f32, r.y as f32));
+                if !ghost.transform.is_identity() {
+                    snapshot.transform(Some(&ghost.transform.to_gsk(ghost.w, ghost.h)));
+                }
+                snapshot.translate(&graphene::Point::new((ghost.w / 2.0) as f32, (ghost.h / 2.0) as f32));
                 snapshot.scale(scale as f32, scale as f32);
                 snapshot.translate(&graphene::Point::new((-ghost.w / 2.0) as f32, (-ghost.h / 2.0) as f32));
                 snapshot.push_opacity(opacity);
@@ -1415,18 +1518,38 @@ mod imp {
                 snapshot.restore();
             }
 
-            // Children at rest first, then moving ones, then the dragged one on top.
+            // In the layout's drawing order; within one level, children at rest first, then
+            // moving ones, then the dragged one on top.
             let slots = self.slots.borrow();
             let layer = |s: &Slot| if s.pinned.is_some() { 2 } else if s.settled { 0 } else { 1 };
-            let visible = |s: &&Slot| s.item.is_laid_out();
-            for slot in (0..3).flat_map(|l| slots.iter().filter(visible).filter(move |s| layer(s) == l)) {
-                let (opacity, _) = fade(slot.current_shown);
+            let mut order: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out()).collect();
+            if order.iter().any(|&n| slots[n].z != 0) || order.iter().any(|&n| layer(&slots[n]) != 0) {
+                order.sort_by_key(|&n| (slots[n].z, layer(&slots[n])));
+            }
+            for slot in order.into_iter().map(|n| &slots[n]) {
+                let (fade_opacity, _) = fade(slot.current_shown);
+                let opacity = fade_opacity * slot.current_opacity;
                 let faded = opacity < 1.0;
                 if faded {
                     snapshot.push_opacity(opacity);
                 }
                 if slot.settled || !slot.clipped {
                     obj.snapshot_child(&slot.item, snapshot);
+                } else if let Some(t) = &slot.hit {
+                    // A transformed child is clipped in its own coordinates.
+                    let r = slot.current;
+                    let bounds = graphene::Rect::new(0.0, 0.0, r.w.max(0.0) as f32, r.h.max(0.0) as f32);
+                    snapshot.save();
+                    snapshot.transform(Some(t));
+                    snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, CLIP_RADIUS));
+                    if let Ok(inverse) = t.clone().invert() {
+                        snapshot.save();
+                        snapshot.transform(Some(&inverse));
+                        obj.snapshot_child(&slot.item, snapshot);
+                        snapshot.restore();
+                    }
+                    snapshot.pop();
+                    snapshot.restore();
                 } else {
                     let r = slot.current;
                     let bounds = graphene::Rect::new(r.x as f32, r.y as f32, r.w.max(0.0) as f32, r.h.max(0.0) as f32);
@@ -1444,110 +1567,134 @@ mod imp {
             }
         }
 
-        /// The minimum and natural width of the layout.
-        fn width_range(&self) -> (f64, f64) {
-            let slots = self.slots.borrow();
-            let shown = slots.iter().filter(|s| s.item.is_laid_out());
-            let (infos, widths): (Vec<ChildLayout>, Vec<layouts::SizeRange>) = shown
-                .map(|s| {
-                    let (min, nat, _, _) = s.item.measure(gtk::Orientation::Horizontal, -1);
-                    (s.item.child_layout(), (min as f64, nat as f64))
-                })
-                .unzip();
-            layouts::width_range(&self.config(), &infos, &widths)
+        /// Run `f` with the children the layout sees (those that take space, in order).
+        pub(super) fn with_children<R>(&self, f: impl FnOnce(&LayoutChildren) -> R) -> R {
+            let items: Vec<AnimatedLayoutItem> = self.slots.borrow().iter().filter(|s| s.item.is_laid_out()).map(|s| s.item.clone()).collect();
+            let obj = self.obj();
+            let children = LayoutChildren::new(&obj, &items);
+            f(&children)
         }
 
-        /// Lookahead: the final rectangle of every child for `width` (in child order;
-        /// `None` for hidden children) and the total height.
-        pub(super) fn compute_layout(&self, width: f64) -> (Vec<Option<Rect>>, f64) {
-            let (rects, total, _) = self.compute_layout_and_min_widths(width);
-            (rects, total)
-        }
-
-        /// `compute_layout`, plus every child's minimum width (0 for hidden ones), which
-        /// it needs anyway and `layout_and_place` uses too.
-        fn compute_layout_and_min_widths(&self, width: f64) -> (Vec<Option<Rect>>, f64, Vec<i32>) {
-            let slots = self.slots.borrow();
-            let shown: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out()).collect();
-            let infos: Vec<ChildLayout> = shown.iter().map(|&n| slots[n].item.child_layout()).collect();
-            let mut min_widths = vec![0; slots.len()];
-            let mut widths = Vec::with_capacity(shown.len());
-            for &n in &shown {
-                let (min, nat, _, _) = slots[n].item.measure(gtk::Orientation::Horizontal, -1);
-                min_widths[n] = min;
-                widths.push((min as f64, nat as f64));
-            }
-            let height = |k: usize, w: f64| {
-                // Never below the child's minimum width (GTK warns): a container allocated
-                // less than its minimum (briefly, while a window is set up) has tiny cells.
-                let n = shown[k];
-                let (min, nat, _, _) = slots[n].item.measure(gtk::Orientation::Vertical, (w as i32).max(min_widths[n]));
-                (min as f64, nat as f64)
+        /// Lookahead: every child's final placement in a content box of `width` ×
+        /// `height` (in child order; `None` for children that take no space), mirrored for
+        /// right to left, each child's minimum width (0 for those without space), and the
+        /// arrangement's key and snap direction.
+        pub(super) fn arrange(&self, width: i32, height: i32) -> (Vec<Option<ChildPlacement>>, Vec<i32>, Arrangement) {
+            let layout = self.layout.borrow().clone();
+            let shown: Vec<usize> = {
+                let slots = self.slots.borrow();
+                (0..slots.len()).filter(|&n| slots[n].item.is_laid_out()).collect()
             };
-            let (rects, total) = layouts::compute(&self.config(), &infos, &widths, width, &height);
-            let rtl = self.obj().direction() == gtk::TextDirection::Rtl;
-            let mut result = vec![None; slots.len()];
-            for (n, r) in shown.into_iter().zip(rects) {
-                result[n] = Some(if rtl { Rect { x: width - r.x - r.w, ..r } } else { r });
+            let n_slots = self.slots.borrow().len();
+            let (mut arrangement, mins) = self.with_children(|children| {
+                let arrangement = layout.allocate(children, width, height);
+                let mins: Vec<i32> = (0..children.len()).map(|k| children.plain(k, gtk::Orientation::Horizontal).0).collect();
+                (arrangement, mins)
+            });
+            let mirror = self.obj().direction() == gtk::TextDirection::Rtl && !layout.mirrors_itself();
+            let mut placements = vec![None; n_slots];
+            let mut min_widths = vec![0; n_slots];
+            for (k, (&n, p)) in shown.iter().zip(&arrangement.placements).enumerate() {
+                let mut p = *p;
+                if mirror {
+                    p.rect.x = width as f64 - p.rect.x - p.rect.w;
+                    p.transform = p.transform.mirrored();
+                }
+                placements[n] = Some(p);
+                min_widths[n] = mins[k];
             }
-            (result, total, min_widths)
+            arrangement.placements.clear();
+            (placements, min_widths, arrangement)
+        }
+
+        /// Every child's final box at the current size (`None` for those without space).
+        pub(super) fn final_rects(&self) -> Vec<Option<Rect>> {
+            let obj = self.obj();
+            self.arrange(obj.width(), obj.height()).0.into_iter().map(|p| p.map(|p| p.rect)).collect()
         }
 
         /// Approach: retarget springs that got a new target, then place every child.
-        fn layout_and_place(&self, width: i32) {
+        fn layout_and_place(&self, width: i32, height: i32) {
             let p = self.params();
             // The drop of a drag used the reorder spring; later changes don't.
             self.reorder_settle.set(false);
             let now = self.now.get();
-            let width_changed = self.last_width.replace(width) != width;
-            let animate = self.animations_enabled() && !width_changed;
             let size_mode = self.size_mode.get();
 
-            let (targets, _, min_widths) = self.compute_layout_and_min_widths(width as f64);
+            let (targets, min_widths, arrangement) = self.arrange(width, height);
+
+            // A resize alone doesn't animate (as in stock containers): only one in a
+            // direction the layout doesn't decide itself (the width for height-for-width).
+            // Content changes, a new layout or a new arrangement animate even then.
+            let mode = self.layout.borrow().request_mode();
+            let last = self.last_size.replace(Some((width, height)));
+            let external = match last {
+                None => true,
+                Some((w, h)) => match mode {
+                    gtk::SizeRequestMode::HeightForWidth => w != width,
+                    gtk::SizeRequestMode::WidthForHeight => h != height,
+                    _ => w != width || h != height,
+                },
+            };
+            let key_changed = self.arrangement_key.replace(Some(arrangement.key)).is_some_and(|k| k != arrangement.key);
+            let swapped = self.layout_swapped.take();
+            let content = self.content_dirty.take();
+            let rearranged = last.is_some() && (key_changed || swapped);
+            if rearranged {
+                self.resize_animating.set(true);
+            }
+            let animate = self.animations_enabled()
+                && last.is_some()
+                && (!external || rearranged || self.resize_animating.get() || (content && mode != gtk::SizeRequestMode::HeightForWidth));
+
             let mut any_moving = false;
             let mut slots = self.slots.borrow_mut();
 
             for (index, (slot, target)) in slots.iter_mut().zip(targets).enumerate() {
-                let Some(target) = target else {
+                let Some(mut placement) = target else {
                     // Hidden: takes no space. Shown again later, it grows in like a new child.
                     slot.placed = false;
                     continue;
                 };
                 // A dragged child sits where the pointer put it, not in its slot. When it is
                 // let go, the next layout retargets it from there to its slot.
-                let t = match slot.pinned {
-                    Some((px, py)) => {
-                        slot.x = Spring::at_rest(px);
-                        slot.y = Spring::at_rest(py);
-                        Rect { x: px, y: py, ..target }
-                    }
-                    None => target,
-                };
+                if let Some((px, py)) = slot.pinned {
+                    slot.x = Spring::at_rest(px);
+                    slot.y = Spring::at_rest(py);
+                    placement.rect = Rect { x: px, y: py, ..placement.rect };
+                }
+                let t = placement.rect;
+                slot.origin = (placement.transform.origin_x, placement.transform.origin_y);
+                slot.z = placement.z;
                 if !slot.placed {
                     slot.placed = true;
-                    slot.snap_to(t);
+                    slot.snap_to(&placement);
                     if animate {
                         // New child: grow from zero height at its final spot.
                         slot.h = Spring::at_rest(0.0);
                         slot.h.retarget(p, now, t.h);
                     }
                 } else if !animate {
-                    slot.snap_to(t);
+                    slot.snap_to(&placement);
                     slot.shown = Spring::at_rest(SHOWN);
-                } else if slot.target() != t {
-                    let before = slot.rect_at(now);
-                    slot.x.retarget(p, now, t.x);
-                    slot.y.retarget(p, now, t.y);
-                    slot.w.retarget(p, now, t.w);
-                    slot.h.retarget(p, now, t.h);
-                    // Shrinking: keep the larger size allocated and let the clip shrink.
-                    slot.alloc_w = before.w.max(t.w);
-                    slot.alloc_h = before.h.max(t.h);
+                } else {
+                    if slot.target() != t {
+                        let before = slot.rect_at(now);
+                        slot.x.retarget(p, now, t.x);
+                        slot.y.retarget(p, now, t.y);
+                        slot.w.retarget(p, now, t.w);
+                        slot.h.retarget(p, now, t.h);
+                        // Shrinking: keep the larger size allocated and let the clip shrink.
+                        slot.alloc_w = before.w.max(t.w);
+                        slot.alloc_h = before.h.max(t.h);
+                    }
+                    slot.retarget_tf(p, now, &placement);
                 }
 
-                slot.settled = slot.springs_mut().iter().all(|s| s.is_settled(now));
+                let settled = slot.springs_mut().all(|s| s.is_settled(now));
+                slot.settled = settled;
                 if slot.settled {
-                    slot.springs_mut().into_iter().for_each(|s| s.snap());
+                    slot.springs_mut().for_each(|s| s.snap());
                     slot.alloc_w = t.w;
                     slot.alloc_h = t.h;
                 } else {
@@ -1556,6 +1703,9 @@ mod imp {
                 let cur = slot.rect_at(now);
                 slot.current = cur;
                 slot.current_shown = slot.shown.value(now);
+                let (layout_tf, layout_opacity) = tf_from(slot.tf.map(|s| s.value(now)), slot.origin);
+                slot.current_tf = layout_tf;
+                slot.current_opacity = layout_opacity;
 
                 let (aw, ah) = match size_mode {
                     _ if slot.settled => (slot.alloc_w, slot.alloc_h),
@@ -1575,6 +1725,11 @@ mod imp {
                 // Allocations are whole pixels; less than one pixel over is not worth a clip.
                 slot.clipped = aw - cur.w >= 1.0 || ah - cur.h >= 1.0;
                 let mut transform = gsk::Transform::new().translate(&graphene::Point::new(cur.x as f32, cur.y as f32));
+                let mut plain = true;
+                if !layout_tf.is_identity() {
+                    transform = transform.transform(Some(&layout_tf.to_gsk(cur.w, cur.h)));
+                    plain = false;
+                }
                 let (_, scale) = fade(slot.current_shown);
                 if scale < 1.0 {
                     // Coming back from a fade: grow around the centre.
@@ -1583,21 +1738,30 @@ mod imp {
                         .translate(&graphene::Point::new(cx, cy))
                         .scale(scale as f32, scale as f32)
                         .translate(&graphene::Point::new(-cx, -cy));
+                    plain = false;
                 }
+                slot.hit = (!plain).then(|| transform.clone());
                 slot.item.allocate(aw as i32, ah as i32, -1, Some(transform));
             }
 
-            // Position in the set, for screen readers, when the order or visibility changed.
+            // Position in the set, for screen readers, when the order or visibility changed
+            // (only for layouts with list semantics).
             let laid_out: Vec<AnimatedLayoutItem> =
                 slots.iter().filter(|s| s.placed).map(|s| s.item.clone()).collect();
             drop(slots);
             if *self.a11y_items.borrow() != laid_out {
                 let n = laid_out.len() as i32;
+                let positions = self.features.get().contains(LayoutFeatures::LIST_SEMANTICS);
                 for (k, item) in laid_out.iter().enumerate() {
-                    item.update_relation(&[
-                        gtk::accessible::Relation::PosInSet(k as i32 + 1),
-                        gtk::accessible::Relation::SetSize(n),
-                    ]);
+                    if positions {
+                        item.update_relation(&[
+                            gtk::accessible::Relation::PosInSet(k as i32 + 1),
+                            gtk::accessible::Relation::SetSize(n),
+                        ]);
+                    } else {
+                        item.reset_relation(gtk::AccessibleRelation::PosInSet);
+                        item.reset_relation(gtk::AccessibleRelation::SetSize);
+                    }
                 }
                 self.a11y_items.replace(laid_out);
             }
@@ -1630,6 +1794,31 @@ mod imp {
             self.moving.set(any_moving);
             if any_moving {
                 self.ensure_tick();
+            } else {
+                self.resize_animating.set(false);
+            }
+
+            // Snap scrolling, if the arrangement asks for it.
+            match arrangement.snap {
+                Some(axis) => {
+                    let rtl = self.obj().direction() == gtk::TextDirection::Rtl;
+                    let slots = self.slots.borrow();
+                    let edges = slots
+                        .iter()
+                        .filter(|s| s.placed)
+                        .map(|s| {
+                            let t = s.target();
+                            match (axis, rtl) {
+                                (gtk::Orientation::Horizontal, false) => t.x,
+                                (gtk::Orientation::Horizontal, true) => t.x + t.w,
+                                _ => t.y,
+                            }
+                        })
+                        .collect();
+                    drop(slots);
+                    self.set_snap(Some(axis), edges);
+                }
+                None => self.set_snap(None, Vec::new()),
             }
 
             let landed = match &*self.pending_move.borrow() {
@@ -1647,6 +1836,242 @@ mod imp {
                         glib::ControlFlow::Break
                     }),
                 );
+            }
+        }
+
+        /// Measure again when the scrolling view's visible size changes (the layout sizes
+        /// by it).
+        pub(super) fn watch_extent(&self) {
+            let Some((_, scrollable)) = self.scrollable() else { return };
+            let adjustments: Vec<gtk::Adjustment> = [scrollable.hadjustment(), scrollable.vadjustment()].into_iter().flatten().collect();
+            let mut watch = self.extent_watch.borrow_mut();
+            if watch.len() == adjustments.len() && watch.iter().zip(&adjustments).all(|((a, _), b)| a == b) {
+                return;
+            }
+            for (adjustment, handler) in watch.drain(..) {
+                adjustment.disconnect(handler);
+            }
+            for adjustment in adjustments {
+                let handler = adjustment.connect_page_size_notify(glib::clone!(#[weak(rename_to = obj)] self.obj(), move |_| {
+                    if obj.imp().measure_extent.get() != [None, None] {
+                        obj.queue_resize();
+                    }
+                }));
+                watch.push((adjustment, handler));
+            }
+        }
+
+        /// A layout that sized by the scrolling view measured with what the view showed
+        /// then; if the view has changed since, measure again (GTK keeps measurements
+        /// until a resize is queued).
+        fn check_measure_extent(&self) {
+            let seen = self.measure_extent.get();
+            if seen == [None, None] {
+                return;
+            }
+            let obj = self.obj();
+            let now = [gtk::Orientation::Horizontal, gtk::Orientation::Vertical].map(|o| {
+                let was = self.measuring.replace(false);
+                let v = obj.scroll_extent(o);
+                self.measuring.set(was);
+                v
+            });
+            let stale = seen.iter().zip(&now).any(|(a, b)| a.is_some() && a != b);
+            if stale {
+                self.measure_extent.set([None, None]);
+                // Not from inside the allocation.
+                glib::idle_add_local_once(glib::clone!(#[weak] obj, move || obj.queue_resize()));
+            }
+        }
+
+        /// Snap scrolling along `axis` to the children's start `edges` (or none).
+        pub(super) fn set_snap(&self, axis: Option<gtk::Orientation>, edges: Vec<f64>) {
+            let adjustment = axis.and_then(|axis| {
+                let (_, scrollable) = self.scrollable()?;
+                if axis == gtk::Orientation::Horizontal { scrollable.hadjustment() } else { scrollable.vadjustment() }
+            });
+            let mut snap = self.snap.borrow_mut();
+            snap.axis = axis;
+            snap.edges = edges;
+            let same = match (&snap.watched, &adjustment) {
+                (Some((a, _)), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                return;
+            }
+            if let Some((old, handler)) = snap.watched.take() {
+                old.disconnect(handler);
+            }
+            if let Some((widget, controller)) = snap.held.take() {
+                widget.remove_controller(&controller);
+            }
+            snap.pressed = 0;
+            if let Some(id) = snap.timeout.take() {
+                id.remove();
+            }
+            if let Some((_, tick)) = snap.anim.take() {
+                tick.remove();
+            }
+            if let Some(adjustment) = adjustment {
+                let handler = adjustment.connect_value_changed(glib::clone!(#[weak(rename_to = obj)] self.obj(), move |a| {
+                    obj.imp().snap_value_changed(a);
+                }));
+                snap.watched = Some((adjustment, handler));
+                // Presses anywhere on the scrolled window, seen before its children (the
+                // scrollbars) and never claimed, so nothing else changes.
+                if let Some((view, _)) = self.scrollable() {
+                    let mut target = view.clone();
+                    let mut ancestor = view.parent();
+                    while let Some(widget) = ancestor {
+                        if widget.is::<gtk::ScrolledWindow>() {
+                            target = widget;
+                            break;
+                        }
+                        ancestor = widget.parent();
+                    }
+                    let legacy = gtk::EventControllerLegacy::new();
+                    legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+                    legacy.connect_event(glib::clone!(
+                        #[weak(rename_to = obj)]
+                        self.obj(),
+                        #[upgrade_or]
+                        glib::Propagation::Proceed,
+                        move |_, event| {
+                            obj.imp().snap_press(event.event_type());
+                            glib::Propagation::Proceed
+                        }
+                    ));
+                    target.add_controller(legacy.clone());
+                    snap.held = Some((target, legacy.upcast()));
+                }
+            }
+        }
+
+        /// A button or finger went down or up on the scrolled window.
+        fn snap_press(&self, kind: gdk::EventType) {
+            let mut snap = self.snap.borrow_mut();
+            match kind {
+                gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => {
+                    snap.pressed += 1;
+                    // The user takes hold: stop settling, and don't start while held.
+                    if let Some((_, tick)) = snap.anim.take() {
+                        tick.remove();
+                    }
+                    snap.setting = None;
+                    if let Some(id) = snap.timeout.take() {
+                        id.remove();
+                    }
+                }
+                gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd | gdk::EventType::TouchCancel if snap.pressed > 0 => {
+                    snap.pressed -= 1;
+                    if snap.pressed == 0 {
+                        self.schedule_snap(&mut snap);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// Snap once the view has stood still for a moment.
+        fn schedule_snap(&self, snap: &mut SnapState) {
+            if let Some(id) = snap.timeout.take() {
+                id.remove();
+            }
+            let id = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(SNAP_DELAY_MS),
+                glib::clone!(#[weak(rename_to = obj)] self.obj(), move || {
+                    obj.imp().snap.borrow_mut().timeout = None;
+                    obj.imp().snap_now();
+                }),
+            );
+            snap.timeout = Some(id);
+        }
+
+        /// The view scrolled: unless it was the snap animation, wait for scrolling to stop
+        /// (kinetic scrolling keeps changing the value), then settle on a child.
+        fn snap_value_changed(&self, adjustment: &gtk::Adjustment) {
+            let mut snap = self.snap.borrow_mut();
+            if snap.setting.is_some_and(|v| (v - adjustment.value()).abs() < 0.5) {
+                return;
+            }
+            // The user scrolls: stop settling, and wait again.
+            if let Some((_, tick)) = snap.anim.take() {
+                tick.remove();
+            }
+            snap.setting = None;
+            if let Some(id) = snap.timeout.take() {
+                id.remove();
+            }
+            // Held (a scrollbar, a finger): wait for the release.
+            if snap.pressed == 0 {
+                self.schedule_snap(&mut snap);
+            }
+        }
+
+        /// The scroll value that puts the nearest child's start edge on the view's start
+        /// edge (end edges in right to left), if it isn't there already.
+        pub(super) fn snap_target(&self) -> Option<f64> {
+            let snap = self.snap.borrow();
+            let (axis, (adjustment, _)) = (snap.axis?, snap.watched.as_ref()?);
+            let (view, _) = self.scrollable()?;
+            let obj = self.obj();
+            let horizontal = axis == gtk::Orientation::Horizontal;
+            let rtl = horizontal && obj.direction() == gtk::TextDirection::Rtl;
+            let value = adjustment.value();
+            let page = adjustment.page_size();
+            let best = snap
+                .edges
+                .iter()
+                .filter_map(|&e| {
+                    let point = if horizontal { graphene::Point::new(e as f32, 0.0) } else { graphene::Point::new(0.0, e as f32) };
+                    let p = obj.compute_point(&view, &point)?;
+                    let at = if horizontal { p.x() } else { p.y() } as f64;
+                    // Where the view's start (or end) edge is in the view: 0 (or the page).
+                    let delta = if rtl { at - page } else { at };
+                    Some(value + delta)
+                })
+                .map(|v| v.clamp(adjustment.lower(), adjustment.upper() - page))
+                .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))?;
+            ((best - value).abs() >= 0.5).then_some(best)
+        }
+
+        /// Settle on the nearest child with a spring (no overshoot), or at once without
+        /// animations.
+        fn snap_now(&self) {
+            let Some(target) = self.snap_target() else { return };
+            let Some(adjustment) = self.snap.borrow().watched.as_ref().map(|(a, _)| a.clone()) else { return };
+            if !self.animations_enabled() {
+                self.snap.borrow_mut().setting = Some(target);
+                adjustment.set_value(target);
+                return;
+            }
+            let (_, mass, stiffness) = self.params().parts();
+            let mut spring = Spring::at_rest(adjustment.value());
+            let start = std::time::Instant::now();
+            spring.retarget(SpringParams::new(1.0, mass, stiffness), 0.0, target);
+            let tick = self.obj().add_tick_callback(move |obj, _| {
+                let imp = obj.imp();
+                let t = start.elapsed().as_secs_f64() * imp.time_scale.get();
+                let Some(adjustment) = imp.snap.borrow().watched.as_ref().map(|(a, _)| a.clone()) else {
+                    imp.snap.borrow_mut().anim = None;
+                    return glib::ControlFlow::Break;
+                };
+                let done = spring.is_settled(t);
+                let value = if done { spring.target() } else { spring.value(t) };
+                imp.snap.borrow_mut().setting = Some(value);
+                adjustment.set_value(value);
+                if done {
+                    let mut snap = imp.snap.borrow_mut();
+                    snap.anim = None;
+                    snap.setting = None;
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+            if let Some((_, old)) = self.snap.borrow_mut().anim.replace((spring, tick)) {
+                old.remove();
             }
         }
 
@@ -1689,13 +2114,38 @@ mod imp {
             glib::ControlFlow::Continue
         }
 
-        fn keyboard_move(&self, direction: Move) {
+        /// The layout's answer to a keyboard step from child `from` (an index among all
+        /// children), on the children's final places; `skip` leaves children out as
+        /// targets (the cursor skips insensitive ones).
+        pub(super) fn navigate(&self, from: usize, step: Navigation, count: u32, skip: &dyn Fn(&AnimatedLayoutItem) -> bool) -> Option<usize> {
             let obj = self.obj();
+            let layout = self.layout.borrow().clone();
+            let all = self.final_rects();
+            let items = self.items();
+            // The layout sees only the children that take space.
+            let shown: Vec<usize> = (0..all.len()).filter(|&n| all[n].is_some()).collect();
+            let rects: Vec<Option<Rect>> = shown.iter().map(|&n| all[n].filter(|_| n == from || !skip(&items[n]))).collect();
+            let orientation = layout.orientation();
+            let page = self
+                .scrollable()
+                .and_then(|(_, s)| if orientation == gtk::Orientation::Horizontal { s.hadjustment() } else { s.vadjustment() })
+                .map_or(100.0, |a| a.page_increment());
+            let cx = NavigationContext { rects: &rects, rtl: obj.direction() == gtk::TextDirection::Rtl, page, orientation };
+            let mut at = shown.iter().position(|&n| n == from)?;
+            for _ in 0..count.max(1) {
+                at = layout.navigate(&cx, at, step)?;
+            }
+            Some(shown[at]).filter(|&to| to != from)
+        }
+
+        fn keyboard_move(&self, direction: Navigation) {
+            let obj = self.obj();
+            if !self.features.get().contains(LayoutFeatures::REORDER) {
+                return;
+            }
             let Some(item) = obj.focus_child().and_downcast::<AnimatedLayoutItem>() else { return };
             let Some(from) = self.index_of(item.upcast_ref()) else { return };
-            let rects = self.compute_layout(obj.width() as f64).0;
-            let rtl = obj.direction() == gtk::TextDirection::Rtl;
-            let Some(to) = reorder_target(&rects, from, direction, rtl) else {
+            let Some(to) = self.navigate(from, direction, 1, &|_| false) else {
                 obj.error_bell();
                 return;
             };
@@ -1743,7 +2193,8 @@ mod imp {
         pub(super) fn scroll_to_item(&self, item: &AnimatedLayoutItem) {
             let obj = self.obj();
             let Some(index) = self.index_of(item.upcast_ref()) else { return };
-            let Some(rect) = self.compute_layout(obj.width() as f64).0[index] else { return };
+            let Some(rect) = self.final_rects()[index] else { return };
+            let (margin_x, margin_y) = self.layout.borrow().scroll_margins();
             let mut ancestor = obj.parent();
             while let Some(widget) = ancestor {
                 if let Some(scrollable) = widget.dynamic_cast_ref::<gtk::Scrollable>() {
@@ -1754,12 +2205,12 @@ mod imp {
                         return;
                     };
                     for (adjustment, start, size, spacing) in [
-                        (scrollable.vadjustment(), p.y() as f64, rect.h, self.row_spacing.get()),
-                        (scrollable.hadjustment(), p.x() as f64, rect.w, self.column_spacing.get()),
+                        (scrollable.vadjustment(), p.y() as f64, rect.h, margin_y),
+                        (scrollable.hadjustment(), p.x() as f64, rect.w, margin_x),
                     ] {
                         let Some(adjustment) = adjustment else { continue };
                         // With the spacing around it, so it doesn't sit flush on the edge.
-                        let margin = (spacing as f64).min((adjustment.page_size() - size) / 2.0).max(0.0);
+                        let margin = spacing.min((adjustment.page_size() - size) / 2.0).max(0.0);
                         if size <= adjustment.page_size() {
                             let start = start + adjustment.value() - margin;
                             adjustment.clamp_page(start, start + size + 2.0 * margin);
@@ -1787,14 +2238,14 @@ mod imp {
         }
 
         pub(super) fn unselect_all_internal(&self) -> bool {
-            if self.selection_mode.get() == gtk::SelectionMode::None {
+            if self.effective_selection_mode() == gtk::SelectionMode::None {
                 return false;
             }
             self.items().iter().fold(false, |dirty, item| item.set_selected(false) | dirty)
         }
 
         pub(super) fn select_child_internal(&self, item: &AnimatedLayoutItem) {
-            let mode = self.selection_mode.get();
+            let mode = self.effective_selection_mode();
             if item.is_selected() || mode == gtk::SelectionMode::None {
                 return;
             }
@@ -1810,7 +2261,7 @@ mod imp {
             if !item.is_selected() {
                 return;
             }
-            match self.selection_mode.get() {
+            match self.effective_selection_mode() {
                 gtk::SelectionMode::None => return,
                 gtk::SelectionMode::Multiple => {
                     item.set_selected(false);
@@ -1847,7 +2298,7 @@ mod imp {
         /// A click or a cursor move on `item`: `gtk_flow_box_update_selection`.
         pub(super) fn update_selection(&self, item: &AnimatedLayoutItem, modify: bool, extend: bool) {
             self.update_cursor(item);
-            match self.selection_mode.get() {
+            match self.effective_selection_mode() {
                 gtk::SelectionMode::None => return,
                 gtk::SelectionMode::Browse => {
                     self.unselect_all_internal();
@@ -1899,7 +2350,7 @@ mod imp {
 
         fn toggle_cursor_child(&self) {
             let Some(item) = self.cursor_item() else { return };
-            let mode = self.selection_mode.get();
+            let mode = self.effective_selection_mode();
             if matches!(mode, gtk::SelectionMode::Single | gtk::SelectionMode::Multiple) && item.is_selected() {
                 self.unselect_child_internal(&item);
             } else {
@@ -1908,7 +2359,7 @@ mod imp {
         }
 
         /// The nearest scrollable ancestor (the widget and its interface).
-        fn scrollable(&self) -> Option<(gtk::Widget, gtk::Scrollable)> {
+        pub(super) fn scrollable(&self) -> Option<(gtk::Widget, gtk::Scrollable)> {
             let mut ancestor = self.obj().parent();
             while let Some(widget) = ancestor {
                 if let Some(scrollable) = widget.dynamic_cast_ref::<gtk::Scrollable>() {
@@ -1922,24 +2373,30 @@ mod imp {
         /// `move-cursor`: `gtk_flow_box_move_cursor`, on the final places of the children.
         fn move_cursor(&self, step: gtk::MovementStep, count: i32, extend: bool, modify: bool) -> bool {
             let obj = self.obj();
-            let mut rects = self.compute_layout(obj.width() as f64).0;
+            let back = count < 0;
+            let (nav, repeat) = match step {
+                gtk::MovementStep::BufferEnds => (if back { Navigation::Start } else { Navigation::End }, 1),
+                gtk::MovementStep::DisplayLines => (if back { Navigation::Up } else { Navigation::Down }, count.unsigned_abs()),
+                gtk::MovementStep::Pages => (if back { Navigation::PageBackward } else { Navigation::PageForward }, 1),
+                // Visual positions are screen directions; the layout mirrors them.
+                _ => (if back { Navigation::Left } else { Navigation::Right }, count.unsigned_abs()),
+            };
             // Like GtkFlowBox, insensitive children are skipped.
-            for (rect, item) in rects.iter_mut().zip(self.items()) {
-                if !item.is_sensitive() {
-                    *rect = None;
-                }
-            }
-            let rtl = obj.direction() == gtk::TextDirection::Rtl;
-            let page = self.scrollable().and_then(|(_, s)| s.vadjustment()).map_or(100.0, |a| a.page_increment());
-            // A cursor on a child that is no longer shown (filtered out, hidden) counts as
-            // none, like a cursor that left.
-            let from = self.cursor_item().and_then(|c| self.index_of(c.upcast_ref())).filter(|&n| rects[n].is_some());
+            let skip = |item: &AnimatedLayoutItem| !item.is_sensitive();
+            // A cursor on a child that is no longer shown (filtered out, hidden) or
+            // insensitive counts as none, like a cursor that left.
+            let from = self.cursor_item().filter(|c| c.is_laid_out() && c.is_sensitive()).and_then(|c| self.index_of(c.upcast_ref()));
             let target = match from {
-                Some(from) => cursor_target(&rects, from, step, count, rtl, page),
-                None if step == gtk::MovementStep::BufferEnds => cursor_target(&rects, 0, step, count, rtl, page),
+                Some(from) => self.navigate(from, nav, repeat, &skip),
+                None if step == gtk::MovementStep::BufferEnds => {
+                    let items = self.items();
+                    items.iter().position(|i| i.is_laid_out()).and_then(|any| {
+                        self.navigate(any, nav, 1, &skip).or_else(|| (!skip(&items[any])).then_some(any))
+                    })
+                }
                 None => None,
             };
-            let Some(to) = target.filter(|&t| Some(t) != from) else {
+            let Some(to) = target else {
                 let direction = if count < 0 { gtk::DirectionType::Up } else { gtk::DirectionType::Down };
                 return obj.keynav_failed(direction);
             };
@@ -2022,9 +2479,13 @@ mod imp {
         /// ring of `:active` instead of `:selected`).
         fn update_rubberband_touched(&self) {
             let Some(rect) = self.rubberband.borrow().as_ref().map(RubberBand::rect) else { return };
-            let hit = |r: &Rect| r.x < rect.x + rect.w && rect.x < r.x + r.w && r.y < rect.y + rect.h && rect.y < r.y + r.h;
-            let touched: Vec<AnimatedLayoutItem> =
-                self.slots.borrow().iter().filter(|s| s.placed && s.item.is_laid_out() && hit(&s.current)).map(|s| s.item.clone()).collect();
+            let touched: Vec<AnimatedLayoutItem> = self
+                .slots
+                .borrow()
+                .iter()
+                .filter(|s| s.placed && s.item.is_laid_out() && s.drawn_bounds().intersects(&rect))
+                .map(|s| s.item.clone())
+                .collect();
             let (old_preview, preview) = {
                 let mut band = self.rubberband.borrow_mut();
                 let Some(band) = band.as_mut() else { return };
@@ -2058,7 +2519,7 @@ mod imp {
             }
             band.widget.unparent();
             obj.remove_css_class("rubberband-active");
-            if apply && self.selection_mode.get() == gtk::SelectionMode::Multiple {
+            if apply && self.effective_selection_mode() == gtk::SelectionMode::Multiple {
                 let items = self.items();
                 let selected: Vec<bool> = items.iter().map(|i| i.is_selected()).collect();
                 let touched: Vec<bool> = items.iter().map(|i| band.touched.contains(i)).collect();
@@ -2084,26 +2545,33 @@ mod imp {
             let Some(pointer) = self.drag_pointer() else { return };
             let speed = match self.scrollable() {
                 Some((view, scrollable)) => {
-                    let step = scrollable.vadjustment().map_or(0.0, |a| a.step_increment());
-                    let pos = obj.compute_point(&view, &graphene::Point::new(pointer.0 as f32, pointer.1 as f32)).map_or(0.0, |p| p.y() as f64);
-                    let size = view.height() as f64;
-                    if pos < -AUTOSCROLL_FAST_DISTANCE {
-                        -step / AUTOSCROLL_FACTOR_FAST
-                    } else if pos > size + AUTOSCROLL_FAST_DISTANCE {
-                        step / AUTOSCROLL_FACTOR_FAST
-                    } else if pos < 0.0 {
-                        -step / AUTOSCROLL_FACTOR
-                    } else if pos > size {
-                        step / AUTOSCROLL_FACTOR
-                    } else {
-                        0.0
-                    }
+                    let p = obj.compute_point(&view, &graphene::Point::new(pointer.0 as f32, pointer.1 as f32));
+                    let along = |adjustment: Option<gtk::Adjustment>, pos: f64, size: f64| {
+                        // Only a view that can scroll that way.
+                        let Some(a) = adjustment.filter(|a| a.upper() - a.lower() > a.page_size()) else { return 0.0 };
+                        let step = a.step_increment();
+                        if pos < -AUTOSCROLL_FAST_DISTANCE {
+                            -step / AUTOSCROLL_FACTOR_FAST
+                        } else if pos > size + AUTOSCROLL_FAST_DISTANCE {
+                            step / AUTOSCROLL_FACTOR_FAST
+                        } else if pos < 0.0 {
+                            -step / AUTOSCROLL_FACTOR
+                        } else if pos > size {
+                            step / AUTOSCROLL_FACTOR
+                        } else {
+                            0.0
+                        }
+                    };
+                    (
+                        along(scrollable.hadjustment(), p.map_or(0.0, |p| p.x() as f64), view.width() as f64),
+                        along(scrollable.vadjustment(), p.map_or(0.0, |p| p.y() as f64), view.height() as f64),
+                    )
                 }
-                None => 0.0,
+                None => (0.0, 0.0),
             };
             let mut auto = self.autoscroll.borrow_mut();
             auto.speed = speed;
-            if speed == 0.0 {
+            if speed == (0.0, 0.0) {
                 if let Some(id) = auto.tick.take() {
                     id.remove();
                 }
@@ -2117,17 +2585,23 @@ mod imp {
                 self.autoscroll.borrow_mut().tick.take();
                 return glib::ControlFlow::Break;
             }
-            let speed = self.autoscroll.borrow().speed;
-            let Some(adjustment) = self.scrollable().and_then(|(_, s)| s.vadjustment()) else { return glib::ControlFlow::Continue };
-            let before = adjustment.value();
-            adjustment.set_value(before + speed);
+            let (speed_x, speed_y) = self.autoscroll.borrow().speed;
+            let Some((_, scrollable)) = self.scrollable() else { return glib::ControlFlow::Continue };
+            let scroll = |adjustment: Option<gtk::Adjustment>, speed: f64| {
+                let Some(adjustment) = adjustment.filter(|_| speed != 0.0) else { return 0.0 };
+                let before = adjustment.value();
+                adjustment.set_value(before + speed);
+                adjustment.value() - before
+            };
             // The pointer stays put on screen, so it moves through the content.
-            let moved = adjustment.value() - before;
+            let moved = (scroll(scrollable.hadjustment(), speed_x), scroll(scrollable.vadjustment(), speed_y));
             if let Some(band) = self.rubberband.borrow_mut().as_mut() {
-                band.pointer.1 += moved;
+                band.pointer.0 += moved.0;
+                band.pointer.1 += moved.1;
             }
             let drag = self.reorder_drag.borrow_mut().as_mut().filter(|d| d.active).map(|d| {
-                d.pointer.1 += moved;
+                d.pointer.0 += moved.0;
+                d.pointer.1 += moved.1;
                 d.pointer
             });
             match drag {
@@ -2142,7 +2616,7 @@ mod imp {
 
         fn stop_autoscroll(&self) {
             let mut auto = self.autoscroll.borrow_mut();
-            auto.speed = 0.0;
+            auto.speed = (0.0, 0.0);
             if let Some(id) = auto.tick.take() {
                 id.remove();
             }
@@ -2266,8 +2740,8 @@ mod imp {
             let mut slot = Slot::new(recent.item, recent.widget, recent.wrapped);
             slot.model_item = Some(recent.model_item);
             self.insert_slot(slot, at);
-            if recent.selected && self.selection_mode.get() != gtk::SelectionMode::None {
-                if self.selection_mode.get() != gtk::SelectionMode::Multiple {
+            if recent.selected && self.effective_selection_mode() != gtk::SelectionMode::None {
+                if self.effective_selection_mode() != gtk::SelectionMode::Multiple {
                     self.unselect_all_internal();
                 }
                 item.set_selected(true);
@@ -2336,7 +2810,7 @@ mod imp {
             for item in self.items() {
                 self.apply_filter(&item);
             }
-            self.obj().queue_resize();
+            self.content_changed();
         }
 
         /// Filter an item out (it fades and shrinks away where it is, the others close the
@@ -2369,7 +2843,7 @@ mod imp {
                     }
                 }
             }
-            obj.queue_resize();
+            self.content_changed();
         }
 
         /// `gtk_flow_box_invalidate_sort`: put every child where the sort function says
@@ -2394,7 +2868,7 @@ mod imp {
                 items[n].insert_after(&*obj, previous);
                 previous = Some(&items[n]);
             }
-            obj.queue_resize();
+            self.content_changed();
         }
 
         /// `gtk_flow_box_child_changed`: sort and filter one item again.
@@ -2411,6 +2885,8 @@ mod imp {
             if let Some(slot) = self.slots.borrow_mut().iter_mut().find(|s| &s.item == item) {
                 slot.pinned = position;
             }
+            // Only places change, not sizes: no need to measure again.
+            self.content_dirty.set(true);
             self.obj().queue_allocate();
         }
 
@@ -2418,7 +2894,7 @@ mod imp {
         /// to reorder. True if it may.
         pub(super) fn reorder_drag_begin(&self, x: f64, y: f64) -> bool {
             self.reorder_drag_end(true);
-            if !self.reorderable.get() {
+            if !self.reorderable.get() || !self.features.get().contains(LayoutFeatures::REORDER) {
                 return false;
             }
             let obj = self.obj();
@@ -2621,13 +3097,15 @@ impl AnimatedLayout {
     /// `GtkFlowBox::child_at_pos`.
     pub fn child_at_pos(&self, x: f64, y: f64) -> Option<AnimatedLayoutItem> {
         let slots = self.imp().slots.borrow();
-        let shown = || slots.iter().filter(|s| s.item.is_laid_out() && s.current.contains(x, y));
-        // Same layers as drawing: dragged, then moving, then at rest.
-        shown()
-            .find(|s| s.pinned.is_some())
-            .or_else(|| shown().find(|s| !s.settled))
-            .or_else(|| shown().next())
-            .map(|s| s.item.clone())
+        let layer = |s: &Slot| if s.pinned.is_some() { 2 } else if s.settled { 0 } else { 1 };
+        // Topmost first: the layout's drawing order, then dragged, moving, at rest; the
+        // first in child order among equals, as before.
+        slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.item.is_laid_out() && s.drawn_at(x, y))
+            .max_by_key(|(n, s)| (s.z, layer(s), std::cmp::Reverse(*n)))
+            .map(|(_, s)| s.item.clone())
     }
 
     pub fn set_child_layout(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) {
@@ -2647,7 +3125,7 @@ impl AnimatedLayout {
 
     /// The child whose final slot (not where it's drawn now) contains the point.
     pub fn child_at_slot(&self, x: f64, y: f64) -> Option<gtk::Widget> {
-        let (rects, _) = self.imp().compute_layout(self.width() as f64);
+        let rects = self.imp().final_rects();
         let slots = self.imp().slots.borrow();
         slots.iter().zip(rects).find(|(_, r)| r.is_some_and(|r| r.contains(x, y))).map(|(s, _)| s.widget.clone())
     }
@@ -2678,7 +3156,7 @@ impl AnimatedLayout {
     /// Something the layout depends on changed (e.g. a child's natural height):
     /// animate every child to its new rectangle.
     pub fn relayout(&self) {
-        self.queue_resize();
+        self.imp().content_changed();
     }
 
     /// Spring for changes from now on; springs already running keep theirs. Sets the
@@ -2703,20 +3181,68 @@ impl AnimatedLayout {
         }
     }
 
-    /// The number of columns the layout uses now (`columns`, or what fits with
-    /// `columns` 0; 1 in List).
-    pub fn columns_in_use(&self) -> u32 {
+    /// The layout says something it depends on changed (`layout_changed`).
+    pub(crate) fn layout_changed(&self) {
+        self.imp().content_changed();
+    }
+
+    /// The layout's features or roles changed (`features_changed`).
+    pub(crate) fn layout_features_changed(&self) {
+        self.imp().apply_layout_features();
+    }
+
+    /// Run `f` with the children as the layout sees them (those that take space, in
+    /// order), for code outside the layout pass that asks the layout something.
+    pub fn with_layout_children<R>(&self, f: impl FnOnce(&LayoutChildren) -> R) -> R {
+        self.imp().with_children(f)
+    }
+
+    /// Every child's final box at the current size, in child order (`None` for children
+    /// that take no space), where the layout puts it (not where it is drawn mid-flight).
+    pub fn final_rects(&self) -> Vec<Option<Rect>> {
+        self.imp().final_rects()
+    }
+
+    /// Where a child is drawn right now: its box, the layout's transform and opacity.
+    pub fn drawn_placement(&self, widget: &impl IsA<gtk::Widget>) -> Option<ChildPlacement> {
+        let widget = widget.as_ref();
+        let slots = self.imp().slots.borrow();
+        slots.iter().find(|s| s.matches(widget)).map(|s| ChildPlacement {
+            rect: s.current,
+            transform: s.current_tf,
+            opacity: s.current_opacity,
+            z: s.z,
+        })
+    }
+
+    /// How much of the container a scrolling ancestor shows in `orientation`, if the
+    /// container can scroll that way (see `LayoutChildren::scroll_extent`).
+    pub fn scroll_extent(&self, orientation: gtk::Orientation) -> Option<f64> {
         let imp = self.imp();
-        let slots = imp.slots.borrow();
-        let (infos, widths): (Vec<ChildLayout>, Vec<layouts::SizeRange>) = slots
-            .iter()
-            .filter(|s| s.item.is_laid_out())
-            .map(|s| {
-                let (min, nat, _, _) = s.item.measure(gtk::Orientation::Horizontal, -1);
-                (s.item.child_layout(), (min as f64, nat as f64))
-            })
-            .unzip();
-        layouts::columns_at(&imp.config(), &infos, &widths, self.width() as f64)
+        let (view, _) = imp.scrollable()?;
+        // Inside a scrolled window, only if its policy lets it scroll that way.
+        let mut ancestor = view.parent();
+        while let Some(widget) = ancestor {
+            if let Some(sw) = widget.downcast_ref::<gtk::ScrolledWindow>() {
+                let (h, v) = sw.policy();
+                let policy = if orientation == gtk::Orientation::Horizontal { h } else { v };
+                if policy == gtk::PolicyType::Never {
+                    return None;
+                }
+                break;
+            }
+            ancestor = widget.parent();
+        }
+        let extent = if orientation == gtk::Orientation::Horizontal { view.width() } else { view.height() } as f64;
+        if imp.measuring.get() {
+            // The first value seen since the last resize: GTK keeps the measurements made
+            // with it until a resize is queued, even when other measurements see a newer one.
+            let mut seen = imp.measure_extent.get();
+            seen[(orientation == gtk::Orientation::Vertical) as usize].get_or_insert(extent);
+            imp.measure_extent.set(seen);
+            imp.watch_extent();
+        }
+        Some(extent)
     }
 
     // Filtering and sorting, like GtkFlowBox.
@@ -2860,7 +3386,7 @@ impl AnimatedLayout {
     /// Select every shown child (multiple mode only).
     pub fn select_all(&self) {
         let imp = self.imp();
-        if imp.selection_mode.get() == gtk::SelectionMode::Multiple && imp.select_all_between(None, None, false) {
+        if imp.effective_selection_mode() == gtk::SelectionMode::Multiple && imp.select_all_between(None, None, false) {
             imp.selection_changed();
         }
     }
@@ -2868,7 +3394,7 @@ impl AnimatedLayout {
     /// Unselect every child (not in browse mode, which always keeps one).
     pub fn unselect_all(&self) {
         let imp = self.imp();
-        if imp.selection_mode.get() != gtk::SelectionMode::Browse && imp.unselect_all_internal() {
+        if imp.effective_selection_mode() != gtk::SelectionMode::Browse && imp.unselect_all_internal() {
             imp.selection_changed();
         }
     }
@@ -2981,74 +3507,6 @@ impl AnimatedLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn r(x: f64, y: f64) -> Option<Rect> {
-        Some(Rect { x, y, w: 100.0, h: 100.0 })
-    }
-
-    /// A 3-column grid: 0 1 2 / 3 (hidden) 5 / 6
-    fn grid() -> Vec<Option<Rect>> {
-        vec![r(0.0, 0.0), r(110.0, 0.0), r(220.0, 0.0), r(0.0, 110.0), None, r(110.0, 110.0), r(0.0, 220.0)]
-    }
-
-    #[test]
-    fn left_and_right_step_through_the_order_and_mirror_for_rtl() {
-        let g = grid();
-        assert_eq!(reorder_target(&g, 1, Move::Right, false), Some(2));
-        assert_eq!(reorder_target(&g, 1, Move::Left, false), Some(0));
-        // Hidden children are skipped.
-        assert_eq!(reorder_target(&g, 3, Move::Right, false), Some(5));
-        assert_eq!(reorder_target(&g, 5, Move::Left, false), Some(3));
-        // In right-to-left, the order runs leftwards: Left goes forward.
-        assert_eq!(reorder_target(&g, 1, Move::Left, true), Some(2));
-        assert_eq!(reorder_target(&g, 1, Move::Right, true), Some(0));
-        // At the ends there is nowhere to go.
-        assert_eq!(reorder_target(&g, 0, Move::Left, false), None);
-        assert_eq!(reorder_target(&g, 6, Move::Right, false), None);
-    }
-
-    #[test]
-    fn up_and_down_go_to_the_child_above_or_below() {
-        let g = grid();
-        assert_eq!(reorder_target(&g, 5, Move::Up, false), Some(1));
-        assert_eq!(reorder_target(&g, 1, Move::Down, false), Some(5));
-        assert_eq!(reorder_target(&g, 0, Move::Down, false), Some(3));
-        assert_eq!(reorder_target(&g, 3, Move::Down, false), Some(6));
-        // Nothing below column 3: the nearest row below, closest column.
-        assert_eq!(reorder_target(&g, 2, Move::Down, false), Some(5));
-        assert_eq!(reorder_target(&g, 0, Move::Up, false), None);
-        assert_eq!(reorder_target(&g, 6, Move::Down, false), None);
-    }
-
-    #[test]
-    fn start_and_end() {
-        let g = grid();
-        assert_eq!(reorder_target(&g, 5, Move::Start, false), Some(0));
-        assert_eq!(reorder_target(&g, 5, Move::End, false), Some(6));
-        assert_eq!(reorder_target(&g, 0, Move::Start, false), None);
-    }
-
-    #[test]
-    fn cursor_moves_like_flowbox() {
-        use gtk::MovementStep as Step;
-        let g = grid();
-        // Positions: through the order, skipping hidden children, mirrored for RTL.
-        assert_eq!(cursor_target(&g, 3, Step::VisualPositions, 1, false, 100.0), Some(5));
-        assert_eq!(cursor_target(&g, 3, Step::VisualPositions, 1, true, 100.0), Some(2));
-        assert_eq!(cursor_target(&g, 0, Step::VisualPositions, 2, false, 100.0), Some(2));
-        assert_eq!(cursor_target(&g, 0, Step::VisualPositions, -1, false, 100.0), None);
-        // Lines: the child above or below.
-        assert_eq!(cursor_target(&g, 5, Step::DisplayLines, -1, false, 100.0), Some(1));
-        assert_eq!(cursor_target(&g, 0, Step::DisplayLines, 2, false, 100.0), Some(6));
-        // Buffer ends: first and last shown child.
-        assert_eq!(cursor_target(&g, 5, Step::BufferEnds, -1, false, 100.0), Some(0));
-        assert_eq!(cursor_target(&g, 0, Step::BufferEnds, 1, false, 100.0), Some(6));
-        // Pages: as far as a page goes, at least one line.
-        assert_eq!(cursor_target(&g, 6, Step::Pages, -1, false, 250.0), Some(0));
-        assert_eq!(cursor_target(&g, 6, Step::Pages, -1, false, 50.0), Some(3));
-        assert_eq!(cursor_target(&g, 1, Step::Pages, 1, false, 500.0), Some(6));
-        assert_eq!(cursor_target(&[], 0, Step::BufferEnds, 1, false, 100.0), None);
-    }
 
     #[test]
     fn rubberband_selects_like_flowbox() {
