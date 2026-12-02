@@ -51,10 +51,38 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [ ] Drags between containers (`GtkDragSource` / `GtkDropTarget`, a content provider for
       the item), e.g. moving a tile from one `AnimatedLayout` to another
 - [ ] Decide: Grid with `homogeneous` off could size each row on its own, like
-      `GtkFlowBox`'s lines; kept as before (all rows alike) so existing grids don't change
+      `GtkFlowBox`'s lines; kept as before (all rows alike) so existing grids don't change.
+      The custom-layout redesign below settles it: a Grid layout and a Flow layout
 - [ ] Accessibility: GTK implements the AT-SPI `Selection` interface only for its own
       widget types (`gtkatspiselection.c`), so screen readers get per-item `selected`
       states but can't select through AT-SPI; needs a `GtkAccessible` hook upstream
+
+## Architecture
+
+- [ ] **Custom layouts.** `AnimatedLayout` keeps the shared machinery (springs and
+      retargeting, size modes, removal fade, selection, accessibility, keyboard, drag,
+      `bind_model`, filter and sort); the arrangement becomes a public, pluggable layout
+      object (like `GtkLayoutManager` or `RecyclerView.LayoutManager`), switchable at run
+      time with animation. Any layout must be possible, not only tiles:
+  - [ ] Measure in both directions and place each child with a full transform (not only
+        a rectangle), plus opacity and drawing order, all animated
+  - [ ] Not tied to vertical flow and vertical scrolling: horizontal rows, fixed canvases
+  - [ ] The layout answers keyboard navigation (the next child in a direction) and the
+        accessible role (list, grid, group or none), with defaults
+  - [ ] Tile features (selection, drag to reorder, spans, list semantics) are opt-in for
+        layouts that want them
+  - [ ] Built-in layouts on the same public interface: Grid (rows alike), Flow (each row
+        sized on its own, like `GtkFlowBox`), List, Masonry, Featured, and a test layout
+        far from tiles (e.g. side-by-side panes that turn into a horizontal snap-scrolling
+        row when narrow) to prove the interface is general
+  - [ ] Find out whether the animation can also wrap GTK's own layout managers
+        (`GtkBoxLayout`, `GtkGridLayout`, custom ones), so plain containers glide too
+- [ ] **A library crate.** Split the container, layouts, springs and `FastLabel` out of
+      `gtk-smth-prototype` into a library crate (demos stay separate), with versions and
+      docs, so apps can depend on it through git
+- [ ] **A virtualized mode** for long lists (thousands of items): create widgets only for
+      the visible part and recycle them, like `GtkListView` / `GtkGridView`, keeping the
+      animations, selection and accessibility of the non-virtual container
 
 ## Animation features
 
@@ -66,15 +94,17 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [ ] **Shared element transitions**, like Android: an element (a card, an image, a
       title) moves and morphs from one screen or container into another, e.g. a tile
       opening into a detail page and back, instead of the old view cutting to the new one
-  - [ ] Research the Android View system: the transition framework (`ChangeBounds`,
+  - [x] Research the Android View system: the transition framework (`ChangeBounds`,
         `ChangeTransform`, `ChangeImageTransform`, `ChangeClipBounds`), shared element
         transitions between activities and fragments (`transitionName`,
         `postponeEnterTransition`), and how views are drawn in the overlay during the
         transition
-  - [ ] Research Jetpack Compose: `SharedTransitionLayout`, `Modifier.sharedElement` and
+  - [x] Research Jetpack Compose: `SharedTransitionLayout`, `Modifier.sharedElement` and
         `sharedBounds`, `rememberSharedContentState`, `boundsTransform`, the resize modes
         (scale to bounds vs re-measure to bounds), overlay rendering, and how it builds on
         lookahead layout and `AnimatedVisibility` / `AnimatedContent`
+  - Notes for both, plus what GTK 4.22 / libadwaita 1.9 offer, are in
+    [shared-elements.md](shared-elements.md). The design step is deferred for now
   - [ ] Take the best ideas from both and design it for GTK4 / libadwaita: matching
         elements by key across widget trees, drawing the element above both views while it
         moves, interruption and retargeting with springs like the rest of the prototype,
