@@ -122,7 +122,22 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       docs, so apps can depend on it through git
 - [ ] **A virtualized mode** for long lists (thousands of items): create widgets only for
       the visible part and recycle them, like `GtkListView` / `GtkGridView`, keeping the
-      animations, selection and accessibility of the non-virtual container
+      animations, selection and accessibility of the non-virtual container: live
+      arrivals grow in, deletes fade, filter changes and moves animate, rows keep being
+      recycled
+- [ ] **Springs on their own.** The closed-form springs with retargeting as a small API
+      that needs no container, for apps that draw their own content (a cairo canvas:
+      zoom, items settling after a drop, page changes) and for one-off values
+- [ ] **Motion presets and reduced motion.** Named spring and easing presets (including
+      Material 3's standard/emphasized springs and 150/300/450 ms emphasized easing, so
+      Linux apps can match their Android versions), and one switch that follows
+      `gtk-enable-animations` and `gtk-interface-reduced-motion` (crossfade or instant)
+- [ ] **Frame-pacing guard.** An animation started in a slow frame (one that builds many
+      widgets or decodes pictures) must not jump: start timing from the first presented
+      frame
+- [ ] **A test layout like a tab strip:** variable-width items in groups, a live drag
+      where the others glide into their slots, open/close/pin animated, scrolling when
+      too many
 
 ## Findings from the layout interface
 
@@ -165,6 +180,11 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [ ] Animate hiding a child (GTK unmaps it at once, so there is nothing to draw; would need
       a picture taken before it hides)
 - [ ] Per-tile size mode, and a crossfade option for content that changes
+- [ ] **Move expensive children as a picture.** A mode where a child with costly layout
+      (long markdown, rich text, many labels) is laid out once at its final size and only
+      moved, scaled, clipped or faded while it animates, never re-laid out per frame
+- [ ] **Animate a widget that moves to another container:** it starts from its old
+      on-screen place instead of jumping (the receiving side measures where it was)
 - [ ] **Shared element transitions**, like Android: an element (a card, an image, a
       title) moves and morphs from one screen or container into another, e.g. a tile
       opening into a detail page and back, instead of the old view cutting to the new one
@@ -197,6 +217,17 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
   - [ ] Build the transition on those shared modules so it works with any widget, and
         with `AnimatedLayout` too: a tile moving within the grid and a tile flying to a
         detail page should feel the same
+  - [ ] Requirements found in real apps:
+    - [ ] The target can be a row in a virtualized list that isn't built or mapped yet,
+          or gets recycled mid-flight; fall back (rise and fade) when the target is lost
+    - [ ] The source can be a rectangle plus a picture from a custom-drawn widget (a
+          cairo canvas), not only a widget
+    - [ ] Into and out of dialogs (`adw::Dialog`) and, if possible, other windows; drawn
+          on a layer above both
+    - [ ] Re-measure the target every frame (it may still be moving or revealing), and
+          never re-wrap the flying text
+    - [ ] Container transform: an element (thumbnail, button, row) grows into a card,
+          dialog or detail page and shrinks back
   - [ ] Build it into the demo (a tile opening into a detail view and back)
 
 ## Performance
