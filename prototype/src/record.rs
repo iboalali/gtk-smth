@@ -30,6 +30,8 @@ impl Recorder {
         let mut child = Command::new("ffmpeg")
             .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "bgra"])
             .args(["-s", &format!("{width}x{height}"), "-r", "60", "-i", "-"])
+            // x264's 4:2:0 needs even sizes; a window can be odd (constrained by the screen).
+            .args(["-vf", "crop=trunc(iw/2)*2:trunc(ih/2)*2"])
             .args(["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"])
             .arg(path)
             .stdin(Stdio::piped())

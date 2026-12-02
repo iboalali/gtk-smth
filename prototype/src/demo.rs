@@ -477,7 +477,11 @@ impl Demo {
     // others move to make room, all with the 400 ms drag spring.
 
     fn drag_begin(&self, x: f64, y: f64) {
-        let drag = self.tile_at(x, y).map(|tile| Drag {
+        // Presses on a tile's buttons stay with the buttons.
+        let on_button = self.widget().pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|w| {
+            std::iter::successors(Some(w), |w| w.parent()).any(|w| w.is::<gtk::Button>())
+        });
+        let drag = self.tile_at(x, y).filter(|_| !on_button).map(|tile| Drag {
             tile_start: self.tile_position(&tile),
             tile,
             pointer_start: (x, y),
@@ -589,6 +593,12 @@ impl Demo {
 
     fn remove_tile(self: &Rc<Self>, tile: &Rc<Tile>) {
         let Some(index) = self.tiles.borrow().iter().position(|t| Rc::ptr_eq(t, tile)) else { return };
+        // A removed child leaves the container's selection (like GtkFlowBox); Undo puts it
+        // back selected if it was.
+        let was_selected = match &self.host {
+            Host::Prototype(grid) => grid.item_for(tile.widget()).is_some_and(|i| i.is_selected()),
+            Host::Libadwaita(_) => false,
+        };
         self.tiles.borrow_mut().remove(index);
         match &self.host {
             Host::Libadwaita(h) => {
@@ -610,14 +620,14 @@ impl Demo {
         let (d, t) = (Rc::downgrade(self), tile.clone());
         toast.connect_button_clicked(move |_| {
             if let Some(d) = d.upgrade() {
-                d.restore_tile(&t, index);
+                d.restore_tile(&t, index, was_selected);
             }
         });
         self.toasts.add_toast(toast);
     }
 
-    /// Put a removed tile back at `index`.
-    fn restore_tile(&self, tile: &Rc<Tile>, index: usize) {
+    /// Put a removed tile back at `index` (and select it again).
+    fn restore_tile(&self, tile: &Rc<Tile>, index: usize, select: bool) {
         if self.tiles.borrow().iter().any(|t| Rc::ptr_eq(t, tile)) {
             return;
         }
@@ -630,6 +640,9 @@ impl Demo {
             }
             Host::Prototype(grid) => {
                 grid.insert(tile.widget(), index as i32, tile.child_layout());
+                if select {
+                    grid.select_child(tile.widget());
+                }
             }
         }
         self.relayout();
@@ -785,7 +798,7 @@ pub fn run(variant: Variant) -> glib::ExitCode {
         Variant::Prototype => "org.example.TilesPrototype",
     };
     // Scripted runs must not hand off to an already open instance of the same app.
-    let scripted = ["PROTO_BENCH", "PROTO_DRAG", "PROTO_SHOWCASE", "PROTO_FEATURES"].iter().any(|v| std::env::var_os(v).is_some());
+    let scripted = ["PROTO_BENCH", "PROTO_DRAG", "PROTO_SHOWCASE", "PROTO_FEATURES", "PROTO_SELECTION"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id(id).flags(flags).build();
     app.connect_startup(|_| {
@@ -844,8 +857,11 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         });
     }
 
-    // Drag a tile to move it. Presses on the tile's buttons stay with the buttons.
+    // Drag a tile to move it. Presses on the tile's buttons stay with the buttons. In the
+    // capture phase, so a drag that starts on a tile is ours before the container's rubber
+    // band (bubble phase, like GtkGridView's) sees it; from the gaps it is a rubber band.
     let gesture = gtk::GestureDrag::new();
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
     let d = Rc::downgrade(&demo);
     gesture.connect_drag_begin(move |_, x, y| {
         if let Some(d) = d.upgrade() {
@@ -945,6 +961,30 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         for w in [&rtl, &hide, &scroll] {
             menu.append(w);
         }
+        // Selection, as in GtkFlowBox. The demo starts like a file manager: multiple
+        // selection (click, Ctrl/Shift click, rubber band from the gaps), double click
+        // activates.
+        const SELECTION: [gtk::SelectionMode; 4] =
+            [gtk::SelectionMode::None, gtk::SelectionMode::Single, gtk::SelectionMode::Browse, gtk::SelectionMode::Multiple];
+        let selection = gtk::DropDown::from_strings(&["No selection", "Single", "Browse", "Multiple"]);
+        selection.set_tooltip_text(Some("Selection mode"));
+        selection.connect_selected_notify(glib::clone!(#[weak] grid, move |d| {
+            grid.set_selection_mode(SELECTION[(d.selected() as usize).min(3)]);
+        }));
+        // PROTO_SELECTION_MODE=none|single|browse|multiple (default multiple).
+        let start_mode = match std::env::var("PROTO_SELECTION_MODE").as_deref() {
+            Ok("none") => 0,
+            Ok("single") => 1,
+            Ok("browse") => 2,
+            _ => 3,
+        };
+        selection.set_selected(start_mode);
+        let single_click = gtk::CheckButton::with_label("Activate on single click");
+        grid.bind_property("activate-on-single-click", &single_click, "active").bidirectional().sync_create().build();
+        grid.set_activate_on_single_click(false);
+        menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        menu.append(&selection);
+        menu.append(&single_click);
         let popover = gtk::Popover::builder().child(&menu).build();
         let button = gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("View").popover(&popover).build();
         header.pack_end(&button);
@@ -972,15 +1012,43 @@ fn build_ui(app: &adw::Application, variant: Variant) {
     // Frame stats, measured the same way for both variants.
     let d = Rc::downgrade(&demo);
     let stats = FrameStats::attach(&demo.widget(), move || d.upgrade().is_some_and(|d| d.is_animating()));
-    let stats_label = gtk::Label::builder().xalign(0.0).hexpand(true).css_classes(["caption", "numeric"]).build();
+    // Labels ellipsize, so longer text never makes the window wider.
+    let stats_label = gtk::Label::builder()
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["caption", "numeric"])
+        .build();
     let reset = gtk::Button::builder().label("Reset stats").css_classes(["flat"]).build();
     let s = stats.clone();
     reset.connect_clicked(move |_| s.reset());
     let bottom = gtk::Box::builder().spacing(6).margin_start(12).margin_end(12).margin_top(3).margin_bottom(3).build();
     bottom.append(&stats_label);
-    if matches!(demo.host, Host::Prototype(_)) {
+    if let Host::Prototype(grid) = &demo.host {
+        // What's selected, and the last tile activated.
+        let selection_label = gtk::Label::builder().ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["caption", "numeric"]).build();
+        let activated: Rc<RefCell<String>> = Rc::default();
+        let update = glib::clone!(#[weak] selection_label, #[strong] activated, move |grid: &AnimatedLayout| {
+            let n = grid.selected_children().len();
+            let mut text = if n == 0 { "nothing selected".to_string() } else { format!("{n} selected") };
+            if !activated.borrow().is_empty() {
+                text.push_str(&format!(" · activated {}", activated.borrow()));
+            }
+            selection_label.set_label(&text);
+        });
+        update(grid);
+        let u = update.clone();
+        grid.connect_selected_children_changed(move |g| u(g));
+        let (a, d) = (activated.clone(), Rc::downgrade(&demo));
+        grid.connect_child_activated(move |g, item| {
+            let title = d.upgrade().and_then(|d| d.tiles.borrow().iter().find(|t| Some(t.widget()) == item.child().as_ref()).map(|t| t.title()));
+            a.replace(title.unwrap_or_default());
+            update(g);
+        });
+        bottom.append(&selection_label);
         let hint = gtk::Label::builder()
-            .label("Alt+Shift+arrows move the focused tile")
+            .label("Alt+Shift+arrows move the focused tile · Ctrl+A selects all")
+            .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["caption", "dim-label"])
             .build();
         bottom.append(&hint);
@@ -1016,8 +1084,10 @@ fn build_ui(app: &adw::Application, variant: Variant) {
         run_drag_test(app, &window, &demo, &stats);
     } else if let Some(path) = std::env::var_os("PROTO_SHOWCASE") {
         run_showcase(app, &window, &demo, &columns, &layout, path.into());
-    } else if let (Some(path), Some(menu)) = (std::env::var_os("PROTO_FEATURES"), view_menu) {
+    } else if let (Some(path), Some(menu)) = (std::env::var_os("PROTO_FEATURES"), view_menu.clone()) {
         run_features(app, &window, &demo, menu, path.into());
+    } else if let (Some(path), Some((rtl, _, _))) = (std::env::var_os("PROTO_SELECTION"), view_menu) {
+        run_selection(app, &window, &demo, rtl, path.into());
     }
     window.present();
 }
@@ -1205,7 +1275,7 @@ fn run_features(
     let (d, rm) = (demo.clone(), removed.clone());
     at(1750, Box::new(move || {
         if let Some(tile) = rm.take() {
-            d.restore_tile(&tile, 4);
+            d.restore_tile(&tile, 4, false);
         }
     }));
     shot(1800, "remove-2-undo.png");
@@ -1291,13 +1361,215 @@ fn run_features(
     at(16000, Box::new(move || app.quit()));
 }
 
-/// Render the window as it looks right now into a PNG.
-fn capture(window: &adw::ApplicationWindow, path: &std::path::Path) {
+/// `PROTO_SELECTION=<file.mp4>` (`tiles-prototype`): record selection, then quit.
+/// `PROTO_CAPTURE=<dir>` also saves PNGs. Clicks with Ctrl and Shift, a rubber band from the
+/// gaps (plain, then adding with Shift), the selection riding along while tiles shuffle,
+/// are dragged and moved with the keyboard, keyboard selection (arrows, Shift+arrows,
+/// Ctrl+Space, Ctrl+A), removing a selected tile and Undo, right to left, and a rubber band
+/// dragged past the bottom of the view, which scrolls.
+fn run_selection(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, rtl: gtk::CheckButton, path: std::path::PathBuf) {
+    use crate::record::Recorder;
+    use gtk::gdk::ModifierType as Mods;
+    let Host::Prototype(grid) = &demo.host else { return };
+    let at = |ms: u64, f: Box<dyn Fn()>| {
+        glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
+    };
+    let shot = |ms: u64, name: &'static str| {
+        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+            let w = window.clone();
+            at(ms, Box::new(move || capture(&w, &std::path::Path::new(&dir).join(name))));
+        }
+    };
+    let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
+    let (r, w) = (recorder.clone(), window.clone());
+    at(0, Box::new(move || match Recorder::start(&w, &path) {
+        Ok(rec) => *r.borrow_mut() = Some(rec),
+        Err(err) => eprintln!("can't start ffmpeg: {err}"),
+    }));
+    // Where the tile at `index` is drawn now (its centre), in container coordinates.
+    fn center(d: &Demo, index: usize) -> (f64, f64) {
+        let tile = d.tile_at_index(index).expect("tiles");
+        let (x, y) = d.tile_position(&tile);
+        (x + tile.root.width() as f64 / 2.0, y + tile.root.height() as f64 / 2.0)
+    }
+    let click = |ms: u64, index: usize, mods: Mods| {
+        let (d, g) = (demo.clone(), grid.clone());
+        at(ms, Box::new(move || {
+            let (x, y) = center(&d, index);
+            g.script_click(x, y, 1, mods);
+        }));
+    };
+    // A rubber band from `from` (worked out when it starts) towards `to`, over `ms`
+    // milliseconds, then let go.
+    type Point = Box<dyn Fn(&Demo) -> (f64, f64)>;
+    let band = |start: u64, ms: u64, from: Point, to: Point, mods: Mods| {
+        let (d, g) = (demo.clone(), grid.clone());
+        let (from, to) = (Rc::new(from), Rc::new(to));
+        at(start, Box::new(move || {
+            let from = from(&d);
+            g.script_rubberband_begin(from, mods);
+            let (d, g, to) = (d.clone(), g.clone(), to.clone());
+            let step = Rc::new(Cell::new(0u64));
+            glib::timeout_add_local(Duration::from_millis(16), move || {
+                let n = step.get();
+                step.set(n + 1);
+                let f = ((n * 16) as f64 / ms as f64).min(1.0);
+                let (tx, ty) = to(&d);
+                g.script_rubberband_to((from.0 + (tx - from.0) * f, from.1 + (ty - from.1) * f));
+                if n * 16 >= ms + 250 {
+                    g.script_rubberband_end(true);
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+        }));
+    };
+
+    // Clicks: plain, Ctrl adds, Shift extends from the first in child order.
+    click(300, 0, Mods::empty());
+    click(900, 2, Mods::CONTROL_MASK);
+    click(1400, 5, Mods::CONTROL_MASK);
+    shot(1600, "1-ctrl-click.png");
+    click(2100, 6, Mods::SHIFT_MASK);
+    shot(2300, "2-shift-click.png");
+    // A rubber band from the left padding, then Shift adds a second one.
+    band(3000, 900, Box::new(|_| (4.0, 4.0)), Box::new(|d| center(d, 5)), Mods::empty());
+    shot(3700, "3-rubberband.png");
+    shot(4300, "4-rubberband-selected.png");
+    band(4800, 700, Box::new(|d| (4.0, center(d, 8).1)), Box::new(|d| center(d, 9)), Mods::SHIFT_MASK);
+    shot(5400, "5-rubberband-shift.png");
+    // The selection rides along: shuffle, drag a selected tile, keyboard reorder.
+    let d = demo.clone();
+    at(6300, Box::new(move || d.shuffle()));
+    shot(6450, "6-shuffle-mid.png");
+    let (d, g) = (demo.clone(), grid.clone());
+    at(7600, Box::new(move || {
+        let Some(item) = g.selected_children().into_iter().next() else { return };
+        let Some(index) = g.layout_children().iter().position(|w| Some(w) == item.child().as_ref()) else { return };
+        let (x, y) = center(&d, index);
+        d.drag_begin(x, y);
+        let (d, step) = (d.clone(), Rc::new(Cell::new(0u32)));
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let n = step.get();
+            step.set(n + 1);
+            if n >= 70 {
+                d.drag_end();
+                return glib::ControlFlow::Break;
+            }
+            d.drag_update(n as f64 * 6.0, n as f64 * 3.0);
+            glib::ControlFlow::Continue
+        });
+    }));
+    shot(8500, "7-drag-selected.png");
+    // Keyboard: Home, Right selects the next, Shift+Right twice extends, Ctrl+Right moves
+    // the cursor only, Ctrl+Space adds it, Alt+Shift+Down moves a selected tile.
+    let key = |ms: u64, f: fn(&AnimatedLayout)| {
+        let (g, w) = (grid.clone(), window.clone());
+        at(ms, Box::new(move || {
+            w.set_focus_visible(true);
+            f(&g);
+        }));
+    };
+    fn cursor(g: &AnimatedLayout, step: gtk::MovementStep, count: i32, extend: bool, modify: bool) {
+        g.emit_by_name::<bool>("move-cursor", &[&step, &count, &extend, &modify]);
+    }
+    key(9800, |g| cursor(g, gtk::MovementStep::BufferEnds, -1, false, false));
+    key(10300, |g| cursor(g, gtk::MovementStep::VisualPositions, 1, false, false));
+    key(10800, |g| cursor(g, gtk::MovementStep::VisualPositions, 1, true, false));
+    key(11300, |g| cursor(g, gtk::MovementStep::VisualPositions, 1, true, false));
+    key(11800, |g| cursor(g, gtk::MovementStep::DisplayLines, 1, false, true));
+    key(12300, |g| g.emit_by_name::<()>("toggle-cursor-child", &[]));
+    shot(12500, "8-keyboard.png");
+    key(13000, |g| {
+        let _ = g.activate_action("animated-layout.move-down", None);
+    });
+    shot(13600, "9-keyboard-reorder.png");
+    // Ctrl+A, then remove a selected tile and undo: it comes back selected.
+    key(14300, |g| g.emit_by_name::<()>("select-all", &[]));
+    let removed: Rc<RefCell<Option<Rc<Tile>>>> = Rc::default();
+    let (d, rm) = (demo.clone(), removed.clone());
+    at(15000, Box::new(move || {
+        let tile = d.tile_at_index(1).expect("tiles");
+        d.remove_tile(&tile);
+        rm.replace(Some(tile));
+    }));
+    shot(15150, "10-remove-selected.png");
+    let (d, rm) = (demo.clone(), removed.clone());
+    at(15900, Box::new(move || {
+        if let Some(tile) = rm.take() {
+            d.restore_tile(&tile, 1, true);
+        }
+    }));
+    shot(16500, "11-undo-selected.png");
+    // Right to left: the selection stays, the band selects what it covers.
+    key(17000, |g| g.emit_by_name::<()>("unselect-all", &[]));
+    let r = rtl.clone();
+    at(17300, Box::new(move || r.set_active(true)));
+    // From the right edge's padding: the first tiles are on the right.
+    band(18400, 800, Box::new(|d| (d.layout_width() - 4.0, 4.0)), Box::new(|d| center(d, 4)), Mods::empty());
+    shot(19000, "12-rtl-rubberband.png");
+    shot(19700, "13-rtl-selected.png");
+    let r = rtl.clone();
+    at(20200, Box::new(move || r.set_active(false)));
+    // Past the bottom of the view the band scrolls it.
+    let d = demo.clone();
+    at(21000, Box::new(move || (0..20).for_each(|_| d.add_random_tile())));
+    let (d, g) = (demo.clone(), grid.clone());
+    at(22300, Box::new(move || {
+        let Some(adjustment) = g.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>().map(|s| s.vadjustment()) else { return };
+        let (g, d) = (g.clone(), d.clone());
+        g.script_rubberband_begin((4.0, adjustment.value() + 4.0), Mods::empty());
+        let step = Rc::new(Cell::new(0u32));
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let n = step.get();
+            step.set(n + 1);
+            let x = 4.0 + (n.min(60) as f64 / 60.0) * (d.layout_width() * 0.6);
+            // 40 px below the view, wherever the content has scrolled to.
+            g.script_rubberband_to((x, adjustment.value() + adjustment.page_size() + 40.0));
+            if n >= 190 {
+                g.script_rubberband_end(true);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }));
+    shot(24000, "14-autoscroll.png");
+    shot(27800, "15-autoscroll-selected.png");
+    let (r, w, app) = (recorder, window.clone(), app.clone());
+    at(28400, Box::new(move || {
+        if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
+            rec.finish(clock.frame_time());
+        }
+        app.quit();
+    }));
+}
+
+/// Render the window into a PNG once it has painted its next frame (a widget with a
+/// pending allocation draws nothing into a `GtkWidgetPaintable`).
+pub fn capture(window: &impl IsA<gtk::Window>, path: &std::path::Path) {
+    let window = window.clone().upcast::<gtk::Window>();
+    let Some(clock) = window.frame_clock() else { return };
+    let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+    let (h, w, path) = (handler.clone(), window.clone(), path.to_owned());
+    let id = clock.connect_after_paint(move |clock| {
+        capture_now(&w, &path);
+        if let Some(id) = h.take() {
+            clock.disconnect(id);
+        }
+    });
+    handler.replace(Some(id));
+    window.queue_draw();
+}
+
+fn capture_now(window: &gtk::Window, path: &std::path::Path) {
     let paintable = gtk::WidgetPaintable::new(Some(window));
     let (w, h) = (window.width() as f64, window.height() as f64);
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, w, h);
-    let (Some(node), Some(renderer)) = (snapshot.to_node(), window.renderer()) else { return };
+    let (Some(node), Some(renderer)) = (snapshot.to_node(), window.renderer()) else {
+        eprintln!("capture failed: nothing drawn for {}", path.display());
+        return;
+    };
     if let Err(err) = renderer.render_texture(&node, None).save_to_png(path) {
         eprintln!("capture failed: {err}");
     }

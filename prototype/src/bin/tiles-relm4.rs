@@ -6,6 +6,13 @@
 //!
 //! Tiles use stock widgets only (`gtk::Label`, `gtk::Button`, `gtk::ToggleButton`).
 //!
+//! Selection is the container's (multiple, like a file manager: click, Ctrl/Shift click,
+//! rubber band from the gaps, double click activates). relm4's factory has no selection of
+//! its own, and doesn't need one: the selection belongs to the items, so it follows them
+//! through factory moves, and the container's child order is the factory order, so the
+//! selected items' positions are factory indices (here for "Remove selected"). Ask when
+//! needed: a move changes the indices without changing the selection.
+//!
 //! `PROTO_SHOWCASE=<file.mp4>` records a scripted run, driven by sending the app messages.
 
 use std::cell::Cell;
@@ -249,6 +256,9 @@ struct App {
     rng: Rng,
     next_number: u32,
     drag: Option<Drag>,
+    /// How many tiles are selected (from `selected-children-changed`).
+    n_selected: usize,
+    activated: Option<u32>,
 }
 
 #[derive(Debug)]
@@ -267,6 +277,11 @@ enum AppMsg {
     DragBegin(f64, f64),
     DragUpdate(f64, f64),
     DragEnd,
+    /// The container's selection changed: this many are selected.
+    Selected(usize),
+    /// A tile was activated (double click, Enter): its factory index.
+    Activated(usize),
+    RemoveSelected,
 }
 
 impl App {
@@ -286,10 +301,25 @@ impl App {
         Iterator::position(&mut self.container().layout_children().iter(), |w| w == widget)
     }
 
-    /// The tile (the component root in a container item) under a point, if any.
+    fn status(&self) -> String {
+        let mut text = match self.n_selected {
+            0 => "Nothing selected".to_string(),
+            n => format!("{n} selected"),
+        };
+        if let Some(number) = self.activated {
+            text.push_str(&format!(" · activated Tile {number}"));
+        }
+        text
+    }
+
+    /// The tile (the component root in a container item) under a point, if any. Presses on
+    /// a tile's buttons stay with the buttons.
     fn tile_at(&self, x: f64, y: f64) -> Option<gtk::Widget> {
         let container: gtk::Widget = self.container().clone().upcast();
         let mut widget = container.pick(x, y, gtk::PickFlags::DEFAULT)?;
+        if std::iter::successors(Some(widget.clone()), |w| w.parent()).any(|w| w.is::<gtk::Button>()) {
+            return None;
+        }
         while widget.parent().as_ref() != Some(&container) {
             widget = widget.parent()?;
         }
@@ -337,6 +367,24 @@ impl SimpleComponent for App {
                         set_tooltip_text: Some("Add a tile"),
                         connect_clicked => AppMsg::Add,
                     },
+                    pack_end = &gtk::Button {
+                        set_icon_name: "user-trash-symbolic",
+                        set_tooltip_text: Some("Remove selected"),
+                        #[watch]
+                        set_sensitive: model.n_selected > 0,
+                        connect_clicked => AppMsg::RemoveSelected,
+                    },
+                },
+
+                add_bottom_bar = &gtk::Label {
+                    set_xalign: 0.0,
+                    set_margin_start: 12,
+                    set_margin_top: 6,
+                    set_margin_bottom: 6,
+                    set_ellipsize: gtk::pango::EllipsizeMode::End,
+                    add_css_class: "caption",
+                    #[watch]
+                    set_label: &model.status(),
                 },
 
                 #[wrap(Some)]
@@ -346,6 +394,8 @@ impl SimpleComponent for App {
 
                     #[local_ref]
                     tiles_container -> AnimatedLayout {
+                        set_selection_mode: gtk::SelectionMode::Multiple,
+                        set_activate_on_single_click: false,
                         #[watch]
                         set_layout_kind: model.kind,
                         #[watch]
@@ -360,7 +410,16 @@ impl SimpleComponent for App {
         let tiles = FactoryVecDeque::builder().launch_default().forward(sender.input_sender(), |out| match out {
             TileOutput::Remove(index) => AppMsg::Remove(index),
         });
-        let mut model = App { tiles, kind: LayoutKind::Grid, columns: 4, rng: Rng::new(), next_number: 1, drag: None };
+        let mut model = App {
+            tiles,
+            kind: LayoutKind::Grid,
+            columns: 4,
+            rng: Rng::new(),
+            next_number: 1,
+            drag: None,
+            n_selected: 0,
+            activated: None,
+        };
         for _ in 0..14 {
             model.add_random_tile();
         }
@@ -368,17 +427,30 @@ impl SimpleComponent for App {
         let tiles_container = model.tiles.widget().clone();
         let widgets = view_output!();
 
-        // Drag to reorder: presses on a tile's buttons stay with the buttons.
+        // Drag to reorder: presses on a tile's buttons stay with the buttons. Capture phase:
+        // a drag from a tile is ours before the container's rubber band sees it; from the
+        // gaps it selects.
         let gesture = gtk::GestureDrag::new();
+        gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
         let s = sender.clone();
         gesture.connect_drag_begin(move |_, x, y| s.input(AppMsg::DragBegin(x, y)));
         let s = sender.clone();
-        gesture.connect_drag_update(move |g, dx, dy| {
+        gesture.connect_drag_update(glib::clone!(#[weak] tiles_container, move |g, dx, dy| {
+            // Only a drag that started on a tile (not on its buttons, not in a gap) is ours.
+            let on_tile = g.start_point().is_some_and(|(x, y)| {
+                let picked = tiles_container.pick(x, y, gtk::PickFlags::DEFAULT);
+                let in_item = picked.as_ref().is_some_and(|w| w.ancestor(AnimatedLayoutItem::static_type()).is_some() || w.is::<AnimatedLayoutItem>());
+                let on_button = picked.is_some_and(|w| std::iter::successors(Some(w), |w| w.parent()).any(|w| w.is::<gtk::Button>()));
+                in_item && !on_button
+            });
+            if !on_tile {
+                return;
+            }
             if dx.hypot(dy) >= DRAG_THRESHOLD {
                 g.set_state(gtk::EventSequenceState::Claimed);
             }
             s.input(AppMsg::DragUpdate(dx, dy));
-        });
+        }));
         let s = sender.clone();
         gesture.connect_drag_end(move |_, _, _| s.input(AppMsg::DragEnd));
         let s = sender.clone();
@@ -394,6 +466,15 @@ impl SimpleComponent for App {
                 s.input(AppMsg::Move(from, position as usize));
             }
             true
+        });
+
+        let s = sender.clone();
+        tiles_container.connect_selected_children_changed(move |layout| s.input(AppMsg::Selected(layout.selected_children().len())));
+        let s = sender.clone();
+        tiles_container.connect_child_activated(move |_, item| {
+            if item.index() >= 0 {
+                s.input(AppMsg::Activated(item.index() as usize));
+            }
         });
 
         if let Some(path) = std::env::var_os("PROTO_SHOWCASE") {
@@ -478,6 +559,22 @@ impl SimpleComponent for App {
                 if let (Some(from), Some(to)) = (self.index_of(&dragged), self.index_of(&hovered)) {
                     container.set_spring(drag_spring());
                     self.tiles.guard().move_to(from, to);
+                }
+            }
+            AppMsg::Selected(n) => self.n_selected = n,
+            AppMsg::Activated(index) => self.activated = self.tiles.get(index).map(|t| t.number),
+            AppMsg::RemoveSelected => {
+                // From the end, so the indices stay valid. Each removal fades out and leaves
+                // the selection (the container says so, which updates `selected`).
+                // The container's child order is the factory order.
+                self.container().set_spring(normal_spring());
+                let items = self.container().layout_children_items();
+                let selected: Vec<usize> = (0..items.len()).filter(|&n| items[n].is_selected()).collect();
+                let mut guard = self.tiles.guard();
+                for index in selected.into_iter().rev() {
+                    if index < guard.len() {
+                        guard.remove(index);
+                    }
                 }
             }
             AppMsg::DragEnd => {
@@ -565,8 +662,45 @@ fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, 
             }
         }));
     }
+    // Selection: a rubber band from the left padding, Ctrl+click one more, shuffle (the
+    // selection rides along), keyboard reorder of a selected tile, remove the selected.
     let w = window.clone();
-    at(DRAG_START + 6200, Box::new(move || {
+    at(DRAG_START + 6400, Box::new(move || {
+        let Some(layout) = find_layout(w.upcast_ref()) else { return };
+        let Some(target) = layout.child_at_index(5) else { return };
+        let (tx, ty) = layout.position_of(&target).unwrap_or_default();
+        let to = (tx + target.width() as f64 / 2.0, ty + target.height() as f64 / 2.0);
+        layout.script_rubberband_begin((4.0, 4.0), gtk::gdk::ModifierType::empty());
+        let step = Rc::new(Cell::new(0u32));
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            let n = step.get();
+            step.set(n + 1);
+            let f = (n as f64 / 50.0).min(1.0);
+            layout.script_rubberband_to((4.0 + (to.0 - 4.0) * f, 4.0 + (to.1 - 4.0) * f));
+            if n >= 65 {
+                layout.script_rubberband_end(true);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }));
+    shot(window, DRAG_START + 7000, "relm4-rubberband.png");
+    let w = window.clone();
+    at(DRAG_START + 7900, Box::new(move || {
+        let Some(layout) = find_layout(w.upcast_ref()) else { return };
+        if let Some(item) = layout.child_at_index(8) {
+            let (x, y) = layout.position_of(&item).unwrap_or_default();
+            layout.script_click(x + 20.0, y + 20.0, 1, gtk::gdk::ModifierType::CONTROL_MASK);
+        }
+    }));
+    shot(window, DRAG_START + 8200, "relm4-selected.png");
+    send(DRAG_START + 8700, || AppMsg::Shuffle);
+    shot(window, DRAG_START + 8850, "relm4-shuffle-mid.png");
+    send(DRAG_START + 10000, || AppMsg::RemoveSelected);
+    shot(window, DRAG_START + 10150, "relm4-remove-selected.png");
+    shot(window, DRAG_START + 11000, "relm4-after-remove.png");
+    let w = window.clone();
+    at(DRAG_START + 11400, Box::new(move || {
         if let (Some(rec), Some(clock)) = (recorder.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }
@@ -574,6 +708,16 @@ fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, 
             app.quit();
         }
     }));
+}
+
+/// `PROTO_CAPTURE=<dir>`: save a PNG of the window at `ms`.
+fn shot(window: &adw::ApplicationWindow, ms: u64, name: &'static str) {
+    if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+        let w = window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(800 + ms), move || {
+            gtk_smth_prototype::demo::capture(&w, &std::path::Path::new(&dir).join(name));
+        });
+    }
 }
 
 /// The `AnimatedLayout` in a widget tree.
