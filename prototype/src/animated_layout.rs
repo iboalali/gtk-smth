@@ -59,6 +59,30 @@
 //! screen readers. When focus moves to an item, or the focused item moves, the nearest
 //! scrollable ancestor scrolls the item's final place into view.
 //!
+//! Selection, like `GtkFlowBox` (the same rules, ported from GTK 4.22's `gtkflowbox.c`):
+//! `selection-mode` (none, single, browse, multiple; default single) and
+//! `activate-on-single-click` (default true). A click selects (Ctrl toggles, Shift extends
+//! from the last selected child in child order); with single-click activation off a double
+//! click emits `child-activated`. Keyboard: arrows, Home/End and Page Up/Down move the
+//! cursor and select (Shift extends, Ctrl moves without selecting), Ctrl+Space toggles,
+//! Enter/Space activate, Ctrl+A / Shift+Ctrl+A select and unselect all. In multiple mode a
+//! drag from anywhere that nothing else claims draws a rubber band (the stock `rubberband`
+//! CSS node); it selects every child it touches when let go (Shift adds, Ctrl toggles,
+//! Escape cancels) and scrolls the view when dragged past its edge. Unlike
+//! `GtkFlowBox`, whose band selects a range in child order, it selects by area, like
+//! `GtkGridView`: in Masonry and Featured the child order doesn't follow the rows. Selected
+//! items get `:selected` and the accessible `selected` state; the container is
+//! `multiselectable` in multiple mode. Selection belongs to the items, so it survives
+//! moves, reorders and animations; a removed child leaves the selection.
+//!
+//! List models: `bind_model` fills the container from a `GListModel` like
+//! `GtkFlowBox::bind_model` and follows `items-changed`. A model item that is removed and
+//! added again in one `items-changed`, or in the same main loop turn (`GListStore` has no
+//! move, so apps remove and insert), keeps its widget: it moves to its new place instead
+//! of fading out and in, and keeps its selection and focus. Keyboard reordering goes
+//! through `reorder` as usual; with a bound `GListStore` and no handler that takes it, the
+//! container moves the item in the store.
+//!
 //! Profiling showed the cost of reflowing is painting, not layout: a child whose size
 //! changes is re-snapshotted completely, while a child that only moves or is clipped
 //! keeps its cached render nodes. With `gtk::Label` most of that is Pango re-shaping the
@@ -66,7 +90,9 @@
 
 use std::cell::{Cell, RefCell};
 
-use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use std::rc::Rc;
+
+use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 pub use crate::animated_layout_item::AnimatedLayoutItem;
 use crate::layouts::{self, LayoutKind};
@@ -159,6 +185,66 @@ fn reorder_target(rects: &[Option<Rect>], from: usize, direction: Move, rtl: boo
     (to != from).then_some(to)
 }
 
+/// Where the keyboard cursor goes from `rects[from]` (an index into `rects`, `None` for
+/// hidden children) for one `move-cursor` step, or `None` if it can't. Positions step
+/// through the order (mirrored for right-to-left), lines go to the nearest child above or
+/// below, pages to the furthest child at most `page` above or below (at least one line),
+/// buffer ends to the first or last child.
+fn cursor_target(rects: &[Option<Rect>], from: usize, step: gtk::MovementStep, count: i32, rtl: bool, page: f64) -> Option<usize> {
+    let shown: Vec<usize> = (0..rects.len()).filter(|&n| rects[n].is_some()).collect();
+    match step {
+        gtk::MovementStep::BufferEnds => return if count < 0 { shown.first().copied() } else { shown.last().copied() },
+        gtk::MovementStep::Pages => {
+            let cur = rects[from]?;
+            let up = count < 0;
+            let within = |r: &Rect| if up { r.y < cur.y - 0.5 && r.y >= cur.y - page } else { r.y > cur.y + 0.5 && r.y <= cur.y + page };
+            let center_dx = |r: &Rect| ((r.x + r.w / 2.0) - (cur.x + cur.w / 2.0)).abs().round() as i64;
+            let far = shown
+                .iter()
+                .filter_map(|&n| rects[n].filter(within).map(|r| (n, r)))
+                .min_by_key(|(_, r)| ((if up { r.y } else { -r.y }).round() as i64, center_dx(r)))
+                .map(|(n, _)| n);
+            return far.or_else(|| reorder_target(rects, from, if up { Move::Up } else { Move::Down }, rtl));
+        }
+        _ => {}
+    }
+    let direction = match (step, count < 0) {
+        (gtk::MovementStep::DisplayLines, true) => Move::Up,
+        (gtk::MovementStep::DisplayLines, false) => Move::Down,
+        // Visual positions are screen directions; `reorder_target` mirrors them.
+        (_, true) => Move::Left,
+        (_, false) => Move::Right,
+    };
+    let mut at = from;
+    for _ in 0..count.unsigned_abs().max(1) {
+        at = reorder_target(rects, at, direction, rtl)?;
+    }
+    Some(at)
+}
+
+/// What a rubber band does to the selection when it is let go, like `GtkFlowBox`: without
+/// modifiers it replaces the selection, Shift (`extend`) adds to it, Ctrl (`modify`)
+/// toggles the children under it. `selected[n]` is the selection before, `touched[n]`
+/// whether the band covers child `n`.
+fn rubberband_result(selected: &[bool], touched: &[bool], modify: bool, extend: bool) -> Vec<bool> {
+    selected
+        .iter()
+        .zip(touched)
+        .map(|(&was, &hit)| match (hit, modify) {
+            (true, true) => !was,
+            (true, false) => true,
+            (false, _) => was && (modify || extend),
+        })
+        .collect()
+}
+
+/// The children in child order from `a` to `b` (either way round), like
+/// `gtk_flow_box_select_all_between`; `None` means the first or last child.
+fn range_between(len: usize, a: Option<usize>, b: Option<usize>) -> std::ops::RangeInclusive<usize> {
+    let (a, b) = (a.unwrap_or(0), b.unwrap_or(len.saturating_sub(1)));
+    a.min(b)..=a.max(b)
+}
+
 struct Slot {
     item: AnimatedLayoutItem,
     /// The widget the app added: the item's child if the container wrapped it, or the item.
@@ -186,6 +272,8 @@ struct Slot {
     placed: bool,
     /// While dragged: drawn at this position, on top, instead of its slot.
     pinned: Option<(f64, f64)>,
+    /// The model item it shows, with a bound model.
+    model_item: Option<glib::Object>,
 }
 
 impl Slot {
@@ -207,6 +295,7 @@ impl Slot {
             clipped: false,
             placed: false,
             pinned: None,
+            model_item: None,
         }
     }
 
@@ -250,6 +339,97 @@ struct Ghost {
     current_shown: f64,
 }
 
+/// A child taken out by its model in this main loop turn. If the same model item comes
+/// back before the turn ends, it is a move: the same item is put back with its selection
+/// and focus, and it continues from where it was.
+struct Recent {
+    model_item: glib::Object,
+    item: AnimatedLayoutItem,
+    widget: gtk::Widget,
+    wrapped: bool,
+    selected: bool,
+    anchor: bool,
+    had_focus: bool,
+}
+
+/// Makes the widget for a model item (`bind_model`'s function).
+type CreateWidget = Rc<dyn Fn(&glib::Object) -> gtk::Widget>;
+
+/// A bound list model.
+struct Binding {
+    model: gio::ListModel,
+    handler: glib::SignalHandlerId,
+    create: CreateWidget,
+}
+
+/// A rubber band being dragged (container coordinates).
+struct RubberBand {
+    widget: gtk::Widget,
+    start: (f64, f64),
+    pointer: (f64, f64),
+    modify: bool,
+    extend: bool,
+    /// Items under the band.
+    touched: Vec<AnimatedLayoutItem>,
+    /// Items selected if the band is let go now, marked `:active`.
+    preview: Vec<AnimatedLayoutItem>,
+    /// Autoscroll: pixels per frame (negative: up), and its tick.
+    scroll_speed: f64,
+    scroll_tick: Option<gtk::TickCallbackId>,
+}
+
+impl RubberBand {
+    fn rect(&self) -> Rect {
+        let (x0, y0) = self.start;
+        let (x1, y1) = self.pointer;
+        Rect { x: x0.min(x1), y: y0.min(y1), w: (x1 - x0).abs(), h: (y1 - y0).abs() }
+    }
+}
+
+/// Rubber band autoscroll, like `GtkFlowBox`: past the view's edge it scrolls a tenth of
+/// a step per frame (`AUTOSCROLL_FACTOR`), more than `AUTOSCROLL_FAST_DISTANCE` past it
+/// twice as fast.
+const AUTOSCROLL_FACTOR: f64 = 20.0;
+const AUTOSCROLL_FACTOR_FAST: f64 = 10.0;
+const AUTOSCROLL_FAST_DISTANCE: f64 = 32.0;
+
+pub(crate) mod rubberband {
+    use super::*;
+
+    /// The rubber band's widget: only a CSS node named `rubberband`, like GTK's list
+    /// views use (themes style it; libadwaita draws an accent border and tint).
+    #[derive(Default)]
+    pub(crate) struct Rubberband;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Rubberband {
+        const NAME: &'static str = "ProtoAnimatedLayoutRubberband";
+        type Type = super::RubberbandWidget;
+        type ParentType = gtk::Widget;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_css_name("rubberband");
+            klass.set_accessible_role(gtk::AccessibleRole::Presentation);
+        }
+    }
+
+    impl ObjectImpl for Rubberband {
+        fn constructed(&self) {
+            self.parent_constructed();
+            self.obj().set_can_target(false);
+            self.obj().set_focusable(false);
+        }
+    }
+
+    impl WidgetImpl for Rubberband {}
+}
+
+glib::wrapper! {
+    pub(crate) struct RubberbandWidget(ObjectSubclass<rubberband::Rubberband>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
 /// Opacity and scale for a visibility in percent.
 fn fade(shown: f64) -> (f64, f64) {
     let p = (shown / SHOWN).clamp(0.0, 1.0);
@@ -260,6 +440,7 @@ mod imp {
     use std::sync::OnceLock;
 
     use glib::subclass::Signal;
+    use glib::translate::IntoGlib;
 
     use super::*;
 
@@ -288,6 +469,28 @@ mod imp {
         /// Speed of the animation clock (1 = real time; 0.2 = slow motion).
         #[property(get, set = Self::set_time_scale, minimum = 0.0, maximum = 100.0, default = 1.0, explicit_notify)]
         pub(super) time_scale: Cell<f64>,
+        /// How children can be selected, like `GtkFlowBox:selection-mode`.
+        #[property(get, set = Self::set_selection_mode, explicit_notify, builder(gtk::SelectionMode::Single))]
+        pub(super) selection_mode: Cell<gtk::SelectionMode>,
+        /// A single click activates (and selects) a child; otherwise a click selects and a
+        /// double click activates. Like `GtkFlowBox:activate-on-single-click`.
+        #[property(get, set = Self::set_activate_on_single_click, default = true, explicit_notify)]
+        pub(super) activate_on_single_click: Cell<bool>,
+        /// The last child selected by itself: where Shift extends from.
+        pub(super) anchor: RefCell<Option<AnimatedLayoutItem>>,
+        /// The keyboard cursor (the last child clicked or moved to).
+        pub(super) cursor: RefCell<Option<AnimatedLayoutItem>>,
+        /// The child under a press, until the release.
+        pub(super) pressed: RefCell<Option<AnimatedLayoutItem>>,
+        pub(super) rubberband: RefCell<Option<RubberBand>>,
+        /// Escape ended the rubber band; no new one until the next press.
+        pub(super) rubberband_cancelled: Cell<bool>,
+        pub(super) drag_gesture: RefCell<Option<gtk::GestureDrag>>,
+        pub(super) click_gesture: RefCell<Option<gtk::GestureClick>>,
+        /// Selection changes are being collected (model updates): emit once at the end.
+        pub(super) batch: Cell<Option<bool>>,
+        pub(super) binding: RefCell<Option<Binding>>,
+        pub(super) recent: RefCell<Vec<Recent>>,
         /// Animation clock in seconds. Advances only while something moves.
         pub(super) now: Cell<f64>,
         pub(super) last_frame_time: Cell<Option<i64>>,
@@ -314,6 +517,18 @@ mod imp {
                 spring_mass: Cell::new(1.0),
                 spring_stiffness: Cell::new(300.0),
                 time_scale: Cell::new(1.0),
+                selection_mode: Cell::new(gtk::SelectionMode::Single),
+                activate_on_single_click: Cell::new(true),
+                anchor: RefCell::default(),
+                cursor: RefCell::default(),
+                pressed: RefCell::default(),
+                rubberband: RefCell::default(),
+                rubberband_cancelled: Cell::new(false),
+                drag_gesture: RefCell::default(),
+                click_gesture: RefCell::default(),
+                batch: Cell::new(None),
+                binding: RefCell::default(),
+                recent: RefCell::default(),
                 now: Cell::new(0.0),
                 last_frame_time: Cell::new(None),
                 tick: RefCell::default(),
@@ -351,6 +566,46 @@ mod imp {
                     klass.add_binding_action(key, gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK, &action);
                 }
             }
+
+            // Cursor and selection keys, the same as `GtkFlowBox`'s: each movement plain,
+            // with Shift (extend), Ctrl (move without selecting) and both.
+            use gdk::Key;
+            use gtk::MovementStep as Step;
+            let cursor_keys = [
+                (Key::Home, Step::BufferEnds, -1),
+                (Key::KP_Home, Step::BufferEnds, -1),
+                (Key::End, Step::BufferEnds, 1),
+                (Key::KP_End, Step::BufferEnds, 1),
+                (Key::Up, Step::DisplayLines, -1),
+                (Key::KP_Up, Step::DisplayLines, -1),
+                (Key::Down, Step::DisplayLines, 1),
+                (Key::KP_Down, Step::DisplayLines, 1),
+                (Key::Page_Up, Step::Pages, -1),
+                (Key::KP_Page_Up, Step::Pages, -1),
+                (Key::Page_Down, Step::Pages, 1),
+                (Key::KP_Page_Down, Step::Pages, 1),
+                (Key::Right, Step::VisualPositions, 1),
+                (Key::KP_Right, Step::VisualPositions, 1),
+                (Key::Left, Step::VisualPositions, -1),
+                (Key::KP_Left, Step::VisualPositions, -1),
+            ];
+            let (shift, ctrl) = (gdk::ModifierType::SHIFT_MASK, gdk::ModifierType::CONTROL_MASK);
+            for (key, step, count) in cursor_keys {
+                for (mods, extend, modify) in
+                    [(gdk::ModifierType::empty(), false, false), (shift, true, false), (ctrl, false, true), (shift | ctrl, true, true)]
+                {
+                    let shortcut = gtk::Shortcut::new(
+                        Some(gtk::KeyvalTrigger::new(key, mods)),
+                        Some(gtk::SignalAction::new("move-cursor")),
+                    );
+                    shortcut.set_arguments(Some(&(step.into_glib(), count, extend, modify).to_variant()));
+                    klass.add_shortcut(&shortcut);
+                }
+            }
+            klass.add_binding_signal(Key::space, ctrl, "toggle-cursor-child");
+            klass.add_binding_signal(Key::KP_Space, ctrl, "toggle-cursor-child");
+            klass.add_binding_signal(Key::a, ctrl, "select-all");
+            klass.add_binding_signal(Key::a, ctrl | shift, "unselect-all");
         }
     }
 
@@ -372,8 +627,7 @@ mod imp {
                             let layout = args[0].get::<super::AnimatedLayout>().expect("layout");
                             let item = args[1].get::<AnimatedLayoutItem>().expect("item");
                             let position = args[2].get::<u32>().expect("position");
-                            layout.move_to(&item, position as usize);
-                            Some(true.to_value())
+                            Some(layout.imp().default_reorder(&item, position as usize).to_value())
                         })
                         .accumulator(|_hint, _acc, value| {
                             if value.get::<bool>().unwrap_or(false) {
@@ -383,19 +637,163 @@ mod imp {
                             }
                         })
                         .build(),
-                    // An item was activated with Enter or Space.
+                    // An item was activated: a click (or double click, see
+                    // `activate-on-single-click`), Enter or Space.
                     Signal::builder("child-activated")
                         .param_types([AnimatedLayoutItem::static_type()])
                         .run_last()
                         .build(),
+                    // The set of selected children changed.
+                    Signal::builder("selected-children-changed").run_first().build(),
+                    // Keybinding signals, like `GtkFlowBox`'s.
+                    Signal::builder("move-cursor")
+                        .param_types([gtk::MovementStep::static_type(), i32::static_type(), bool::static_type(), bool::static_type()])
+                        .return_type::<bool>()
+                        .run_last()
+                        .action()
+                        .class_handler(|args| {
+                            let layout = args[0].get::<super::AnimatedLayout>().expect("layout");
+                            let step = args[1].get::<gtk::MovementStep>().expect("step");
+                            let count = args[2].get::<i32>().expect("count");
+                            let (extend, modify) = (args[3].get::<bool>().expect("extend"), args[4].get::<bool>().expect("modify"));
+                            Some(layout.imp().move_cursor(step, count, extend, modify).to_value())
+                        })
+                        .build(),
+                    Signal::builder("toggle-cursor-child")
+                        .run_last()
+                        .action()
+                        .class_handler(|args| {
+                            args[0].get::<super::AnimatedLayout>().expect("layout").imp().toggle_cursor_child();
+                            None
+                        })
+                        .build(),
+                    Signal::builder("activate-cursor-child")
+                        .run_last()
+                        .action()
+                        .class_handler(|args| {
+                            let layout = args[0].get::<super::AnimatedLayout>().expect("layout");
+                            let cursor = layout.imp().cursor_item();
+                            if let Some(item) = cursor {
+                                layout.imp().select_and_activate(&item);
+                            }
+                            None
+                        })
+                        .build(),
+                    Signal::builder("select-all")
+                        .run_last()
+                        .action()
+                        .class_handler(|args| {
+                            args[0].get::<super::AnimatedLayout>().expect("layout").select_all();
+                            None
+                        })
+                        .build(),
+                    Signal::builder("unselect-all")
+                        .run_last()
+                        .action()
+                        .class_handler(|args| {
+                            args[0].get::<super::AnimatedLayout>().expect("layout").unselect_all();
+                            None
+                        })
+                        .build(),
                 ]
             })
+        }
+
+        fn constructed(&self) {
+            self.parent_constructed();
+            let obj = self.obj();
+            obj.update_property(&[gtk::accessible::Property::MultiSelectable(false)]);
+
+            // Click: select and activate, like `GtkFlowBox` (primary button, bubble phase).
+            let click = gtk::GestureClick::new();
+            click.set_button(gdk::BUTTON_PRIMARY);
+            click.connect_pressed(glib::clone!(#[weak] obj, move |g, n, x, y| {
+                if obj.imp().press(n, x, y) {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                }
+            }));
+            click.connect_released(glib::clone!(#[weak] obj, move |g, _, x, y| {
+                let state = g.current_event_state();
+                let mut modify = state.contains(gdk::ModifierType::CONTROL_MASK);
+                let extend = state.contains(gdk::ModifierType::SHIFT_MASK);
+                // On touch, taps add to the selection (Ctrl starts over), like GtkFlowBox.
+                let touch = g
+                    .last_event(g.current_sequence().as_ref())
+                    .and_then(|e| e.device())
+                    .is_some_and(|d| d.source() == gdk::InputSource::Touchscreen);
+                if touch {
+                    modify = !modify;
+                }
+                if let Some(item) = obj.imp().release_target(x, y) {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    obj.imp().click(&item, modify, extend);
+                }
+            }));
+            click.connect_stopped(glib::clone!(#[weak] obj, move |_| {
+                obj.imp().pressed.take();
+            }));
+            obj.add_controller(click.clone());
+            self.click_gesture.replace(Some(click));
+
+            // Rubber band, in the bubble phase like `GtkGridView`'s: a child (or an app
+            // gesture in the capture phase) that claims the drag first wins.
+            let drag = gtk::GestureDrag::new();
+            drag.set_button(gdk::BUTTON_PRIMARY);
+            drag.connect_drag_begin(glib::clone!(#[weak] obj, move |g, _, _| {
+                obj.imp().rubberband_cancelled.set(false);
+                if obj.imp().selection_mode.get() != gtk::SelectionMode::Multiple {
+                    g.set_state(gtk::EventSequenceState::Denied);
+                }
+            }));
+            drag.connect_drag_update(glib::clone!(#[weak] obj, move |g, dx, dy| {
+                let imp = obj.imp();
+                let Some((x, y)) = g.start_point() else { return };
+                if imp.rubberband.borrow().is_none() {
+                    let threshold = obj.settings().gtk_dnd_drag_threshold() as f64;
+                    if imp.rubberband_cancelled.get() || dx.hypot(dy) < threshold {
+                        return;
+                    }
+                    let state = g.current_event_state();
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    imp.rubberband_begin(
+                        x,
+                        y,
+                        state.contains(gdk::ModifierType::CONTROL_MASK),
+                        state.contains(gdk::ModifierType::SHIFT_MASK),
+                    );
+                }
+                imp.rubberband_update(x + dx, y + dy);
+            }));
+            drag.connect_drag_end(glib::clone!(#[weak] obj, move |g, _, _| {
+                let handled = g.current_sequence().is_some_and(|s| g.handles_sequence(Some(&s)));
+                obj.imp().rubberband_end(handled);
+            }));
+            drag.connect_cancel(glib::clone!(#[weak] obj, move |_, _| obj.imp().rubberband_end(false)));
+            obj.add_controller(drag.clone());
+            self.drag_gesture.replace(Some(drag));
+
+            // Escape stops a rubber band, as in GtkFlowBox.
+            let keys = gtk::EventControllerKey::new();
+            keys.connect_key_pressed(glib::clone!(#[weak] obj, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, _| {
+                if key == gdk::Key::Escape && obj.imp().rubberband.borrow().is_some() {
+                    obj.imp().rubberband_cancelled.set(true);
+                    obj.imp().rubberband_end(false);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            }));
+            obj.add_controller(keys);
         }
 
         fn dispose(&self) {
             if let Some(id) = self.tick.take() {
                 id.remove();
             }
+            self.rubberband_end(false);
+            if let Some(binding) = self.binding.take() {
+                binding.model.disconnect(binding.handler);
+            }
+            self.drop_recent();
             self.ghosts.borrow_mut().clear();
             for slot in self.slots.take() {
                 slot.item.unparent();
@@ -446,8 +844,25 @@ mod imp {
         fn set_focus_child(&self, child: Option<&gtk::Widget>) {
             self.parent_set_focus_child(child);
             if let Some(item) = child.and_then(|c| c.downcast_ref::<AnimatedLayoutItem>()) {
+                self.cursor.replace(Some(item.clone()));
                 self.scroll_to_item_later(item);
             }
+        }
+
+        /// Focus coming in from outside lands on the selected child, like in `GtkFlowBox`.
+        fn focus(&self, direction: gtk::DirectionType) -> bool {
+            if self.obj().focus_child().is_none() {
+                let anchor = self.anchor.borrow().clone();
+                if let Some(anchor) = anchor.filter(|a| a.is_selected() && a.is_laid_out() && a.is_sensitive()) {
+                    return anchor.child_focus(direction) || anchor.grab_focus();
+                }
+            }
+            self.parent_focus(direction)
+        }
+
+        fn unmap(&self) {
+            self.stop_autoscroll();
+            self.parent_unmap();
         }
     }
 
@@ -511,6 +926,35 @@ mod imp {
             }
         }
 
+        fn set_selection_mode(&self, mode: gtk::SelectionMode) {
+            let old = self.selection_mode.get();
+            if old == mode {
+                return;
+            }
+            // As in GtkFlowBox: to none, or from multiple, the selection is cleared.
+            let mut dirty = false;
+            if mode == gtk::SelectionMode::None || old == gtk::SelectionMode::Multiple {
+                dirty = self.unselect_all_internal();
+                self.anchor.take();
+            }
+            self.selection_mode.set(mode);
+            if mode != gtk::SelectionMode::Multiple {
+                self.rubberband_end(false);
+            }
+            let obj = self.obj();
+            obj.update_property(&[gtk::accessible::Property::MultiSelectable(mode == gtk::SelectionMode::Multiple)]);
+            obj.notify_selection_mode();
+            if dirty {
+                self.selection_changed();
+            }
+        }
+
+        fn set_activate_on_single_click(&self, value: bool) {
+            if self.activate_on_single_click.replace(value) != value {
+                self.obj().notify_activate_on_single_click();
+            }
+        }
+
         pub(super) fn params(&self) -> SpringParams {
             SpringParams::new(self.spring_damping_ratio.get(), self.spring_mass.get(), self.spring_stiffness.get())
         }
@@ -531,7 +975,6 @@ mod imp {
         /// Add `widget` at index `at` (wrapped in an item unless it is one). `layout`
         /// sets the span; `None` keeps an item's own.
         pub(super) fn insert(&self, widget: &gtk::Widget, layout: Option<ChildLayout>, at: usize) -> Option<AnimatedLayoutItem> {
-            let obj = self.obj();
             if widget.parent().is_some() {
                 glib::g_critical!("AnimatedLayout", "Can't add a widget that already has a parent");
                 return None;
@@ -543,13 +986,20 @@ mod imp {
             if let Some(layout) = layout {
                 item.set_child_layout(layout);
             }
+            self.insert_slot(Slot::new(item.clone(), widget.clone(), wrapped), at);
+            Some(item)
+        }
+
+        /// Put a slot's item in at `at`, picking up a fading ghost of its widget.
+        fn insert_slot(&self, mut slot: Slot, at: usize) {
+            let obj = self.obj();
+            let (item, widget) = (slot.item.clone(), slot.widget.clone());
             item.update_property(&[gtk::accessible::Property::KeyShortcuts(REORDER_SHORTCUTS)]);
-            let mut slot = Slot::new(item.clone(), widget.clone(), wrapped);
 
             // Added back while its ghost is still fading: carry on from there.
             let ghost = {
                 let mut ghosts = self.ghosts.borrow_mut();
-                let found = ghosts.iter().position(|g| g.widget.upgrade().as_ref() == Some(widget));
+                let found = ghosts.iter().position(|g| g.widget.upgrade().as_ref() == Some(&widget));
                 found.map(|n| ghosts.remove(n))
             };
             if let Some(ghost) = ghost {
@@ -575,7 +1025,6 @@ mod imp {
             drop(slots);
             item.insert_after(&*obj, sibling.as_ref());
             obj.queue_resize();
-            Some(item)
         }
 
         /// Move the child at `from` to index `to` (in the order after taking it out).
@@ -598,10 +1047,27 @@ mod imp {
             self.obj().queue_resize();
         }
 
+        /// Take the child at `index` out (it fades away). A child its model took out is
+        /// kept until the end of the main loop turn, in case the model puts it back.
         pub(super) fn remove_index(&self, index: usize) {
             let obj = self.obj();
             let slot = self.slots.borrow_mut().remove(index);
             let item = slot.item.clone();
+
+            // It leaves the selection, the cursor and a rubber band; as in GtkFlowBox the
+            // selection change is signalled.
+            let was_selected = item.set_selected(false);
+            let was_anchor = self.anchor.borrow().as_ref() == Some(&item);
+            for r in [&self.anchor, &self.cursor, &self.pressed] {
+                if r.borrow().as_ref() == Some(&item) {
+                    r.take();
+                }
+            }
+            if let Some(band) = self.rubberband.borrow_mut().as_mut() {
+                band.touched.retain(|i| i != &item);
+                band.preview.retain(|i| i != &item);
+            }
+            item.unset_state_flags(gtk::StateFlags::ACTIVE);
 
             // Keep drawing a picture of it while it fades away where it is now.
             if self.animations_enabled() && obj.is_mapped() && slot.placed && item.is_laid_out() && item.is_mapped() {
@@ -628,8 +1094,33 @@ mod imp {
             // the item that takes its place (or the one before it).
             let had_focus = obj.focus_child().as_ref() == Some(item.upcast_ref());
             item.unparent();
-            if slot.wrapped {
-                item.set_child(None::<&gtk::Widget>);
+            match slot.model_item {
+                Some(model_item) => {
+                    if self.recent.borrow().is_empty() {
+                        // Not put back in this turn: it is gone for good.
+                        glib::idle_add_local_full(
+                            glib::Priority::HIGH_IDLE,
+                            glib::clone!(#[weak(rename_to = obj)] self.obj(), #[upgrade_or] glib::ControlFlow::Break, move || {
+                                obj.imp().drop_recent();
+                                glib::ControlFlow::Break
+                            }),
+                        );
+                    }
+                    self.recent.borrow_mut().push(Recent {
+                        model_item,
+                        item: item.clone(),
+                        widget: slot.widget.clone(),
+                        wrapped: slot.wrapped,
+                        selected: was_selected,
+                        anchor: was_anchor,
+                        had_focus,
+                    });
+                }
+                None if slot.wrapped => item.set_child(None::<&gtk::Widget>),
+                None => {}
+            }
+            if was_selected {
+                self.selection_changed();
             }
             if had_focus {
                 let slots = self.slots.borrow();
@@ -684,6 +1175,10 @@ mod imp {
                     snapshot.pop();
                 }
             }
+            drop(slots);
+            if let Some(band) = self.rubberband.borrow().as_ref() {
+                obj.snapshot_child(&band.widget, snapshot);
+            }
         }
 
         /// The minimum and natural width of the layout.
@@ -702,11 +1197,25 @@ mod imp {
         /// Lookahead: the final rectangle of every child for `width` (in child order;
         /// `None` for hidden children) and the total height.
         pub(super) fn compute_layout(&self, width: f64) -> (Vec<Option<Rect>>, f64) {
+            let (rects, total, _) = self.compute_layout_and_min_widths(width);
+            (rects, total)
+        }
+
+        /// `compute_layout`, plus every child's minimum width (0 for hidden ones), which
+        /// it needs anyway and `layout_and_place` uses too.
+        fn compute_layout_and_min_widths(&self, width: f64) -> (Vec<Option<Rect>>, f64, Vec<i32>) {
             let slots = self.slots.borrow();
             let shown: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out()).collect();
             let infos: Vec<ChildLayout> = shown.iter().map(|&n| slots[n].item.child_layout()).collect();
+            let mut min_widths = vec![0; slots.len()];
+            for &n in &shown {
+                min_widths[n] = slots[n].item.measure(gtk::Orientation::Horizontal, -1).0;
+            }
             let height = |k: usize, w: f64| {
-                let (min, nat, _, _) = slots[shown[k]].item.measure(gtk::Orientation::Vertical, w as i32);
+                // Never below the child's minimum width (GTK warns): a container allocated
+                // less than its minimum (briefly, while a window is set up) has tiny cells.
+                let n = shown[k];
+                let (min, nat, _, _) = slots[n].item.measure(gtk::Orientation::Vertical, (w as i32).max(min_widths[n]));
                 (min as f64, nat as f64)
             };
             let (rects, total) = layouts::compute(self.layout_kind.get(), &infos, self.columns.get(), width, &height);
@@ -715,7 +1224,7 @@ mod imp {
             for (n, r) in shown.into_iter().zip(rects) {
                 result[n] = Some(if rtl { Rect { x: width - r.x - r.w, ..r } } else { r });
             }
-            (result, total)
+            (result, total, min_widths)
         }
 
         /// Approach: retarget springs that got a new target, then place every child.
@@ -726,7 +1235,7 @@ mod imp {
             let animate = self.animations_enabled() && !width_changed;
             let size_mode = self.size_mode.get();
 
-            let targets = self.compute_layout(width as f64).0;
+            let (targets, _, min_widths) = self.compute_layout_and_min_widths(width as f64);
             let mut any_moving = false;
             let mut slots = self.slots.borrow_mut();
 
@@ -792,8 +1301,7 @@ mod imp {
                     SizeMode::ReflowAll => (cur.w, cur.h),
                 };
                 // Never below what the child can take (layouts may ask for less).
-                let min_w = slot.item.measure(gtk::Orientation::Horizontal, -1).0 as f64;
-                let aw = aw.max(min_w).ceil();
+                let aw = aw.max(min_widths[index] as f64).ceil();
                 let min_h = slot.item.measure(gtk::Orientation::Vertical, aw as i32).0 as f64;
                 let ah = ah.max(min_h).ceil();
                 // Allocations are whole pixels; less than one pixel over is not worth a clip.
@@ -824,6 +1332,17 @@ mod imp {
                     ]);
                 }
                 self.a11y_items.replace(laid_out);
+            }
+
+            // The rubber band, over everything.
+            if let Some(band) = self.rubberband.borrow().as_ref() {
+                let r = band.rect();
+                let (w, h) = (self.obj().width() as f64, self.obj().height() as f64);
+                let (x0, y0) = (r.x.clamp(0.0, w).floor(), r.y.clamp(0.0, h).floor());
+                let (x1, y1) = ((r.x + r.w).clamp(0.0, w).ceil(), (r.y + r.h).clamp(0.0, h).ceil());
+                let (min_w, min_h) = (band.widget.measure(gtk::Orientation::Horizontal, -1).0, band.widget.measure(gtk::Orientation::Vertical, -1).0);
+                let transform = gsk::Transform::new().translate(&graphene::Point::new(x0 as f32, y0 as f32));
+                band.widget.allocate(((x1 - x0) as i32).max(min_w), ((y1 - y0) as i32).max(min_h), -1, Some(transform));
             }
 
             let mut ghosts = self.ghosts.borrow_mut();
@@ -892,6 +1411,8 @@ mod imp {
             if any_ghosts {
                 self.obj().queue_draw();
             }
+            // Children moving under a rubber band change what it touches.
+            self.update_rubberband_touched();
             // Only our own children move; our size is already final.
             self.obj().queue_allocate();
             glib::ControlFlow::Continue
@@ -974,6 +1495,505 @@ mod imp {
             }
         }
     }
+
+    /// Selection, rubber band and model binding.
+    impl AnimatedLayout {
+        /// `selected-children-changed`, or noted for later while a model update runs.
+        pub(super) fn selection_changed(&self) {
+            match self.batch.get() {
+                Some(_) => self.batch.set(Some(true)),
+                None => self.obj().emit_by_name::<()>("selected-children-changed", &[]),
+            }
+        }
+
+        pub(super) fn items(&self) -> Vec<AnimatedLayoutItem> {
+            self.slots.borrow().iter().map(|s| s.item.clone()).collect()
+        }
+
+        pub(super) fn unselect_all_internal(&self) -> bool {
+            if self.selection_mode.get() == gtk::SelectionMode::None {
+                return false;
+            }
+            self.items().iter().fold(false, |dirty, item| item.set_selected(false) | dirty)
+        }
+
+        pub(super) fn select_child_internal(&self, item: &AnimatedLayoutItem) {
+            let mode = self.selection_mode.get();
+            if item.is_selected() || mode == gtk::SelectionMode::None {
+                return;
+            }
+            if mode != gtk::SelectionMode::Multiple {
+                self.unselect_all_internal();
+            }
+            item.set_selected(true);
+            self.anchor.replace(Some(item.clone()));
+            self.selection_changed();
+        }
+
+        pub(super) fn unselect_child_internal(&self, item: &AnimatedLayoutItem) {
+            if !item.is_selected() {
+                return;
+            }
+            match self.selection_mode.get() {
+                gtk::SelectionMode::None => return,
+                gtk::SelectionMode::Multiple => {
+                    item.set_selected(false);
+                }
+                _ => {
+                    self.unselect_all_internal();
+                }
+            }
+            self.selection_changed();
+        }
+
+        /// Select (or with `modify` toggle) the shown children from `a` to `b` in child
+        /// order; `None` is the first or last child. True if anything changed.
+        pub(super) fn select_all_between(&self, a: Option<&AnimatedLayoutItem>, b: Option<&AnimatedLayoutItem>, modify: bool) -> bool {
+            let items = self.items();
+            if items.is_empty() {
+                return false;
+            }
+            let pos = |i: Option<&AnimatedLayoutItem>| i.and_then(|i| items.iter().position(|x| x == i));
+            let mut dirty = false;
+            for item in &items[range_between(items.len(), pos(a), pos(b))] {
+                if item.is_laid_out() {
+                    dirty |= item.set_selected(!modify || !item.is_selected());
+                }
+            }
+            dirty
+        }
+
+        fn update_cursor(&self, item: &AnimatedLayoutItem) {
+            self.cursor.replace(Some(item.clone()));
+            item.grab_focus();
+        }
+
+        /// A click or a cursor move on `item`: `gtk_flow_box_update_selection`.
+        pub(super) fn update_selection(&self, item: &AnimatedLayoutItem, modify: bool, extend: bool) {
+            self.update_cursor(item);
+            match self.selection_mode.get() {
+                gtk::SelectionMode::None => return,
+                gtk::SelectionMode::Browse => {
+                    self.unselect_all_internal();
+                    item.set_selected(true);
+                    self.anchor.replace(Some(item.clone()));
+                }
+                gtk::SelectionMode::Single => {
+                    let was = item.is_selected();
+                    self.unselect_all_internal();
+                    item.set_selected(if modify { !was } else { true });
+                    self.anchor.replace(item.is_selected().then(|| item.clone()));
+                }
+                _ if extend => {
+                    self.unselect_all_internal();
+                    let anchor = self.anchor.borrow().clone();
+                    match anchor {
+                        Some(anchor) => {
+                            self.select_all_between(Some(&anchor), Some(item), false);
+                        }
+                        None => {
+                            item.set_selected(true);
+                            self.anchor.replace(Some(item.clone()));
+                        }
+                    }
+                }
+                _ if modify => {
+                    item.set_selected(!item.is_selected());
+                }
+                _ => {
+                    self.unselect_all_internal();
+                    item.set_selected(!item.is_selected());
+                    self.anchor.replace(Some(item.clone()));
+                }
+            }
+            self.selection_changed();
+        }
+
+        pub(super) fn select_and_activate(&self, item: &AnimatedLayoutItem) {
+            self.select_child_internal(item);
+            self.update_cursor(item);
+            self.obj().emit_by_name::<()>("child-activated", &[item]);
+        }
+
+        /// The keyboard cursor, if it is still a child.
+        pub(super) fn cursor_item(&self) -> Option<AnimatedLayoutItem> {
+            let cursor = self.cursor.borrow().clone();
+            cursor.filter(|c| self.index_of(c.upcast_ref()).is_some())
+        }
+
+        fn toggle_cursor_child(&self) {
+            let Some(item) = self.cursor_item() else { return };
+            let mode = self.selection_mode.get();
+            if matches!(mode, gtk::SelectionMode::Single | gtk::SelectionMode::Multiple) && item.is_selected() {
+                self.unselect_child_internal(&item);
+            } else {
+                self.select_and_activate(&item);
+            }
+        }
+
+        /// The nearest scrollable ancestor (the widget and its interface).
+        fn scrollable(&self) -> Option<(gtk::Widget, gtk::Scrollable)> {
+            let mut ancestor = self.obj().parent();
+            while let Some(widget) = ancestor {
+                if let Some(scrollable) = widget.dynamic_cast_ref::<gtk::Scrollable>() {
+                    return Some((widget.clone(), scrollable.clone()));
+                }
+                ancestor = widget.parent();
+            }
+            None
+        }
+
+        /// `move-cursor`: `gtk_flow_box_move_cursor`, on the final places of the children.
+        fn move_cursor(&self, step: gtk::MovementStep, count: i32, extend: bool, modify: bool) -> bool {
+            let obj = self.obj();
+            let mut rects = self.compute_layout(obj.width() as f64).0;
+            // Like GtkFlowBox, insensitive children are skipped.
+            for (rect, item) in rects.iter_mut().zip(self.items()) {
+                if !item.is_sensitive() {
+                    *rect = None;
+                }
+            }
+            let rtl = obj.direction() == gtk::TextDirection::Rtl;
+            let page = self.scrollable().and_then(|(_, s)| s.vadjustment()).map_or(100.0, |a| a.page_increment());
+            let from = self.cursor_item().and_then(|c| self.index_of(c.upcast_ref()));
+            let target = match from {
+                Some(from) => cursor_target(&rects, from, step, count, rtl, page),
+                None if step == gtk::MovementStep::BufferEnds => cursor_target(&rects, 0, step, count, rtl, page),
+                None => None,
+            };
+            let Some(to) = target.filter(|&t| Some(t) != from) else {
+                let direction = if count < 0 { gtk::DirectionType::Up } else { gtk::DirectionType::Down };
+                return obj.keynav_failed(direction);
+            };
+            let item = self.slots.borrow()[to].item.clone();
+            self.update_cursor(&item);
+            if !modify {
+                self.update_selection(&item, false, extend);
+            }
+            true
+        }
+
+        /// A press; true to claim it (a double click that activates).
+        pub(super) fn press(&self, n_press: i32, x: f64, y: f64) -> bool {
+            let obj = self.obj();
+            let Some(item) = obj.child_at_pos(x, y) else { return false };
+            // Only a first press starts a rubber band.
+            if n_press != 1
+                && let Some(drag) = self.drag_gesture.borrow().as_ref()
+            {
+                drag.set_state(gtk::EventSequenceState::Denied);
+            }
+            self.pressed.replace(Some(item.clone()));
+            if n_press == 2 && !self.activate_on_single_click.get() {
+                obj.emit_by_name::<()>("child-activated", &[&item]);
+                return true;
+            }
+            false
+        }
+
+        /// The child a release selects: the one pressed, if the release is still on it.
+        pub(super) fn release_target(&self, x: f64, y: f64) -> Option<AnimatedLayoutItem> {
+            let pressed = self.pressed.borrow().clone()?;
+            (self.obj().child_at_pos(x, y).as_ref() == Some(&pressed)).then_some(pressed)
+        }
+
+        pub(super) fn click(&self, item: &AnimatedLayoutItem, modify: bool, extend: bool) {
+            if self.activate_on_single_click.get() {
+                self.select_and_activate(item);
+            } else {
+                self.update_selection(item, modify, extend);
+            }
+        }
+
+        pub(super) fn rubberband_begin(&self, x: f64, y: f64, modify: bool, extend: bool) {
+            let obj = self.obj();
+            self.rubberband_end(false);
+            let widget: gtk::Widget = glib::Object::new::<RubberbandWidget>().upcast();
+            widget.set_parent(&*obj);
+            obj.add_css_class("rubberband-active");
+            // Focus the child under the start, so Escape reaches the container (GtkFlowBox
+            // does the same; without one, the first child the band touches).
+            if let Some(item) = obj.child_at_pos(x, y) {
+                self.update_cursor(&item);
+            }
+            self.rubberband.replace(Some(RubberBand {
+                widget,
+                start: (x, y),
+                pointer: (x, y),
+                modify,
+                extend,
+                touched: Vec::new(),
+                preview: Vec::new(),
+                scroll_speed: 0.0,
+                scroll_tick: None,
+            }));
+        }
+
+        pub(super) fn rubberband_update(&self, x: f64, y: f64) {
+            match self.rubberband.borrow_mut().as_mut() {
+                Some(band) => band.pointer = (x, y),
+                None => return,
+            }
+            self.update_rubberband_touched();
+            self.update_autoscroll();
+            self.obj().queue_allocate();
+        }
+
+        /// Find the children under the band (drawn now, not their final place: what the
+        /// user sees under it) and preview the selection it makes: those children get
+        /// `:active`, and the container the `rubberband-active` style class, so a theme
+        /// can show the outcome while the band is dragged (the default style shows the
+        /// ring of `:active` instead of `:selected`).
+        fn update_rubberband_touched(&self) {
+            let Some(rect) = self.rubberband.borrow().as_ref().map(RubberBand::rect) else { return };
+            let hit = |r: &Rect| r.x < rect.x + rect.w && rect.x < r.x + r.w && r.y < rect.y + rect.h && rect.y < r.y + r.h;
+            let touched: Vec<AnimatedLayoutItem> =
+                self.slots.borrow().iter().filter(|s| s.placed && s.item.is_laid_out() && hit(&s.current)).map(|s| s.item.clone()).collect();
+            let (old_preview, preview) = {
+                let mut band = self.rubberband.borrow_mut();
+                let Some(band) = band.as_mut() else { return };
+                let items = self.items();
+                let selected: Vec<bool> = items.iter().map(|i| i.is_selected()).collect();
+                let under: Vec<bool> = items.iter().map(|i| touched.contains(i)).collect();
+                let result = rubberband_result(&selected, &under, band.modify, band.extend);
+                let preview: Vec<AnimatedLayoutItem> = items.into_iter().zip(result).filter(|(_, on)| *on).map(|(i, _)| i).collect();
+                band.touched = touched.clone();
+                (std::mem::replace(&mut band.preview, preview.clone()), preview)
+            };
+            for item in old_preview.iter().filter(|i| !preview.contains(i)) {
+                item.unset_state_flags(gtk::StateFlags::ACTIVE);
+            }
+            for item in preview.iter().filter(|i| !old_preview.contains(i)) {
+                item.set_state_flags(gtk::StateFlags::ACTIVE, false);
+            }
+            let focus_inside = self.obj().focus_child().is_some();
+            if !focus_inside && let Some(first) = touched.first() {
+                self.update_cursor(first);
+            }
+        }
+
+        /// Let go (`apply`) or cancel the rubber band.
+        pub(super) fn rubberband_end(&self, apply: bool) {
+            let Some(mut band) = self.rubberband.take() else { return };
+            let obj = self.obj();
+            if let Some(id) = band.scroll_tick.take() {
+                id.remove();
+            }
+            for item in &band.preview {
+                item.unset_state_flags(gtk::StateFlags::ACTIVE);
+            }
+            band.widget.unparent();
+            obj.remove_css_class("rubberband-active");
+            if apply && self.selection_mode.get() == gtk::SelectionMode::Multiple {
+                let items = self.items();
+                let selected: Vec<bool> = items.iter().map(|i| i.is_selected()).collect();
+                let touched: Vec<bool> = items.iter().map(|i| band.touched.contains(i)).collect();
+                let result = rubberband_result(&selected, &touched, band.modify, band.extend);
+                let dirty = items.iter().zip(result).fold(false, |dirty, (item, on)| item.set_selected(on) | dirty);
+                if dirty {
+                    self.selection_changed();
+                }
+            }
+            obj.queue_allocate();
+        }
+
+        /// Past the view's edge, scroll (see `AUTOSCROLL_FACTOR`).
+        fn update_autoscroll(&self) {
+            let obj = self.obj();
+            let Some(pointer) = self.rubberband.borrow().as_ref().map(|b| b.pointer) else { return };
+            let speed = match self.scrollable() {
+                Some((view, scrollable)) => {
+                    let step = scrollable.vadjustment().map_or(0.0, |a| a.step_increment());
+                    let pos = obj.compute_point(&view, &graphene::Point::new(pointer.0 as f32, pointer.1 as f32)).map_or(0.0, |p| p.y() as f64);
+                    let size = view.height() as f64;
+                    if pos < -AUTOSCROLL_FAST_DISTANCE {
+                        -step / AUTOSCROLL_FACTOR_FAST
+                    } else if pos > size + AUTOSCROLL_FAST_DISTANCE {
+                        step / AUTOSCROLL_FACTOR_FAST
+                    } else if pos < 0.0 {
+                        -step / AUTOSCROLL_FACTOR
+                    } else if pos > size {
+                        step / AUTOSCROLL_FACTOR
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,
+            };
+            let mut guard = self.rubberband.borrow_mut();
+            let Some(band) = guard.as_mut() else { return };
+            band.scroll_speed = speed;
+            if speed == 0.0 {
+                if let Some(id) = band.scroll_tick.take() {
+                    id.remove();
+                }
+            } else if band.scroll_tick.is_none() {
+                band.scroll_tick = Some(obj.add_tick_callback(|layout, _| layout.imp().autoscroll_tick()));
+            }
+        }
+
+        fn autoscroll_tick(&self) -> glib::ControlFlow {
+            let Some(speed) = self.rubberband.borrow().as_ref().map(|b| b.scroll_speed) else { return glib::ControlFlow::Break };
+            let Some(adjustment) = self.scrollable().and_then(|(_, s)| s.vadjustment()) else { return glib::ControlFlow::Continue };
+            let before = adjustment.value();
+            adjustment.set_value(before + speed);
+            // The pointer stays put on screen, so it moves through the content.
+            if let Some(band) = self.rubberband.borrow_mut().as_mut() {
+                band.pointer.1 += adjustment.value() - before;
+            }
+            self.update_rubberband_touched();
+            self.obj().queue_allocate();
+            glib::ControlFlow::Continue
+        }
+
+        fn stop_autoscroll(&self) {
+            if let Some(id) = self.rubberband.borrow_mut().as_mut().and_then(|b| b.scroll_tick.take()) {
+                id.remove();
+            }
+        }
+
+        /// `reorder`'s own handler: move the child here, or in a bound `GListStore` (in one
+        /// `items-changed`, so it animates as a move). Another model: leave it to the app.
+        fn default_reorder(&self, item: &AnimatedLayoutItem, position: usize) -> bool {
+            let model = self.binding.borrow().as_ref().map(|b| b.model.clone());
+            let Some(from) = self.index_of(item.upcast_ref()) else { return false };
+            let Some(model) = model else {
+                self.move_index(from, position);
+                return true;
+            };
+            let Ok(store) = model.downcast::<gio::ListStore>() else { return false };
+            let to = position.min((store.n_items() as usize).saturating_sub(1));
+            if from != to {
+                let (lo, hi) = (from.min(to), from.max(to));
+                let mut objects: Vec<glib::Object> = (lo..=hi).filter_map(|n| store.item(n as u32)).collect();
+                if from < to {
+                    objects.rotate_left(1);
+                } else {
+                    objects.rotate_right(1);
+                }
+                store.splice(lo as u32, (hi - lo + 1) as u32, &objects);
+            }
+            true
+        }
+
+        pub(super) fn bind_model(&self, model: Option<gio::ListModel>, create: Option<CreateWidget>) {
+            if let Some(binding) = self.binding.take() {
+                binding.model.disconnect(binding.handler);
+            }
+            // Clear out the old children (they fade out); the new model's items never
+            // pick up the old ones' widgets.
+            for slot in self.slots.borrow_mut().iter_mut() {
+                slot.model_item = None;
+            }
+            loop {
+                let Some(last) = self.slots.borrow().len().checked_sub(1) else { break };
+                self.remove_index(last);
+            }
+            self.drop_recent();
+            let (Some(model), Some(create)) = (model, create) else { return };
+            let handler = model.connect_items_changed(glib::clone!(
+                #[weak(rename_to = obj)] self.obj(),
+                move |model, position, removed, added| obj.imp().model_changed(model, position, removed, added)
+            ));
+            self.binding.replace(Some(Binding { model: model.clone(), handler, create }));
+            self.model_changed(&model, 0, 0, model.n_items());
+        }
+
+        /// Follow `items-changed`. Removed items that come back in the same change move
+        /// (their widget stays); the rest fade out, new ones grow in.
+        fn model_changed(&self, model: &gio::ListModel, position: u32, removed: u32, added: u32) {
+            let Some(create) = self.binding.borrow().as_ref().map(|b| b.create.clone()) else { return };
+            let position = position as usize;
+            let new: Vec<glib::Object> = (0..added).filter_map(|k| model.item(position as u32 + k)).collect();
+            self.batch.set(Some(false));
+
+            // Pair each re-added model item with a removed child showing it.
+            let mut moved: Vec<Option<AnimatedLayoutItem>> = vec![None; new.len()];
+            let removed_items: Vec<AnimatedLayoutItem> = {
+                let slots = self.slots.borrow();
+                let range = position.min(slots.len())..(position + removed as usize).min(slots.len());
+                for slot in &slots[range.clone()] {
+                    let Some(mi) = slot.model_item.as_ref() else { continue };
+                    if let Some(k) = (0..new.len()).find(|&k| moved[k].is_none() && &new[k] == mi) {
+                        moved[k] = Some(slot.item.clone());
+                    }
+                }
+                slots[range].iter().map(|s| s.item.clone()).collect()
+            };
+            for item in removed_items.iter().filter(|i| !moved.contains(&Some((*i).clone()))) {
+                if let Some(index) = self.index_of(item.upcast_ref()) {
+                    self.remove_index(index);
+                }
+            }
+
+            for (k, object) in new.iter().enumerate() {
+                let at = position + k;
+                if let Some(item) = &moved[k] {
+                    if let Some(from) = self.index_of(item.upcast_ref()) {
+                        self.move_index(from, at);
+                    }
+                    continue;
+                }
+                let recent = {
+                    let mut recent = self.recent.borrow_mut();
+                    recent.iter().position(|r| &r.model_item == object).map(|n| recent.remove(n))
+                };
+                match recent {
+                    Some(recent) => self.put_back(recent, at),
+                    None => {
+                        let widget = create(object);
+                        widget.set_visible(true);
+                        if self.insert(&widget, None, at).is_some() {
+                            self.slots.borrow_mut()[at].model_item = Some(object.clone());
+                        }
+                    }
+                }
+            }
+            if self.batch.take() == Some(true) {
+                self.selection_changed();
+            }
+        }
+
+        /// A model item that came back in the same main loop turn: the same item, with
+        /// its selection and focus.
+        fn put_back(&self, recent: Recent, at: usize) {
+            let item = recent.item.clone();
+            let mut slot = Slot::new(recent.item, recent.widget, recent.wrapped);
+            slot.model_item = Some(recent.model_item);
+            self.insert_slot(slot, at);
+            if recent.selected && self.selection_mode.get() != gtk::SelectionMode::None {
+                if self.selection_mode.get() != gtk::SelectionMode::Multiple {
+                    self.unselect_all_internal();
+                }
+                item.set_selected(true);
+                self.selection_changed();
+            }
+            if recent.anchor {
+                self.anchor.replace(Some(item.clone()));
+            }
+            if recent.had_focus {
+                item.grab_focus();
+            }
+        }
+
+        /// Children the model took out and didn't put back: let go of their widgets.
+        pub(super) fn drop_recent(&self) {
+            for recent in self.recent.take() {
+                if recent.wrapped && recent.item.parent().is_none() {
+                    recent.item.set_child(None::<&gtk::Widget>);
+                }
+            }
+        }
+
+        /// Public mutators are not for a container bound to a model (as in GtkFlowBox).
+        pub(super) fn bound(&self) -> bool {
+            let bound = self.binding.borrow().is_some();
+            if bound {
+                glib::g_critical!("AnimatedLayout", "The container is bound to a model; change the model instead");
+            }
+            bound
+        }
+    }
 }
 
 glib::wrapper! {
@@ -996,16 +2016,25 @@ impl AnimatedLayout {
     /// Add `widget` at the end. Like every method here that takes a child, `widget` can
     /// be the widget the app added or its `AnimatedLayoutItem`.
     pub fn append(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) -> Option<AnimatedLayoutItem> {
+        if self.imp().bound() {
+            return None;
+        }
         let at = self.imp().slots.borrow().len();
         self.imp().insert(widget.as_ref(), Some(layout), at)
     }
 
     pub fn prepend(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) -> Option<AnimatedLayoutItem> {
+        if self.imp().bound() {
+            return None;
+        }
         self.imp().insert(widget.as_ref(), Some(layout), 0)
     }
 
     /// Add `widget` at `position` (-1 or past the end: at the end).
     pub fn insert(&self, widget: &impl IsA<gtk::Widget>, position: i32, layout: ChildLayout) -> Option<AnimatedLayoutItem> {
+        if self.imp().bound() {
+            return None;
+        }
         let len = self.imp().slots.borrow().len();
         let at = usize::try_from(position).map_or(len, |p| p.min(len));
         self.imp().insert(widget.as_ref(), Some(layout), at)
@@ -1018,6 +2047,9 @@ impl AnimatedLayout {
         layout: ChildLayout,
         sibling: Option<&impl IsA<gtk::Widget>>,
     ) -> Option<AnimatedLayoutItem> {
+        if self.imp().bound() {
+            return None;
+        }
         let at = sibling.and_then(|s| self.imp().index_of(s.as_ref())).map_or(0, |n| n + 1);
         self.imp().insert(widget.as_ref(), Some(layout), at)
     }
@@ -1025,6 +2057,9 @@ impl AnimatedLayout {
     /// Move `widget` after `sibling` (`None`: to the start); it animates to its new place.
     pub fn move_after(&self, widget: &impl IsA<gtk::Widget>, sibling: Option<&impl IsA<gtk::Widget>>) {
         let imp = self.imp();
+        if imp.bound() {
+            return;
+        }
         let Some(from) = imp.index_of(widget.as_ref()) else { return };
         let to = match sibling.and_then(|s| imp.index_of(s.as_ref())) {
             Some(s) if s < from => s + 1,
@@ -1036,6 +2071,9 @@ impl AnimatedLayout {
 
     /// Move `widget` to `position` in the order of children.
     pub fn move_to(&self, widget: &impl IsA<gtk::Widget>, position: usize) {
+        if self.imp().bound() {
+            return;
+        }
         if let Some(from) = self.imp().index_of(widget.as_ref()) {
             self.imp().move_index(from, position);
         }
@@ -1043,6 +2081,9 @@ impl AnimatedLayout {
 
     /// Put the children in this order (all must be children already).
     pub fn set_order<'a>(&self, order: impl IntoIterator<Item = &'a gtk::Widget>) {
+        if self.imp().bound() {
+            return;
+        }
         for (to, widget) in order.into_iter().enumerate() {
             if let Some(from) = self.imp().index_of(widget) {
                 self.imp().move_index(from, to);
@@ -1098,13 +2139,20 @@ impl AnimatedLayout {
     /// Remove `widget`. It is unparented at once; a picture of it fades away while the
     /// others close the gap.
     pub fn remove(&self, widget: &impl IsA<gtk::Widget>) {
+        if self.imp().bound() {
+            return;
+        }
         match self.imp().index_of(widget.as_ref()) {
             Some(index) => self.imp().remove_index(index),
             None => glib::g_critical!("AnimatedLayout", "Tried to remove a widget that isn't a child"),
         }
     }
 
+    /// Remove every child. Does nothing while bound to a model (as in GtkFlowBox).
     pub fn remove_all(&self) {
+        if self.imp().binding.borrow().is_some() {
+            return;
+        }
         while !self.imp().slots.borrow().is_empty() {
             let last = self.imp().slots.borrow().len() - 1;
             self.imp().remove_index(last);
@@ -1185,6 +2233,133 @@ impl AnimatedLayout {
             glib::closure_local!(move |layout: &Self, item: &AnimatedLayoutItem| f(layout, item)),
         )
     }
+
+    // Selection (like GtkFlowBox).
+
+    pub fn connect_selected_children_changed<F: Fn(&Self) + 'static>(&self, f: F) -> glib::SignalHandlerId {
+        self.connect_closure("selected-children-changed", false, glib::closure_local!(move |layout: &Self| f(layout)))
+    }
+
+    /// The selected items, in child order (hidden ones included, as in GtkFlowBox).
+    pub fn selected_children(&self) -> Vec<AnimatedLayoutItem> {
+        self.imp().items().into_iter().filter(|i| i.is_selected()).collect()
+    }
+
+    /// Select a child (the app's widget or its item); in single and browse mode the
+    /// others are unselected.
+    pub fn select_child(&self, widget: &impl IsA<gtk::Widget>) {
+        if let Some(item) = self.item_for(widget) {
+            self.imp().select_child_internal(&item);
+        }
+    }
+
+    pub fn unselect_child(&self, widget: &impl IsA<gtk::Widget>) {
+        if let Some(item) = self.item_for(widget) {
+            self.imp().unselect_child_internal(&item);
+        }
+    }
+
+    /// Select every shown child (multiple mode only).
+    pub fn select_all(&self) {
+        let imp = self.imp();
+        if imp.selection_mode.get() == gtk::SelectionMode::Multiple && imp.select_all_between(None, None, false) {
+            imp.selection_changed();
+        }
+    }
+
+    /// Unselect every child (not in browse mode, which always keeps one).
+    pub fn unselect_all(&self) {
+        let imp = self.imp();
+        if imp.selection_mode.get() != gtk::SelectionMode::Browse && imp.unselect_all_internal() {
+            imp.selection_changed();
+        }
+    }
+
+    /// Items in child order.
+    pub fn layout_children_items(&self) -> Vec<AnimatedLayoutItem> {
+        self.imp().items()
+    }
+
+    /// Activation of an item (its `activate` signal: Enter, Space): select it, focus it,
+    /// emit `child-activated`.
+    pub(crate) fn activate_item(&self, item: &AnimatedLayoutItem) {
+        if self.imp().index_of(item.upcast_ref()).is_some() {
+            self.imp().select_and_activate(item);
+        }
+    }
+
+    // List model.
+
+    /// Fill the container from `model` and keep it in sync, like `GtkFlowBox::bind_model`:
+    /// `create_widget_func` makes the widget for an item (return an `AnimatedLayoutItem`
+    /// to set its span). The current children are removed; `None` unbinds. While bound,
+    /// change the model rather than the container (the mutators refuse).
+    pub fn bind_model<F: Fn(&glib::Object) -> gtk::Widget + 'static>(&self, model: Option<&impl IsA<gio::ListModel>>, create_widget_func: F) {
+        let model = model.map(|m| m.as_ref().clone());
+        let create: CreateWidget = Rc::new(create_widget_func);
+        self.imp().bind_model(model, Some(create));
+    }
+
+    /// Unbind the model (the children are removed), like `bind_model(NULL, ...)`.
+    pub fn unbind_model(&self) {
+        self.imp().bind_model(None, None);
+    }
+
+    pub fn model(&self) -> Option<gio::ListModel> {
+        self.imp().binding.borrow().as_ref().map(|b| b.model.clone())
+    }
+
+    /// Ask for `widget` to move to `position`, through the `reorder` signal, as keyboard
+    /// reordering does: for an app's own drag to reorder, so a bound model (or a handler
+    /// that keeps the order elsewhere) is updated the same way. True if someone moved it.
+    pub fn request_reorder(&self, widget: &impl IsA<gtk::Widget>, position: u32) -> bool {
+        match self.item_for(widget) {
+            Some(item) => self.emit_by_name::<bool>("reorder", &[&item, &position]),
+            None => false,
+        }
+    }
+
+    // Scripted runs and tests: the same paths as the gestures, without input devices.
+
+    /// A click at a point (container coordinates), as the click gesture handles it.
+    #[doc(hidden)]
+    pub fn script_click(&self, x: f64, y: f64, n_press: i32, modifiers: gdk::ModifierType) {
+        let imp = self.imp();
+        imp.press(n_press, x, y);
+        if let Some(item) = imp.release_target(x, y) {
+            imp.click(&item, modifiers.contains(gdk::ModifierType::CONTROL_MASK), modifiers.contains(gdk::ModifierType::SHIFT_MASK));
+        }
+        imp.pressed.take();
+    }
+
+    /// A rubber band from `from`: `script_rubberband_to` moves its end, `script_rubberband_end`
+    /// lets go (or cancels, like Escape).
+    #[doc(hidden)]
+    pub fn script_rubberband_begin(&self, from: (f64, f64), modifiers: gdk::ModifierType) {
+        if self.selection_mode() == gtk::SelectionMode::Multiple {
+            self.imp().rubberband_begin(
+                from.0,
+                from.1,
+                modifiers.contains(gdk::ModifierType::CONTROL_MASK),
+                modifiers.contains(gdk::ModifierType::SHIFT_MASK),
+            );
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn script_rubberband_to(&self, to: (f64, f64)) {
+        self.imp().rubberband_update(to.0, to.1);
+    }
+
+    #[doc(hidden)]
+    pub fn script_rubberband_end(&self, apply: bool) {
+        self.imp().rubberband_end(apply);
+    }
+
+    /// The rubber band's rectangle while one is dragged.
+    pub fn rubberband_rect(&self) -> Option<Rect> {
+        self.imp().rubberband.borrow().as_ref().map(|b| b.rect())
+    }
 }
 
 #[cfg(test)]
@@ -1235,6 +2410,48 @@ mod tests {
         assert_eq!(reorder_target(&g, 5, Move::Start, false), Some(0));
         assert_eq!(reorder_target(&g, 5, Move::End, false), Some(6));
         assert_eq!(reorder_target(&g, 0, Move::Start, false), None);
+    }
+
+    #[test]
+    fn cursor_moves_like_flowbox() {
+        use gtk::MovementStep as Step;
+        let g = grid();
+        // Positions: through the order, skipping hidden children, mirrored for RTL.
+        assert_eq!(cursor_target(&g, 3, Step::VisualPositions, 1, false, 100.0), Some(5));
+        assert_eq!(cursor_target(&g, 3, Step::VisualPositions, 1, true, 100.0), Some(2));
+        assert_eq!(cursor_target(&g, 0, Step::VisualPositions, 2, false, 100.0), Some(2));
+        assert_eq!(cursor_target(&g, 0, Step::VisualPositions, -1, false, 100.0), None);
+        // Lines: the child above or below.
+        assert_eq!(cursor_target(&g, 5, Step::DisplayLines, -1, false, 100.0), Some(1));
+        assert_eq!(cursor_target(&g, 0, Step::DisplayLines, 2, false, 100.0), Some(6));
+        // Buffer ends: first and last shown child.
+        assert_eq!(cursor_target(&g, 5, Step::BufferEnds, -1, false, 100.0), Some(0));
+        assert_eq!(cursor_target(&g, 0, Step::BufferEnds, 1, false, 100.0), Some(6));
+        // Pages: as far as a page goes, at least one line.
+        assert_eq!(cursor_target(&g, 6, Step::Pages, -1, false, 250.0), Some(0));
+        assert_eq!(cursor_target(&g, 6, Step::Pages, -1, false, 50.0), Some(3));
+        assert_eq!(cursor_target(&g, 1, Step::Pages, 1, false, 500.0), Some(6));
+        assert_eq!(cursor_target(&[], 0, Step::BufferEnds, 1, false, 100.0), None);
+    }
+
+    #[test]
+    fn rubberband_selects_like_flowbox() {
+        let before = [true, false, true, false];
+        let under = [false, true, true, false];
+        // No modifier: the band's children replace the selection.
+        assert_eq!(rubberband_result(&before, &under, false, false), [false, true, true, false]);
+        // Shift adds them.
+        assert_eq!(rubberband_result(&before, &under, false, true), [true, true, true, false]);
+        // Ctrl toggles them (with or without Shift).
+        assert_eq!(rubberband_result(&before, &under, true, false), [true, true, false, false]);
+        assert_eq!(rubberband_result(&before, &under, true, true), [true, true, false, false]);
+    }
+
+    #[test]
+    fn ranges_run_either_way() {
+        assert_eq!(range_between(5, Some(3), Some(1)), 1..=3);
+        assert_eq!(range_between(5, None, None), 0..=4);
+        assert_eq!(range_between(5, Some(2), None), 2..=4);
     }
 
     #[test]

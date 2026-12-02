@@ -11,14 +11,20 @@
 //! - is focusable, so keyboard focus can rest on the item as a whole (to move it with the
 //!   container's reorder shortcuts, or to activate it with Enter or Space, which emits
 //!   `AnimatedLayout::child-activated`); Tab then continues into the child's widgets;
-//! - takes the child's visibility: a hidden child takes no space in the layout.
+//! - takes the child's visibility: a hidden child takes no space in the layout;
+//! - carries the selection: `is_selected()`, the `:selected` CSS state and the accessible
+//!   `selected` state, set by the container (see `AnimatedLayout`'s selection), like
+//!   `GtkFlowBoxChild`.
 
 use std::cell::{Cell, RefCell};
 
 use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
 
-/// Focus ring for items, at the lowest priority so themes and apps can override it. The
-/// colour matches GTK's and libadwaita's focus rings; the radius matches a `.card`.
+/// Focus ring and selection for items, at the lowest priority so themes and apps can
+/// override them. The colours match GTK's and libadwaita's focus rings and selection; the
+/// radius matches a `.card`. An item usually holds a card that covers it, so the selection
+/// is a ring around the item rather than `GtkFlowBoxChild`'s background tint. While a
+/// rubber band is dragged, the ring shows what letting go would select (`:active`).
 const CSS: &str = "
 animatedlayoutitem {
   border-radius: 12px;
@@ -30,6 +36,18 @@ animatedlayoutitem:focus-visible {
   outline-color: alpha(@accent_color, 0.5);
   outline-width: 2px;
   outline-offset: 2px;
+}
+animatedlayoutitem:selected {
+  box-shadow: 0 0 0 3px @accent_bg_color;
+}
+animatedlayoutitem:selected:focus-visible {
+  outline-offset: 5px;
+}
+animatedlayout.rubberband-active > animatedlayoutitem:selected {
+  box-shadow: none;
+}
+animatedlayout.rubberband-active > animatedlayoutitem:active {
+  box-shadow: 0 0 0 3px alpha(@accent_bg_color, 0.6);
 }
 ";
 
@@ -71,6 +89,8 @@ mod imp {
         /// Shown large across the top in the Featured layout.
         #[property(get, set = Self::set_featured, explicit_notify)]
         pub(super) featured: Cell<bool>,
+        /// Selected in its container (see `AnimatedLayout`'s selection).
+        pub(super) selected: Cell<bool>,
         pub(super) visible_handler: RefCell<Option<glib::SignalHandlerId>>,
     }
 
@@ -81,6 +101,7 @@ mod imp {
                 column_span: Cell::new(1),
                 row_span: Cell::new(1),
                 featured: Cell::new(false),
+                selected: Cell::new(false),
                 visible_handler: RefCell::default(),
             }
         }
@@ -109,15 +130,16 @@ mod imp {
         fn signals() -> &'static [Signal] {
             static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
             SIGNALS.get_or_init(|| {
-                // Keybinding signal: Enter or Space on the focused item. The container
-                // turns it into `child-activated`.
+                // Keybinding signal: Enter or Space on the focused item (also the widget's
+                // activate signal). Like `GtkFlowBoxChild::activate`, the container selects
+                // the item and emits `child-activated`.
                 vec![Signal::builder("activate")
-                    .run_last()
+                    .run_first()
                     .action()
                     .class_handler(|args| {
                         let item = args[0].get::<super::AnimatedLayoutItem>().expect("item");
                         if let Some(layout) = item.parent().and_downcast::<crate::animated_layout::AnimatedLayout>() {
-                            layout.emit_by_name::<()>("child-activated", &[&item]);
+                            layout.activate_item(&item);
                         }
                         None
                     })
@@ -129,6 +151,8 @@ mod imp {
             self.parent_constructed();
             let obj = self.obj();
             obj.set_focusable(true);
+            // Selectable, like `GtkFlowBoxChild`: the state is always there, false or true.
+            obj.update_state(&[gtk::accessible::State::Selected(Some(false))]);
             if let Some(display) = gdk::Display::default() {
                 ensure_css(&display);
             }
@@ -242,6 +266,35 @@ impl AnimatedLayoutItem {
         self.set_column_span(layout.columns.clamp(1, 64));
         self.set_row_span(layout.rows.clamp(1, 64));
         self.set_featured(layout.featured);
+    }
+
+    /// Selected in its container, like `GtkFlowBoxChild::is_selected`.
+    pub fn is_selected(&self) -> bool {
+        self.imp().selected.get()
+    }
+
+    /// Position among the container's children, or -1 if it isn't in one (like
+    /// `GtkFlowBoxChild::index`).
+    pub fn index(&self) -> i32 {
+        self.parent()
+            .and_downcast::<crate::animated_layout::AnimatedLayout>()
+            .and_then(|l| l.layout_children_items().iter().position(|i| i == self))
+            .map_or(-1, |n| n as i32)
+    }
+
+    /// Set the selected flag, `:selected` and the accessible state; true if it changed.
+    /// Only the container calls this, so its selection bookkeeping stays right.
+    pub(crate) fn set_selected(&self, selected: bool) -> bool {
+        if self.imp().selected.replace(selected) == selected {
+            return false;
+        }
+        if selected {
+            self.set_state_flags(gtk::StateFlags::SELECTED, false);
+        } else {
+            self.unset_state_flags(gtk::StateFlags::SELECTED);
+        }
+        self.update_state(&[gtk::accessible::State::Selected(Some(selected))]);
+        true
     }
 
     /// Takes space in the layout: visible, and so is its child.
