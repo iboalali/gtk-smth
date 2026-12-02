@@ -315,6 +315,9 @@ mod imp {
         pub(super) last_size: Cell<(i32, i32)>,
         pub(super) drawn_size: Cell<(i32, i32)>,
         pub(super) warned: Cell<bool>,
+        /// Setting the factory again to have rows bound again (our own notify handler
+        /// stays out of it).
+        pub(super) rebinding: Cell<bool>,
     }
 
     impl Default for ListAnimator {
@@ -339,6 +342,7 @@ mod imp {
                 last_size: Cell::new((0, 0)),
                 drawn_size: Cell::new((-1, -1)),
                 warned: Cell::new(false),
+                rebinding: Cell::new(false),
             }
         }
     }
@@ -395,6 +399,14 @@ mod imp {
     }
 
     impl WidgetImpl for ListAnimator {
+        fn compute_expand(&self, hexpand: &mut bool, vexpand: &mut bool) {
+            // Like any single-child container: expand as the child does.
+            if let Some(child) = self.child.borrow().as_ref() {
+                *hexpand = child.compute_expand(gtk::Orientation::Horizontal);
+                *vexpand = child.compute_expand(gtk::Orientation::Vertical);
+            }
+        }
+
         fn request_mode(&self) -> gtk::SizeRequestMode {
             self.child.borrow().as_ref().map_or(gtk::SizeRequestMode::ConstantSize, |c| c.request_mode())
         }
@@ -598,6 +610,9 @@ mod imp {
 
         /// Learn which row shows which item from the factories' `bind` and `unbind`.
         fn connect_factories(&self, list: &gtk::Widget) {
+            if self.rebinding.get() {
+                return;
+            }
             self.disconnect_factories();
             self.bound.borrow_mut().clear();
             let mut names = vec!["factory"];
@@ -636,10 +651,10 @@ mod imp {
             // Rows bound before we listened: have the list view bind them again.
             if rebind && list.first_child().is_some() {
                 let factory = list.property::<Option<gtk::ListItemFactory>>("factory");
-                let handlers = std::mem::take(&mut *self.list_handlers.borrow_mut());
+                self.rebinding.set(true);
                 list.set_property("factory", None::<gtk::ListItemFactory>);
                 list.set_property("factory", factory);
-                self.list_handlers.replace(handlers);
+                self.rebinding.set(false);
             }
         }
 

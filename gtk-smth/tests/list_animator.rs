@@ -215,9 +215,21 @@ fn arrivals_from_out_of_view() {
     assert!(base.y < 1.0);
     settle(&f);
 
+    // Replace every row in view (a shuffle): the new ones arrive from out of view.
+    let mut all: Vec<glib::Object> = (0..store.n_items()).filter_map(|i| store.item(i)).collect();
+    all.reverse();
+    store.splice(0, store.n_items(), &all);
+    next_frame(&f.window);
+    let first = store.item(0).unwrap();
+    let (drawn, base) = f.animator.row_rects(&first).expect("bound");
+    assert!(drawn.y > base.y + 100.0, "comes in from below: {drawn:?} → {base:?}");
+    assert!(f.animator.n_ghosts() > 5, "the rows that left: {}", f.animator.n_ghosts());
+    settle(&f);
+
     // Move item 0 (on screen) far down: it slides out as a picture, no fade.
+    let near = store.item(0).unwrap();
     store.remove(0);
-    store.insert(180, &far);
+    store.insert(180, &near);
     next_frame(&f.window);
     assert_eq!(f.animator.n_ghosts(), 1);
     settle(&f);
@@ -388,6 +400,27 @@ fn reduced_motion_fades_only() {
     f.window.destroy();
 }
 
+/// The same moves on a stock list view, to see what GTK itself says.
+fn stock_reference() {
+    let items = strings(200, "item ");
+    let store = store_of(&items);
+    let list = gtk::ListView::new(Some(gtk::MultiSelection::new(Some(store.clone()))), Some(label_factory()));
+    let scrolled = gtk::ScrolledWindow::builder().child(&list).build();
+    let window = gtk::Window::builder().child(&scrolled).default_width(300).default_height(400).build();
+    window.present();
+    wait_for("rows", || list.first_child().is_some() && list.height() > 0);
+    iterate(50);
+    let far = items[150].clone();
+    store.remove(150);
+    store.insert(0, &far);
+    iterate(50);
+    let mut all: Vec<glib::Object> = (0..store.n_items()).filter_map(|i| store.item(i)).collect();
+    all.reverse();
+    store.splice(0, store.n_items(), &all);
+    iterate(50);
+    window.destroy();
+}
+
 static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn main() {
@@ -403,6 +436,7 @@ fn main() {
         glib::log_writer_default(level, fields)
     });
     let tests: &[(&str, fn())] = &[
+        ("stock_reference", stock_reference),
         ("removal_and_insertion_animate", removal_and_insertion_animate),
         ("moves_keep_their_row", moves_keep_their_row),
         ("selection_passes_through", selection_passes_through),
