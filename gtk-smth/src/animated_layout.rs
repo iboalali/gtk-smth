@@ -130,12 +130,10 @@ use crate::layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerExt, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures,
     Navigation, NavigationContext,
 };
-use crate::layouts;
 use crate::spring::{Spring, SpringParams};
 use crate::tile_layouts::GridLayout;
 
-/// Per-child layout data: span in grid cells, and whether the child is featured.
-pub type ChildLayout = layouts::Item;
+pub use crate::layouts::ChildLayout;
 
 /// Width step for `SizeMode::ReflowWidth`; matches the tiles' padding, so the part of a
 /// child cut off by the clip is padding, not content.
@@ -156,10 +154,17 @@ pub(crate) const REORDER_SHORTCUTS: &str =
 
 /// How a child's size is drawn while it animates (see the module docs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, glib::Enum)]
-#[enum_type(name = "ProtoAnimatedLayoutSizeMode")]
+#[enum_type(name = "SmthAnimatedLayoutSizeMode")]
 pub enum SizeMode {
+    /// Allocated once at the final size (the larger of old and new while shrinking); the
+    /// size animates as a rounded clip. Cheapest: no layout inside the child per frame,
+    /// but text doesn't re-wrap until the child settles.
     Clip,
+    /// The in-between width every frame (in 12 px steps, so text re-wraps), the height as
+    /// a clip. Right- and bottom-aligned content can jump a little when the child settles.
     ReflowWidth,
+    /// The exact in-between width and height every frame, like Jetpack Compose. The only
+    /// mode without a jump when a child settles. The default.
     #[default]
     ReflowAll,
 }
@@ -490,7 +495,7 @@ pub(crate) mod rubberband {
 
     #[glib::object_subclass]
     impl ObjectSubclass for Rubberband {
-        const NAME: &'static str = "ProtoAnimatedLayoutRubberband";
+        const NAME: &'static str = "SmthAnimatedLayoutRubberband";
         type Type = super::RubberbandWidget;
         type ParentType = gtk::Widget;
 
@@ -553,23 +558,28 @@ mod imp {
         /// A child can be dragged to a new place (through `reorder`).
         #[property(get, set = Self::set_reorderable, default = false, explicit_notify)]
         pub(super) reorderable: Cell<bool>,
-        /// Spring for children moving while a child is dragged, and for the drop: by
-        /// default SwiftUI's `spring(duration: 0.4, bounce: 0.05)`.
+        /// Damping ratio of the spring for children moving while a child is dragged, and
+        /// for the drop: by default SwiftUI's `spring(duration: 0.4, bounce: 0.05)`
+        /// ([`Preset::Reorder`](crate::motion::Preset::Reorder)).
         #[property(get, set = Self::set_reorder_spring_damping_ratio, minimum = 0.0, maximum = 100.0, default = 0.95, explicit_notify)]
         pub(super) reorder_spring_damping_ratio: Cell<f64>,
+        /// Mass of the reorder spring.
         #[property(get, set = Self::set_reorder_spring_mass, minimum = 0.001, maximum = 10000.0, default = 1.0, explicit_notify)]
         pub(super) reorder_spring_mass: Cell<f64>,
+        /// Stiffness of the reorder spring.
         #[property(get, set = Self::set_reorder_spring_stiffness, minimum = 0.001, maximum = 1e6, default = 246.740_110_027_233_96, explicit_notify)]
         pub(super) reorder_spring_stiffness: Cell<f64>,
         /// How a child's size is drawn while it animates.
         #[property(get, set = Self::set_size_mode, explicit_notify, builder(SizeMode::ReflowAll))]
         pub(super) size_mode: Cell<SizeMode>,
-        /// Spring for changes from now on (springs already running keep theirs), as in
-        /// `AdwSpringParams`: damping ratio, mass and stiffness.
+        /// Damping ratio of the spring for changes from now on (springs already running
+        /// keep theirs), as in `AdwSpringParams`.
         #[property(get, set = Self::set_spring_damping_ratio, minimum = 0.0, maximum = 100.0, default = 0.75, explicit_notify)]
         pub(super) spring_damping_ratio: Cell<f64>,
+        /// Mass of the spring for changes.
         #[property(get, set = Self::set_spring_mass, minimum = 0.001, maximum = 10000.0, default = 1.0, explicit_notify)]
         pub(super) spring_mass: Cell<f64>,
+        /// Stiffness of the spring for changes.
         #[property(get, set = Self::set_spring_stiffness, minimum = 0.001, maximum = 1e6, default = 300.0, explicit_notify)]
         pub(super) spring_stiffness: Cell<f64>,
         /// Speed of the animation clock (1 = real time; 0.2 = slow motion).
@@ -699,7 +709,7 @@ mod imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for AnimatedLayout {
-        const NAME: &'static str = "ProtoAnimatedLayout";
+        const NAME: &'static str = "SmthAnimatedLayout";
         type Type = super::AnimatedLayout;
         type ParentType = gtk::Widget;
         type Interfaces = (gtk::Buildable, gtk::Accessible);
@@ -3000,6 +3010,7 @@ impl Default for AnimatedLayout {
 }
 
 impl AnimatedLayout {
+    /// An empty container with a [`GridLayout`].
     pub fn new() -> Self {
         Self::default()
     }
@@ -3014,6 +3025,8 @@ impl AnimatedLayout {
         self.imp().insert(widget.as_ref(), Some(layout), at)
     }
 
+    /// Add `widget` at the start. Returns its item, or `None` while bound to a model or
+    /// when `widget` already has a parent.
     pub fn prepend(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) -> Option<AnimatedLayoutItem> {
         if self.imp().bound() {
             return None;
@@ -3089,6 +3102,7 @@ impl AnimatedLayout {
         imp.index_of(widget.as_ref()).map(|n| imp.slots.borrow()[n].item.clone())
     }
 
+    /// The item at `index` in the child order.
     pub fn child_at_index(&self, index: usize) -> Option<AnimatedLayoutItem> {
         self.imp().slots.borrow().get(index).map(|s| s.item.clone())
     }
@@ -3108,12 +3122,14 @@ impl AnimatedLayout {
             .map(|(_, s)| s.item.clone())
     }
 
+    /// Set a child's span and `featured` (on its item); the others animate out of the way.
     pub fn set_child_layout(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) {
         if let Some(item) = self.item_for(widget) {
             item.set_child_layout(layout);
         }
     }
 
+    /// A child's span and `featured`.
     pub fn child_layout(&self, widget: &impl IsA<gtk::Widget>) -> Option<ChildLayout> {
         self.item_for(widget).map(|i| i.child_layout())
     }
@@ -3124,6 +3140,7 @@ impl AnimatedLayout {
     }
 
     /// The child whose final slot (not where it's drawn now) contains the point.
+    #[doc(hidden)]
     pub fn child_at_slot(&self, x: f64, y: f64) -> Option<gtk::Widget> {
         let rects = self.imp().final_rects();
         let slots = self.imp().slots.borrow();
@@ -3169,6 +3186,8 @@ impl AnimatedLayout {
         self.set_spring_stiffness(stiffness);
     }
 
+    /// The spring for changes made now: the reorder spring while a child is dragged,
+    /// otherwise the `spring-*` one.
     pub fn spring(&self) -> SpringParams {
         self.imp().params()
     }
@@ -3217,7 +3236,7 @@ impl AnimatedLayout {
 
     /// How much of the container a scrolling ancestor shows in `orientation`, if the
     /// container can scroll that way (see `LayoutChildren::scroll_extent`).
-    pub fn scroll_extent(&self, orientation: gtk::Orientation) -> Option<f64> {
+    pub(crate) fn scroll_extent(&self, orientation: gtk::Orientation) -> Option<f64> {
         let imp = self.imp();
         let (view, _) = imp.scrollable()?;
         // Inside a scrolled window, only if its policy lets it scroll that way.
@@ -3326,16 +3345,19 @@ impl AnimatedLayout {
     }
 
     /// Average time (ms) per animated frame spent snapshotting the children.
+    #[doc(hidden)]
     pub fn avg_snapshot_ms(&self) -> f64 {
         let (us, n) = self.imp().snapshot_us.get();
         if n == 0 { 0.0 } else { us as f64 / n as f64 / 1000.0 }
     }
 
+    /// Whether any child (or a removed child's picture) is still moving.
     pub fn is_animating(&self) -> bool {
         self.imp().moving.get()
     }
 
     /// Children being drawn as they fade out after removal.
+    #[doc(hidden)]
     pub fn n_fading(&self) -> usize {
         self.imp().ghosts.borrow().len()
     }
@@ -3350,6 +3372,7 @@ impl AnimatedLayout {
         )
     }
 
+    /// `child-activated`: a child was activated (click, double click, Enter, Space).
     pub fn connect_child_activated<F: Fn(&Self, &AnimatedLayoutItem) + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.connect_closure(
             "child-activated",
@@ -3360,6 +3383,7 @@ impl AnimatedLayout {
 
     // Selection (like GtkFlowBox).
 
+    /// `selected-children-changed`: the selection changed.
     pub fn connect_selected_children_changed<F: Fn(&Self) + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.connect_closure("selected-children-changed", false, glib::closure_local!(move |layout: &Self| f(layout)))
     }
@@ -3377,6 +3401,7 @@ impl AnimatedLayout {
         }
     }
 
+    /// Unselect a child (the app's widget or its item).
     pub fn unselect_child(&self, widget: &impl IsA<gtk::Widget>) {
         if let Some(item) = self.item_for(widget) {
             self.imp().unselect_child_internal(&item);
@@ -3429,6 +3454,7 @@ impl AnimatedLayout {
         self.imp().bind_model(None, None);
     }
 
+    /// The bound model, if any.
     pub fn model(&self) -> Option<gio::ListModel> {
         self.imp().binding.borrow().as_ref().map(|b| b.model.clone())
     }
@@ -3499,6 +3525,7 @@ impl AnimatedLayout {
     }
 
     /// The rubber band's rectangle while one is dragged.
+    #[doc(hidden)]
     pub fn rubberband_rect(&self) -> Option<Rect> {
         self.imp().rubberband.borrow().as_ref().map(|b| b.rect())
     }

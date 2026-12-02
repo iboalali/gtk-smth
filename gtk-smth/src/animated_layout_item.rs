@@ -136,7 +136,7 @@ mod imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for AnimatedLayoutItem {
-        const NAME: &'static str = "ProtoAnimatedLayoutItem";
+        const NAME: &'static str = "SmthAnimatedLayoutItem";
         type Type = super::AnimatedLayoutItem;
         type ParentType = gtk::Widget;
         type Interfaces = (gtk::Buildable, gtk::Accessible);
@@ -317,6 +317,8 @@ impl Default for AnimatedLayoutItem {
 }
 
 impl AnimatedLayoutItem {
+    /// An item holding `child` (spans 1 × 1, not featured). Add it to an
+    /// [`AnimatedLayout`](crate::AnimatedLayout) to set its span before it arrives.
     pub fn new(child: Option<&impl IsA<gtk::Widget>>) -> Self {
         glib::Object::builder().property("child", child.map(|c| c.as_ref().clone())).build()
     }

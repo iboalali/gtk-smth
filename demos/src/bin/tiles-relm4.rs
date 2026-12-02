@@ -29,11 +29,8 @@ use gtk::glib;
 use relm4::factory::{DynamicIndex, FactoryComponent, FactorySender, FactoryVecDeque, Position};
 use relm4::prelude::*;
 
-use gtk_smth::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout};
-use gtk_smth::layouts::LayoutKind;
-use gtk_smth::layout_manager::AnimatedLayoutManager;
-use gtk_smth::tile_layouts::TileLayout;
 use gtk_smth::spring::SpringParams;
+use gtk_smth::{AnimatedLayout, AnimatedLayoutItem, AnimatedLayoutManager, ChildLayout, TileLayout, TileLayoutKind};
 
 const TEXTS: [&str; 5] = [
     "Short note.",
@@ -53,8 +50,8 @@ fn normal_spring() -> SpringParams {
 
 /// Index of a layout in the drop-down. (relm4's `Position` trait has a blanket
 /// `.position()` on every type, which shadows `Iterator::position` in this file.)
-fn kind_index(kind: LayoutKind) -> u32 {
-    Iterator::position(&mut LayoutKind::ALL.iter(), |k| *k == kind).unwrap_or(0) as u32
+fn kind_index(kind: TileLayoutKind) -> u32 {
+    Iterator::position(&mut TileLayoutKind::ALL.iter(), |k| *k == kind).unwrap_or(0) as u32
 }
 
 /// Small xorshift generator; `PROTO_SEED` makes runs repeatable.
@@ -246,13 +243,13 @@ fn widgets_ref(w: &TileWidgets) -> TileWidgets {
 
 struct App {
     tiles: FactoryVecDeque<Tile>,
-    kind: LayoutKind,
+    kind: TileLayoutKind,
     columns: u32,
     rng: Rng,
     next_number: u32,
     homogeneous: bool,
     spacing: u32,
-    /// One layout object per kind (in `LayoutKind::ALL` order), kept across switches.
+    /// One layout object per kind (in `TileLayoutKind::ALL` order), kept across switches.
     layouts: Vec<TileLayout>,
     /// The filter text (lower case); the container's filter function reads it.
     query: std::rc::Rc<std::cell::RefCell<String>>,
@@ -263,7 +260,7 @@ struct App {
 
 #[derive(Debug)]
 enum AppMsg {
-    SetKind(LayoutKind),
+    SetKind(TileLayoutKind),
     SetColumns(u32),
     Shuffle,
     Add,
@@ -337,14 +334,14 @@ impl SimpleComponent for App {
 
             adw::ToolbarView {
                 add_top_bar = &adw::HeaderBar {
-                    pack_start = &gtk::DropDown::from_strings(&LayoutKind::ALL.map(LayoutKind::label)) {
+                    pack_start = &gtk::DropDown::from_strings(&TileLayoutKind::ALL.map(TileLayoutKind::label)) {
                         set_tooltip_text: Some("Layout"),
                         // Follows the model, also when the layout changes by message.
                         #[watch]
                         #[block_signal(kind_handler)]
                         set_selected: kind_index(model.kind),
                         connect_selected_notify[sender] => move |d| {
-                            sender.input(AppMsg::SetKind(LayoutKind::ALL[(d.selected() as usize).min(LayoutKind::ALL.len() - 1)]));
+                            sender.input(AppMsg::SetKind(TileLayoutKind::ALL[(d.selected() as usize).min(TileLayoutKind::ALL.len() - 1)]));
                         } @kind_handler,
                     },
                     pack_start = &gtk::SpinButton::with_range(0.0, 5.0, 1.0) {
@@ -448,13 +445,13 @@ impl SimpleComponent for App {
         });
         let mut model = App {
             tiles,
-            kind: LayoutKind::Grid,
+            kind: TileLayoutKind::Grid,
             columns: 4,
             rng: Rng::new(),
             next_number: 1,
             homogeneous: false,
             spacing: 12,
-            layouts: LayoutKind::ALL.iter().map(|k| k.create().downcast::<TileLayout>().expect("tile layout")).collect(),
+            layouts: TileLayoutKind::ALL.iter().map(|k| k.create().downcast::<TileLayout>().expect("tile layout")).collect(),
             query: Default::default(),
             n_selected: 0,
             activated: None,
@@ -615,10 +612,10 @@ fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, 
     send(3700, || AppMsg::Shuffle);
     send(3850, || AppMsg::Shuffle);
     send(5000, || AppMsg::SetColumns(3));
-    send(6000, || AppMsg::SetKind(LayoutKind::List));
-    send(7100, || AppMsg::SetKind(LayoutKind::Masonry));
+    send(6000, || AppMsg::SetKind(TileLayoutKind::List));
+    send(7100, || AppMsg::SetKind(TileLayoutKind::Masonry));
     send(8200, || AppMsg::SetColumns(4));
-    send(8300, || AppMsg::SetKind(LayoutKind::Grid));
+    send(8300, || AppMsg::SetKind(TileLayoutKind::Grid));
     send(9000, || AppMsg::Add);
 
     let w = window.clone();
@@ -712,7 +709,7 @@ fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, 
     send(DRAG_START + 14000, || AppMsg::SortByNumber);
     shot(window, DRAG_START + 14150, "relm4-sort-moving.png");
     shot(window, DRAG_START + 15000, "relm4-sorted.png");
-    send(DRAG_START + 15400, || AppMsg::SetKind(LayoutKind::Masonry));
+    send(DRAG_START + 15400, || AppMsg::SetKind(TileLayoutKind::Masonry));
     send(DRAG_START + 16400, || AppMsg::Homogeneous(true));
     shot(window, DRAG_START + 17300, "relm4-masonry-homogeneous.png");
     send(DRAG_START + 17700, || AppMsg::Homogeneous(false));

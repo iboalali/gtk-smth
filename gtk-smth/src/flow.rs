@@ -48,6 +48,7 @@ impl Default for FlowConfig {
 /// The children of the box, all visible, in order.
 pub trait FlowChildren {
     fn len(&self) -> usize;
+    #[allow(dead_code)]
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -218,7 +219,9 @@ fn get_offset_pixels(align: Align, pixels: i32) -> i32 {
     }
 }
 
-/// `gtk_flow_box_get_request_mode`.
+/// `gtk_flow_box_get_request_mode` (kept with the port; `FlowLayout` decides by its
+/// orientation, since it can't ask a single child before it has children).
+#[cfg(test)]
 pub fn request_mode(cfg: &FlowConfig, ch: &dyn FlowChildren, single_child_mode: impl Fn() -> gtk::SizeRequestMode) -> gtk::SizeRequestMode {
     match ch.len() {
         0 => gtk::SizeRequestMode::ConstantSize,

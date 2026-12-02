@@ -67,7 +67,7 @@ mod imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for FastLabel {
-        const NAME: &'static str = "ProtoFastLabel";
+        const NAME: &'static str = "SmthFastLabel";
         type Type = super::FastLabel;
         type ParentType = gtk::Widget;
 
@@ -243,6 +243,7 @@ glib::wrapper! {
 }
 
 impl FastLabel {
+    /// A label showing `text`, wrapped at its width.
     pub fn new(text: &str) -> Self {
         let obj: Self = glib::Object::new();
         obj.imp().text.replace(text.to_owned());

@@ -18,11 +18,9 @@
 use std::cell::{Cell, RefCell};
 
 use gtk::{glib, prelude::*, subclass::prelude::*};
-use gtk_smth::animated_layout::AnimatedLayout;
-use gtk_smth::layout_manager::{
-    AnimatedLayoutManager, AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, Arrangement, ChildPlacement, ChildTransform,
-    LayoutChildren, LayoutFeatures, Rect,
-};
+use gtk_smth::prelude::*;
+use gtk_smth::subclass::prelude::*;
+use gtk_smth::{AnimatedLayout, AnimatedLayoutManager, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures, Rect};
 
 /// The widest a card gets on the ring.
 const CARD_WIDTH: i32 = 240;

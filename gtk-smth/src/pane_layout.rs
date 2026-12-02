@@ -104,7 +104,7 @@ mod imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for PaneLayout {
-        const NAME: &'static str = "ProtoPaneLayout";
+        const NAME: &'static str = "SmthPaneLayout";
         type Type = super::PaneLayout;
         type ParentType = AnimatedLayoutManager;
     }
@@ -227,6 +227,7 @@ impl Default for PaneLayout {
 }
 
 impl PaneLayout {
+    /// A pane layout with the default settings.
     pub fn new() -> Self {
         Self::default()
     }

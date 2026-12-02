@@ -48,50 +48,64 @@ use crate::animated_layout_item::AnimatedLayoutItem;
 /// A rectangle in the container's content box.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
+    /// Left edge.
     pub x: f64,
+    /// Top edge.
     pub y: f64,
+    /// Width.
     pub w: f64,
+    /// Height.
     pub h: f64,
 }
 
 impl Rect {
+    /// A rectangle from its left and top edge, width and height.
     pub fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
         Self { x, y, w, h }
     }
 
+    /// Whether the point is inside (the right and bottom edges are outside).
     pub fn contains(&self, x: f64, y: f64) -> bool {
         x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
     }
 
+    /// Whether the two overlap.
     pub fn intersects(&self, other: &Rect) -> bool {
         self.x < other.x + other.w && other.x < self.x + self.w && self.y < other.y + other.h && other.y < self.y + self.h
     }
 }
 
-/// What a layout wants from the container beyond placing children. Built-in tile layouts
-/// want all of it; a layout that leaves something out doesn't get it.
-#[glib::flags(name = "ProtoLayoutFeatures")]
-pub enum LayoutFeatures {
-    /// Children can be selected (clicks, keyboard, `select_child`, `:selected`, the
-    /// accessible `selected` state). Without it the container acts as with
-    /// `selection-mode` none; activation still works.
-    #[flags_value(name = "selection", nick = "selection")]
-    SELECTION = 1 << 0,
-    /// A drag from a gap selects by area (with `SELECTION` and multiple selection).
-    #[flags_value(name = "rubberband", nick = "rubberband")]
-    RUBBERBAND = 1 << 1,
-    /// Children can be moved with Alt+Shift+arrows, and dragged (with `reorderable`).
-    #[flags_value(name = "reorder", nick = "reorder")]
-    REORDER = 1 << 2,
-    /// The layout uses the items' `column-span` and `row-span` (and `featured`), so it is
-    /// worth showing controls for them. Informational: the container doesn't need it.
-    #[flags_value(name = "spans", nick = "spans")]
-    SPANS = 1 << 3,
-    /// Children get their position in the set and the set size (`posinset` / `setsize`),
-    /// as list items and grid cells do.
-    #[flags_value(name = "list-semantics", nick = "list-semantics")]
-    LIST_SEMANTICS = 1 << 4,
+mod features {
+    // The items `glib::flags` generates; the type and every flag are documented.
+    #![allow(missing_docs)]
+    use gtk::glib;
+
+    /// What a layout wants from the container beyond placing children. Built-in tile layouts
+    /// want all of it; a layout that leaves something out doesn't get it.
+    #[glib::flags(name = "SmthLayoutFeatures")]
+    pub enum LayoutFeatures {
+        /// Children can be selected (clicks, keyboard, `select_child`, `:selected`, the
+        /// accessible `selected` state). Without it the container acts as with
+        /// `selection-mode` none; activation still works.
+        #[flags_value(name = "selection", nick = "selection")]
+        SELECTION = 1 << 0,
+        /// A drag from a gap selects by area (with `SELECTION` and multiple selection).
+        #[flags_value(name = "rubberband", nick = "rubberband")]
+        RUBBERBAND = 1 << 1,
+        /// Children can be moved with Alt+Shift+arrows, and dragged (with `reorderable`).
+        #[flags_value(name = "reorder", nick = "reorder")]
+        REORDER = 1 << 2,
+        /// The layout uses the items' `column-span` and `row-span` (and `featured`), so it is
+        /// worth showing controls for them. Informational: the container doesn't need it.
+        #[flags_value(name = "spans", nick = "spans")]
+        SPANS = 1 << 3,
+        /// Children get their position in the set and the set size (`posinset` / `setsize`),
+        /// as list items and grid cells do.
+        #[flags_value(name = "list-semantics", nick = "list-semantics")]
+        LIST_SEMANTICS = 1 << 4,
+    }
 }
+pub use features::LayoutFeatures;
 
 impl Default for LayoutFeatures {
     fn default() -> Self {
@@ -105,21 +119,29 @@ impl Default for LayoutFeatures {
 /// (`from_affine`), plus a 3D tilt. Every field is animated.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChildTransform {
+    /// Horizontal shift, pixels.
     pub translate_x: f64,
+    /// Vertical shift, pixels.
     pub translate_y: f64,
     /// Degrees, clockwise.
     pub rotation: f64,
+    /// Horizontal scale (1: none).
     pub scale_x: f64,
+    /// Vertical scale (1: none).
     pub scale_y: f64,
-    /// Degrees.
+    /// Horizontal skew, degrees.
     pub skew_x: f64,
+    /// Vertical skew, degrees.
     pub skew_y: f64,
-    /// Degrees, around the horizontal and the vertical axis (3D).
+    /// Tilt around the horizontal axis (3D), degrees.
     pub rotation_x: f64,
+    /// Tilt around the vertical axis (3D), degrees.
     pub rotation_y: f64,
     /// Distance of the viewer for the 3D tilt, in pixels; 0 is none.
     pub perspective: f64,
+    /// The pivot's horizontal position, a fraction of the box's width (0.5: the middle).
     pub origin_x: f64,
+    /// The pivot's vertical position, a fraction of the box's height (0.5: the middle).
     pub origin_y: f64,
 }
 
@@ -130,6 +152,7 @@ impl Default for ChildTransform {
 }
 
 impl ChildTransform {
+    /// No transform, pivot in the middle.
     pub const IDENTITY: ChildTransform = ChildTransform {
         translate_x: 0.0,
         translate_y: 0.0,
@@ -241,25 +264,33 @@ impl ChildTransform {
 /// ones in child order). All of it is animated.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChildPlacement {
+    /// The child's box (it is allocated this size).
     pub rect: Rect,
+    /// Drawn with this transform on top of the box.
     pub transform: ChildTransform,
+    /// 0 to 1.
     pub opacity: f64,
+    /// Drawing order: higher on top.
     pub z: i32,
 }
 
 impl ChildPlacement {
+    /// A plain box: no transform, opaque, drawing order 0.
     pub fn new(rect: Rect) -> Self {
         Self { rect, transform: ChildTransform::IDENTITY, opacity: 1.0, z: 0 }
     }
 
+    /// With this transform.
     pub fn with_transform(self, transform: ChildTransform) -> Self {
         Self { transform, ..self }
     }
 
+    /// With this opacity.
     pub fn with_opacity(self, opacity: f64) -> Self {
         Self { opacity, ..self }
     }
 
+    /// With this drawing order.
     pub fn with_z(self, z: i32) -> Self {
         Self { z, ..self }
     }
@@ -280,6 +311,7 @@ pub struct Arrangement {
 }
 
 impl Arrangement {
+    /// These placements, key 0, no snapping.
     pub fn new(placements: Vec<ChildPlacement>) -> Self {
         Self { placements, ..Self::default() }
     }
@@ -297,14 +329,19 @@ pub enum Navigation {
     /// Screen directions (the container passes Left and Right as seen; the default
     /// mirrors the order for right to left).
     Left,
+    /// The child to the right.
     Right,
+    /// The child above.
     Up,
+    /// The child below.
     Down,
-    /// Home and End.
+    /// Home: the first child.
     Start,
+    /// End: the last child.
     End,
-    /// Page Up and Page Down, along the layout's orientation.
+    /// Page Up, along the layout's orientation.
     PageBackward,
+    /// Page Down, along the layout's orientation.
     PageForward,
 }
 
@@ -312,10 +349,13 @@ pub enum Navigation {
 /// in the container's content box, mirrored for right to left), `None` for a child that
 /// can't take the step's target (an insensitive child, for the cursor).
 pub struct NavigationContext<'a> {
+    /// The children's final boxes (`None`: can't be a target).
     pub rects: &'a [Option<Rect>],
+    /// Right to left.
     pub rtl: bool,
     /// The visible size of the scrolling view along the layout's orientation (a page).
     pub page: f64,
+    /// The layout's main direction.
     pub orientation: gtk::Orientation,
 }
 
@@ -415,10 +455,12 @@ impl<'a> LayoutChildren<'a> {
         Self { container, items, plain: RefCell::new(vec![[None, None]; items.len()]) }
     }
 
+    /// How many children the layout places.
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    /// Whether there are none.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -435,14 +477,17 @@ impl<'a> LayoutChildren<'a> {
         item.child().unwrap_or_else(|| item.clone().upcast())
     }
 
+    /// Child `k`'s `column-span`.
     pub fn column_span(&self, k: usize) -> u32 {
         self.items[k].column_span()
     }
 
+    /// Child `k`'s `row-span`.
     pub fn row_span(&self, k: usize) -> u32 {
         self.items[k].row_span()
     }
 
+    /// Child `k`'s `featured`.
     pub fn featured(&self, k: usize) -> bool {
         self.items[k].is_featured()
     }
@@ -471,6 +516,7 @@ impl<'a> LayoutChildren<'a> {
         (min, nat)
     }
 
+    /// The container being laid out.
     pub fn container(&self) -> &AnimatedLayout {
         self.container
     }
@@ -490,6 +536,8 @@ impl<'a> LayoutChildren<'a> {
     }
 }
 
+/// The instance struct (for the subclassing machinery).
+#[doc(hidden)]
 pub mod imp {
     use super::*;
 
@@ -500,7 +548,7 @@ pub mod imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for AnimatedLayoutManager {
-        const NAME: &'static str = "ProtoAnimatedLayoutManager";
+        const NAME: &'static str = "SmthAnimatedLayoutManager";
         const ABSTRACT: bool = true;
         type Type = super::AnimatedLayoutManager;
         type Class = super::AnimatedLayoutManagerClass;
@@ -524,7 +572,8 @@ type AllocateFn = fn(&AnimatedLayoutManager, &LayoutChildren, i32, i32) -> Arran
 type NavigateFn = fn(&AnimatedLayoutManager, &NavigationContext, usize, Navigation) -> Option<usize>;
 type MarginsFn = fn(&AnimatedLayoutManager) -> (f64, f64);
 
-/// Function pointers for the virtual methods (filled in by `IsSubclassable`).
+/// The class structure of [`AnimatedLayoutManager`]: the virtual methods, filled in
+/// for each subclass. Only needed by the subclassing machinery.
 #[repr(C)]
 pub struct AnimatedLayoutManagerClass {
     parent_class: glib::gobject_ffi::GObjectClass,
@@ -619,56 +668,68 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
 
 /// Chaining up to the parent class's implementation.
 pub trait AnimatedLayoutManagerImplExt: AnimatedLayoutManagerImpl {
-    fn parent_class_struct(&self) -> &AnimatedLayoutManagerClass {
-        unsafe {
-            let data = Self::type_data();
-            &*(data.as_ref().parent_class() as *const AnimatedLayoutManagerClass)
-        }
-    }
 
-    fn manager(&self) -> AnimatedLayoutManager {
-        self.obj().clone().upcast()
-    }
-
+    /// The parent class's `request_mode`.
     fn parent_request_mode(&self) -> gtk::SizeRequestMode {
-        (self.parent_class_struct().request_mode.expect("vfunc"))(&self.manager())
+        (parent_class_of::<Self>().request_mode.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `measure`.
     fn parent_measure(&self, children: &LayoutChildren, orientation: gtk::Orientation, for_size: i32) -> (i32, i32) {
-        (self.parent_class_struct().measure.expect("vfunc"))(&self.manager(), children, orientation, for_size)
+        (parent_class_of::<Self>().measure.expect("vfunc"))(&manager_of(self), children, orientation, for_size)
     }
 
+    /// The parent class's `allocate`.
     fn parent_allocate(&self, children: &LayoutChildren, width: i32, height: i32) -> Arrangement {
-        (self.parent_class_struct().allocate.expect("vfunc"))(&self.manager(), children, width, height)
+        (parent_class_of::<Self>().allocate.expect("vfunc"))(&manager_of(self), children, width, height)
     }
 
+    /// The parent class's `navigate`.
     fn parent_navigate(&self, cx: &NavigationContext, from: usize, step: Navigation) -> Option<usize> {
-        (self.parent_class_struct().navigate.expect("vfunc"))(&self.manager(), cx, from, step)
+        (parent_class_of::<Self>().navigate.expect("vfunc"))(&manager_of(self), cx, from, step)
     }
 
+    /// The parent class's `orientation`.
     fn parent_orientation(&self) -> gtk::Orientation {
-        (self.parent_class_struct().orientation.expect("vfunc"))(&self.manager())
+        (parent_class_of::<Self>().orientation.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `accessible_role`.
     fn parent_accessible_role(&self) -> gtk::AccessibleRole {
-        (self.parent_class_struct().accessible_role.expect("vfunc"))(&self.manager())
+        (parent_class_of::<Self>().accessible_role.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `child_accessible_role`.
     fn parent_child_accessible_role(&self) -> gtk::AccessibleRole {
-        (self.parent_class_struct().child_accessible_role.expect("vfunc"))(&self.manager())
+        (parent_class_of::<Self>().child_accessible_role.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `features`.
     fn parent_features(&self) -> LayoutFeatures {
-        (self.parent_class_struct().features.expect("vfunc"))(&self.manager())
+        (parent_class_of::<Self>().features.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `mirrors_itself`.
     fn parent_mirrors_itself(&self) -> bool {
-        (self.parent_class_struct().mirrors_itself.expect("vfunc"))(&self.manager())
+        (parent_class_of::<Self>().mirrors_itself.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `scroll_margins`.
     fn parent_scroll_margins(&self) -> (f64, f64) {
-        (self.parent_class_struct().scroll_margins.expect("vfunc"))(&self.manager())
+        (parent_class_of::<Self>().scroll_margins.expect("vfunc"))(&manager_of(self))
     }
+}
+
+/// The parent class of `T`'s class.
+fn parent_class_of<T: AnimatedLayoutManagerImpl>() -> &'static AnimatedLayoutManagerClass {
+    unsafe {
+        let data = T::type_data();
+        &*(data.as_ref().parent_class() as *const AnimatedLayoutManagerClass)
+    }
+}
+
+fn manager_of<T: AnimatedLayoutManagerImpl>(imp: &T) -> AnimatedLayoutManager {
+    imp.obj().clone().upcast()
 }
 
 impl<T: AnimatedLayoutManagerImpl> AnimatedLayoutManagerImplExt for T {}
@@ -756,23 +817,26 @@ impl imp::AnimatedLayoutManager {
     }
 }
 
+fn class_of(obj: &AnimatedLayoutManager) -> &AnimatedLayoutManagerClass {
+    obj.class().as_ref()
+}
+
 /// Calling the virtual methods, and what a layout tells its container.
 pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
-    fn class_struct(&self) -> &AnimatedLayoutManagerClass {
-        let obj = self.upcast_ref::<AnimatedLayoutManager>();
-        obj.class().as_ref()
-    }
 
+    /// The layout's size request mode.
     fn request_mode(&self) -> gtk::SizeRequestMode {
-        (self.class_struct().request_mode.expect("vfunc"))(self.upcast_ref())
+        (class_of(self.upcast_ref()).request_mode.expect("vfunc"))(self.upcast_ref())
     }
 
+    /// Measures the layout (see [`AnimatedLayoutManagerImpl::measure`]).
     fn measure(&self, children: &LayoutChildren, orientation: gtk::Orientation, for_size: i32) -> (i32, i32) {
-        (self.class_struct().measure.expect("vfunc"))(self.upcast_ref(), children, orientation, for_size)
+        (class_of(self.upcast_ref()).measure.expect("vfunc"))(self.upcast_ref(), children, orientation, for_size)
     }
 
+    /// Places the children (see [`AnimatedLayoutManagerImpl::allocate`]); always one placement per child.
     fn allocate(&self, children: &LayoutChildren, width: i32, height: i32) -> Arrangement {
-        let mut arrangement = (self.class_struct().allocate.expect("vfunc"))(self.upcast_ref(), children, width, height);
+        let mut arrangement = (class_of(self.upcast_ref()).allocate.expect("vfunc"))(self.upcast_ref(), children, width, height);
         if arrangement.placements.len() != children.len() {
             glib::g_critical!(
                 "AnimatedLayout",
@@ -786,32 +850,39 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
         arrangement
     }
 
+    /// The child a keyboard step goes to.
     fn navigate(&self, cx: &NavigationContext, from: usize, step: Navigation) -> Option<usize> {
-        (self.class_struct().navigate.expect("vfunc"))(self.upcast_ref(), cx, from, step).filter(|&n| n < cx.rects.len())
+        (class_of(self.upcast_ref()).navigate.expect("vfunc"))(self.upcast_ref(), cx, from, step).filter(|&n| n < cx.rects.len())
     }
 
+    /// The layout's main direction.
     fn orientation(&self) -> gtk::Orientation {
-        (self.class_struct().orientation.expect("vfunc"))(self.upcast_ref())
+        (class_of(self.upcast_ref()).orientation.expect("vfunc"))(self.upcast_ref())
     }
 
+    /// The container's accessible role.
     fn accessible_role(&self) -> gtk::AccessibleRole {
-        (self.class_struct().accessible_role.expect("vfunc"))(self.upcast_ref())
+        (class_of(self.upcast_ref()).accessible_role.expect("vfunc"))(self.upcast_ref())
     }
 
+    /// The children's accessible role.
     fn child_accessible_role(&self) -> gtk::AccessibleRole {
-        (self.class_struct().child_accessible_role.expect("vfunc"))(self.upcast_ref())
+        (class_of(self.upcast_ref()).child_accessible_role.expect("vfunc"))(self.upcast_ref())
     }
 
+    /// The tile features the layout wants.
     fn features(&self) -> LayoutFeatures {
-        (self.class_struct().features.expect("vfunc"))(self.upcast_ref())
+        (class_of(self.upcast_ref()).features.expect("vfunc"))(self.upcast_ref())
     }
 
+    /// Whether the layout handles right to left itself.
     fn mirrors_itself(&self) -> bool {
-        (self.class_struct().mirrors_itself.expect("vfunc"))(self.upcast_ref())
+        (class_of(self.upcast_ref()).mirrors_itself.expect("vfunc"))(self.upcast_ref())
     }
 
+    /// Room kept around a child scrolled into view.
     fn scroll_margins(&self) -> (f64, f64) {
-        (self.class_struct().scroll_margins.expect("vfunc"))(self.upcast_ref())
+        (class_of(self.upcast_ref()).scroll_margins.expect("vfunc"))(self.upcast_ref())
     }
 
     /// The container this layout is set on, if any (a layout serves one container).

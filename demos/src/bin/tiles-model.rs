@@ -27,11 +27,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, subclass::prelude::*};
 
-use gtk_smth::animated_layout::{AnimatedLayout, AnimatedLayoutItem};
-use gtk_smth::layout_manager::AnimatedLayoutManager;
-use gtk_smth::layouts::LayoutKind;
-use gtk_smth::tile_layouts::TileLayout;
 use gtk_smth::spring::SpringParams;
+use gtk_smth::{AnimatedLayout, AnimatedLayoutItem, AnimatedLayoutManager, TileLayout, TileLayoutKind};
 
 const TEXTS: [&str; 5] = [
     "Short note.",
@@ -63,7 +60,7 @@ mod imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for TileObject {
-        const NAME: &'static str = "ProtoTileObject";
+        const NAME: &'static str = "DemoTileObject";
         type Type = super::TileObject;
     }
 
@@ -334,7 +331,7 @@ fn build_ui(app: &adw::Application) {
 
     // Header. One layout object per arrangement; the Grid's settings are the ones the
     // menu changes, and the other tile layouts follow them.
-    let layouts: Vec<AnimatedLayoutManager> = LayoutKind::ALL.iter().map(|k| k.create()).collect();
+    let layouts: Vec<AnimatedLayoutManager> = TileLayoutKind::ALL.iter().map(|k| k.create()).collect();
     let master = layouts[0].clone().downcast::<TileLayout>().expect("grid");
     for other in &layouts[1..] {
         for property in ["columns", "min-children-per-line", "max-children-per-line", "homogeneous", "row-spacing", "column-spacing"] {
@@ -342,7 +339,7 @@ fn build_ui(app: &adw::Application) {
         }
     }
     layout.set_layout(&layouts[0]);
-    let kind = gtk::DropDown::from_strings(&LayoutKind::ALL.map(LayoutKind::label));
+    let kind = gtk::DropDown::from_strings(&TileLayoutKind::ALL.map(TileLayoutKind::label));
     kind.set_tooltip_text(Some("Layout"));
     kind.connect_selected_notify(glib::clone!(#[weak] layout, move |dd| {
         layout.set_spring(SpringParams::new(0.75, 1.0, 300.0));

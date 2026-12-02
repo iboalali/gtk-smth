@@ -26,7 +26,7 @@ use crate::flow::{self, FlowChildren, FlowConfig};
 use crate::layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, Arrangement, LayoutChildren, LayoutFeatures,
 };
-use crate::layouts::{self, Columns, LayoutKind};
+use crate::layouts::{self, Columns, TileLayoutKind};
 
 mod tile_imp {
     use super::*;
@@ -34,7 +34,7 @@ mod tile_imp {
     #[derive(glib::Properties)]
     #[properties(wrapper_type = super::TileLayout)]
     pub struct TileLayout {
-        pub(crate) kind: Cell<LayoutKind>,
+        pub(crate) kind: Cell<TileLayoutKind>,
         /// Number of columns (not List). 0: as many as fit, between
         /// `min-children-per-line` and `max-children-per-line` (like `GtkFlowBox`).
         #[property(get, set = Self::set_columns, minimum = 0, maximum = 64, default = 4, explicit_notify)]
@@ -62,7 +62,7 @@ mod tile_imp {
     impl Default for TileLayout {
         fn default() -> Self {
             Self {
-                kind: Cell::new(LayoutKind::Grid),
+                kind: Cell::new(TileLayoutKind::Grid),
                 columns: Cell::new(4),
                 min_children_per_line: Cell::new(0),
                 max_children_per_line: Cell::new(layouts::DEFAULT_MAX_CHILDREN_PER_LINE),
@@ -75,7 +75,7 @@ mod tile_imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for TileLayout {
-        const NAME: &'static str = "ProtoTileLayout";
+        const NAME: &'static str = "SmthTileLayout";
         const ABSTRACT: bool = true;
         type Type = super::TileLayout;
         type ParentType = AnimatedLayoutManager;
@@ -149,7 +149,7 @@ mod tile_imp {
         }
 
         /// Each child's span and its minimum and natural width.
-        fn inputs(children: &LayoutChildren) -> (Vec<layouts::Item>, Vec<layouts::SizeRange>) {
+        fn inputs(children: &LayoutChildren) -> (Vec<layouts::ChildLayout>, Vec<layouts::SizeRange>) {
             (0..children.len())
                 .map(|k| {
                     let item = children.item(k).child_layout();
@@ -218,7 +218,7 @@ unsafe impl<T: TileLayoutImpl> IsSubclassable<T> for TileLayout {}
 
 impl TileLayout {
     /// Which arrangement this is.
-    pub fn kind(&self) -> LayoutKind {
+    pub fn kind(&self) -> TileLayoutKind {
         self.imp().kind.get()
     }
 
@@ -246,48 +246,63 @@ impl TileLayout {
 
 /// The shared settings on every tile layout (`GridLayout::new().set_columns(3)`).
 pub trait TileLayoutExt: IsA<TileLayout> {
+    /// This object as a [`TileLayout`].
     fn tile(&self) -> &TileLayout {
         self.upcast_ref::<TileLayout>()
     }
+    /// `columns`: the column count; 0 fits as many as the width allows.
     fn columns(&self) -> u32 {
         self.tile().columns()
     }
+    /// Sets `columns` (not List). 0: as many as fit, between the children per line.
     fn set_columns(&self, columns: u32) {
         self.tile().set_columns(columns);
     }
+    /// `min-children-per-line`.
     fn min_children_per_line(&self) -> u32 {
         self.tile().min_children_per_line()
     }
+    /// Sets `min-children-per-line` (and `columns` to 0).
     fn set_min_children_per_line(&self, n: u32) {
         self.tile().set_min_children_per_line(n);
     }
+    /// `max-children-per-line`.
     fn max_children_per_line(&self) -> u32 {
         self.tile().max_children_per_line()
     }
+    /// Sets `max-children-per-line` (and `columns` to 0).
     fn set_max_children_per_line(&self, n: u32) {
         self.tile().set_max_children_per_line(n);
     }
+    /// `homogeneous`.
     fn homogeneous(&self) -> bool {
         self.tile().homogeneous()
     }
+    /// Sets `homogeneous`: every child the same size (Grid is homogeneous either way).
     fn set_homogeneous(&self, homogeneous: bool) {
         self.tile().set_homogeneous(homogeneous);
     }
+    /// `row-spacing`.
     fn row_spacing(&self) -> u32 {
         self.tile().row_spacing()
     }
+    /// Sets `row-spacing`; the change animates.
     fn set_row_spacing(&self, spacing: u32) {
         self.tile().set_row_spacing(spacing);
     }
+    /// `column-spacing`.
     fn column_spacing(&self) -> u32 {
         self.tile().column_spacing()
     }
+    /// Sets `column-spacing`; the change animates.
     fn set_column_spacing(&self, spacing: u32) {
         self.tile().set_column_spacing(spacing);
     }
+    /// See [`TileLayout::columns_in_use`].
     fn columns_in_use(&self) -> u32 {
         self.tile().columns_in_use()
     }
+    /// Calls `f` when `columns` changes.
     fn connect_columns_notify<F: Fn(&TileLayout) + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.tile().connect_notify_local(Some("columns"), move |o, _| f(o.downcast_ref::<TileLayout>().expect("tile layout")))
     }
@@ -295,7 +310,7 @@ pub trait TileLayoutExt: IsA<TileLayout> {
 
 impl<O: IsA<TileLayout>> TileLayoutExt for O {}
 
-/// One final class per arrangement: it only picks its `LayoutKind`.
+/// One final class per arrangement: it only picks its `TileLayoutKind`.
 macro_rules! tile_layout {
     ($name:ident, $module:ident, $type_name:literal, $kind:expr, $doc:literal) => {
         mod $module {
@@ -334,6 +349,7 @@ macro_rules! tile_layout {
         }
 
         impl $name {
+            /// A layout with the default settings (4 columns, spacing 12).
             pub fn new() -> Self {
                 Self::default()
             }
@@ -341,19 +357,19 @@ macro_rules! tile_layout {
     };
 }
 
-tile_layout!(GridLayout, grid_imp, "ProtoGridLayout", LayoutKind::Grid, "Cells in equal columns, rows all alike; children span cells (first-fit packing).");
-tile_layout!(ListLayout, list_imp, "ProtoListLayout", LayoutKind::List, "One child per row, full width; taller children get taller rows.");
-tile_layout!(MasonryLayout, masonry_imp, "ProtoMasonryLayout", LayoutKind::Masonry, "Equal columns; each child as tall as its content, in the shortest column.");
-tile_layout!(FeaturedLayout, featured_imp, "ProtoFeaturedLayout", LayoutKind::Featured, "Featured children (or the first) full width on top, the rest in a grid.");
+tile_layout!(GridLayout, grid_imp, "SmthGridLayout", TileLayoutKind::Grid, "Cells in equal columns, rows all alike; children span cells (first-fit packing).");
+tile_layout!(ListLayout, list_imp, "SmthListLayout", TileLayoutKind::List, "One child per row, full width; taller children get taller rows.");
+tile_layout!(MasonryLayout, masonry_imp, "SmthMasonryLayout", TileLayoutKind::Masonry, "Equal columns; each child as tall as its content, in the shortest column.");
+tile_layout!(FeaturedLayout, featured_imp, "SmthFeaturedLayout", TileLayoutKind::Featured, "Featured children (or the first) full width on top, the rest in a grid.");
 
-impl LayoutKind {
+impl TileLayoutKind {
     /// A new layout object of this kind.
     pub fn create(self) -> AnimatedLayoutManager {
         match self {
-            LayoutKind::Grid => GridLayout::new().upcast(),
-            LayoutKind::List => ListLayout::new().upcast(),
-            LayoutKind::Masonry => MasonryLayout::new().upcast(),
-            LayoutKind::Featured => FeaturedLayout::new().upcast(),
+            TileLayoutKind::Grid => GridLayout::new().upcast(),
+            TileLayoutKind::List => ListLayout::new().upcast(),
+            TileLayoutKind::Masonry => MasonryLayout::new().upcast(),
+            TileLayoutKind::Featured => FeaturedLayout::new().upcast(),
         }
     }
 }
@@ -381,14 +397,19 @@ mod flow_imp {
         /// bottom in columns (and the view scrolls sideways).
         #[property(get, set = Self::set_orientation, explicit_notify, builder(gtk::Orientation::Horizontal))]
         pub(super) orientation: Cell<gtk::Orientation>,
+        /// Every child the same size, like `GtkFlowBox:homogeneous`.
         #[property(get, set = Self::set_homogeneous, default = false, explicit_notify)]
         pub(super) homogeneous: Cell<bool>,
+        /// The fewest children per line, like `GtkFlowBox:min-children-per-line`.
         #[property(get, set = Self::set_min_children_per_line, minimum = 0, maximum = 64, default = 0, explicit_notify)]
         pub(super) min_children_per_line: Cell<u32>,
+        /// The most children per line, like `GtkFlowBox:max-children-per-line`.
         #[property(get, set = Self::set_max_children_per_line, minimum = 1, maximum = 64, default = 7, explicit_notify)]
         pub(super) max_children_per_line: Cell<u32>,
+        /// Space between lines (rows when horizontal), like `GtkFlowBox:row-spacing`.
         #[property(get, set = Self::set_row_spacing, minimum = 0, maximum = 10000, default = 0, explicit_notify)]
         pub(super) row_spacing: Cell<u32>,
+        /// Space between children in a line, like `GtkFlowBox:column-spacing`.
         #[property(get, set = Self::set_column_spacing, minimum = 0, maximum = 10000, default = 0, explicit_notify)]
         pub(super) column_spacing: Cell<u32>,
         /// Children per line in the last arrangement.
@@ -412,7 +433,7 @@ mod flow_imp {
 
     #[glib::object_subclass]
     impl ObjectSubclass for FlowLayout {
-        const NAME: &'static str = "ProtoFlowLayout";
+        const NAME: &'static str = "SmthFlowLayout";
         type Type = super::FlowLayout;
         type ParentType = AnimatedLayoutManager;
     }
@@ -515,6 +536,7 @@ impl Default for FlowLayout {
 }
 
 impl FlowLayout {
+    /// A flow layout with `GtkFlowBox`'s defaults.
     pub fn new() -> Self {
         Self::default()
     }

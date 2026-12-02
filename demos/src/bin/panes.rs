@@ -15,10 +15,8 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::glib;
-use gtk_smth::animated_layout::AnimatedLayout;
-use gtk_smth::layout_manager::{AnimatedLayoutManager, AnimatedLayoutManagerExt};
-use gtk_smth::pane_layout::PaneLayout;
-use gtk_smth::tile_layouts::{GridLayout, ListLayout};
+use gtk_smth::prelude::*;
+use gtk_smth::{AnimatedLayout, AnimatedLayoutManager, GridLayout, ListLayout, PaneLayout};
 
 const WORDS: [&str; 8] = ["Inbox", "Drafts", "Notes", "Photos", "Music", "Projects", "Reading", "Archive"];
 

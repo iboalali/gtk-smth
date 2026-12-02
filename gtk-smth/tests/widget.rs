@@ -9,11 +9,12 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gtk::{gdk, gio, glib, prelude::*};
-use gtk_smth::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout, SizeMode};
-use gtk_smth::layout_manager::AnimatedLayoutManager;
-use gtk_smth::layouts::{LayoutKind, PADDING, ROW_HEIGHT, SPACING};
-use gtk_smth::pane_layout::PaneLayout;
-use gtk_smth::tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout, TileLayoutExt};
+use gtk_smth::__private::{PADDING, ROW_HEIGHT, SPACING};
+use gtk_smth::prelude::*;
+use gtk_smth::{
+    AnimatedLayout, AnimatedLayoutItem, AnimatedLayoutManager, ChildLayout, FeaturedLayout, FlowLayout, GridLayout, ListLayout,
+    MasonryLayout, PaneLayout, SizeMode, TileLayout, TileLayoutKind,
+};
 
 /// The container's tile layout (the default is a `GridLayout`).
 fn tiles(layout: &AnimatedLayout) -> TileLayout {
@@ -108,9 +109,9 @@ fn builder_and_properties() {
     MasonryLayout::static_type();
     let ui = r#"
 <interface>
-  <object class="ProtoAnimatedLayout" id="layout">
+  <object class="SmthAnimatedLayout" id="layout">
     <property name="layout">
-      <object class="ProtoMasonryLayout" id="masonry">
+      <object class="SmthMasonryLayout" id="masonry">
         <property name="columns">3</property>
       </object>
     </property>
@@ -121,7 +122,7 @@ fn builder_and_properties() {
       <object class="GtkLabel" id="plain"><property name="label">A</property></object>
     </child>
     <child>
-      <object class="ProtoAnimatedLayoutItem" id="wide">
+      <object class="SmthAnimatedLayoutItem" id="wide">
         <property name="column-span">2</property>
         <property name="row-span">2</property>
         <property name="featured">true</property>
@@ -136,7 +137,7 @@ fn builder_and_properties() {
     let layout: AnimatedLayout = builder.object("layout").expect("layout");
     let masonry: MasonryLayout = builder.object("masonry").expect("masonry");
     assert_eq!(layout.layout(), masonry.clone().upcast::<AnimatedLayoutManager>());
-    assert_eq!(tiles(&layout).kind(), LayoutKind::Masonry);
+    assert_eq!(tiles(&layout).kind(), TileLayoutKind::Masonry);
     assert_eq!(masonry.columns(), 3);
     assert_eq!(layout.size_mode(), SizeMode::Clip);
     assert_eq!(layout.spring_damping_ratio(), 1.0);
@@ -171,13 +172,13 @@ fn builder_and_properties() {
     adjustment.set_value(5.0);
     assert_eq!(masonry.columns(), 5);
     // Another layout object: `notify::layout`, once.
-    let kind_from: Rc<RefCell<Vec<LayoutKind>>> = Rc::default();
+    let kind_from: Rc<RefCell<Vec<TileLayoutKind>>> = Rc::default();
     let k = kind_from.clone();
     layout.connect_layout_notify(move |l| k.borrow_mut().push(tiles(l).kind()));
     let featured = FeaturedLayout::new();
     layout.set_property("layout", &featured);
     layout.set_layout(featured.upcast_ref::<AnimatedLayoutManager>()); // the same one again: no notify
-    assert_eq!(*kind_from.borrow(), vec![LayoutKind::Featured]);
+    assert_eq!(*kind_from.borrow(), vec![TileLayoutKind::Featured]);
 
     // Accessible roles, like a list: the container a list, every item a list item.
     assert_eq!(layout.accessible_role(), gtk::AccessibleRole::List);
@@ -850,9 +851,9 @@ fn flowbox_properties() {
     GridLayout::static_type();
     let ui = r#"
 <interface>
-  <object class="ProtoAnimatedLayout" id="layout">
+  <object class="SmthAnimatedLayout" id="layout">
     <property name="layout">
-      <object class="ProtoGridLayout">
+      <object class="SmthGridLayout">
         <property name="homogeneous">true</property>
         <property name="row-spacing">4</property>
         <property name="column-spacing">20</property>
@@ -1037,10 +1038,8 @@ fn drag_to_reorder() {
 mod stack {
     use super::*;
     use gtk::subclass::prelude::*;
-    use gtk_smth::layout_manager::{
-        AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, AnimatedLayoutManagerImplExt, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures, Navigation,
-        NavigationContext, Rect,
-    };
+    use gtk_smth::subclass::prelude::*;
+    use gtk_smth::{Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures, Navigation, NavigationContext, Rect};
 
     mod imp {
         use super::*;
@@ -1143,7 +1142,7 @@ mod stack {
         }
     }
 
-    pub use gtk_smth::layout_manager::LayoutFeatures as Features;
+    pub use gtk_smth::LayoutFeatures as Features;
 }
 
 use stack::{Features, StackLayout};

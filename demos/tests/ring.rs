@@ -6,8 +6,7 @@
 use std::time::{Duration, Instant};
 
 use gtk::{glib, prelude::*};
-use gtk_smth::animated_layout::{AnimatedLayout, ChildLayout};
-use gtk_smth::layout_manager::AnimatedLayoutManager;
+use gtk_smth::{AnimatedLayout, AnimatedLayoutManager, ChildLayout};
 
 fn block(w: i32, h: i32) -> gtk::Widget {
     gtk::Box::builder().width_request(w).height_request(h).build().upcast()

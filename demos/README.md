@@ -397,7 +397,7 @@ container.set_layout(glib::Object::new::<Diagonal>().upcast_ref::<AnimatedLayout
 | `PaneLayout` | Panes side by side, sharing the width; when the scrolling view is narrower than all of them at `min-pane-width`, a horizontal row of panes one view wide that snaps to a pane when scrolling stops. Roles `group`; reordering only | `min-pane-width` (320), `spacing` (12), read-only `narrow` |
 
 The five tile layouts share `TileLayout` (`TileLayoutExt` has the setters, `columns_in_use()`
-and `copy_settings_from()`); `LayoutKind::create()` makes one by kind. Grid keeps all rows
+and `copy_settings_from()`); `TileLayoutKind::create()` makes one by kind. Grid keeps all rows
 alike, as it always did, and Flow is there for lines sized on their own: that settles the
 old open question of a non-homogeneous Grid.
 
@@ -433,7 +433,7 @@ has asked for the object.
 
 | Before | Now |
 |---|---|
-| `layout-kind` property, `set_layout_kind(LayoutKind::Masonry)` | `layout` property: `container.set_layout(MasonryLayout::new().upcast_ref())`, or `LayoutKind::Masonry.create()` |
+| `layout-kind` property, `set_layout_kind(TileLayoutKind::Masonry)` | `layout` property: `container.set_layout(MasonryLayout::new().upcast_ref())`, or `TileLayoutKind::Masonry.create()` |
 | `columns`, `min-children-per-line`, `max-children-per-line`, `homogeneous`, `row-spacing`, `column-spacing` on the container | the same properties on the tile layout (`TileLayoutExt`): `GridLayout::new().set_columns(3)`; for the current one, `container.layout().downcast::<TileLayout>()` |
 | `container.columns_in_use()` | `tile_layout.columns_in_use()` |
 | `.ui`: `<property name="layout-kind">masonry</property>` | `<property name="layout"><object class="ProtoMasonryLayout">…</object></property>` |

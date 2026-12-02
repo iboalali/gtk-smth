@@ -1,16 +1,170 @@
-//! Layout animation for GTK4: `AnimatedLayout` (a container that animates its children to
-//! wherever its layout puts them), the pluggable layouts (`AnimatedLayoutManager` and the
-//! built-in ones), the springs, and `FastLabel` (text that re-wraps cheaply).
+//! Smooth layout animation for GTK 4, libadwaita and relm4 apps.
+//!
+//! - [`AnimatedLayout`] is a container that animates its children to wherever its layout
+//!   puts them: moves, resizes, inserts, removals, filtering, sorting, drag to reorder
+//!   and layout swaps all glide on springs, and a change in the middle of an animation
+//!   turns the children towards the new target without losing their speed. It does what
+//!   `GtkFlowBox` does (selection, rubber band, keyboard, list models, filter and sort
+//!   functions, accessibility), with any arrangement.
+//! - The arrangement is a pluggable layout object, an [`AnimatedLayoutManager`]: the
+//!   built-in [`GridLayout`] (the default), [`FlowLayout`] (`GtkFlowBox`'s lines),
+//!   [`ListLayout`], [`MasonryLayout`], [`FeaturedLayout`] and [`PaneLayout`], or an
+//!   app's own subclass ([`subclass::prelude::AnimatedLayoutManagerImpl`]). A layout
+//!   answers sizes, places every child with a box, a transform, an opacity and a drawing
+//!   order, and the container animates all of it.
+//! - [`spring`] has the closed-form springs the container runs on, on their own: a value
+//!   ([`spring::SpringValue`]) stepped by time for custom-drawn canvases, or driven by a
+//!   widget's frame clock ([`spring::SpringAnimation`]), for one number or several
+//!   ([`spring::Animatable`]), with retargeting that keeps position and velocity.
+//! - [`motion`] has named spring presets (including Material 3's) and the one switch
+//!   that follows `gtk-enable-animations` and `gtk-interface-reduced-motion`.
+//! - [`FastLabel`] is a measuring stick for text cost, not a label to ship.
+//!
+//! # Plain GTK
+//!
+//! ```no_run
+//! use gtk::prelude::*;
+//! use gtk_smth::prelude::*;
+//! use gtk_smth::{AnimatedLayout, AnimatedLayoutManager, ChildLayout, MasonryLayout};
+//!
+//! fn build(window: &gtk::ApplicationWindow) {
+//!     let container = AnimatedLayout::new();
+//!     let masonry = MasonryLayout::new();
+//!     masonry.set_columns(3);
+//!     container.set_layout(masonry.upcast_ref::<AnimatedLayoutManager>());
+//!     container.set_selection_mode(gtk::SelectionMode::Multiple);
+//!     container.set_reorderable(true);
+//!
+//!     for text in ["One", "Two", "Three"] {
+//!         container.append(&gtk::Label::new(Some(text)), ChildLayout::default());
+//!     }
+//!     // Two cells wide; the others move out of its way.
+//!     let wide = gtk::Label::new(Some("Wide"));
+//!     container.append(&wide, ChildLayout { columns: 2, ..Default::default() });
+//!
+//!     window.set_child(Some(&gtk::ScrolledWindow::builder().child(&container).build()));
+//! }
+//! ```
+//!
+//! # relm4
+//!
+//! With the `relm4` cargo feature, `AnimatedLayout` is a factory view: the order of a
+//! `FactoryVecDeque` is the layout order, its "position" is each child's
+//! [`ChildLayout`], and every factory edit animates.
+//!
+//! ```ignore
+//! use gtk_smth::{AnimatedLayout, ChildLayout};
+//! use relm4::factory::{FactoryComponent, FactorySender, FactoryVecDeque};
+//! use relm4::prelude::*;
+//!
+//! #[relm4::factory]
+//! impl FactoryComponent for Card {
+//!     type Init = String;
+//!     type Input = ();
+//!     type Output = ();
+//!     type CommandOutput = ();
+//!     type ParentWidget = AnimatedLayout;
+//!     type Index = DynamicIndex;
+//!
+//!     view! {
+//!         gtk::Label { set_label: &self.0 }
+//!     }
+//!
+//!     fn init_model(text: String, _: &DynamicIndex, _: FactorySender<Self>) -> Self {
+//!         Card(text)
+//!     }
+//!
+//!     fn position(&self, _: &DynamicIndex) -> ChildLayout {
+//!         ChildLayout::default()
+//!     }
+//! }
+//!
+//! // In the parent component's `init`:
+//! let cards = FactoryVecDeque::<Card>::builder().launch(AnimatedLayout::new()).detach();
+//! cards.guard().push_back("One".into()); // grows in
+//! cards.guard().swap(0, 1);              // both glide to their new places
+//! ```
+//!
+//! # GTK types
+//!
+//! Every GObject type is prefixed `Smth`, in `.ui` files and introspection:
+//! `SmthAnimatedLayout`, `SmthAnimatedLayoutItem`, `SmthAnimatedLayoutManager`,
+//! `SmthTileLayout`, `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`,
+//! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel`, and the
+//! enums and flags `SmthAnimatedLayoutSizeMode`, `SmthTileLayoutKind`,
+//! `SmthLayoutFeatures`. Call [`init`] (or each type's `static_type()`) before building
+//! a `.ui` file that names them. The CSS nodes are `animatedlayout` and
+//! `animatedlayoutitem`.
+//!
+//! # Versions
+//!
+//! Builds against gtk4-rs 0.11 with GTK ≥ 4.14 (the `v4_14` feature; apps can enable any
+//! later one, up to `v4_22` / `gnome_50`), and, with the `relm4` feature, relm4 0.11.
+//! The minimum Rust version is 1.85 (edition 2024).
 
-pub(crate) mod a11y;
-pub mod animated_layout;
-pub mod animated_layout_item;
-pub mod fast_label;
-pub mod flow;
-pub mod layout_manager;
-pub mod layouts;
-pub mod pane_layout;
+#![warn(missing_docs)]
+
+mod a11y;
+mod animated_layout;
+mod animated_layout_item;
+mod fast_label;
+mod flow;
+mod layout_manager;
+mod layouts;
+mod pane_layout;
 #[cfg(feature = "relm4")]
-pub mod relm4_support;
+mod relm4_support;
 pub mod spring;
-pub mod tile_layouts;
+mod tile_layouts;
+
+pub use animated_layout::{AnimatedLayout, SizeMode};
+pub use animated_layout_item::AnimatedLayoutItem;
+pub use fast_label::FastLabel;
+pub use layout_manager::{
+    AnimatedLayoutManager, AnimatedLayoutManagerClass, Arrangement, ChildPlacement, ChildTransform, LayoutChildren,
+    LayoutFeatures, Navigation, NavigationContext, Rect, default_navigate,
+};
+pub use layouts::{ChildLayout, TileLayoutKind};
+pub use pane_layout::PaneLayout;
+pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
+
+/// Registers every GObject type of this crate, so a `GtkBuilder` (a `.ui` file, a
+/// template) can name them. Call it after `gtk::init()`; calling it again is harmless.
+pub fn init() {
+    use gtk::prelude::StaticType;
+    AnimatedLayout::static_type();
+    AnimatedLayoutItem::static_type();
+    AnimatedLayoutManager::static_type();
+    TileLayout::static_type();
+    GridLayout::static_type();
+    ListLayout::static_type();
+    MasonryLayout::static_type();
+    FeaturedLayout::static_type();
+    FlowLayout::static_type();
+    PaneLayout::static_type();
+    FastLabel::static_type();
+    SizeMode::static_type();
+    TileLayoutKind::static_type();
+    LayoutFeatures::static_type();
+}
+
+/// Traits for calling methods on this crate's objects: `use gtk_smth::prelude::*;`.
+pub mod prelude {
+    pub use crate::layout_manager::AnimatedLayoutManagerExt;
+    pub use crate::tile_layouts::TileLayoutExt;
+}
+
+/// Traits for subclassing this crate's objects.
+pub mod subclass {
+    /// Traits for writing an app's own layout: `use gtk_smth::subclass::prelude::*;`.
+    pub mod prelude {
+        pub use crate::layout_manager::{AnimatedLayoutManagerImpl, AnimatedLayoutManagerImplExt};
+    }
+}
+
+/// Not part of the public API: hooks for this repository's demos, scripted runs and
+/// tests. Anything here can change in any release.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::layouts::{Config, SizeRange, compute, PADDING, ROW_HEIGHT, SPACING};
+}

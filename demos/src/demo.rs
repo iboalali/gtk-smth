@@ -20,12 +20,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use adw::prelude::*;
 use gtk::glib;
 
-use gtk_smth::fast_label::FastLabel;
-use gtk_smth::animated_layout::{AnimatedLayout, ChildLayout, Rect, SizeMode};
-use gtk_smth::layout_manager::{AnimatedLayoutManager, AnimatedLayoutManagerExt};
-use gtk_smth::layouts::{self, LayoutKind};
-use gtk_smth::tile_layouts::{FlowLayout, GridLayout, TileLayout, TileLayoutExt};
+use gtk_smth::__private as layouts;
+use gtk_smth::prelude::*;
 use gtk_smth::spring::SpringParams;
+use gtk_smth::{
+    AnimatedLayout, AnimatedLayoutManager, ChildLayout, FastLabel, FlowLayout, GridLayout, Rect, SizeMode, TileLayout,
+    TileLayoutKind,
+};
 use crate::stats::FrameStats;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -322,7 +323,7 @@ struct Demo {
     drag_origin: Cell<Option<(f64, f64)>>,
     /// Tiles use `FastLabel` for their text instead of `gtk::Label`.
     fast_text: Cell<bool>,
-    layout_kind: Cell<LayoutKind>,
+    layout_kind: Cell<TileLayoutKind>,
     /// Prototype: the layout objects the drop-down picks from (Grid, List, Masonry,
     /// Featured, Flow, then any the binary adds, like its own `RadialLayout`), and which
     /// one is in use. Grid's settings (homogeneous, spacing, children per line) are the
@@ -343,7 +344,7 @@ impl Demo {
         let layouts: Vec<(String, AnimatedLayoutManager)> = match variant {
             Variant::Libadwaita => Vec::new(),
             Variant::Prototype => {
-                let tiles: Vec<(String, AnimatedLayoutManager)> = LayoutKind::ALL.iter().map(|k| (k.label().to_string(), k.create())).collect();
+                let tiles: Vec<(String, AnimatedLayoutManager)> = TileLayoutKind::ALL.iter().map(|k| (k.label().to_string(), k.create())).collect();
                 let master = tiles[0].1.clone().downcast::<TileLayout>().expect("grid");
                 for (_, other) in &tiles[1..] {
                     for property in ["columns", "min-children-per-line", "max-children-per-line", "homogeneous", "row-spacing", "column-spacing"] {
@@ -377,7 +378,7 @@ impl Demo {
             // Stock GtkLabel by default: FastLabel lacks GtkLabel features (RTL, selection,
             // markup, full line breaking) and is only a measuring stick. PROTO_TEXT=fast.
             fast_text: Cell::new(std::env::var("PROTO_TEXT").as_deref() == Ok("fast")),
-            layout_kind: Cell::new(LayoutKind::default()),
+            layout_kind: Cell::new(TileLayoutKind::default()),
             layouts,
             layout_index: Cell::new(0),
             hidden: RefCell::default(),
@@ -415,7 +416,7 @@ impl Demo {
     /// The current layout's rectangle for every tile (in order) and the total height.
     fn compute_rects(&self, width: f64) -> (Vec<Rect>, f64) {
         let tiles = self.tiles.borrow();
-        let items: Vec<layouts::Item> = tiles
+        let items: Vec<ChildLayout> = tiles
             .iter()
             .map(|t| t.child_layout())
             .collect();
@@ -479,10 +480,10 @@ impl Demo {
     }
 
     /// Pick a layout by its place in the drop-down (the first four are the
-    /// `LayoutKind`s, in both variants).
+    /// `TileLayoutKind`s, in both variants).
     fn set_layout_index(&self, index: usize) {
         self.layout_index.set(index);
-        if let Some(&kind) = LayoutKind::ALL.get(index) {
+        if let Some(&kind) = TileLayoutKind::ALL.get(index) {
             self.layout_kind.set(kind);
         }
         self.relayout();
@@ -529,7 +530,7 @@ impl Demo {
             widget = widget.parent()?;
         }
         // AnimatedLayout wraps each tile in an item.
-        if let Some(item) = widget.downcast_ref::<gtk_smth::animated_layout::AnimatedLayoutItem>() {
+        if let Some(item) = widget.downcast_ref::<gtk_smth::AnimatedLayoutItem>() {
             widget = item.child()?;
         }
         self.tiles.borrow().iter().find(|t| t.widget() == &widget).cloned()
@@ -642,7 +643,7 @@ impl Demo {
     }
 
     /// The tile shown by a container item.
-    fn tile_of(&self, item: &gtk_smth::animated_layout::AnimatedLayoutItem) -> Option<Rc<Tile>> {
+    fn tile_of(&self, item: &gtk_smth::AnimatedLayoutItem) -> Option<Rc<Tile>> {
         let child = item.child()?;
         self.tiles.borrow().iter().find(|t| t.widget() == &child).cloned()
     }
@@ -979,7 +980,7 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
 
     // Header controls, the same in both variants.
     let names: Vec<String> = match demo.host {
-        Host::Libadwaita(_) => LayoutKind::ALL.iter().map(|k| k.label().to_string()).collect(),
+        Host::Libadwaita(_) => TileLayoutKind::ALL.iter().map(|k| k.label().to_string()).collect(),
         Host::Prototype(_) => demo.layouts.iter().map(|(name, _)| name.clone()).collect(),
     };
     let layout = gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1107,11 +1108,11 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         sort.set_tooltip_text(Some("Sort function (the container's)"));
         sort.connect_selected_notify(glib::clone!(#[weak] demo, #[weak] grid, move |dd| {
             let d = Rc::downgrade(&demo);
-            let number = move |item: &gtk_smth::animated_layout::AnimatedLayoutItem| d.upgrade().and_then(|d| d.tile_of(item)).map_or(0, |t| t.number);
+            let number = move |item: &gtk_smth::AnimatedLayoutItem| d.upgrade().and_then(|d| d.tile_of(item)).map_or(0, |t| t.number);
             match dd.selected() {
                 1 => grid.set_sort_func(move |a, b| number(a).cmp(&number(b))),
                 2 => grid.set_sort_func(move |a, b| {
-                    let size = |i: &gtk_smth::animated_layout::AnimatedLayoutItem| i.column_span() * i.row_span();
+                    let size = |i: &gtk_smth::AnimatedLayoutItem| i.column_span() * i.row_span();
                     size(b).cmp(&size(a)).then(number(a).cmp(&number(b)))
                 }),
                 _ => grid.unset_sort_func(),
@@ -1385,20 +1386,20 @@ fn run_showcase(
     at(5000, Box::new(move || c.set_value(3.0)));
     let c = columns.clone();
     at(6000, Box::new(move || c.set_value(4.0)));
-    let select = |ms: u64, kind: LayoutKind| {
+    let select = |ms: u64, kind: TileLayoutKind| {
         let l = layout.clone();
-        let index = LayoutKind::ALL.iter().position(|k| *k == kind).expect("known layout") as u32;
+        let index = TileLayoutKind::ALL.iter().position(|k| *k == kind).expect("known layout") as u32;
         at(ms, Box::new(move || l.set_selected(index)));
     };
-    select(7000, LayoutKind::List);
-    select(8200, LayoutKind::Masonry);
+    select(7000, TileLayoutKind::List);
+    select(8200, TileLayoutKind::Masonry);
     let d = demo.clone();
     at(9300, Box::new(move || {
         let tile = d.tiles.borrow()[4].clone();
         tile.star.set_active(true);
     }));
-    select(9400, LayoutKind::Featured);
-    select(10700, LayoutKind::Grid);
+    select(9400, TileLayoutKind::Featured);
+    select(10700, TileLayoutKind::Grid);
 
     let d = demo.clone();
     at(DRAG_START, Box::new(move || {
@@ -1904,7 +1905,7 @@ fn run_flowbox(
     shot(9300, "8-own-order.png");
     // Homogeneous Masonry: every tile as tall as the tallest.
     let l = layout.clone();
-    let index = LayoutKind::ALL.iter().position(|k| *k == LayoutKind::Masonry).expect("masonry") as u32;
+    let index = TileLayoutKind::ALL.iter().position(|k| *k == TileLayoutKind::Masonry).expect("masonry") as u32;
     at(9800, Box::new(move || l.set_selected(index)));
     shot(10800, "9-masonry.png");
     let master = demo.master_layout().expect("prototype layouts");
@@ -2031,7 +2032,7 @@ fn run_bench(
                 2 => d.toggle_height(&d.random_tile().expect("tiles")),
                 // Alternate a column change and a layout change.
                 _ if (n / 4).is_multiple_of(2) => columns.set_value(2.0 + ((n / 8) % 3) as f64),
-                _ => layout.set_selected(((n / 8) % LayoutKind::ALL.len() as u32 + 1) % LayoutKind::ALL.len() as u32),
+                _ => layout.set_selected(((n / 8) % TileLayoutKind::ALL.len() as u32 + 1) % TileLayoutKind::ALL.len() as u32),
             }
             if let Some(dir) = std::env::var_os("PROTO_CAPTURE").filter(|_| n < 4) {
                 let path = std::path::Path::new(&dir).join(format!("frame-{n}.png"));
