@@ -20,12 +20,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::fast_label::FastLabel;
-use crate::animated_layout::{AnimatedLayout, ChildLayout, Rect, SizeMode};
-use crate::layout_manager::{AnimatedLayoutManager, AnimatedLayoutManagerExt};
-use crate::layouts::{self, LayoutKind};
-use crate::tile_layouts::{FlowLayout, GridLayout, TileLayout, TileLayoutExt};
-use crate::spring::SpringParams;
+use gtk_smth::fast_label::FastLabel;
+use gtk_smth::animated_layout::{AnimatedLayout, ChildLayout, Rect, SizeMode};
+use gtk_smth::layout_manager::{AnimatedLayoutManager, AnimatedLayoutManagerExt};
+use gtk_smth::layouts::{self, LayoutKind};
+use gtk_smth::tile_layouts::{FlowLayout, GridLayout, TileLayout, TileLayoutExt};
+use gtk_smth::spring::SpringParams;
 use crate::stats::FrameStats;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -529,7 +529,7 @@ impl Demo {
             widget = widget.parent()?;
         }
         // AnimatedLayout wraps each tile in an item.
-        if let Some(item) = widget.downcast_ref::<crate::animated_layout::AnimatedLayoutItem>() {
+        if let Some(item) = widget.downcast_ref::<gtk_smth::animated_layout::AnimatedLayoutItem>() {
             widget = item.child()?;
         }
         self.tiles.borrow().iter().find(|t| t.widget() == &widget).cloned()
@@ -642,7 +642,7 @@ impl Demo {
     }
 
     /// The tile shown by a container item.
-    fn tile_of(&self, item: &crate::animated_layout::AnimatedLayoutItem) -> Option<Rc<Tile>> {
+    fn tile_of(&self, item: &gtk_smth::animated_layout::AnimatedLayoutItem) -> Option<Rc<Tile>> {
         let child = item.child()?;
         self.tiles.borrow().iter().find(|t| t.widget() == &child).cloned()
     }
@@ -1107,11 +1107,11 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         sort.set_tooltip_text(Some("Sort function (the container's)"));
         sort.connect_selected_notify(glib::clone!(#[weak] demo, #[weak] grid, move |dd| {
             let d = Rc::downgrade(&demo);
-            let number = move |item: &crate::animated_layout::AnimatedLayoutItem| d.upgrade().and_then(|d| d.tile_of(item)).map_or(0, |t| t.number);
+            let number = move |item: &gtk_smth::animated_layout::AnimatedLayoutItem| d.upgrade().and_then(|d| d.tile_of(item)).map_or(0, |t| t.number);
             match dd.selected() {
                 1 => grid.set_sort_func(move |a, b| number(a).cmp(&number(b))),
                 2 => grid.set_sort_func(move |a, b| {
-                    let size = |i: &crate::animated_layout::AnimatedLayoutItem| i.column_span() * i.row_span();
+                    let size = |i: &gtk_smth::animated_layout::AnimatedLayoutItem| i.column_span() * i.row_span();
                     size(b).cmp(&size(a)).then(number(a).cmp(&number(b)))
                 }),
                 _ => grid.unset_sort_func(),

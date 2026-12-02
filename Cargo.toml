@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+members = ["gtk-smth", "demos"]
+
+[workspace.package]
+edition = "2024"
+license = "LGPL-2.1-or-later"
+repository = "https://github.com/iboalali/gtk-smth"
+
+[profile.dev]
+opt-level = 1

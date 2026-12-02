@@ -9,11 +9,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gtk::{gdk, gio, glib, prelude::*};
-use gtk_smth_prototype::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout, SizeMode};
-use gtk_smth_prototype::layout_manager::AnimatedLayoutManager;
-use gtk_smth_prototype::layouts::{LayoutKind, PADDING, ROW_HEIGHT, SPACING};
-use gtk_smth_prototype::pane_layout::PaneLayout;
-use gtk_smth_prototype::tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout, TileLayoutExt};
+use gtk_smth::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout, SizeMode};
+use gtk_smth::layout_manager::AnimatedLayoutManager;
+use gtk_smth::layouts::{LayoutKind, PADDING, ROW_HEIGHT, SPACING};
+use gtk_smth::pane_layout::PaneLayout;
+use gtk_smth::tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout, TileLayoutExt};
 
 /// The container's tile layout (the default is a `GridLayout`).
 fn tiles(layout: &AnimatedLayout) -> TileLayout {
@@ -1037,7 +1037,7 @@ fn drag_to_reorder() {
 mod stack {
     use super::*;
     use gtk::subclass::prelude::*;
-    use gtk_smth_prototype::layout_manager::{
+    use gtk_smth::layout_manager::{
         AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, AnimatedLayoutManagerImplExt, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures, Navigation,
         NavigationContext, Rect,
     };
@@ -1143,7 +1143,7 @@ mod stack {
         }
     }
 
-    pub use gtk_smth_prototype::layout_manager::LayoutFeatures as Features;
+    pub use gtk_smth::layout_manager::LayoutFeatures as Features;
 }
 
 use stack::{Features, StackLayout};
@@ -1401,42 +1401,6 @@ fn panes_become_a_snapping_row_when_narrow() {
     window.destroy();
 }
 
-#[path = "../src/bin/tiles-prototype/radial.rs"]
-#[allow(dead_code)]
-mod radial;
-
-fn the_demos_own_layout() {
-    // The tiles-prototype demo's `RadialLayout`, written with the public interface only.
-    let layout = AnimatedLayout::new();
-    let ring = radial::RadialLayout::new();
-    layout.set_layout(ring.upcast_ref::<AnimatedLayoutManager>());
-    layout.set_selection_mode(gtk::SelectionMode::Multiple);
-    let children: Vec<gtk::Widget> = (0..8).map(|_| block(80, 60)).collect();
-    for c in &children {
-        layout.append(c, span(1, 1));
-    }
-    let window = gtk::Window::builder().child(&layout).build();
-    window.present();
-    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
-    let front = |l: &AnimatedLayout| (0..8).max_by_key(|&k| l.drawn_placement(&children[k]).unwrap().z).unwrap();
-    assert_eq!(front(&layout), 0);
-    // Selecting a child turns the ring: it comes to the front, sharp and full size.
-    layout.select_child(&layout.item_for(&children[5]).unwrap());
-    wait_for("turning", || front(&layout) == 5);
-    wait_for("settling", || !layout.is_animating());
-    let p = layout.drawn_placement(&children[5]).unwrap();
-    assert!((p.opacity - 1.0).abs() < 0.01 && (p.transform.scale_x - 1.0).abs() < 0.01, "{p:?}");
-    // The one opposite is small, faint and at the back.
-    let back = layout.drawn_placement(&children[1]).unwrap();
-    assert!(back.opacity < 0.4 && back.transform.scale_x < 0.6, "{back:?}");
-    // With several selected, the newly selected one comes to the front.
-    layout.select_child(&layout.item_for(&children[2]).unwrap());
-    wait_for("turning to the newly selected", || front(&layout) == 2);
-    assert_eq!(layout.selected_children().len(), 2);
-    assert!(ring.radius() > 0.0);
-    window.destroy();
-}
-
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the widget tests");
@@ -1450,7 +1414,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 19] = [
+    let tests: [(&str, fn()); 18] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -1469,7 +1433,6 @@ fn main() {
         ("roles_follow_the_layout_while_shown", roles_follow_the_layout_while_shown),
         ("flow_layout_matches_gtk_flowbox", flow_layout_matches_gtk_flowbox),
         ("panes_become_a_snapping_row_when_narrow", panes_become_a_snapping_row_when_narrow),
-        ("the_demos_own_layout", the_demos_own_layout),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

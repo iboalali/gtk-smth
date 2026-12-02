@@ -27,11 +27,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, subclass::prelude::*};
 
-use gtk_smth_prototype::animated_layout::{AnimatedLayout, AnimatedLayoutItem};
-use gtk_smth_prototype::layout_manager::AnimatedLayoutManager;
-use gtk_smth_prototype::layouts::LayoutKind;
-use gtk_smth_prototype::tile_layouts::TileLayout;
-use gtk_smth_prototype::spring::SpringParams;
+use gtk_smth::animated_layout::{AnimatedLayout, AnimatedLayoutItem};
+use gtk_smth::layout_manager::AnimatedLayoutManager;
+use gtk_smth::layouts::LayoutKind;
+use gtk_smth::tile_layouts::TileLayout;
+use gtk_smth::spring::SpringParams;
 
 const TEXTS: [&str; 5] = [
     "Short note.",
@@ -456,14 +456,14 @@ fn build_ui(app: &adw::Application) {
 /// `PROTO_FEATURES=<file.mp4>`: model-driven changes with a selection, checked against
 /// the store after each step.
 fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, path: std::path::PathBuf) {
-    use gtk_smth_prototype::record::Recorder;
+    use gtk_smth_demos::record::Recorder;
     let at = |ms: u64, f: Box<dyn Fn()>| {
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
     let shot = |ms: u64, name: &'static str| {
         if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
             let w = window.clone();
-            at(ms, Box::new(move || gtk_smth_prototype::demo::capture(&w, &std::path::Path::new(&dir).join(name))));
+            at(ms, Box::new(move || gtk_smth_demos::demo::capture(&w, &std::path::Path::new(&dir).join(name))));
         }
     };
     let step = |ms: u64, what: &'static str, f: fn(&Demo)| {
@@ -632,7 +632,7 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id("org.example.TilesModel").flags(flags).build();
     app.connect_startup(|_| {
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(gtk_smth_prototype::demo::CSS);
+        provider.load_from_string(gtk_smth_demos::demo::CSS);
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }

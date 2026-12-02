@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::glib;
-use gtk_smth_prototype::animated_layout::AnimatedLayout;
-use gtk_smth_prototype::layout_manager::{AnimatedLayoutManager, AnimatedLayoutManagerExt};
-use gtk_smth_prototype::pane_layout::PaneLayout;
-use gtk_smth_prototype::tile_layouts::{GridLayout, ListLayout};
+use gtk_smth::animated_layout::AnimatedLayout;
+use gtk_smth::layout_manager::{AnimatedLayoutManager, AnimatedLayoutManagerExt};
+use gtk_smth::pane_layout::PaneLayout;
+use gtk_smth::tile_layouts::{GridLayout, ListLayout};
 
 const WORDS: [&str; 8] = ["Inbox", "Drafts", "Notes", "Photos", "Music", "Projects", "Reading", "Archive"];
 
@@ -201,7 +201,7 @@ fn capture(window: &adw::ApplicationWindow, name: &str) {
 /// panes become a row), focus into the third pane (it scrolls sideways), scroll halfway
 /// between panes (it snaps), swap to Grid and back, go wide again.
 fn script(app: &adw::Application, window: &adw::ApplicationWindow, panes: &Rc<Panes>, kind: &gtk::DropDown, narrow: &gtk::ToggleButton, path: std::path::PathBuf) {
-    use gtk_smth_prototype::record::Recorder;
+    use gtk_smth_demos::record::Recorder;
     let at = |ms: u64, f: Box<dyn Fn()>| {
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };

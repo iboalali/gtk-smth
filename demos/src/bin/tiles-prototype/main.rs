@@ -8,5 +8,5 @@ use gtk::prelude::*;
 
 fn main() -> gtk::glib::ExitCode {
     let extra = vec![("Ring (app's own)".to_string(), radial::RadialLayout::new().upcast())];
-    gtk_smth_prototype::demo::run_with_layouts(gtk_smth_prototype::demo::Variant::Prototype, extra)
+    gtk_smth_demos::demo::run_with_layouts(gtk_smth_demos::demo::Variant::Prototype, extra)
 }

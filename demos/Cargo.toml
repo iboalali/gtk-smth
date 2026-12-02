@@ -1,17 +1,17 @@
 [package]
-name = "gtk-smth-prototype"
+name = "gtk-smth-demos"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish = false
 
 [dependencies]
+gtk-smth = { path = "../gtk-smth", features = ["relm4"] }
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
 relm4 = { version = "0.11", features = ["libadwaita", "macros"] }
 
-[profile.dev]
-opt-level = 1
-
 [[test]]
-name = "widget"
+name = "ring"
 harness = false

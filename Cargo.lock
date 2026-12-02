@@ -400,9 +400,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "gtk-smth-prototype"
+name = "gtk-smth"
 version = "0.1.0"
 dependencies = [
+ "gtk4",
+ "relm4",
+]
+
+[[package]]
+name = "gtk-smth-demos"
+version = "0.1.0"
+dependencies = [
+ "gtk-smth",
  "gtk4",
  "libadwaita",
  "relm4",

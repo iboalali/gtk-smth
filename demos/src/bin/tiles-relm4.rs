@@ -29,11 +29,11 @@ use gtk::glib;
 use relm4::factory::{DynamicIndex, FactoryComponent, FactorySender, FactoryVecDeque, Position};
 use relm4::prelude::*;
 
-use gtk_smth_prototype::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout};
-use gtk_smth_prototype::layouts::LayoutKind;
-use gtk_smth_prototype::layout_manager::AnimatedLayoutManager;
-use gtk_smth_prototype::tile_layouts::TileLayout;
-use gtk_smth_prototype::spring::SpringParams;
+use gtk_smth::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout};
+use gtk_smth::layouts::LayoutKind;
+use gtk_smth::layout_manager::AnimatedLayoutManager;
+use gtk_smth::tile_layouts::TileLayout;
+use gtk_smth::spring::SpringParams;
 
 const TEXTS: [&str; 5] = [
     "Short note.",
@@ -590,7 +590,7 @@ impl SimpleComponent for App {
 
 /// Scripted run for `PROTO_SHOWCASE`: everything is sent as app messages.
 fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, path: std::path::PathBuf) {
-    use gtk_smth_prototype::record::Recorder;
+    use gtk_smth_demos::record::Recorder;
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -735,7 +735,7 @@ fn shot(window: &adw::ApplicationWindow, ms: u64, name: &'static str) {
     if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
         let w = window.clone();
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), move || {
-            gtk_smth_prototype::demo::capture(&w, &std::path::Path::new(&dir).join(name));
+            gtk_smth_demos::demo::capture(&w, &std::path::Path::new(&dir).join(name));
         });
     }
 }
@@ -773,7 +773,7 @@ fn main() {
     let app = adw::Application::builder().application_id("org.example.TilesRelm4").flags(flags).build();
     // The display exists only once the application has started.
     app.connect_startup(|_| {
-        relm4::set_global_css(gtk_smth_prototype::demo::CSS);
+        relm4::set_global_css(gtk_smth_demos::demo::CSS);
         if std::env::var_os("PROTO_RTL").is_some() {
             gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
         }

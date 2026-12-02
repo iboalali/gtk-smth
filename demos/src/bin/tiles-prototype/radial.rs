@@ -18,8 +18,8 @@
 use std::cell::{Cell, RefCell};
 
 use gtk::{glib, prelude::*, subclass::prelude::*};
-use gtk_smth_prototype::animated_layout::AnimatedLayout;
-use gtk_smth_prototype::layout_manager::{
+use gtk_smth::animated_layout::AnimatedLayout;
+use gtk_smth::layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, Arrangement, ChildPlacement, ChildTransform,
     LayoutChildren, LayoutFeatures, Rect,
 };
