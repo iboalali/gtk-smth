@@ -18,16 +18,18 @@ macOS or in Jetpack Compose. Each of those frames gives every resizing `GtkLabel
 width, and stock Pango then itemizes and shapes the label's whole text again. The demo
 makes that cost visible and measurable.
 
-## The three apps
+## The four apps
 
-All three show the same 14 cards (34 after **+20**) with text, buttons and a size label,
-and the same controls. They differ in how the animation is done.
+All show the same 14 cards (34 after **+20**) with text, buttons and a size label, and
+nearly the same controls. They differ in how the animation is done, and in where the
+cards come from.
 
 | Binary | How layout changes animate |
 |---|---|
 | `tiles-libadwaita` | What an app can do with stock libadwaita today: the cards sit in a `gtk::Fixed`, each with four `AdwSpringAnimation`s (x, y, width, height). A change in the middle of an animation starts new springs from the current value and velocity. |
 | `tiles-prototype` | `AnimatedLayout` ([src/animated_layout.rs](src/animated_layout.rs)), a container that owns the layout and animates every child that moves or resizes: one frame clock callback for the whole container, closed-form springs ([src/spring.rs](src/spring.rs)), position through the allocation transform. Child order is layout order and focus order; hidden children take no space; the layout mirrors for right-to-left. It measures like a stock container (height-for-width), has GObject properties, accessible roles and keyboard reordering, and fades removed children out ([below](#animatedlayout-as-a-container)). |
-| `tiles-relm4` | The same as `tiles-prototype`, written as a [relm4](https://relm4.org) app: a `FactoryVecDeque` of card components (stock widgets only) inside an `AnimatedLayout` ([src/relm4_support.rs](src/relm4_support.rs) implements relm4's `FactoryView`). Shuffling and drag to reorder are plain factory operations. |
+| `tiles-relm4` | The same as `tiles-prototype`, written as a [relm4](https://relm4.org) app: a `FactoryVecDeque` of card components (stock widgets only) inside an `AnimatedLayout` ([src/relm4_support.rs](src/relm4_support.rs) implements relm4's `FactoryView`). Shuffling and drag to reorder are plain factory operations; the trash button removes the selected cards from the factory. |
+| `tiles-model` | `AnimatedLayout` driven by a `gio::ListStore` of `TileObject`s through `bind_model`, for apps without relm4 ([src/bin/tiles-model.rs](src/bin/tiles-model.rs)). Every button changes the store: shuffle and sort (one `splice`), move the first card to the end (remove + insert), insert, remove the selected. Spans are object properties bound to the items. Keyboard reordering and dragging move the item in the store, through `reorder`. |
 
 What to try:
 
@@ -43,7 +45,16 @@ What to try:
 - **Slow** runs animations at 20% speed, to watch the text re-wrap.
 - **Fast text** swaps every card's `GtkLabel` for `FastLabel` (see below).
 - **✕** on a card fades it out while the others close the gap; **Undo** in the toast puts
-  the same card back, and if it is still fading, it turns around mid-way.
+  the same card back, and if it is still fading, it turns around mid-way (selected again
+  if it was).
+- **Selection** (`tiles-prototype`, `tiles-relm4`, `tiles-model`; multiple, like a file
+  manager): click a card, Ctrl+click adds or removes, Shift+click selects the range from
+  the last plain click, double click activates. Drag from a gap (padding, between cards,
+  below them) for a rubber band; Shift adds, Ctrl toggles, Escape cancels, past the bottom
+  of the view it scrolls. Arrow keys move and select, Shift+arrows extend, Ctrl+arrows
+  move without selecting, Ctrl+Space toggles, Ctrl+A / Shift+Ctrl+A. The bottom bar says
+  how many are selected and which card was activated. In `tiles-prototype` the **⋮** menu
+  switches the mode (none, single, browse, multiple) and single-click activation.
 - Keyboard: Tab to a card (the card itself takes focus, then its buttons), then
   **Alt+Shift+←→↑↓** moves it, **Alt+Shift+Home/End** to the start or end. Screen readers
   hear the new position. Focusing a card off screen scrolls it into view.
@@ -98,6 +109,7 @@ target/release/tiles-prototype
 LD_LIBRARY_PATH=$PANGO target/release/tiles-prototype
 LD_LIBRARY_PATH=$PANGO target/release/tiles-libadwaita
 LD_LIBRARY_PATH=$PANGO target/release/tiles-relm4
+LD_LIBRARY_PATH=$PANGO target/release/tiles-model
 
 LD_LIBRARY_PATH=$PANGO target/release/examples/pango_breakdown
 LD_LIBRARY_PATH=$PANGO target/release/examples/pango_cache_check
@@ -114,7 +126,10 @@ To compare the two parts of the Pango change separately, switch one off with
 | `PROTO_DRAG=1` | Drags the first card along a path across the grid for 2.4 s, drops it, prints the stats and quits. |
 | `PROTO_SHOWCASE=<file.mp4>` | Records a scripted ~13 s run (shuffle, resize, column changes, List, Masonry, Featured, back to Grid, drag and drop) into a video and quits; needs `ffmpeg`. Every painted frame is rendered inside the app onto a 60 fps timeline, so the video plays at real speed. Recording costs frame time: judge motion from the video and speed from `PROTO_BENCH`. |
 | `PROTO_CAPTURE=<dir>` | With a bench or drag run, saves a few mid-animation frames as PNGs. |
-| `PROTO_FEATURES=<file.mp4>` | `tiles-prototype`: records the container features (removal and Undo mid-fade, hiding and showing mid-animation, keyboard reordering, scrolling a focused card into view, right to left), then switches to the unscrolled window and prints the measured sizes. With `PROTO_CAPTURE`, saves PNGs of each step. The relm4 showcase also removes two cards and moves one with the keyboard at the end. |
+| `PROTO_FEATURES=<file.mp4>` | `tiles-prototype`: records the container features (removal and Undo mid-fade, hiding and showing mid-animation, keyboard reordering, scrolling a focused card into view, right to left), then switches to the unscrolled window and prints the measured sizes. With `PROTO_CAPTURE`, saves PNGs of each step. The relm4 showcase also removes two cards and moves one with the keyboard at the end, then selects with a rubber band and Ctrl+click, shuffles and removes the selected. |
+| `PROTO_SELECTION=<file.mp4>` | `tiles-prototype`: records selection (Ctrl and Shift clicks, rubber bands with and without Shift, the selection riding along through a shuffle, a drag and keyboard reordering, keyboard selection, Ctrl+A, removing a selected card and Undo, right to left, a rubber band that autoscrolls). With `PROTO_CAPTURE`, saves PNGs of each step. |
+| `PROTO_SELECTION_MODE=none\|single\|browse\|multiple` | `tiles-prototype`: start in that selection mode (default multiple). |
+| `PROTO_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step prints whether the container matches the store. |
 | `PROTO_RTL=1` | Starts right to left (`gtk::Widget::set_default_direction`); `PROTO_DRAG` mirrors its path. |
 | `PROTO_SEED=<n>` | Fixes the random cards and choices, so different binaries and Pango builds run the same sequence. |
 | `PROTO_SIZE_MODE=text` or `clip` | Starts `tiles-prototype` in that size mode (default: exact). |
@@ -163,7 +178,8 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
 - **Items.** Every child is wrapped in an `AnimatedLayoutItem`, like `GtkFlowBoxChild`.
   Methods take the app's widget or its item; `layout_children()` returns the app's widgets.
   API: `append`, `prepend`, `insert`, `insert_after`, `move_after`, `move_to`, `set_order`,
-  `remove`, `remove_all`, `item_for`, `child_at_index`, `child_at_pos`, `scroll_to`.
+  `remove`, `remove_all`, `item_for`, `child_at_index`, `child_at_pos`, `scroll_to`,
+  `layout_children_items`, and the selection and model API below.
 - **Properties** (notify, `.ui` files, bindings, relm4 `#[watch]`): `layout-kind`,
   `columns`, `size-mode`, `spring-damping-ratio`, `spring-mass`, `spring-stiffness`,
   `time-scale`; on each item `column-span`, `row-span`, `featured`. In a `.ui` file a plain
@@ -188,8 +204,8 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
 - **Accessibility.** Roles `list` and `list-item`, with position in set and set size
   (`posinset` / `setsize` over AT-SPI), and the reorder shortcuts as `keyshortcuts`.
 - **Keyboard.** Items are focusable (focus ring `animatedlayoutitem:focus-visible`, at the
-  lowest style priority so themes override it); Enter or Space emit `child-activated`.
-  Alt+Shift+arrows, Home and End emit `reorder(item, position) -> bool`: return true when
+  lowest style priority so themes override it); Enter or Space select the item and emit
+  `child-activated`. Alt+Shift+arrows, Home and End emit `reorder(item, position) -> bool`: return true when
   the app moved the child in its own model (the demos do), otherwise the container moves
   it. The new position is announced (GTK ≥ 4.14) and scrolled into view.
 - **Scrolling to focus.** When an item (or something in it) gets focus, the nearest
@@ -200,16 +216,55 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   the gap. Adding the same widget back mid-fade continues from the picture's state.
 - **Hidden children** take no space and leave the accessibility tree; showing one grows it
   in like a new child.
+- **Selection**, like `GtkFlowBox` (its rules, ported from GTK 4.22): properties
+  `selection-mode` (`GtkSelectionMode`, default single) and `activate-on-single-click`
+  (default true); `selected_children`, `select_child`, `unselect_child`, `select_all`,
+  `unselect_all`; signals `selected-children-changed`, `child-activated`; keybinding
+  signals `move-cursor`, `toggle-cursor-child`, `activate-cursor-child`, `select-all`,
+  `unselect-all` with `GtkFlowBox`'s bindings; on the item `is_selected()`, `index()`,
+  `:selected`, the accessible `selected` state; `multiselectable` on the container in
+  multiple mode. A click selects (Ctrl toggles, Shift extends, a tap on a touchscreen adds)
+  or activates; arrows, Home/End, Page Up/Down move the cursor in the layout as drawn
+  (left/right through the order, up/down to the nearest child on screen). Focus coming
+  into the container lands on the selected child. The selection belongs to the items: it
+  survives moves, reordering, animations and right to left; a removed child leaves it
+  (signalled).
+- **Rubber band** (multiple mode): a drag that nothing else claims draws the stock
+  `rubberband` CSS node and selects the children it touches when let go (Shift adds, Ctrl
+  toggles, Escape cancels). By area, like `GtkGridView`, because in Masonry and Featured
+  the child order doesn't run along the rows (`GtkFlowBox` selects an order range). While
+  dragged, the children it would select are `:active` and the container has the
+  `rubberband-active` class; past the view's edge it scrolls. It runs in the bubble phase:
+  an app's own drag on the children (to reorder) claims first if it uses the capture phase
+  or sits on the item, as in the demos.
+- **List models.** `bind_model(model, create_widget_func)` like `GtkFlowBox::bind_model`
+  (`unbind_model()`, `model()`): the function makes each item's widget (return an
+  `AnimatedLayoutItem` to set its span, or bind its properties). `items-changed` animates:
+  new items grow in, removed ones fade out, and an item removed and added again in the same
+  change, or in the same main loop turn (`GListStore` has no move), keeps its widget and
+  moves, with its selection and focus. While bound, `append`, `insert`, `remove`,
+  `move_to` and the other mutators refuse. Keyboard reordering still emits `reorder`: with
+  a bound `GListStore` and no handler that takes it, the container moves the item in the
+  store; with another model the app does. `request_reorder(widget, position)` sends an
+  app's own drag the same way. There is no `GtkSelectionModel`: the selection stays on the
+  items as in `GtkFlowBox` (see the repository README for why).
 
-Tests: `cargo test` runs the layout and spring unit tests and `tests/widget.rs`, which
-drives the real widget (measure in a box and a window, a `.ui` file, notify and bindings,
-keyboard reordering with and without a `reorder` handler, right to left, removal and
-re-adding, hidden children). It needs a display and skips itself without one.
+Tests: `cargo test` runs the layout, spring, keyboard-target and rubber-band unit tests
+and `tests/widget.rs`, which drives the real widget (measure in a box and a window, a `.ui`
+file, notify and bindings, keyboard reordering with and without a `reorder` handler, right
+to left, removal and re-adding, hidden children; selection in every mode with clicks,
+modifiers and keys, through moves, reordering, removal and right to left; the rubber band
+with each modifier, cancelled, in right to left; model binding with inserts, removals,
+splice moves, remove + insert moves, keyboard reordering into a `GListStore`, a handler
+taking over, another model type, unbinding). Clicks and rubber bands go through the same
+code as the gestures (`script_click`, `script_rubberband_*`; GTK 4 can't synthesize
+pointer events). It needs a display and skips itself without one.
 
 ## Status
 
 A research prototype, not a library. `AnimatedLayout` covers the stock container
-behaviour above; still missing compared with `GtkFlowBox`: selection, single-click
-activation and a list-model API. What's left is in [TODO.md](../TODO.md).
+behaviour above; still missing compared with `GtkFlowBox`: filter and sort functions,
+`homogeneous`, children-per-line limits and spacing properties. What's left is in
+[TODO.md](../TODO.md).
 
 License: LGPL-2.1-or-later, like the rest of this repository.

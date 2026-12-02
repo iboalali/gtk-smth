@@ -368,6 +368,11 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | Scroll a focused child into view (its final place, also while it moves) | done |
 | Proper size measurement (height-for-width; no child below its minimum) | done; works in a box, a window, a pane |
 | Removal animation (a picture of the child fades out; adding it back mid-fade turns it around) | done, also through relm4's factory |
+| Selection like `GtkFlowBox`: `selection-mode` (none, single, browse, multiple), `selected-children`, select / unselect / select-all / unselect-all, `selected-children-changed`, `child-activated`, `activate-on-single-click`; Ctrl/Shift click; keyboard (arrows, Home/End, Page Up/Down, Shift extends, Ctrl moves only, Ctrl+Space, Ctrl+A, Shift+Ctrl+A); `:selected` | done; ported from GTK 4.22's `gtkflowbox.c`; tested through moves, reorders, removal and re-adding, hidden children and right to left |
+| Rubber band selection (stock `rubberband` CSS node, Shift adds, Ctrl toggles, Escape cancels, autoscroll past the view's edge) | done; by area like `GtkGridView` rather than `GtkFlowBox`'s child-order range (see below) |
+| Accessible selection: `selected` / `selectable` on items, `multiselectable` on the container | done; checked over AT-SPI. The AT-SPI `Selection` interface is not possible: GTK implements it only for its own widget types |
+| List model: `bind_model(model, create_widget_func)` like `GtkFlowBox::bind_model`, following `items-changed` | done; insertions grow in, removals fade out, an item removed and re-added in one change or one main loop turn moves (same widget, selection and focus kept); keyboard reordering moves the item in a bound `GListStore` |
+| Filter and sort functions, `homogeneous`, `min/max-children-per-line`, spacing properties (`GtkFlowBox`) | not yet (TODO) |
 
 Details for the last round (2026-12-02):
 
@@ -395,10 +400,76 @@ Details for the last round (2026-12-02):
   Pango 4.72 → 4.85 ms (about +3 %, the extra item widget per tile), the Pango fork 3.35 →
   3.33 ms (no change).
 
+Details for selection and list models (2026-12-02):
+
+- **Selection** follows `GtkFlowBox` rule for rule (`gtkflowbox.c` from GTK 4.22 was the
+  reference): the same defaults (single, activate on single click), the same click,
+  Ctrl/Shift and touch behaviour, the same key bindings and keybinding signals
+  (`move-cursor`, `toggle-cursor-child`, `activate-cursor-child`, `select-all`,
+  `unselect-all`), the same rules for when the selection is cleared (switching to none or
+  away from multiple) and signalled, and focus entering the container lands on the
+  selected child. Left/right step through the child order (mirrored for right to left);
+  up/down go to the nearest child above or below on screen, which also works in Masonry and
+  Featured, where rows aren't a fixed number of children. The selection is a flag on each
+  item, so it rides along through animations, drag and keyboard reordering, shuffles and
+  relm4 factory moves.
+- **Rubber band.** `GtkFlowBox` selects a range in child order between the first and last
+  child the band touched, and draws it like a text selection. That only makes sense when
+  the order runs row by row; in Masonry and Featured it would select children far away from
+  the band. So the band selects by area, like `GtkGridView`'s: every child it touches (where
+  the child is drawn right now). Modifiers and the rest are `GtkFlowBox`'s: no modifier
+  replaces the selection, Shift adds, Ctrl toggles; it is applied on release; Escape
+  cancels; dragging past the view's edge scrolls (at `GtkFlowBox`'s speeds). While it is
+  dragged, the outcome is previewed: the children it would select get `:active` (and the
+  container the `rubberband-active` class). Like `GtkGridView`'s band it runs in the bubble
+  phase, so an app's own drag (to reorder, say) claims first by using the capture phase or
+  a gesture on the item; the demos drag tiles that way, and a drag from the gaps selects.
+- **Accessibility.** Items carry the `selected` state (so AT-SPI shows them `selectable`),
+  the container `multiselectable` in multiple mode, checked over AT-SPI while a scripted run
+  clicks, extends, rubber-bands, removes and undoes. GTK only implements the AT-SPI
+  `Selection` interface for its own widgets (`gtkatspiselection.c` checks the type), and
+  `GtkAccessible` has no way for another widget to provide it.
+- **List models.** `bind_model` replaces the children with widgets made by the app's
+  function and follows `items-changed`. A model item that is removed and added again in the
+  same `items-changed` keeps its widget and moves (a shuffle or sort as one `splice` moves
+  every tile); one that comes back later in the same main loop turn does too, because
+  `GListStore` has no move and apps remove and insert. A moved item keeps its selection and
+  focus. While bound, the container's own mutators refuse (`GtkFlowBox` calls that
+  undefined). Keyboard reordering still goes through `reorder`; with a bound `GListStore`
+  and no handler that takes it, the container moves the item in the store (one `splice`),
+  with another model the app does it. `request_reorder` sends an app's own drag the same
+  way.
+- **`GtkSelectionModel`: not used.** `GtkFlowBox` and `GtkListBox` keep the selection on
+  their children; `GtkListView` and `GtkGridView` keep it in a `GtkSelectionModel`, whose
+  type sets the mode (`GtkNoSelection`, `GtkSingleSelection`, `GtkMultiSelection`). Taking
+  one in `bind_model` would mean two owners of the selection and two ways to set the mode,
+  and a model update would have to be mapped back onto the children (or the other way
+  round) on every change. The `GtkFlowBox` API is what this container copies, so the
+  selection stays on the items; an app that needs it in its model mirrors it from
+  `selected-children-changed` (each item's `index()` is its model position).
+- **Cost.** Nothing runs per frame for selection unless a rubber band is being dragged.
+  `PROTO_SEED=7 PROTO_BENCH=6`, 5 interleaved runs each against the previous commit, CPU
+  per frame: system Pango 4.58 → 4.55 ms (medians 4.52 → 4.54), the Pango fork 3.12 →
+  3.11 ms: no change. (Fixing `tiles-relm4`'s startup warnings needed each child's minimum
+  width in the layout pass; it reuses the one the frame measured anyway, so it costs
+  nothing.) The +3 % the item wrapper cost in the last round (4.72 → 4.85 ms) is not
+  recovered: no cheap change showed up. Today the wrapped version measured 4.58 ms, below
+  both of that round's numbers, so day-to-day machine state is larger than that 3 %; only
+  interleaved runs compare.
+
 **relm4** (added later): `tiles-relm4` is the same demo as a relm4 app, with a
 `FactoryVecDeque` of tile components inside `AnimatedLayout`. Factory moves, inserts and
 removes animate; spans are the factory position; layout and columns are watched properties.
-It works without changes to relm4.
+It works without changes to relm4. Selection needs nothing from relm4 either: it lives on
+the container's items, which follow the factory's moves, and the container's child order is
+the factory order, so the app reads factory indices from the container when it needs them
+("Remove selected" in `tiles-relm4`).
+
+**List model** (added with selection): `tiles-model` is the same demo for apps without
+relm4: `TileObject`s in a `gio::ListStore`, shown through `bind_model`. Shuffle and sort are
+one `splice` each, "move first to last" is a remove and an insert, keyboard reordering and
+dragging change the store through `reorder`; spans live on the objects and are bound to the
+items.
 
 ## Next steps
 

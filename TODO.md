@@ -36,10 +36,22 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [x] Proper `measure` (min/natural for any width), so it works outside a scrolled window
 - [x] Test right-to-left and hidden children: drag in right-to-left used the demo's own
       unmirrored rectangles and counted hidden tiles, now it asks the container
-- [ ] Selection (single and multiple, rubber band) and single-click activation, like
-      `GtkFlowBox`
-- [ ] A list-model API (`bind_model`, like `GtkFlowBox` / `GtkListBox`) for apps that
-      don't use relm4
+- [x] Selection like `GtkFlowBox` (modes, Ctrl/Shift click, keyboard, single-click
+      activation, `:selected`, accessible states), and a rubber band (by area, like
+      `GtkGridView`; previews its outcome, autoscrolls); checked over AT-SPI
+- [x] A list-model API (`bind_model`, like `GtkFlowBox`) for apps that don't use relm4:
+      removals fade, insertions grow in, an item removed and re-added in one change (or one
+      main loop turn) moves with its selection and focus; `tiles-model` demo
+- [ ] The rest of `GtkFlowBox`: filter and sort functions (`set_filter_func`,
+      `set_sort_func`, `invalidate_*`; filtering should animate like hiding),
+      `homogeneous`, `min/max-children-per-line`, `row-spacing` / `column-spacing`
+      properties (spacing and padding are constants in `layouts.rs` now)
+- [ ] Drag to reorder is app code in all three demos (`request_reorder` makes it go through
+      `reorder`); decide whether the container should offer it, with `GtkDragSource` /
+      `GtkDropTarget` for drags between containers
+- [ ] Accessibility: GTK implements the AT-SPI `Selection` interface only for its own
+      widget types (`gtkatspiselection.c`), so screen readers get per-item `selected`
+      states but can't select through AT-SPI; needs a `GtkAccessible` hook upstream
 
 ## Animation features
 
@@ -89,6 +101,13 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [ ] Retest on a real low-end device (Raspberry Pi or an old laptop)
 
 ## Housekeeping
+
+- [x] `tiles-relm4` printed "Trying to measure … for width of 1" warnings at startup (the
+      container briefly allocated below its minimum asked children for heights at tiny
+      widths); children are never measured below their minimum width now
+- [x] Recording: odd window sizes (the headless shell gave 985×768) broke x264; frames are
+      cropped to even sizes. PNG captures wait for the next painted frame (a pending
+      allocation drew nothing)
 
 - [ ] Re-record the showcase videos on an idle machine (the current ones still show the
       settle jump and the shadow pop)
