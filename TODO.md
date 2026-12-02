@@ -64,6 +64,20 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
         elements by key across widget trees, drawing the element above both views while it
         moves, interruption and retargeting with springs like the rest of the prototype,
         and how it fits `AnimatedLayout`, `AdwNavigationView` and relm4
+  - Plan (before the research): `AnimatedLayout` is not the container for this. It
+    animates children inside one container, while a shared element moves between
+    containers, often on different screens, and either end may be a stock widget. The
+    transition needs its own component: a layer drawn above both views, elements paired
+    by key, bounds in window coordinates, and hooks into page navigation (including
+    holding the transition until the new page is ready, like `postponeEnterTransition`)
+  - [ ] First move the pieces both need out of `AnimatedLayout` into shared modules:
+        the closed-form springs with retargeting, the lookahead for the end position,
+        positioning through the allocation transform, the snapshot used by removal (a
+        picture of the outgoing element), and the size modes (Exact, ReflowWidth and Clip
+        match Compose's resize modes)
+  - [ ] Build the transition on those shared modules so it works with any widget, and
+        with `AnimatedLayout` too: a tile moving within the grid and a tile flying to a
+        detail page should feel the same
   - [ ] Build it into the demo (a tile opening into a detail view and back)
 
 ## Performance
