@@ -400,6 +400,31 @@ fn reduced_motion_fades_only() {
     f.window.destroy();
 }
 
+fn focus_follows_a_moved_row() {
+    let items = strings(100, "item ");
+    let (f, store, _) = list_window(&items);
+    let row = f.animator.row_widget(&items[2]).unwrap();
+    assert!(row.grab_focus(), "rows take focus");
+    let before = f.animator.row_rects(&items[2]).map(|(r, _)| (r.x, r.y)).unwrap();
+    // A move in one change (a splice): GTK keeps the row widget, so focus stays on it.
+    let mut first: Vec<glib::Object> = (0..6).map(|i| store.item(i).unwrap()).collect();
+    first.swap(2, 5);
+    store.splice(0, 6, &first);
+    next_frame(&f.window);
+    let focused = gtk::prelude::GtkWindowExt::focus(&f.window).expect("something has focus");
+    let now = f.animator.row_widget(&items[2]).unwrap();
+    assert!(focused == now || focused.is_ancestor(&now), "focus stays on the moved item's row");
+    // GTK keeps the focused item where it is on screen and scrolls the rest by the
+    // distance it moved: the focused row stays, the others glide past it.
+    let (drawn, base) = f.animator.row_rects(&items[2]).unwrap();
+    assert!((drawn.y - base.y).abs() < 0.5 && (base.y - before.1).abs() < 0.5, "the focused row stays put: {drawn:?} {base:?}");
+    let (drawn, base) = f.animator.row_rects(&items[3]).unwrap();
+    assert!(drawn.y > base.y + 50.0, "a row the view scrolled away glides: {drawn:?} → {base:?}");
+    // Keyboard navigation goes by the list view's order, not by where rows are drawn.
+    settle(&f);
+    f.window.destroy();
+}
+
 /// The same moves on a stock list view, to see what GTK itself says.
 fn stock_reference() {
     let items = strings(200, "item ");
@@ -446,6 +471,7 @@ fn main() {
         ("filter_and_sort_models", filter_and_sort_models),
         ("sections_and_headers", sections_and_headers),
         ("grid_view_moves_and_reflows", grid_view_moves_and_reflows),
+        ("focus_follows_a_moved_row", focus_follows_a_moved_row),
         ("reduced_motion_fades_only", reduced_motion_fades_only),
     ];
     let only = std::env::args().nth(1);

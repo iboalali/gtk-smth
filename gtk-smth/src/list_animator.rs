@@ -45,15 +45,14 @@ use crate::spring::{Spring, SpringParams};
 /// `shown` runs from 0 (gone) to this (fully there); percent, so the springs' settle
 /// threshold (0.1) is fine-grained enough.
 const SHOWN: f64 = 100.0;
-/// The scale of a row that has just come in or is about to vanish.
-const EXIT_SCALE: f64 = 0.8;
 /// Offsets below this (pixels) don't animate.
 const MIN_MOVE: f64 = 0.5;
 
-/// Opacity and scale for a `shown` value.
-fn fade(shown: f64) -> (f64, f64) {
-    let p = (shown / SHOWN).clamp(0.0, 1.0);
-    (p, EXIT_SCALE + (1.0 - EXIT_SCALE) * p)
+/// Opacity for a `shown` value. Rows only fade in and out, like Android's
+/// `DefaultItemAnimator`: scaling a row draws its text anew every frame, which measured as
+/// the largest cost in a long list (see the repository's TODO).
+fn fade(shown: f64) -> f64 {
+    (shown / SHOWN).clamp(0.0, 1.0)
 }
 
 /// An object's identity while a reference to it is held somewhere.
@@ -87,6 +86,9 @@ struct Bound {
     applied: Option<[f32; 4]>,
     /// We changed its transform or opacity.
     touched: bool,
+    /// The list view's row widget, once found (it owns the list item, so it never
+    /// changes).
+    row: OnceCell<glib::WeakRef<gtk::Widget>>,
 }
 
 impl Bound {
@@ -96,12 +98,33 @@ impl Bound {
     }
 
     fn widget(&self) -> Option<gtk::Widget> {
-        self.object.property::<Option<gtk::Widget>>("child")?.parent()
+        if let Some(row) = self.row.get() {
+            return row.upgrade();
+        }
+        let child = match self.object.downcast_ref::<gtk::ListItem>() {
+            Some(item) => item.child(),
+            None => self.object.downcast_ref::<gtk::ListHeader>()?.child(),
+        };
+        let row = child?.parent()?;
+        let _ = self.row.set(row.downgrade());
+        Some(row)
     }
 
     /// The item's position (a header: its section's first item).
     fn position(&self) -> u32 {
-        self.object.property::<u32>(if self.header { "start" } else { "position" })
+        match self.object.downcast_ref::<gtk::ListItem>() {
+            Some(item) => item.position(),
+            None => self.object.downcast_ref::<gtk::ListHeader>().map_or(0, |h| h.start()),
+        }
+    }
+
+    /// Whether the list view still has the row (it unparents rows it lets go of; one kept
+    /// alive elsewhere is `unbind`ed only when disposed).
+    fn alive(&self) -> bool {
+        match self.row.get() {
+            Some(row) => row.upgrade().is_some_and(|r| r.parent().is_some()),
+            None => true,
+        }
     }
 }
 
@@ -111,13 +134,11 @@ struct Anim {
     dx: Spring,
     dy: Spring,
     shown: Spring,
-    /// Grow while fading in (off at reduced motion: opacity only).
-    scale: bool,
 }
 
 impl Anim {
     fn still() -> Self {
-        Self { dx: Spring::at_rest(0.0), dy: Spring::at_rest(0.0), shown: Spring::at_rest(SHOWN), scale: false }
+        Self { dx: Spring::at_rest(0.0), dy: Spring::at_rest(0.0), shown: Spring::at_rest(SHOWN) }
     }
 
     fn offset(&self, now: f64) -> (f64, f64) {
@@ -132,6 +153,7 @@ impl Anim {
 /// A picture of a row whose item went away or out of view, drawn above the list.
 struct Ghost {
     key: Key,
+    /// A texture of the row (drawn once, so a fading picture costs one textured quad).
     image: gdk::Paintable,
     /// Where it was, in list coordinates, at scroll position `scroll`.
     rect: Rect,
@@ -139,7 +161,6 @@ struct Ghost {
     dx: Spring,
     dy: Spring,
     shown: Spring,
-    scale: bool,
 }
 
 impl Ghost {
@@ -450,19 +471,13 @@ mod imp {
             // Above the scrolled window, but only over the list view, as its rows are.
             snapshot.push_clip(&bounds);
             for ghost in ghosts.iter() {
-                let (opacity, scale) = fade(ghost.shown.value(now));
+                let opacity = fade(ghost.shown.value(now));
                 if opacity <= 0.0 {
                     continue;
                 }
-                let scale = if ghost.scale { scale } else { 1.0 };
                 let r = ghost.drawn(now, scroll);
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(origin.x() + r.x as f32, origin.y() + r.y as f32));
-                if scale != 1.0 {
-                    snapshot.translate(&graphene::Point::new((r.w / 2.0) as f32, (r.h / 2.0) as f32));
-                    snapshot.scale(scale as f32, scale as f32);
-                    snapshot.translate(&graphene::Point::new((-r.w / 2.0) as f32, (-r.h / 2.0) as f32));
-                }
                 snapshot.push_opacity(opacity);
                 ghost.image.snapshot(snapshot, r.w, r.h);
                 snapshot.pop();
@@ -598,6 +613,10 @@ mod imp {
             if list.property::<Option<gtk::SelectionModel>>("model").as_ref() != Some(model.upcast_ref()) {
                 list.set_property("model", &model);
             }
+            // GTK announces a list as multiselectable only for a model that *is* a
+            // GtkMultiSelection (gtklistview.c, gtkgridview.c): say it for the wrapped one.
+            let multi = model.model().is_some_and(|m| m.is::<gtk::MultiSelection>());
+            list.update_property(&[gtk::accessible::Property::MultiSelectable(multi)]);
         }
 
         fn disconnect_factories(&self) {
@@ -689,6 +708,7 @@ mod imp {
                 base: None,
                 applied: None,
                 touched: false,
+                row: OnceCell::new(),
             });
             entry.item = item;
             entry.seen = 0;
@@ -721,7 +741,7 @@ mod imp {
         }
 
         /// Where the list view put `widget`: what we noted, unless it laid it out again.
-        fn current_base(&self, b: &Bound, widget: &gtk::Widget, list: &gtk::Widget) -> Option<Rect> {
+        pub(super) fn current_base(&self, b: &Bound, widget: &gtk::Widget, list: &gtk::Widget) -> Option<Rect> {
             // The list view hides rows fully out of view and stops laying them out:
             // their allocation is stale.
             if widget.parent().as_ref() != Some(list) || !widget.is_child_visible() {
@@ -772,11 +792,17 @@ mod imp {
         }
 
         /// Note where the list view put each row, if it laid it out again.
-        fn refresh_bases(&self, list: &gtk::Widget) {
-            // Rows the list view let go of (unparented) but something else keeps alive:
-            // their `unbind` comes only when they are disposed.
-            self.bound.borrow_mut().retain(|_, b| b.object.property::<Option<gtk::Widget>>("child").is_none_or(|c| c.parent().is_some_and(|row| row.parent().is_some())));
+        fn refresh_bases(&self, list: &gtk::Widget, all: bool) {
+            if all {
+                self.bound.borrow_mut().retain(|_, b| b.alive());
+            }
+            let generation = self.record.borrow().as_ref().map(|r| r.generation);
+            let anims = self.anims.borrow();
             for b in self.bound.borrow_mut().values_mut() {
+                // Between changes only rows that move, were moved, or are new to us.
+                if !all && !b.touched && generation.is_none_or(|g| b.seen >= g) && !b.key().is_some_and(|k| anims.contains_key(&k)) {
+                    continue;
+                }
                 let Some(widget) = b.widget() else { continue };
                 let base = self.current_base(b, &widget, list);
                 if base != b.base {
@@ -804,11 +830,10 @@ mod imp {
             anim.dy = Spring::moving(params, start, 0.0, oy, vy);
         }
 
-        fn start_fade_in(&self, key: Key, start: f64, scale: bool) {
+        fn start_fade_in(&self, key: Key, start: f64) {
             let mut anims = self.anims.borrow_mut();
             let anim = anims.entry(key).or_insert_with(Anim::still);
             anim.shown = Spring::moving(self.fade_params(), start, SHOWN, 0.0, 0.0);
-            anim.scale = scale;
         }
 
         fn fade_params(&self) -> SpringParams {
@@ -836,15 +861,18 @@ mod imp {
             let mut shown = ghost.1;
             shown.retarget(self.fade_params(), now, SHOWN);
             anim.shown = shown;
-            anim.scale = self.moves();
         }
 
         /// After the list view laid out its rows: start animations for a change, start
         /// rows created mid-flight, and move every animating row to where it is drawn now.
         fn after_layout(&self) {
             let Some(list) = self.list.borrow().clone() else { return };
-            self.refresh_bases(&list);
             let capture = self.capture.take();
+            // Nothing to do between animations (the list view scrolls without us).
+            if capture.is_none() && self.record.borrow().is_none() && self.anims.borrow().is_empty() && !self.bound.borrow().values().any(|b| b.touched) {
+                return;
+            }
+            self.refresh_bases(&list, capture.is_some());
             let level = motion::level(&*self.obj());
             if level == MotionLevel::Off || !list.is_mapped() {
                 if capture.is_some() {
@@ -948,7 +976,7 @@ mod imp {
                     }
                     (Some(_), _) => {}
                     // New: grow in.
-                    (None, _) => self.start_fade_in(*key, now, moves),
+                    (None, _) => self.start_fade_in(*key, now),
                 }
             }
 
@@ -963,6 +991,7 @@ mod imp {
                 let mut ghosts = self.ghosts.borrow_mut();
                 for (key, (rect, _, image)) in gone {
                     let Some(image) = image else { continue };
+                    let image = to_texture(&image, rect.w, rect.h, list).unwrap_or(image);
                     self.anims.borrow_mut().remove(&key);
                     ghosts.retain(|g| g.key != key);
                     let mut ghost = Ghost {
@@ -973,7 +1002,6 @@ mod imp {
                         dx: Spring::at_rest(0.0),
                         dy: Spring::at_rest(0.0),
                         shown: Spring::moving(fade, now, 0.0, SHOWN, 0.0),
-                        scale: moves,
                     };
                     if let (Key::Row(item), true, Some(lattice)) = (key, moves, &lattice_after)
                         && let Some(&index) = new_index.get(&item)
@@ -984,7 +1012,6 @@ mod imp {
                             ghost.dx = Spring::moving(params, now, to.0 - rect.x, 0.0, 0.0);
                             ghost.dy = Spring::moving(params, now, to.1 - rect.y, 0.0, 0.0);
                             ghost.shown = Spring::at_rest(SHOWN);
-                            ghost.scale = false;
                         }
                     }
                     ghosts.push(ghost);
@@ -1045,7 +1072,7 @@ mod imp {
                     None => {
                         // New in that change: growing in.
                         if !Spring::moving(self.fade_params(), record.start, SHOWN, 0.0, 0.0).is_settled(now) {
-                            self.start_fade_in(key, record.start, moves);
+                            self.start_fade_in(key, record.start);
                         }
                     }
                     Some(old) if old != position && moves => {
@@ -1089,15 +1116,13 @@ mod imp {
                 match anim {
                     Some(anim) => {
                         let (dx, dy) = anim.offset(now);
-                        let (opacity, scale) = fade(anim.shown.value(now));
-                        let scale = if anim.scale { scale } else { 1.0 };
-                        place(&widget, base, dx, dy, scale);
-                        widget.set_opacity(opacity);
+                        place(&widget, base, dx, dy);
+                        widget.set_opacity(fade(anim.shown.value(now)));
                         b.applied = points(&widget, list);
                         b.touched = true;
                     }
                     None if b.touched => {
-                        place(&widget, base, 0.0, 0.0, 1.0);
+                        place(&widget, base, 0.0, 0.0);
                         widget.set_opacity(1.0);
                         b.applied = None;
                         b.touched = false;
@@ -1170,7 +1195,7 @@ mod imp {
                     {
                         widget.set_opacity(1.0);
                         if list.is_mapped() {
-                            place(&widget, base, 0.0, 0.0, 1.0);
+                            place(&widget, base, 0.0, 0.0);
                         }
                     }
                 }
@@ -1198,18 +1223,25 @@ fn points(widget: &gtk::Widget, list: &gtk::Widget) -> Option<[f32; 4]> {
     Some([a.x(), a.y(), b.x(), b.y()])
 }
 
-/// Lay a row out where the list view put it (`base`), moved by an offset and scaled
-/// around its middle. The list view does the same with no offset whenever it lays out its
-/// rows; we do it right after it, from our own allocation.
-fn place(widget: &gtk::Widget, base: Rect, dx: f64, dy: f64, scale: f64) {
-    let mut t = gsk::Transform::new().translate(&graphene::Point::new((base.x + dx) as f32, (base.y + dy) as f32));
-    if scale != 1.0 {
-        let (cx, cy) = ((base.w / 2.0) as f32, (base.h / 2.0) as f32);
-        t = t
-            .translate(&graphene::Point::new(cx, cy))
-            .scale(scale as f32, scale as f32)
-            .translate(&graphene::Point::new(-cx, -cy));
-    }
+/// A picture of a row as a texture, rendered once at the screen's scale: drawing a
+/// fading render-node picture every frame replays the row's drawing each time.
+fn to_texture(image: &gdk::Paintable, w: f64, h: f64, list: &gtk::Widget) -> Option<gdk::Paintable> {
+    let native = list.native()?;
+    let renderer = native.renderer()?;
+    let scale = native.surface().map_or(1.0, |s| s.scale()) as f32;
+    let snapshot = gtk::Snapshot::new();
+    snapshot.scale(scale, scale);
+    image.snapshot(&snapshot, w, h);
+    let node = snapshot.to_node()?;
+    let bounds = graphene::Rect::new(0.0, 0.0, (w as f32 * scale).ceil(), (h as f32 * scale).ceil());
+    Some(renderer.render_texture(node, Some(&bounds)).upcast())
+}
+
+/// Lay a row out where the list view put it (`base`), moved by an offset. The list view
+/// does the same with no offset whenever it lays out its rows; we do it right after it,
+/// from our own allocation.
+fn place(widget: &gtk::Widget, base: Rect, dx: f64, dy: f64) {
+    let t = gsk::Transform::new().translate(&graphene::Point::new((base.x + dx) as f32, (base.y + dy) as f32));
     widget.allocate(base.w as i32, base.h as i32, -1, Some(t));
 }
 
@@ -1349,7 +1381,8 @@ impl ListAnimator {
         let imp = self.imp();
         let key = Key::Row(ptr(item.upcast_ref()));
         let bound = imp.bound.borrow();
-        let base = bound.values().filter(|b| b.key() == Some(key)).find_map(|b| b.base)?;
+        let list = imp.list.borrow().clone()?;
+        let base = bound.values().filter(|b| b.key() == Some(key)).find_map(|b| imp.current_base(b, &b.widget()?, &list))?;
         let anim = imp.anims.borrow().get(&key).copied();
         let (dx, dy) = anim.map_or((0.0, 0.0), |a| a.offset(imp.now.get()));
         Some((Rect::new(base.x + dx, base.y + dy, base.w, base.h), base))
@@ -1417,8 +1450,9 @@ mod tests {
 
     #[test]
     fn fades() {
-        assert_eq!(fade(SHOWN), (1.0, 1.0));
-        assert_eq!(fade(0.0), (0.0, EXIT_SCALE));
-        assert_eq!(fade(-3.0), (0.0, EXIT_SCALE));
+        assert_eq!(fade(SHOWN), 1.0);
+        assert_eq!(fade(0.0), 0.0);
+        assert_eq!(fade(-3.0), 0.0);
+        assert_eq!(fade(120.0), 1.0);
     }
 }
