@@ -1,19 +1,19 @@
-//! relm4 support: `AnimatedLayout` as a factory parent, so a `FactoryVecDeque` can drive it.
+//! relm4 support: `AnimatedContainer` as a factory parent, so a `FactoryVecDeque` can drive it.
 //!
 //! The factory's order becomes the layout order (inserts and moves animate, removals fade
 //! out), and the factory "position" is the child's `ChildLayout` (span, featured), the same
 //! way `gtk::Grid` uses `GridPosition`. Like `gtk::FlowBox` returns its `FlowBoxChild`,
-//! the returned widget is the `AnimatedLayoutItem` holding the component's root. relm4 only
+//! the returned widget is the `AnimatedContainerItem` holding the component's root. relm4 only
 //! re-sends positions when the order changes, so a component that changes its own span
 //! sets it on its item (the root's parent) from `update_with_view` (see `tiles-relm4`).
 
 use gtk::prelude::*;
 use relm4::factory::FactoryView;
 
-use crate::animated_layout::{AnimatedLayout, AnimatedLayoutItem, ChildLayout};
+use crate::animated_container::{AnimatedContainer, AnimatedContainerItem, ChildLayout};
 
-impl FactoryView for AnimatedLayout {
-    type ReturnedWidget = AnimatedLayoutItem;
+impl FactoryView for AnimatedContainer {
+    type ReturnedWidget = AnimatedContainerItem;
     type Children = gtk::Widget;
     type Position = ChildLayout;
 

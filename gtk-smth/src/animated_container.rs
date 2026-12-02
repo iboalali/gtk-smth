@@ -1,4 +1,4 @@
-//! `AnimatedLayout`: a container that animates its children to wherever its layout puts
+//! `AnimatedContainer`: a container that animates its children to wherever its layout puts
 //! them, and retargets smoothly if the layout changes again mid-flight.
 //!
 //! The arrangement is a separate, public object, the container's `layout` (an
@@ -11,7 +11,7 @@
 //! (selection, rubber band, reordering, list semantics). Settings that belong to one
 //! layout (columns, homogeneous, spacing, ...) are properties of that layout object;
 //! per-child data the tile layouts read (`column-span`, `row-span`, `featured`) stays on
-//! each `AnimatedLayoutItem`, which wraps every child like `GtkFlowBoxChild` does.
+//! each `AnimatedContainerItem`, which wraps every child like `GtkFlowBoxChild` does.
 //!
 //! The child order *is* the layout order, and the GTK sibling order is kept equal to it,
 //! so keyboard focus follows what's on screen. Hidden children take no space, and the
@@ -103,7 +103,7 @@
 //! and `row-spacing` / `column-spacing` (changes animate). With a bound model, filter and
 //! sort functions are ignored with a warning, as in `GtkFlowBox`: filter and sort the
 //! model, and the container animates its changes. The padding around the children is CSS
-//! (`animatedlayout { padding: 12px; }` at the lowest priority, so themes override it).
+//! (`animatedcontainer { padding: 12px; }` at the lowest priority, so themes override it).
 //!
 //! Drag to reorder (`reorderable`, off by default): a drag on a child lifts it (style
 //! class `dragging`), it follows the pointer, and the child it hovers over makes room;
@@ -124,7 +124,7 @@ use std::rc::Rc;
 
 use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
-pub use crate::animated_layout_item::AnimatedLayoutItem;
+pub use crate::animated_container_item::AnimatedContainerItem;
 pub use crate::layout_manager::Rect;
 use crate::layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerExt, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures,
@@ -154,7 +154,7 @@ pub(crate) const REORDER_SHORTCUTS: &str =
 
 /// How a child's size is drawn while it animates (see the module docs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, glib::Enum)]
-#[enum_type(name = "SmthAnimatedLayoutSizeMode")]
+#[enum_type(name = "SmthAnimatedContainerSizeMode")]
 pub enum SizeMode {
     /// Allocated once at the final size (the larger of old and new while shrinking); the
     /// size animates as a rounded clip. Cheapest: no layout inside the child per frame,
@@ -225,7 +225,7 @@ fn tf_from(values: [f64; N_TF], origin: (f64, f64)) -> (ChildTransform, f64) {
 }
 
 struct Slot {
-    item: AnimatedLayoutItem,
+    item: AnimatedContainerItem,
     /// The widget the app added: the item's child if the container wrapped it, or the item.
     widget: gtk::Widget,
     /// The container made the item, so it lets go of the child on removal.
@@ -267,7 +267,7 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(item: AnimatedLayoutItem, widget: gtk::Widget, wrapped: bool) -> Self {
+    fn new(item: AnimatedContainerItem, widget: gtk::Widget, wrapped: bool) -> Self {
         let identity = tf_values(&ChildPlacement::new(Rect::default()));
         Self {
             item,
@@ -382,7 +382,7 @@ struct Ghost {
 /// and focus, and it continues from where it was.
 struct Recent {
     model_item: glib::Object,
-    item: AnimatedLayoutItem,
+    item: AnimatedContainerItem,
     widget: gtk::Widget,
     wrapped: bool,
     selected: bool,
@@ -394,12 +394,12 @@ struct Recent {
 type CreateWidget = Rc<dyn Fn(&glib::Object) -> gtk::Widget>;
 
 /// `set_filter_func`'s and `set_sort_func`'s functions.
-type FilterFunc = Rc<dyn Fn(&AnimatedLayoutItem) -> bool>;
-type SortFunc = Rc<dyn Fn(&AnimatedLayoutItem, &AnimatedLayoutItem) -> Ordering>;
+type FilterFunc = Rc<dyn Fn(&AnimatedContainerItem) -> bool>;
+type SortFunc = Rc<dyn Fn(&AnimatedContainerItem, &AnimatedContainerItem) -> Ordering>;
 
 /// Where an item goes among `others` (in order) by `sort`: after every item it doesn't
 /// sort before, like `g_sequence_insert_sorted` (ties keep their order).
-fn sorted_position(sort: &dyn Fn(&AnimatedLayoutItem, &AnimatedLayoutItem) -> Ordering, item: &AnimatedLayoutItem, others: &[AnimatedLayoutItem]) -> usize {
+fn sorted_position(sort: &dyn Fn(&AnimatedContainerItem, &AnimatedContainerItem) -> Ordering, item: &AnimatedContainerItem, others: &[AnimatedContainerItem]) -> usize {
     others.partition_point(|other| sort(item, other) != Ordering::Less)
 }
 
@@ -418,15 +418,15 @@ struct RubberBand {
     modify: bool,
     extend: bool,
     /// Items under the band.
-    touched: Vec<AnimatedLayoutItem>,
+    touched: Vec<AnimatedContainerItem>,
     /// Items selected if the band is let go now, marked `:active`.
-    preview: Vec<AnimatedLayoutItem>,
+    preview: Vec<AnimatedContainerItem>,
 }
 
 /// A press on a child of a `reorderable` container, which turns into a drag to reorder
 /// past the drag threshold (container coordinates).
 struct ReorderDrag {
-    item: AnimatedLayoutItem,
+    item: AnimatedContainerItem,
     /// Where the item was drawn at the press.
     item_start: (f64, f64),
     pointer_start: (f64, f64),
@@ -435,7 +435,7 @@ struct ReorderDrag {
     /// Its index when the drag started, for Escape.
     from: usize,
     /// The child it last took the place of; no swapping back until the pointer leaves it.
-    last_swap: Option<AnimatedLayoutItem>,
+    last_swap: Option<AnimatedContainerItem>,
 }
 
 /// Autoscroll while a rubber band or a drag is past the view's edge: pixels per frame
@@ -495,7 +495,7 @@ pub(crate) mod rubberband {
 
     #[glib::object_subclass]
     impl ObjectSubclass for Rubberband {
-        const NAME: &'static str = "SmthAnimatedLayoutRubberband";
+        const NAME: &'static str = "SmthAnimatedContainerRubberband";
         type Type = super::RubberbandWidget;
         type ParentType = gtk::Widget;
 
@@ -547,8 +547,8 @@ mod imp {
     use super::*;
 
     #[derive(glib::Properties)]
-    #[properties(wrapper_type = super::AnimatedLayout)]
-    pub struct AnimatedLayout {
+    #[properties(wrapper_type = super::AnimatedContainer)]
+    pub struct AnimatedContainer {
         pub(super) slots: RefCell<Vec<Slot>>,
         pub(super) ghosts: RefCell<Vec<Ghost>>,
         /// The arrangement: a built-in layout (`GridLayout` by default) or an app's own
@@ -593,11 +593,11 @@ mod imp {
         #[property(get, set = Self::set_activate_on_single_click, default = true, explicit_notify)]
         pub(super) activate_on_single_click: Cell<bool>,
         /// The last child selected by itself: where Shift extends from.
-        pub(super) anchor: RefCell<Option<AnimatedLayoutItem>>,
+        pub(super) anchor: RefCell<Option<AnimatedContainerItem>>,
         /// The keyboard cursor (the last child clicked or moved to).
-        pub(super) cursor: RefCell<Option<AnimatedLayoutItem>>,
+        pub(super) cursor: RefCell<Option<AnimatedContainerItem>>,
         /// The child under a press, until the release.
-        pub(super) pressed: RefCell<Option<AnimatedLayoutItem>>,
+        pub(super) pressed: RefCell<Option<AnimatedContainerItem>>,
         pub(super) rubberband: RefCell<Option<RubberBand>>,
         pub(super) reorder_drag: RefCell<Option<ReorderDrag>>,
         /// The next layout pass uses the reorder spring (a drag was let go).
@@ -645,14 +645,14 @@ mod imp {
         /// The content box size at the last layout pass.
         pub(super) last_size: Cell<Option<(i32, i32)>>,
         /// Items as last told to accessibility (position in set, set size).
-        pub(super) a11y_items: RefCell<Vec<AnimatedLayoutItem>>,
+        pub(super) a11y_items: RefCell<Vec<AnimatedContainerItem>>,
         /// Item moved with the keyboard, to announce once it is in its new place.
-        pub(super) pending_move: RefCell<Option<(AnimatedLayoutItem, usize)>>,
+        pub(super) pending_move: RefCell<Option<(AnimatedContainerItem, usize)>>,
         /// Time spent building child render nodes (snapshot) while animating, and frames.
         pub(super) snapshot_us: Cell<(u64, u64)>,
     }
 
-    impl Default for AnimatedLayout {
+    impl Default for AnimatedContainer {
         fn default() -> Self {
             Self {
                 slots: RefCell::default(),
@@ -708,14 +708,14 @@ mod imp {
     }
 
     #[glib::object_subclass]
-    impl ObjectSubclass for AnimatedLayout {
-        const NAME: &'static str = "SmthAnimatedLayout";
-        type Type = super::AnimatedLayout;
+    impl ObjectSubclass for AnimatedContainer {
+        const NAME: &'static str = "SmthAnimatedContainer";
+        type Type = super::AnimatedContainer;
         type ParentType = gtk::Widget;
         type Interfaces = (gtk::Buildable, gtk::Accessible);
 
         fn class_init(klass: &mut Self::Class) {
-            klass.set_css_name("animatedlayout");
+            klass.set_css_name("animatedcontainer");
             klass.set_accessible_role(gtk::AccessibleRole::List);
             for (name, direction, keys) in REORDER_MOVES {
                 let action = format!("animated-layout.move-{name}");
@@ -768,7 +768,7 @@ mod imp {
     }
 
     #[glib::derived_properties]
-    impl ObjectImpl for AnimatedLayout {
+    impl ObjectImpl for AnimatedContainer {
         fn signals() -> &'static [Signal] {
             static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
             SIGNALS.get_or_init(|| {
@@ -778,12 +778,12 @@ mod imp {
                     // example in its model); otherwise the container moves the item itself.
                     // Like `GtkLabel::activate-link`.
                     Signal::builder("reorder")
-                        .param_types([AnimatedLayoutItem::static_type(), u32::static_type()])
+                        .param_types([AnimatedContainerItem::static_type(), u32::static_type()])
                         .return_type::<bool>()
                         .run_last()
                         .class_handler(|args| {
-                            let layout = args[0].get::<super::AnimatedLayout>().expect("layout");
-                            let item = args[1].get::<AnimatedLayoutItem>().expect("item");
+                            let layout = args[0].get::<super::AnimatedContainer>().expect("layout");
+                            let item = args[1].get::<AnimatedContainerItem>().expect("item");
                             let position = args[2].get::<u32>().expect("position");
                             Some(layout.imp().default_reorder(&item, position as usize).to_value())
                         })
@@ -798,7 +798,7 @@ mod imp {
                     // An item was activated: a click (or double click, see
                     // `activate-on-single-click`), Enter or Space.
                     Signal::builder("child-activated")
-                        .param_types([AnimatedLayoutItem::static_type()])
+                        .param_types([AnimatedContainerItem::static_type()])
                         .run_last()
                         .build(),
                     // The set of selected children changed.
@@ -810,7 +810,7 @@ mod imp {
                         .run_last()
                         .action()
                         .class_handler(|args| {
-                            let layout = args[0].get::<super::AnimatedLayout>().expect("layout");
+                            let layout = args[0].get::<super::AnimatedContainer>().expect("layout");
                             let step = args[1].get::<gtk::MovementStep>().expect("step");
                             let count = args[2].get::<i32>().expect("count");
                             let (extend, modify) = (args[3].get::<bool>().expect("extend"), args[4].get::<bool>().expect("modify"));
@@ -821,7 +821,7 @@ mod imp {
                         .run_last()
                         .action()
                         .class_handler(|args| {
-                            args[0].get::<super::AnimatedLayout>().expect("layout").imp().toggle_cursor_child();
+                            args[0].get::<super::AnimatedContainer>().expect("layout").imp().toggle_cursor_child();
                             None
                         })
                         .build(),
@@ -829,7 +829,7 @@ mod imp {
                         .run_last()
                         .action()
                         .class_handler(|args| {
-                            let layout = args[0].get::<super::AnimatedLayout>().expect("layout");
+                            let layout = args[0].get::<super::AnimatedContainer>().expect("layout");
                             let cursor = layout.imp().cursor_item();
                             if let Some(item) = cursor {
                                 layout.imp().select_and_activate(&item);
@@ -841,7 +841,7 @@ mod imp {
                         .run_last()
                         .action()
                         .class_handler(|args| {
-                            args[0].get::<super::AnimatedLayout>().expect("layout").select_all();
+                            args[0].get::<super::AnimatedContainer>().expect("layout").select_all();
                             None
                         })
                         .build(),
@@ -849,7 +849,7 @@ mod imp {
                         .run_last()
                         .action()
                         .class_handler(|args| {
-                            args[0].get::<super::AnimatedLayout>().expect("layout").unselect_all();
+                            args[0].get::<super::AnimatedContainer>().expect("layout").unselect_all();
                             None
                         })
                         .build(),
@@ -870,7 +870,7 @@ mod imp {
                 }
             });
             if let Some(display) = gdk::Display::default() {
-                crate::animated_layout_item::ensure_css(&display);
+                crate::animated_container_item::ensure_css(&display);
             }
             // The default layout (a `.ui` file or the constructor may set another).
             let layout = self.layout.borrow().clone();
@@ -1011,7 +1011,7 @@ mod imp {
         }
     }
 
-    impl WidgetImpl for AnimatedLayout {
+    impl WidgetImpl for AnimatedContainer {
         fn request_mode(&self) -> gtk::SizeRequestMode {
             self.layout.borrow().request_mode()
         }
@@ -1040,7 +1040,7 @@ mod imp {
 
         fn set_focus_child(&self, child: Option<&gtk::Widget>) {
             self.parent_set_focus_child(child);
-            if let Some(item) = child.and_then(|c| c.downcast_ref::<AnimatedLayoutItem>()) {
+            if let Some(item) = child.and_then(|c| c.downcast_ref::<AnimatedContainerItem>()) {
                 self.cursor.replace(Some(item.clone()));
                 self.scroll_to_item_later(item);
             }
@@ -1064,16 +1064,16 @@ mod imp {
 
     }
 
-    impl AccessibleImpl for AnimatedLayout {
+    impl AccessibleImpl for AnimatedContainer {
         fn at_context(&self) -> Option<gtk::ATContext> {
             crate::a11y::context_override(self.obj().upcast_ref()).or_else(|| self.parent_at_context())
         }
     }
 
-    impl BuildableImpl for AnimatedLayout {
+    impl BuildableImpl for AnimatedContainer {
         fn add_child(&self, builder: &gtk::Builder, child: &glib::Object, type_: Option<&str>) {
             match child.downcast_ref::<gtk::Widget>() {
-                // An `AnimatedLayoutItem` keeps the span set on it in the .ui file.
+                // An `AnimatedContainerItem` keeps the span set on it in the .ui file.
                 Some(widget) => {
                     let at = self.slots.borrow().len();
                     self.insert(widget, None, at);
@@ -1083,13 +1083,13 @@ mod imp {
         }
     }
 
-    impl AnimatedLayout {
+    impl AnimatedContainer {
         fn set_layout(&self, layout: AnimatedLayoutManager) {
             if *self.layout.borrow() == layout {
                 return;
             }
             if layout.container().is_some_and(|c| c != *self.obj()) {
-                glib::g_critical!("AnimatedLayout", "A layout serves one AnimatedLayout; this one is set on another");
+                glib::g_critical!("AnimatedContainer", "A layout serves one AnimatedContainer; this one is set on another");
                 return;
             }
             // Gestures the new layout may not want end here (a drag drops in place).
@@ -1301,14 +1301,14 @@ mod imp {
         /// sets the span; `None` keeps an item's own. With a sort function (and no model)
         /// it goes where the sort puts it instead, like `gtk_flow_box_insert`, and the
         /// filter function decides whether it is shown.
-        pub(super) fn insert(&self, widget: &gtk::Widget, layout: Option<ChildLayout>, at: usize) -> Option<AnimatedLayoutItem> {
+        pub(super) fn insert(&self, widget: &gtk::Widget, layout: Option<ChildLayout>, at: usize) -> Option<AnimatedContainerItem> {
             if widget.parent().is_some() {
-                glib::g_critical!("AnimatedLayout", "Can't add a widget that already has a parent");
+                glib::g_critical!("AnimatedContainer", "Can't add a widget that already has a parent");
                 return None;
             }
-            let (item, wrapped) = match widget.downcast_ref::<AnimatedLayoutItem>() {
+            let (item, wrapped) = match widget.downcast_ref::<AnimatedContainerItem>() {
                 Some(item) => (item.clone(), false),
-                None => (AnimatedLayoutItem::new(Some(widget)), true),
+                None => (AnimatedContainerItem::new(Some(widget)), true),
             };
             if let Some(layout) = layout {
                 item.set_child_layout(layout);
@@ -1581,7 +1581,7 @@ mod imp {
 
         /// Run `f` with the children the layout sees (those that take space, in order).
         pub(super) fn with_children<R>(&self, f: impl FnOnce(&LayoutChildren) -> R) -> R {
-            let items: Vec<AnimatedLayoutItem> = self.slots.borrow().iter().filter(|s| s.item.is_laid_out()).map(|s| s.item.clone()).collect();
+            let items: Vec<AnimatedContainerItem> = self.slots.borrow().iter().filter(|s| s.item.is_laid_out()).map(|s| s.item.clone()).collect();
             let obj = self.obj();
             let children = LayoutChildren::new(&obj, &items);
             f(&children)
@@ -1758,7 +1758,7 @@ mod imp {
 
             // Position in the set, for screen readers, when the order or visibility changed
             // (only for layouts with list semantics).
-            let laid_out: Vec<AnimatedLayoutItem> =
+            let laid_out: Vec<AnimatedContainerItem> =
                 slots.iter().filter(|s| s.placed).map(|s| s.item.clone()).collect();
             drop(slots);
             if *self.a11y_items.borrow() != laid_out {
@@ -2129,7 +2129,7 @@ mod imp {
         /// The layout's answer to a keyboard step from child `from` (an index among all
         /// children), on the children's final places; `skip` leaves children out as
         /// targets (the cursor skips insensitive ones).
-        pub(super) fn navigate(&self, from: usize, step: Navigation, count: u32, skip: &dyn Fn(&AnimatedLayoutItem) -> bool) -> Option<usize> {
+        pub(super) fn navigate(&self, from: usize, step: Navigation, count: u32, skip: &dyn Fn(&AnimatedContainerItem) -> bool) -> Option<usize> {
             let obj = self.obj();
             let layout = self.layout.borrow().clone();
             let all = self.final_rects();
@@ -2155,7 +2155,7 @@ mod imp {
             if !self.features.get().contains(LayoutFeatures::REORDER) {
                 return;
             }
-            let Some(item) = obj.focus_child().and_downcast::<AnimatedLayoutItem>() else { return };
+            let Some(item) = obj.focus_child().and_downcast::<AnimatedContainerItem>() else { return };
             let Some(from) = self.index_of(item.upcast_ref()) else { return };
             let Some(to) = self.navigate(from, direction, 1, &|_| false) else {
                 obj.error_bell();
@@ -2174,7 +2174,7 @@ mod imp {
             }
         }
 
-        fn announce_position(&self, item: &AnimatedLayoutItem) {
+        fn announce_position(&self, item: &AnimatedContainerItem) {
             let slots = self.slots.borrow();
             let shown: Vec<&Slot> = slots.iter().filter(|s| s.item.is_laid_out()).collect();
             if let Some(k) = shown.iter().position(|s| &s.item == item) {
@@ -2186,7 +2186,7 @@ mod imp {
 
         /// After focus changes settle (GtkViewport scrolls to the focus widget where it
         /// is drawn now), scroll to where the item ends up.
-        fn scroll_to_item_later(&self, item: &AnimatedLayoutItem) {
+        fn scroll_to_item_later(&self, item: &AnimatedContainerItem) {
             glib::idle_add_local_full(
                 glib::Priority::DEFAULT_IDLE,
                 glib::clone!(#[weak(rename_to = obj)] self.obj(), #[weak] item, #[upgrade_or] glib::ControlFlow::Break, move || {
@@ -2202,7 +2202,7 @@ mod imp {
         /// where it is drawn mid-animation) is in view. Respects a `GtkViewport` with
         /// `scroll-to-focus` off. An item taller than the view is left to the viewport,
         /// which keeps the focused widget inside it visible.
-        pub(super) fn scroll_to_item(&self, item: &AnimatedLayoutItem) {
+        pub(super) fn scroll_to_item(&self, item: &AnimatedContainerItem) {
             let obj = self.obj();
             let Some(index) = self.index_of(item.upcast_ref()) else { return };
             let Some(rect) = self.final_rects()[index] else { return };
@@ -2236,7 +2236,7 @@ mod imp {
     }
 
     /// Selection, rubber band and model binding.
-    impl AnimatedLayout {
+    impl AnimatedContainer {
         /// `selected-children-changed`, or noted for later while a model update runs.
         pub(super) fn selection_changed(&self) {
             match self.batch.get() {
@@ -2245,7 +2245,7 @@ mod imp {
             }
         }
 
-        pub(super) fn items(&self) -> Vec<AnimatedLayoutItem> {
+        pub(super) fn items(&self) -> Vec<AnimatedContainerItem> {
             self.slots.borrow().iter().map(|s| s.item.clone()).collect()
         }
 
@@ -2256,7 +2256,7 @@ mod imp {
             self.items().iter().fold(false, |dirty, item| item.set_selected(false) | dirty)
         }
 
-        pub(super) fn select_child_internal(&self, item: &AnimatedLayoutItem) {
+        pub(super) fn select_child_internal(&self, item: &AnimatedContainerItem) {
             let mode = self.effective_selection_mode();
             if item.is_selected() || mode == gtk::SelectionMode::None {
                 return;
@@ -2269,7 +2269,7 @@ mod imp {
             self.selection_changed();
         }
 
-        pub(super) fn unselect_child_internal(&self, item: &AnimatedLayoutItem) {
+        pub(super) fn unselect_child_internal(&self, item: &AnimatedContainerItem) {
             if !item.is_selected() {
                 return;
             }
@@ -2287,12 +2287,12 @@ mod imp {
 
         /// Select (or with `modify` toggle) the shown children from `a` to `b` in child
         /// order; `None` is the first or last child. True if anything changed.
-        pub(super) fn select_all_between(&self, a: Option<&AnimatedLayoutItem>, b: Option<&AnimatedLayoutItem>, modify: bool) -> bool {
+        pub(super) fn select_all_between(&self, a: Option<&AnimatedContainerItem>, b: Option<&AnimatedContainerItem>, modify: bool) -> bool {
             let items = self.items();
             if items.is_empty() {
                 return false;
             }
-            let pos = |i: Option<&AnimatedLayoutItem>| i.and_then(|i| items.iter().position(|x| x == i));
+            let pos = |i: Option<&AnimatedContainerItem>| i.and_then(|i| items.iter().position(|x| x == i));
             let mut dirty = false;
             for item in &items[range_between(items.len(), pos(a), pos(b))] {
                 if item.is_laid_out() {
@@ -2302,13 +2302,13 @@ mod imp {
             dirty
         }
 
-        fn update_cursor(&self, item: &AnimatedLayoutItem) {
+        fn update_cursor(&self, item: &AnimatedContainerItem) {
             self.cursor.replace(Some(item.clone()));
             item.grab_focus();
         }
 
         /// A click or a cursor move on `item`: `gtk_flow_box_update_selection`.
-        pub(super) fn update_selection(&self, item: &AnimatedLayoutItem, modify: bool, extend: bool) {
+        pub(super) fn update_selection(&self, item: &AnimatedContainerItem, modify: bool, extend: bool) {
             self.update_cursor(item);
             match self.effective_selection_mode() {
                 gtk::SelectionMode::None => return,
@@ -2348,14 +2348,14 @@ mod imp {
             self.selection_changed();
         }
 
-        pub(super) fn select_and_activate(&self, item: &AnimatedLayoutItem) {
+        pub(super) fn select_and_activate(&self, item: &AnimatedContainerItem) {
             self.select_child_internal(item);
             self.update_cursor(item);
             self.obj().emit_by_name::<()>("child-activated", &[item]);
         }
 
         /// The keyboard cursor, if it is still a child.
-        pub(super) fn cursor_item(&self) -> Option<AnimatedLayoutItem> {
+        pub(super) fn cursor_item(&self) -> Option<AnimatedContainerItem> {
             let cursor = self.cursor.borrow().clone();
             cursor.filter(|c| self.index_of(c.upcast_ref()).is_some())
         }
@@ -2394,7 +2394,7 @@ mod imp {
                 _ => (if back { Navigation::Left } else { Navigation::Right }, count.unsigned_abs()),
             };
             // Like GtkFlowBox, insensitive children are skipped.
-            let skip = |item: &AnimatedLayoutItem| !item.is_sensitive();
+            let skip = |item: &AnimatedContainerItem| !item.is_sensitive();
             // A cursor on a child that is no longer shown (filtered out, hidden) or
             // insensitive counts as none, like a cursor that left.
             let from = self.cursor_item().filter(|c| c.is_laid_out() && c.is_sensitive()).and_then(|c| self.index_of(c.upcast_ref()));
@@ -2439,12 +2439,12 @@ mod imp {
         }
 
         /// The child a release selects: the one pressed, if the release is still on it.
-        pub(super) fn release_target(&self, x: f64, y: f64) -> Option<AnimatedLayoutItem> {
+        pub(super) fn release_target(&self, x: f64, y: f64) -> Option<AnimatedContainerItem> {
             let pressed = self.pressed.borrow().clone()?;
             (self.obj().child_at_pos(x, y).as_ref() == Some(&pressed)).then_some(pressed)
         }
 
-        pub(super) fn click(&self, item: &AnimatedLayoutItem, modify: bool, extend: bool) {
+        pub(super) fn click(&self, item: &AnimatedContainerItem, modify: bool, extend: bool) {
             if self.activate_on_single_click.get() {
                 self.select_and_activate(item);
             } else {
@@ -2491,7 +2491,7 @@ mod imp {
         /// ring of `:active` instead of `:selected`).
         fn update_rubberband_touched(&self) {
             let Some(rect) = self.rubberband.borrow().as_ref().map(RubberBand::rect) else { return };
-            let touched: Vec<AnimatedLayoutItem> = self
+            let touched: Vec<AnimatedContainerItem> = self
                 .slots
                 .borrow()
                 .iter()
@@ -2505,7 +2505,7 @@ mod imp {
                 let selected: Vec<bool> = items.iter().map(|i| i.is_selected()).collect();
                 let under: Vec<bool> = items.iter().map(|i| touched.contains(i)).collect();
                 let result = rubberband_result(&selected, &under, band.modify, band.extend);
-                let preview: Vec<AnimatedLayoutItem> = items.into_iter().zip(result).filter(|(_, on)| *on).map(|(i, _)| i).collect();
+                let preview: Vec<AnimatedContainerItem> = items.into_iter().zip(result).filter(|(_, on)| *on).map(|(i, _)| i).collect();
                 band.touched = touched.clone();
                 (std::mem::replace(&mut band.preview, preview.clone()), preview)
             };
@@ -2638,7 +2638,7 @@ mod imp {
         /// bound model (in one `items-changed`, so it animates as a move). Refused (false)
         /// when a sort function or a sorter decides the order, or the model is one the
         /// container can't change: then it's up to a handler.
-        fn default_reorder(&self, item: &AnimatedLayoutItem, position: usize) -> bool {
+        fn default_reorder(&self, item: &AnimatedContainerItem, position: usize) -> bool {
             let model = self.binding.borrow().as_ref().map(|b| b.model.clone());
             let Some(from) = self.index_of(item.upcast_ref()) else { return false };
             let Some(model) = model else {
@@ -2699,8 +2699,8 @@ mod imp {
             self.batch.set(Some(false));
 
             // Pair each re-added model item with a removed child showing it.
-            let mut moved: Vec<Option<AnimatedLayoutItem>> = vec![None; new.len()];
-            let removed_items: Vec<AnimatedLayoutItem> = {
+            let mut moved: Vec<Option<AnimatedContainerItem>> = vec![None; new.len()];
+            let removed_items: Vec<AnimatedContainerItem> = {
                 let slots = self.slots.borrow();
                 let range = position.min(slots.len())..(position + removed as usize).min(slots.len());
                 for slot in &slots[range.clone()] {
@@ -2780,14 +2780,14 @@ mod imp {
         pub(super) fn bound(&self) -> bool {
             let bound = self.binding.borrow().is_some();
             if bound {
-                glib::g_critical!("AnimatedLayout", "The container is bound to a model; change the model instead");
+                glib::g_critical!("AnimatedContainer", "The container is bound to a model; change the model instead");
             }
             bound
         }
     }
 
     /// Filter and sort functions, and dragging a child to a new place.
-    impl AnimatedLayout {
+    impl AnimatedContainer {
         /// The filter function, unless a model is bound (then the model filters, as in
         /// `GtkFlowBox`).
         pub(super) fn active_filter(&self) -> Option<FilterFunc> {
@@ -2808,12 +2808,12 @@ mod imp {
         /// `gtk_flow_box_check_model_compat`.
         pub(super) fn check_model_compat(&self) {
             if self.binding.borrow().is_some() && (self.filter.borrow().is_some() || self.sort.borrow().is_some()) {
-                glib::g_warning!("AnimatedLayout", "AnimatedLayout with a model will ignore sort and filter functions");
+                glib::g_warning!("AnimatedContainer", "AnimatedContainer with a model will ignore sort and filter functions");
             }
         }
 
         /// `gtk_flow_box_apply_filter`: show or hide `item` by the filter function.
-        pub(super) fn apply_filter(&self, item: &AnimatedLayoutItem) {
+        pub(super) fn apply_filter(&self, item: &AnimatedContainerItem) {
             let show = self.active_filter().is_none_or(|f| f(item));
             self.set_item_filtered(item, !show);
         }
@@ -2829,7 +2829,7 @@ mod imp {
         /// gap) or back in (it grows in, or turns around if it is still fading). Its
         /// selection stays, as in `GtkFlowBox`; keyboard focus in it moves on, as when it
         /// is removed.
-        fn set_item_filtered(&self, item: &AnimatedLayoutItem, filtered: bool) {
+        fn set_item_filtered(&self, item: &AnimatedContainerItem, filtered: bool) {
             if item.is_filtered_out() == filtered {
                 return;
             }
@@ -2875,7 +2875,7 @@ mod imp {
             }
             // GTK's sibling order (focus order) follows, like `gtk_flow_box_reorder_foreach`.
             let obj = self.obj();
-            let mut previous: Option<&AnimatedLayoutItem> = None;
+            let mut previous: Option<&AnimatedContainerItem> = None;
             for &n in &order {
                 items[n].insert_after(&*obj, previous);
                 previous = Some(&items[n]);
@@ -2884,7 +2884,7 @@ mod imp {
         }
 
         /// `gtk_flow_box_child_changed`: sort and filter one item again.
-        pub(super) fn child_changed(&self, item: &AnimatedLayoutItem) {
+        pub(super) fn child_changed(&self, item: &AnimatedContainerItem) {
             if let (Some(sort), Some(from)) = (self.active_sort(), self.index_of(item.upcast_ref())) {
                 let mut others = self.items();
                 others.remove(from);
@@ -2893,7 +2893,7 @@ mod imp {
             self.apply_filter(item);
         }
 
-        pub(super) fn set_pinned(&self, item: &AnimatedLayoutItem, position: Option<(f64, f64)>) {
+        pub(super) fn set_pinned(&self, item: &AnimatedContainerItem, position: Option<(f64, f64)>) {
             if let Some(slot) = self.slots.borrow_mut().iter_mut().find(|s| &s.item == item) {
                 slot.pinned = position;
             }
@@ -3000,26 +3000,26 @@ fn underlying_store(model: &gio::ListModel) -> Option<gio::ListStore> {
 }
 
 glib::wrapper! {
-    pub struct AnimatedLayout(ObjectSubclass<imp::AnimatedLayout>)
+    pub struct AnimatedContainer(ObjectSubclass<imp::AnimatedContainer>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
-impl Default for AnimatedLayout {
+impl Default for AnimatedContainer {
     fn default() -> Self {
         glib::Object::new()
     }
 }
 
-impl AnimatedLayout {
+impl AnimatedContainer {
     /// An empty container with a [`GridLayout`].
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Add `widget` at the end. Like every method here that takes a child, `widget` can
-    /// be the widget the app added or its `AnimatedLayoutItem`.
-    pub fn append(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) -> Option<AnimatedLayoutItem> {
+    /// be the widget the app added or its `AnimatedContainerItem`.
+    pub fn append(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) -> Option<AnimatedContainerItem> {
         if self.imp().bound() {
             return None;
         }
@@ -3029,7 +3029,7 @@ impl AnimatedLayout {
 
     /// Add `widget` at the start. Returns its item, or `None` while bound to a model or
     /// when `widget` already has a parent.
-    pub fn prepend(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) -> Option<AnimatedLayoutItem> {
+    pub fn prepend(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) -> Option<AnimatedContainerItem> {
         if self.imp().bound() {
             return None;
         }
@@ -3037,7 +3037,7 @@ impl AnimatedLayout {
     }
 
     /// Add `widget` at `position` (-1 or past the end: at the end).
-    pub fn insert(&self, widget: &impl IsA<gtk::Widget>, position: i32, layout: ChildLayout) -> Option<AnimatedLayoutItem> {
+    pub fn insert(&self, widget: &impl IsA<gtk::Widget>, position: i32, layout: ChildLayout) -> Option<AnimatedContainerItem> {
         if self.imp().bound() {
             return None;
         }
@@ -3052,7 +3052,7 @@ impl AnimatedLayout {
         widget: &impl IsA<gtk::Widget>,
         layout: ChildLayout,
         sibling: Option<&impl IsA<gtk::Widget>>,
-    ) -> Option<AnimatedLayoutItem> {
+    ) -> Option<AnimatedContainerItem> {
         if self.imp().bound() {
             return None;
         }
@@ -3099,19 +3099,19 @@ impl AnimatedLayout {
     }
 
     /// The item holding `widget` (or `widget` itself if it is an item of this container).
-    pub fn item_for(&self, widget: &impl IsA<gtk::Widget>) -> Option<AnimatedLayoutItem> {
+    pub fn item_for(&self, widget: &impl IsA<gtk::Widget>) -> Option<AnimatedContainerItem> {
         let imp = self.imp();
         imp.index_of(widget.as_ref()).map(|n| imp.slots.borrow()[n].item.clone())
     }
 
     /// The item at `index` in the child order.
-    pub fn child_at_index(&self, index: usize) -> Option<AnimatedLayoutItem> {
+    pub fn child_at_index(&self, index: usize) -> Option<AnimatedContainerItem> {
         self.imp().slots.borrow().get(index).map(|s| s.item.clone())
     }
 
     /// The item drawn at a point (the topmost, as drawn right now), like
     /// `GtkFlowBox::child_at_pos`.
-    pub fn child_at_pos(&self, x: f64, y: f64) -> Option<AnimatedLayoutItem> {
+    pub fn child_at_pos(&self, x: f64, y: f64) -> Option<AnimatedContainerItem> {
         let slots = self.imp().slots.borrow();
         let layer = |s: &Slot| if s.pinned.is_some() { 2 } else if s.settled { 0 } else { 1 };
         // Topmost first: the layout's drawing order, then dragged, moving, at rest; the
@@ -3157,7 +3157,7 @@ impl AnimatedLayout {
         }
         match self.imp().index_of(widget.as_ref()) {
             Some(index) => self.imp().remove_index(index),
-            None => glib::g_critical!("AnimatedLayout", "Tried to remove a widget that isn't a child"),
+            None => glib::g_critical!("AnimatedContainer", "Tried to remove a widget that isn't a child"),
         }
     }
 
@@ -3292,7 +3292,7 @@ impl AnimatedLayout {
     ///
     /// With a bound model it is ignored, with a warning, as in `GtkFlowBox`: filter the
     /// model instead (`GtkFilterListModel`), and the container animates its changes.
-    pub fn set_filter_func<F: Fn(&AnimatedLayoutItem) -> bool + 'static>(&self, filter_func: F) {
+    pub fn set_filter_func<F: Fn(&AnimatedContainerItem) -> bool + 'static>(&self, filter_func: F) {
         self.imp().filter.replace(Some(Rc::new(filter_func)));
         self.imp().check_model_compat();
         self.imp().apply_filter_all();
@@ -3321,7 +3321,7 @@ impl AnimatedLayout {
     ///
     /// With a bound model it is ignored, with a warning, as in `GtkFlowBox`: sort the
     /// model instead (`GtkSortListModel`), and the container animates its changes.
-    pub fn set_sort_func<F: Fn(&AnimatedLayoutItem, &AnimatedLayoutItem) -> Ordering + 'static>(&self, sort_func: F) {
+    pub fn set_sort_func<F: Fn(&AnimatedContainerItem, &AnimatedContainerItem) -> Ordering + 'static>(&self, sort_func: F) {
         self.imp().sort.replace(Some(Rc::new(sort_func)));
         self.imp().check_model_compat();
         self.imp().apply_sort_all();
@@ -3337,14 +3337,14 @@ impl AnimatedLayout {
         self.imp().apply_sort_all();
     }
 
-    pub(crate) fn child_changed(&self, item: &AnimatedLayoutItem) {
+    pub(crate) fn child_changed(&self, item: &AnimatedContainerItem) {
         if self.imp().index_of(item.upcast_ref()).is_some() {
             self.imp().child_changed(item);
         }
     }
 
     /// The child being dragged to a new place (`reorderable`), once the drag started.
-    pub fn dragged_child(&self) -> Option<AnimatedLayoutItem> {
+    pub fn dragged_child(&self) -> Option<AnimatedContainerItem> {
         self.imp().reorder_drag.borrow().as_ref().filter(|d| d.active).map(|d| d.item.clone())
     }
 
@@ -3381,20 +3381,20 @@ impl AnimatedLayout {
 
     /// `reorder`: keyboard reordering asks to move `item` to `position`; return true if
     /// the handler did it (otherwise the container does).
-    pub fn connect_reorder<F: Fn(&Self, &AnimatedLayoutItem, u32) -> bool + 'static>(&self, f: F) -> glib::SignalHandlerId {
+    pub fn connect_reorder<F: Fn(&Self, &AnimatedContainerItem, u32) -> bool + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.connect_closure(
             "reorder",
             false,
-            glib::closure_local!(move |layout: &Self, item: &AnimatedLayoutItem, position: u32| f(layout, item, position)),
+            glib::closure_local!(move |layout: &Self, item: &AnimatedContainerItem, position: u32| f(layout, item, position)),
         )
     }
 
     /// `child-activated`: a child was activated (click, double click, Enter, Space).
-    pub fn connect_child_activated<F: Fn(&Self, &AnimatedLayoutItem) + 'static>(&self, f: F) -> glib::SignalHandlerId {
+    pub fn connect_child_activated<F: Fn(&Self, &AnimatedContainerItem) + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.connect_closure(
             "child-activated",
             false,
-            glib::closure_local!(move |layout: &Self, item: &AnimatedLayoutItem| f(layout, item)),
+            glib::closure_local!(move |layout: &Self, item: &AnimatedContainerItem| f(layout, item)),
         )
     }
 
@@ -3406,7 +3406,7 @@ impl AnimatedLayout {
     }
 
     /// The selected items, in child order (hidden ones included, as in GtkFlowBox).
-    pub fn selected_children(&self) -> Vec<AnimatedLayoutItem> {
+    pub fn selected_children(&self) -> Vec<AnimatedContainerItem> {
         self.imp().items().into_iter().filter(|i| i.is_selected()).collect()
     }
 
@@ -3442,13 +3442,13 @@ impl AnimatedLayout {
     }
 
     /// Items in child order.
-    pub fn layout_children_items(&self) -> Vec<AnimatedLayoutItem> {
+    pub fn layout_children_items(&self) -> Vec<AnimatedContainerItem> {
         self.imp().items()
     }
 
     /// Activation of an item (its `activate` signal: Enter, Space): select it, focus it,
     /// emit `child-activated`.
-    pub(crate) fn activate_item(&self, item: &AnimatedLayoutItem) {
+    pub(crate) fn activate_item(&self, item: &AnimatedContainerItem) {
         if self.imp().index_of(item.upcast_ref()).is_some() {
             self.imp().select_and_activate(item);
         }
@@ -3457,7 +3457,7 @@ impl AnimatedLayout {
     // List model.
 
     /// Fill the container from `model` and keep it in sync, like `GtkFlowBox::bind_model`:
-    /// `create_widget_func` makes the widget for an item (return an `AnimatedLayoutItem`
+    /// `create_widget_func` makes the widget for an item (return an `AnimatedContainerItem`
     /// to set its span). The current children are removed; `None` unbinds. While bound,
     /// change the model rather than the container (the mutators refuse).
     pub fn bind_model<F: Fn(&glib::Object) -> gtk::Widget + 'static>(&self, model: Option<&impl IsA<gio::ListModel>>, create_widget_func: F) {

@@ -1,4 +1,4 @@
-//! `PaneLayout` in an `AnimatedLayout`: panes side by side that become a horizontal,
+//! `PaneLayout` in an `AnimatedContainer`: panes side by side that become a horizontal,
 //! snap-scrolling row when the view is narrow. Open (+), close (✕ on a pane), move the
 //! focused pane (Alt+Shift+←/→, or the arrow buttons), and **Narrow** squeezes the view
 //! so the panes turn into a row (the switch animates; a plain window resize doesn't).
@@ -16,12 +16,12 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::glib;
 use gtk_smth::prelude::*;
-use gtk_smth::{AnimatedLayout, AnimatedLayoutManager, GridLayout, ListLayout, PaneLayout};
+use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, GridLayout, ListLayout, PaneLayout};
 
 const WORDS: [&str; 8] = ["Inbox", "Drafts", "Notes", "Photos", "Music", "Projects", "Reading", "Archive"];
 
 struct Panes {
-    container: AnimatedLayout,
+    container: AnimatedContainer,
     layouts: Vec<(&'static str, AnimatedLayoutManager)>,
     next: Cell<usize>,
     clamp: adw::Clamp,
@@ -102,7 +102,7 @@ fn build_ui(app: &adw::Application) {
         ("Grid", GridLayout::new().upcast()),
         ("List", ListLayout::new().upcast()),
     ];
-    let container = AnimatedLayout::new();
+    let container = AnimatedContainer::new();
     container.set_layout(&layouts[0].1);
     container.set_reorderable(true);
     let scrolled = gtk::ScrolledWindow::builder()

@@ -1,6 +1,6 @@
 //! Changing a widget's accessible role while it is shown.
 //!
-//! A layout decides the accessible roles of `AnimatedLayout` and its items, and layouts
+//! A layout decides the accessible roles of `AnimatedContainer` and its items, and layouts
 //! can be swapped at run time. GTK 4.22 fixes a widget's role once its accessible object
 //! (its `GtkATContext`) has been realized, which happens as soon as assistive technology
 //! may see it: `gtk_widget_set_accessible_role` then refuses with a critical

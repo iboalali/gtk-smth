@@ -6,7 +6,7 @@
 //! velocity and starts a new spring from there, which keeps the motion continuous in both
 //! position and speed: a click in the middle of an animation turns the value towards the
 //! new target without a jolt. Each segment keeps its own spring parameters, so changing
-//! the parameters only affects later retargets. [`AnimatedLayout`](crate::AnimatedLayout)
+//! the parameters only affects later retargets. [`AnimatedContainer`](crate::AnimatedContainer)
 //! runs on exactly these springs.
 //!
 //! Three levels:

@@ -1,5 +1,5 @@
 //! The tile demo as a relm4 app: a `FactoryVecDeque` of tile components inside an
-//! `AnimatedLayout`. Everything goes through relm4 messages: reordering the factory
+//! `AnimatedContainer`. Everything goes through relm4 messages: reordering the factory
 //! (shuffle, sort, drag) animates through `FactoryView::factory_move_after`, a tile
 //! changing its own span tells the container from `update_with_view`, and the layout kind,
 //! column count, homogeneous and spacing are `#[watch]`ed properties of the container.
@@ -30,7 +30,7 @@ use relm4::factory::{DynamicIndex, FactoryComponent, FactorySender, FactoryVecDe
 use relm4::prelude::*;
 
 use gtk_smth::spring::SpringParams;
-use gtk_smth::{AnimatedLayout, AnimatedLayoutItem, AnimatedLayoutManager, ChildLayout, TileLayout, TileLayoutKind};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, TileLayout, TileLayoutKind};
 
 const TEXTS: [&str; 5] = [
     "Short note.",
@@ -125,7 +125,7 @@ impl FactoryComponent for Tile {
     type CommandOutput = ();
     type Root = gtk::Box;
     type Widgets = TileWidgets;
-    type ParentWidget = AnimatedLayout;
+    type ParentWidget = AnimatedContainer;
     type Index = DynamicIndex;
 
     fn init_model((number, text, columns, rows): Self::Init, _index: &DynamicIndex, _sender: FactorySender<Self>) -> Self {
@@ -141,7 +141,7 @@ impl FactoryComponent for Tile {
             .build()
     }
 
-    fn init_widgets(&mut self, index: &DynamicIndex, root: Self::Root, _returned: &AnimatedLayoutItem, sender: FactorySender<Self>) -> Self::Widgets {
+    fn init_widgets(&mut self, index: &DynamicIndex, root: Self::Root, _returned: &AnimatedContainerItem, sender: FactorySender<Self>) -> Self::Widgets {
         relm4::view! {
             #[local_ref]
             root -> gtk::Box {
@@ -219,8 +219,8 @@ impl FactoryComponent for Tile {
         self.update_view(widgets, sender);
         // relm4 only re-sends positions when the order changes, so set the new span on
         // the tile's item ourselves; the container animates every tile that moves.
-        if let Some(item) = widgets.root.parent().and_downcast::<AnimatedLayoutItem>() {
-            if let Some(container) = item.parent().and_downcast::<AnimatedLayout>() {
+        if let Some(item) = widgets.root.parent().and_downcast::<AnimatedContainerItem>() {
+            if let Some(container) = item.parent().and_downcast::<AnimatedContainer>() {
                 container.set_spring(normal_spring());
             }
             item.set_child_layout(self.child_layout());
@@ -267,7 +267,7 @@ enum AppMsg {
     Remove(DynamicIndex),
     /// Scripted runs: remove the tile at this index.
     RemoveAt(usize),
-    /// Keyboard reordering (`AnimatedLayout::reorder`): the factory owns the order.
+    /// Keyboard reordering (`AnimatedContainer::reorder`): the factory owns the order.
     Move(usize, usize),
     /// Scripted runs: send a message to the tile at this index.
     Tile(usize, TileMsg),
@@ -296,7 +296,7 @@ impl App {
         layout.clone().upcast()
     }
 
-    fn container(&self) -> &AnimatedLayout {
+    fn container(&self) -> &AnimatedContainer {
         self.tiles.widget()
     }
 
@@ -425,7 +425,7 @@ impl SimpleComponent for App {
                     set_vexpand: true,
 
                     #[local_ref]
-                    tiles_container -> AnimatedLayout {
+                    tiles_container -> AnimatedContainer {
                         set_selection_mode: gtk::SelectionMode::Multiple,
                         set_activate_on_single_click: false,
                         // Drag a tile to move it (through `reorder`, into the factory).
@@ -749,9 +749,9 @@ fn labels_of(widget: &gtk::Widget) -> String {
     text
 }
 
-/// The `AnimatedLayout` in a widget tree.
-fn find_layout(widget: &gtk::Widget) -> Option<AnimatedLayout> {
-    if let Some(layout) = widget.downcast_ref::<AnimatedLayout>() {
+/// The `AnimatedContainer` in a widget tree.
+fn find_layout(widget: &gtk::Widget) -> Option<AnimatedContainer> {
+    if let Some(layout) = widget.downcast_ref::<AnimatedContainer>() {
         return Some(layout.clone());
     }
     let mut child = widget.first_child();

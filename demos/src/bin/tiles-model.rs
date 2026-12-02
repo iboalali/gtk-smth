@@ -1,11 +1,11 @@
 //! The tile demo driven by a list model, for apps that don't use relm4: the tiles are
-//! `TileObject`s in a `gio::ListStore`, and `AnimatedLayout::bind_model` makes a widget for
+//! `TileObject`s in a `gio::ListStore`, and `AnimatedContainer::bind_model` makes a widget for
 //! each one and follows the store, like `GtkFlowBox::bind_model`.
 //!
 //! Everything changes the store, never the container: shuffle and sort replace the whole
 //! store in one `splice` (one `items-changed`, every tile moves), "move first to last"
 //! removes and inserts (two `items-changed`, still a move), add inserts, remove takes out.
-//! A tile's span lives on its object and is bound to its `AnimatedLayoutItem`. Reordering
+//! A tile's span lives on its object and is bound to its `AnimatedContainerItem`. Reordering
 //! needs no code here: the container is `reorderable`, and keyboard reordering
 //! (Alt+Shift+arrows) and dragging a tile both go through `reorder`, whose default moves
 //! the item in the `GListStore` under the bound model. Selection is the container's
@@ -28,7 +28,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib, subclass::prelude::*};
 
 use gtk_smth::spring::SpringParams;
-use gtk_smth::{AnimatedLayout, AnimatedLayoutItem, AnimatedLayoutManager, TileLayout, TileLayoutKind};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, TileLayout, TileLayoutKind};
 
 const TEXTS: [&str; 5] = [
     "Short note.",
@@ -111,7 +111,7 @@ struct Demo {
     sorted: gtk::SortListModel,
     filter: gtk::CustomFilter,
     query: RefCell<String>,
-    layout: AnimatedLayout,
+    layout: AnimatedContainer,
     rng: Rng,
     next_number: Cell<u32>,
 }
@@ -206,7 +206,7 @@ impl Demo {
         }
     }
 
-    /// The widget for a tile: a card in an `AnimatedLayoutItem` whose span and featured
+    /// The widget for a tile: a card in an `AnimatedContainerItem` whose span and featured
     /// flag are bound to the object.
     fn create_widget(self: &Rc<Self>, object: &TileObject) -> gtk::Widget {
         let title = gtk::Label::builder()
@@ -269,7 +269,7 @@ impl Demo {
         }));
         remove.connect_clicked(glib::clone!(#[weak] object, #[weak(rename_to = d)] self, move |_| d.remove(&object)));
 
-        let item = AnimatedLayoutItem::new(Some(&card));
+        let item = AnimatedContainerItem::new(Some(&card));
         object.bind_property("column-span", &item, "column-span").sync_create().build();
         object.bind_property("row-span", &item, "row-span").sync_create().build();
         object.bind_property("starred", &item, "featured").sync_create().build();
@@ -294,7 +294,7 @@ impl Demo {
 }
 
 fn build_ui(app: &adw::Application) {
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     layout.set_selection_mode(gtk::SelectionMode::Multiple);
     layout.set_activate_on_single_click(false);
     // Drag a tile to move it (in the store, through `reorder`); from the gaps: rubber band.

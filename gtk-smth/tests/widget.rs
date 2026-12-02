@@ -1,4 +1,4 @@
-//! `AnimatedLayout` as a widget: measure, properties and `.ui` files, keyboard reordering,
+//! `AnimatedContainer` as a widget: measure, properties and `.ui` files, keyboard reordering,
 //! removal and hidden children, selection (clicks, keys, rubber band), model binding,
 //! filter and sort functions, the GtkFlowBox layout properties and drag to reorder. GTK
 //! runs on the main thread, so this test has its own
@@ -12,12 +12,12 @@ use gtk::{gdk, gio, glib, prelude::*};
 use gtk_smth::__private::{PADDING, ROW_HEIGHT, SPACING};
 use gtk_smth::prelude::*;
 use gtk_smth::{
-    AnimatedLayout, AnimatedLayoutItem, AnimatedLayoutManager, ChildLayout, FeaturedLayout, FlowLayout, GridLayout, ListLayout,
+    AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, FeaturedLayout, FlowLayout, GridLayout, ListLayout,
     MasonryLayout, PaneLayout, SizeMode, TileLayout, TileLayoutKind,
 };
 
 /// The container's tile layout (the default is a `GridLayout`).
-fn tiles(layout: &AnimatedLayout) -> TileLayout {
+fn tiles(layout: &AnimatedContainer) -> TileLayout {
     layout.layout().downcast().expect("a tile layout")
 }
 
@@ -49,7 +49,7 @@ fn iterate(ms: u64) {
 }
 
 fn measure_works_without_a_scrolled_window() {
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     tiles(&layout).set_columns(2);
     for _ in 0..3 {
         layout.append(&block(100, 50), span(1, 1));
@@ -104,12 +104,12 @@ fn measure_works_without_a_scrolled_window() {
 
 fn builder_and_properties() {
     // Types must be registered before GtkBuilder sees their names.
-    AnimatedLayout::static_type();
-    AnimatedLayoutItem::static_type();
+    AnimatedContainer::static_type();
+    AnimatedContainerItem::static_type();
     MasonryLayout::static_type();
     let ui = r#"
 <interface>
-  <object class="SmthAnimatedLayout" id="layout">
+  <object class="SmthAnimatedContainer" id="layout">
     <property name="layout">
       <object class="SmthMasonryLayout" id="masonry">
         <property name="columns">3</property>
@@ -122,7 +122,7 @@ fn builder_and_properties() {
       <object class="GtkLabel" id="plain"><property name="label">A</property></object>
     </child>
     <child>
-      <object class="SmthAnimatedLayoutItem" id="wide">
+      <object class="SmthAnimatedContainerItem" id="wide">
         <property name="column-span">2</property>
         <property name="row-span">2</property>
         <property name="featured">true</property>
@@ -134,7 +134,7 @@ fn builder_and_properties() {
   </object>
 </interface>"#;
     let builder = gtk::Builder::from_string(ui);
-    let layout: AnimatedLayout = builder.object("layout").expect("layout");
+    let layout: AnimatedContainer = builder.object("layout").expect("layout");
     let masonry: MasonryLayout = builder.object("masonry").expect("masonry");
     assert_eq!(layout.layout(), masonry.clone().upcast::<AnimatedLayoutManager>());
     assert_eq!(tiles(&layout).kind(), TileLayoutKind::Masonry);
@@ -143,11 +143,11 @@ fn builder_and_properties() {
     assert_eq!(layout.spring_damping_ratio(), 1.0);
     assert_eq!(layout.spring_stiffness(), 500.0);
     let plain: gtk::Label = builder.object("plain").unwrap();
-    let wide: AnimatedLayoutItem = builder.object("wide").unwrap();
+    let wide: AnimatedContainerItem = builder.object("wide").unwrap();
     let inner: gtk::Label = builder.object("inner").unwrap();
     // A plain widget is wrapped in an item; an item keeps the span from the .ui file.
     assert_eq!(layout.layout_children(), vec![plain.clone().upcast::<gtk::Widget>(), wide.clone().upcast()]);
-    assert!(plain.parent().is_some_and(|p| p.is::<AnimatedLayoutItem>()));
+    assert!(plain.parent().is_some_and(|p| p.is::<AnimatedContainerItem>()));
     assert_eq!(layout.child_layout(&wide), Some(ChildLayout { columns: 2, rows: 2, featured: true }));
     assert_eq!(layout.item_for(&inner), None, "only the item's child counts, not grandchildren");
     assert_eq!(inner.parent().as_ref(), Some(wide.upcast_ref()));
@@ -187,7 +187,7 @@ fn builder_and_properties() {
 }
 
 fn keyboard_reorder() {
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     tiles(&layout).set_columns(3);
     let children: Vec<gtk::Widget> = (0..6).map(|_| block(60, 40)).collect();
     for c in &children {
@@ -196,12 +196,12 @@ fn keyboard_reorder() {
     let window = gtk::Window::builder().child(&layout).build();
     window.present();
     wait_for("allocation", || layout.width() > 0);
-    let order = |l: &AnimatedLayout| {
+    let order = |l: &AnimatedContainer| {
         l.layout_children().iter().map(|w| children.iter().position(|c| c == w).unwrap()).collect::<Vec<_>>()
     };
     let item1 = layout.item_for(&children[1]).unwrap();
     item1.grab_focus();
-    let focused = |w: &gtk::Window, item: &AnimatedLayoutItem| gtk::prelude::GtkWindowExt::focus(w).as_ref() == Some(item.upcast_ref());
+    let focused = |w: &gtk::Window, item: &AnimatedContainerItem| gtk::prelude::GtkWindowExt::focus(w).as_ref() == Some(item.upcast_ref());
     assert!(focused(&window, &item1));
 
     // Without a handler the container moves the item itself.
@@ -216,7 +216,7 @@ fn keyboard_reorder() {
     let mut siblings = vec![];
     let mut w = layout.first_child();
     while let Some(c) = w {
-        siblings.push(c.downcast_ref::<AnimatedLayoutItem>().unwrap().child().unwrap());
+        siblings.push(c.downcast_ref::<AnimatedContainerItem>().unwrap().child().unwrap());
         w = c.next_sibling();
     }
     assert_eq!(siblings, layout.layout_children());
@@ -243,7 +243,7 @@ fn keyboard_reorder() {
 }
 
 fn removal_fades_out_and_can_come_back() {
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     let children: Vec<gtk::Widget> = (0..4).map(|_| block(60, 40)).collect();
     for c in &children {
         layout.append(c, span(1, 1));
@@ -297,8 +297,8 @@ fn removal_fades_out_and_can_come_back() {
 
 /// A window with `n` 60×40 children in 3 columns, settled. Returns the window, the layout
 /// and the children.
-fn grid_window(n: usize) -> (gtk::Window, AnimatedLayout, Vec<gtk::Widget>) {
-    let layout = AnimatedLayout::new();
+fn grid_window(n: usize) -> (gtk::Window, AnimatedContainer, Vec<gtk::Widget>) {
+    let layout = AnimatedContainer::new();
     tiles(&layout).set_columns(3);
     let children: Vec<gtk::Widget> = (0..n).map(|_| block(60, 40)).collect();
     for c in &children {
@@ -311,14 +311,14 @@ fn grid_window(n: usize) -> (gtk::Window, AnimatedLayout, Vec<gtk::Widget>) {
 }
 
 /// The centre of a child where it is drawn now.
-fn center(layout: &AnimatedLayout, child: &gtk::Widget) -> (f64, f64) {
+fn center(layout: &AnimatedContainer, child: &gtk::Widget) -> (f64, f64) {
     let (x, y) = layout.position_of(child).unwrap();
     let item = layout.item_for(child).unwrap();
     (x + item.width() as f64 / 2.0, y + item.height() as f64 / 2.0)
 }
 
 /// Indices (into `children`) of the selected children.
-fn selected(layout: &AnimatedLayout, children: &[gtk::Widget]) -> Vec<usize> {
+fn selected(layout: &AnimatedContainer, children: &[gtk::Widget]) -> Vec<usize> {
     let mut v: Vec<usize> = layout
         .selected_children()
         .iter()
@@ -328,14 +328,14 @@ fn selected(layout: &AnimatedLayout, children: &[gtk::Widget]) -> Vec<usize> {
     v
 }
 
-fn counter(layout: &AnimatedLayout, signal: &str) -> Rc<Cell<u32>> {
+fn counter(layout: &AnimatedContainer, signal: &str) -> Rc<Cell<u32>> {
     let n = Rc::new(Cell::new(0));
     let c = n.clone();
-    layout.connect_closure(signal, false, glib::closure_local!(move |_: &AnimatedLayout| c.set(c.get() + 1)));
+    layout.connect_closure(signal, false, glib::closure_local!(move |_: &AnimatedContainer| c.set(c.get() + 1)));
     n
 }
 
-fn move_cursor(layout: &AnimatedLayout, step: gtk::MovementStep, count: i32, extend: bool, modify: bool) -> bool {
+fn move_cursor(layout: &AnimatedContainer, step: gtk::MovementStep, count: i32, extend: bool, modify: bool) -> bool {
     layout.emit_by_name::<bool>("move-cursor", &[&step, &count, &extend, &modify])
 }
 
@@ -525,7 +525,7 @@ fn rubberband() {
 }
 
 /// Model items: a `GObject` with a name, so moves can be told from new widgets.
-fn names(layout: &AnimatedLayout) -> Vec<String> {
+fn names(layout: &AnimatedContainer) -> Vec<String> {
     layout.layout_children().iter().map(|w| w.downcast_ref::<gtk::Label>().unwrap().label().to_string()).collect()
 }
 
@@ -538,7 +538,7 @@ fn store_of(names: &[&str]) -> gio::ListStore {
 }
 
 fn model_binding() {
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     tiles(&layout).set_columns(3);
     layout.set_selection_mode(gtk::SelectionMode::Multiple);
     let store = store_of(&["a", "b", "c", "d", "e"]);
@@ -644,8 +644,8 @@ fn model_binding() {
 }
 
 /// Labels named after their index, 60×40, in a 3-column window; settled.
-fn named_window(names: &[&str]) -> (gtk::Window, AnimatedLayout) {
-    let layout = AnimatedLayout::new();
+fn named_window(names: &[&str]) -> (gtk::Window, AnimatedContainer) {
+    let layout = AnimatedContainer::new();
     tiles(&layout).set_columns(3);
     for n in names {
         layout.append(&gtk::Label::builder().label(*n).width_request(60).height_request(40).build(), span(1, 1));
@@ -656,12 +656,12 @@ fn named_window(names: &[&str]) -> (gtk::Window, AnimatedLayout) {
     (window, layout)
 }
 
-fn label_of(item: &AnimatedLayoutItem) -> String {
+fn label_of(item: &AnimatedContainerItem) -> String {
     item.child().and_downcast::<gtk::Label>().unwrap().label().to_string()
 }
 
 /// The names of the children that are laid out, in order.
-fn shown(layout: &AnimatedLayout) -> Vec<String> {
+fn shown(layout: &AnimatedContainer) -> Vec<String> {
     layout.layout_children_items().iter().filter(|i| !i.is_filtered_out() && i.is_child_visible()).map(label_of).collect()
 }
 
@@ -729,7 +729,7 @@ fn filter_and_sort() {
     let order: Vec<String> = layout.layout_children_items().iter().map(label_of).collect();
     assert_eq!(order, ["f", "e", "d", "c", "b2", "b", "a"]);
     let siblings: Vec<String> = std::iter::successors(layout.first_child(), |w| w.next_sibling())
-        .filter_map(|w| w.downcast::<AnimatedLayoutItem>().ok())
+        .filter_map(|w| w.downcast::<AnimatedContainerItem>().ok())
         .map(|i| label_of(&i))
         .collect();
     assert_eq!(siblings, order);
@@ -747,7 +747,7 @@ fn filter_and_sort() {
     let rank: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(layout.layout_children_items().iter().map(label_of).collect()));
     let r = rank.clone();
     layout.set_sort_func(move |a, b| {
-        let pos = |i: &AnimatedLayoutItem| r.borrow().iter().position(|n| *n == label_of(i));
+        let pos = |i: &AnimatedContainerItem| r.borrow().iter().position(|n| *n == label_of(i));
         pos(a).cmp(&pos(b))
     });
     let r = rank.clone();
@@ -782,7 +782,7 @@ fn filter_and_sort_models() {
     let store = store_of(&["a", "b", "c", "d", "e"]);
     let filter = gtk::CustomFilter::new(|_| true);
     let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     tiles(&layout).set_columns(3);
     layout.bind_model(Some(&filtered), |object| {
         let s = object.downcast_ref::<gtk::StringObject>().unwrap().string();
@@ -798,13 +798,13 @@ fn filter_and_sort_models() {
     // warning.
     let warnings: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
     let w = warnings.clone();
-    let handler = glib::log_set_handler(Some("AnimatedLayout"), glib::LogLevels::LEVEL_WARNING, false, false, move |_, _, message| {
+    let handler = glib::log_set_handler(Some("AnimatedContainer"), glib::LogLevels::LEVEL_WARNING, false, false, move |_, _, message| {
         w.lock().unwrap().push(message.to_string());
     });
     layout.set_filter_func(|_| false);
     layout.set_sort_func(|a, b| label_of(b).cmp(&label_of(a)));
-    glib::log_remove_handler(Some("AnimatedLayout"), handler);
-    assert_eq!(*warnings.lock().unwrap(), ["AnimatedLayout with a model will ignore sort and filter functions"; 2]);
+    glib::log_remove_handler(Some("AnimatedContainer"), handler);
+    assert_eq!(*warnings.lock().unwrap(), ["AnimatedContainer with a model will ignore sort and filter functions"; 2]);
     assert_eq!(names(&layout), ["a", "b", "c", "d", "e"]);
     layout.unset_filter_func();
     layout.unset_sort_func();
@@ -847,11 +847,11 @@ fn filter_and_sort_models() {
 }
 
 fn flowbox_properties() {
-    AnimatedLayout::static_type();
+    AnimatedContainer::static_type();
     GridLayout::static_type();
     let ui = r#"
 <interface>
-  <object class="SmthAnimatedLayout" id="layout">
+  <object class="SmthAnimatedContainer" id="layout">
     <property name="layout">
       <object class="SmthGridLayout">
         <property name="homogeneous">true</property>
@@ -868,7 +868,7 @@ fn flowbox_properties() {
   </object>
 </interface>"#;
     let builder = gtk::Builder::from_string(ui);
-    let layout: AnimatedLayout = builder.object("layout").unwrap();
+    let layout: AnimatedContainer = builder.object("layout").unwrap();
     let grid = tiles(&layout);
     assert!(grid.homogeneous());
     assert_eq!((grid.row_spacing(), grid.column_spacing()), (4, 20));
@@ -923,7 +923,7 @@ fn spacing_animates() {
 
 fn drag_to_reorder() {
     let (window, layout) = named_window(&["a", "b", "c", "d", "e", "f"]);
-    let order = |l: &AnimatedLayout| l.layout_children_items().iter().map(label_of).collect::<Vec<_>>();
+    let order = |l: &AnimatedContainer| l.layout_children_items().iter().map(label_of).collect::<Vec<_>>();
     let item = |name: &str| layout.layout_children_items().into_iter().find(|i| label_of(i) == name).unwrap();
     let centre = |name: &str| center(&layout, &item(name).child().unwrap());
     // Off: a press on a child is not a drag.
@@ -1008,7 +1008,7 @@ fn drag_to_reorder() {
 
     // Bound to a GListStore, the drag moves the item in the store.
     let store = store_of(&["p", "q", "r", "s"]);
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     tiles(&layout).set_columns(3);
     layout.set_reorderable(true);
     layout.bind_model(Some(&store), |object| {
@@ -1179,15 +1179,15 @@ fn layout_swap_animates() {
     assert!(d_rect.y > c.y && d_rect.x == c.x, "{c:?} {d_rect:?}");
     assert_ne!(layout.position_of(&d).unwrap(), before);
     // A layout serves one container at a time.
-    let other = AnimatedLayout::new();
-    let complaints = logged("AnimatedLayout", || other.set_layout(list.upcast_ref::<AnimatedLayoutManager>()));
+    let other = AnimatedContainer::new();
+    let complaints = logged("AnimatedContainer", || other.set_layout(list.upcast_ref::<AnimatedLayoutManager>()));
     assert_eq!(complaints.len(), 1, "{complaints:?}");
     assert_ne!(other.layout(), list.clone().upcast::<AnimatedLayoutManager>(), "already in use: refused");
     window.destroy();
 }
 
 fn custom_layout_places_transforms_and_draws_in_order() {
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     let stack = StackLayout::new();
     layout.set_layout(stack.upcast_ref::<AnimatedLayoutManager>());
     let children: Vec<gtk::Widget> = (0..3).map(|_| block(10, 10)).collect();
@@ -1313,7 +1313,7 @@ fn flow_layout_matches_gtk_flowbox() {
         flow.set_homogeneous(homogeneous);
         flow.set_row_spacing(spacing);
         flow.set_column_spacing(spacing);
-        let layout = AnimatedLayout::new();
+        let layout = AnimatedContainer::new();
         layout.set_valign(gtk::Align::Start);
         layout.set_layout(flow.upcast_ref::<AnimatedLayoutManager>());
         for c in make() {
@@ -1352,7 +1352,7 @@ fn flow_layout_matches_gtk_flowbox() {
 }
 
 fn panes_become_a_snapping_row_when_narrow() {
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     let panes = PaneLayout::new();
     layout.set_layout(panes.upcast_ref::<AnimatedLayoutManager>());
     for _ in 0..3 {

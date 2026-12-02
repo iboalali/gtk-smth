@@ -1,4 +1,4 @@
-//! The tiles-prototype demo's own layout, `RadialLayout`, in a real `AnimatedLayout`: it is
+//! The tiles-prototype demo's own layout, `RadialLayout`, in a real `AnimatedContainer`: it is
 //! written outside the library with nothing but its public interface. GTK runs on the main
 //! thread, so this test has its own `main` (`harness = false`). Without a display it is
 //! skipped; it fails on any GTK warning or critical.
@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use gtk::{glib, prelude::*};
-use gtk_smth::{AnimatedLayout, AnimatedLayoutManager, ChildLayout};
+use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ChildLayout};
 
 fn block(w: i32, h: i32) -> gtk::Widget {
     gtk::Box::builder().width_request(w).height_request(h).build().upcast()
@@ -33,7 +33,7 @@ mod radial;
 
 fn the_demos_own_layout() {
     // The tiles-prototype demo's `RadialLayout`, written with the public interface only.
-    let layout = AnimatedLayout::new();
+    let layout = AnimatedContainer::new();
     let ring = radial::RadialLayout::new();
     layout.set_layout(ring.upcast_ref::<AnimatedLayoutManager>());
     layout.set_selection_mode(gtk::SelectionMode::Multiple);
@@ -44,7 +44,7 @@ fn the_demos_own_layout() {
     let window = gtk::Window::builder().child(&layout).build();
     window.present();
     wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
-    let front = |l: &AnimatedLayout| (0..8).max_by_key(|&k| l.drawn_placement(&children[k]).unwrap().z).unwrap();
+    let front = |l: &AnimatedContainer| (0..8).max_by_key(|&k| l.drawn_placement(&children[k]).unwrap().z).unwrap();
     assert_eq!(front(&layout), 0);
     // Selecting a child turns the ring: it comes to the front, sharp and full size.
     layout.select_child(&layout.item_for(&children[5]).unwrap());

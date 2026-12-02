@@ -1,4 +1,4 @@
-//! The tile demo with the prototype `AnimatedLayout`, plus an app-side layout: the
+//! The tile demo with the prototype `AnimatedContainer`, plus an app-side layout: the
 //! drop-down's last entry is `RadialLayout` (radial.rs), written the way an app would
 //! write its own layout, with nothing but the public `AnimatedLayoutManager` interface.
 

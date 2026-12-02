@@ -6,7 +6,7 @@
 //!   width, height). A retarget starts a new spring from the current value with the old
 //!   spring's velocity. Size changes are real (`set_size_request`), so every animation
 //!   frame re-lays out every moving tile.
-//! - `Variant::Prototype`: `AnimatedLayout`; text re-wraps every frame by default, with a
+//! - `Variant::Prototype`: `AnimatedContainer`; text re-wraps every frame by default, with a
 //!   choice of clip or full reflow. Dragging a tile is the container's own
 //!   (`reorderable`), and so are filtering, sorting, homogeneous cells, spacing and
 //!   children per line (the ⋮ menu and the search button).
@@ -24,7 +24,7 @@ use gtk_smth::__private as layouts;
 use gtk_smth::prelude::*;
 use gtk_smth::spring::SpringParams;
 use gtk_smth::{
-    AnimatedLayout, AnimatedLayoutManager, ChildLayout, FastLabel, FlowLayout, GridLayout, Rect, SizeMode, TileLayout,
+    AnimatedContainer, AnimatedLayoutManager, ChildLayout, FastLabel, FlowLayout, GridLayout, Rect, SizeMode, TileLayout,
     TileLayoutKind,
 };
 use crate::stats::FrameStats;
@@ -296,10 +296,10 @@ impl AdwHost {
 
 enum Host {
     Libadwaita(AdwHost),
-    Prototype(AnimatedLayout),
+    Prototype(AnimatedContainer),
 }
 
-/// A press on a tile that may turn into a drag (libadwaita variant; `AnimatedLayout`
+/// A press on a tile that may turn into a drag (libadwaita variant; `AnimatedContainer`
 /// drags its children itself).
 struct Drag {
     tile: Rc<Tile>,
@@ -365,7 +365,7 @@ impl Demo {
                 running: Rc::default(),
                 time_scale: Cell::new(1.0),
             }),
-            Variant::Prototype => Host::Prototype(AnimatedLayout::default()),
+            Variant::Prototype => Host::Prototype(AnimatedContainer::default()),
         };
         Rc::new(Self {
             host,
@@ -529,8 +529,8 @@ impl Demo {
         while widget.parent().as_ref() != Some(&container) {
             widget = widget.parent()?;
         }
-        // AnimatedLayout wraps each tile in an item.
-        if let Some(item) = widget.downcast_ref::<gtk_smth::AnimatedLayoutItem>() {
+        // AnimatedContainer wraps each tile in an item.
+        if let Some(item) = widget.downcast_ref::<gtk_smth::AnimatedContainerItem>() {
             widget = item.child()?;
         }
         self.tiles.borrow().iter().find(|t| t.widget() == &widget).cloned()
@@ -538,7 +538,7 @@ impl Demo {
 
     // Drag and drop. The dragged tile follows the pointer; when the pointer is over
     // another tile's slot, the dragged tile takes that place in the order and the
-    // others move to make room, all with the 400 ms drag spring. `AnimatedLayout` does
+    // others move to make room, all with the 400 ms drag spring. `AnimatedContainer` does
     // this itself (`reorderable`, through `reorder`); for scripted runs these feed it the
     // pointer. The libadwaita variant has no container that could, so it is done here.
 
@@ -643,7 +643,7 @@ impl Demo {
     }
 
     /// The tile shown by a container item.
-    fn tile_of(&self, item: &gtk_smth::AnimatedLayoutItem) -> Option<Rc<Tile>> {
+    fn tile_of(&self, item: &gtk_smth::AnimatedContainerItem) -> Option<Rc<Tile>> {
         let child = item.child()?;
         self.tiles.borrow().iter().find(|t| t.widget() == &child).cloned()
     }
@@ -688,7 +688,7 @@ impl Demo {
         }
         self.relayout();
 
-        // Undo puts the same widget back; in AnimatedLayout, mid-fade it turns around.
+        // Undo puts the same widget back; in AnimatedContainer, mid-fade it turns around.
         let toast = adw::Toast::builder()
             .title(format!("{} removed", tile.title()))
             .button_label("Undo")
@@ -911,7 +911,7 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         .build();
 
     // gtk::Fixed doesn't lay out by width, so the libadwaita variant follows the
-    // viewport width itself (and snaps, like AnimatedLayout does, when it changes).
+    // viewport width itself (and snaps, like AnimatedContainer does, when it changes).
     if let Host::Libadwaita(h) = &demo.host {
         let d = Rc::downgrade(&demo);
         let fixed = h.fixed.clone();
@@ -941,7 +941,7 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         });
     }
 
-    // Drag a tile to move it: `AnimatedLayout` does it itself (a drag from a tile reorders,
+    // Drag a tile to move it: `AnimatedContainer` does it itself (a drag from a tile reorders,
     // from the gaps it is a rubber band). The libadwaita variant's tiles are in a
     // gtk::Fixed, so the demo does it there; presses on a tile's buttons stay with the
     // buttons.
@@ -1108,11 +1108,11 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         sort.set_tooltip_text(Some("Sort function (the container's)"));
         sort.connect_selected_notify(glib::clone!(#[weak] demo, #[weak] grid, move |dd| {
             let d = Rc::downgrade(&demo);
-            let number = move |item: &gtk_smth::AnimatedLayoutItem| d.upgrade().and_then(|d| d.tile_of(item)).map_or(0, |t| t.number);
+            let number = move |item: &gtk_smth::AnimatedContainerItem| d.upgrade().and_then(|d| d.tile_of(item)).map_or(0, |t| t.number);
             match dd.selected() {
                 1 => grid.set_sort_func(move |a, b| number(a).cmp(&number(b))),
                 2 => grid.set_sort_func(move |a, b| {
-                    let size = |i: &gtk_smth::AnimatedLayoutItem| i.column_span() * i.row_span();
+                    let size = |i: &gtk_smth::AnimatedContainerItem| i.column_span() * i.row_span();
                     size(b).cmp(&size(a)).then(number(a).cmp(&number(b)))
                 }),
                 _ => grid.unset_sort_func(),
@@ -1222,7 +1222,7 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         // What's selected, and the last tile activated.
         let selection_label = gtk::Label::builder().ellipsize(gtk::pango::EllipsizeMode::End).css_classes(["caption", "numeric"]).build();
         let activated: Rc<RefCell<String>> = Rc::default();
-        let update = glib::clone!(#[weak] selection_label, #[strong] activated, move |grid: &AnimatedLayout| {
+        let update = glib::clone!(#[weak] selection_label, #[strong] activated, move |grid: &AnimatedContainer| {
             let n = grid.selected_children().len();
             let mut text = if n == 0 { "nothing selected".to_string() } else { format!("{n} selected") };
             if !activated.borrow().is_empty() {
@@ -1665,14 +1665,14 @@ fn run_selection(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
     shot(8500, "7-drag-selected.png");
     // Keyboard: Home, Right selects the next, Shift+Right twice extends, Ctrl+Right moves
     // the cursor only, Ctrl+Space adds it, Alt+Shift+Down moves a selected tile.
-    let key = |ms: u64, f: fn(&AnimatedLayout)| {
+    let key = |ms: u64, f: fn(&AnimatedContainer)| {
         let (g, w) = (grid.clone(), window.clone());
         at(ms, Box::new(move || {
             w.set_focus_visible(true);
             f(&g);
         }));
     };
-    fn cursor(g: &AnimatedLayout, step: gtk::MovementStep, count: i32, extend: bool, modify: bool) {
+    fn cursor(g: &AnimatedContainer, step: gtk::MovementStep, count: i32, extend: bool, modify: bool) {
         g.emit_by_name::<bool>("move-cursor", &[&step, &count, &extend, &modify]);
     }
     key(9800, |g| cursor(g, gtk::MovementStep::BufferEnds, -1, false, false));
@@ -1872,7 +1872,7 @@ fn run_flowbox(
             }
         }));
     };
-    let shown = |g: &AnimatedLayout| g.layout_children_items().iter().filter(|i| !i.is_filtered_out()).count();
+    let shown = |g: &AnimatedContainer| g.layout_children_items().iter().filter(|i| !i.is_filtered_out()).count();
     // Filter: tiles mentioning "wrap" stay.
     search(300, "wrap");
     shot(450, "1-filter-fading.png");

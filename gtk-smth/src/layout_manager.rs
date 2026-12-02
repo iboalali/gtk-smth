@@ -1,9 +1,9 @@
-//! `AnimatedLayoutManager`: the public, pluggable layout of an `AnimatedLayout`.
+//! `AnimatedLayoutManager`: the public, pluggable layout of an `AnimatedContainer`.
 //!
-//! `AnimatedLayout` is a container that animates whatever its layout decides. The layout
+//! `AnimatedContainer` is a container that animates whatever its layout decides. The layout
 //! is an object of its own, like `GtkLayoutManager` for GTK widgets or
 //! `RecyclerView.LayoutManager` on Android: one container, and the layout can be swapped
-//! at run time (`AnimatedLayout:layout`), which animates like any other change. The
+//! at run time (`AnimatedContainer:layout`), which animates like any other change. The
 //! container keeps the shared machinery (springs and retargeting, size modes, the removal
 //! fade, selection, the rubber band, keyboard, drag to reorder, accessibility,
 //! `bind_model`, filter and sort); the layout only answers questions:
@@ -28,7 +28,7 @@
 //!
 //! A layout sees only the children that take space (hidden and filtered-out children are
 //! left out), in order, through `LayoutChildren`, which measures them and hands out the
-//! per-child data the container keeps on each `AnimatedLayoutItem` (`column-span`,
+//! per-child data the container keeps on each `AnimatedContainerItem` (`column-span`,
 //! `row-span`, `featured`, or anything the app sets on its own widget). Coordinates are
 //! the container's content box; the container mirrors the result for right-to-left
 //! unless the layout says it mirrors itself.
@@ -42,8 +42,8 @@ use std::cell::RefCell;
 
 use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
-use crate::animated_layout::AnimatedLayout;
-use crate::animated_layout_item::AnimatedLayoutItem;
+use crate::animated_container::AnimatedContainer;
+use crate::animated_container_item::AnimatedContainerItem;
 
 /// A rectangle in the container's content box.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -429,8 +429,8 @@ type PlainSizes = [Option<(i32, i32)>; 2];
 /// order. It measures them (never below a child's minimum in the other direction, which
 /// GTK would warn about) and gives access to the items and the container.
 pub struct LayoutChildren<'a> {
-    container: &'a AnimatedLayout,
-    items: &'a [AnimatedLayoutItem],
+    container: &'a AnimatedContainer,
+    items: &'a [AnimatedContainerItem],
     /// Minimum and natural size with no size given, per child and orientation, measured
     /// once per layout pass.
     plain: RefCell<Vec<PlainSizes>>,
@@ -451,7 +451,7 @@ fn opposite(orientation: gtk::Orientation) -> gtk::Orientation {
 }
 
 impl<'a> LayoutChildren<'a> {
-    pub(crate) fn new(container: &'a AnimatedLayout, items: &'a [AnimatedLayoutItem]) -> Self {
+    pub(crate) fn new(container: &'a AnimatedContainer, items: &'a [AnimatedContainerItem]) -> Self {
         Self { container, items, plain: RefCell::new(vec![[None, None]; items.len()]) }
     }
 
@@ -466,7 +466,7 @@ impl<'a> LayoutChildren<'a> {
     }
 
     /// The item of child `k` (it carries `column-span`, `row-span` and `featured`).
-    pub fn item(&self, k: usize) -> &AnimatedLayoutItem {
+    pub fn item(&self, k: usize) -> &AnimatedContainerItem {
         &self.items[k]
     }
 
@@ -517,7 +517,7 @@ impl<'a> LayoutChildren<'a> {
     }
 
     /// The container being laid out.
-    pub fn container(&self) -> &AnimatedLayout {
+    pub fn container(&self) -> &AnimatedContainer {
         self.container
     }
 
@@ -543,7 +543,7 @@ pub mod imp {
 
     #[derive(Default)]
     pub struct AnimatedLayoutManager {
-        pub(crate) container: glib::WeakRef<AnimatedLayout>,
+        pub(crate) container: glib::WeakRef<AnimatedContainer>,
     }
 
     #[glib::object_subclass]
@@ -602,7 +602,7 @@ impl std::ops::Deref for AnimatedLayoutManagerClass {
 }
 
 glib::wrapper! {
-    /// The layout of an `AnimatedLayout` (abstract; see the module docs).
+    /// The layout of an `AnimatedContainer` (abstract; see the module docs).
     pub struct AnimatedLayoutManager(ObjectSubclass<imp::AnimatedLayoutManager>);
 }
 
@@ -764,12 +764,12 @@ mod defaults {
     }
 
     pub(super) fn measure(o: &AnimatedLayoutManager, _: &LayoutChildren, _: gtk::Orientation, _: i32) -> (i32, i32) {
-        glib::g_critical!("AnimatedLayout", "{} doesn't implement measure", o.type_().name());
+        glib::g_critical!("AnimatedContainer", "{} doesn't implement measure", o.type_().name());
         (0, 0)
     }
 
     pub(super) fn allocate(o: &AnimatedLayoutManager, c: &LayoutChildren, _: i32, _: i32) -> Arrangement {
-        glib::g_critical!("AnimatedLayout", "{} doesn't implement allocate", o.type_().name());
+        glib::g_critical!("AnimatedContainer", "{} doesn't implement allocate", o.type_().name());
         Arrangement::from_rects(vec![Rect::default(); c.len()])
     }
 
@@ -839,7 +839,7 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
         let mut arrangement = (class_of(self.upcast_ref()).allocate.expect("vfunc"))(self.upcast_ref(), children, width, height);
         if arrangement.placements.len() != children.len() {
             glib::g_critical!(
-                "AnimatedLayout",
+                "AnimatedContainer",
                 "{} placed {} children of {}",
                 self.upcast_ref::<AnimatedLayoutManager>().type_().name(),
                 arrangement.placements.len(),
@@ -886,7 +886,7 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
     }
 
     /// The container this layout is set on, if any (a layout serves one container).
-    fn container(&self) -> Option<AnimatedLayout> {
+    fn container(&self) -> Option<AnimatedContainer> {
         self.upcast_ref::<AnimatedLayoutManager>().imp().container.upgrade()
     }
 
@@ -909,7 +909,7 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
 impl<O: IsA<AnimatedLayoutManager>> AnimatedLayoutManagerExt for O {}
 
 impl AnimatedLayoutManager {
-    pub(crate) fn set_container(&self, container: Option<&AnimatedLayout>) {
+    pub(crate) fn set_container(&self, container: Option<&AnimatedContainer>) {
         self.imp().container.set(container);
     }
 }

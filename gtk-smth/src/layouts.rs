@@ -1,5 +1,5 @@
 //! The tile arrangements. Each one turns the children (in order) and the available width
-//! into one rectangle per child plus the total height. `AnimatedLayout` uses them through
+//! into one rectangle per child plus the total height. `AnimatedContainer` uses them through
 //! the tile layout objects (`tile_layouts.rs`: `GridLayout`, `ListLayout`,
 //! `MasonryLayout`, `FeaturedLayout`), and the libadwaita demo calls them directly, so
 //! both put tiles in exactly the same places and only differ in how they animate there.
@@ -42,11 +42,11 @@
 
 use gtk::glib;
 
-use crate::animated_layout::Rect;
+use crate::animated_container::Rect;
 
 /// The default spacing between children, both ways.
 pub const SPACING: f64 = 12.0;
-/// The padding around the children: `AnimatedLayout`'s default CSS padding, and what the
+/// The padding around the children: `AnimatedContainer`'s default CSS padding, and what the
 /// libadwaita demo passes in `Config::padding`.
 pub const PADDING: f64 = 12.0;
 /// The shortest row in Grid and Featured (and what List and Masonry derive their sizes
@@ -88,7 +88,7 @@ impl TileLayoutKind {
 }
 
 /// What a layout needs to know about a child: how many cells it spans and whether it is
-/// featured. Kept on its `AnimatedLayoutItem` (`column-span`, `row-span`, `featured`).
+/// featured. Kept on its `AnimatedContainerItem` (`column-span`, `row-span`, `featured`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChildLayout {
     /// Columns (cells across) it spans, 1 or more.
@@ -142,7 +142,7 @@ pub struct Config {
     pub row_spacing: f64,
     /// Between columns.
     pub column_spacing: f64,
-    /// Around the children. `AnimatedLayout` passes 0: its padding is CSS.
+    /// Around the children. `AnimatedContainer` passes 0: its padding is CSS.
     pub padding: f64,
 }
 
@@ -699,7 +699,7 @@ mod tests {
                 _ => 2.0 * PADDING + 2.0 * SPACING,
             };
             assert_eq!(width_range(&cfg(kind, 3), &[], &[]).0, expected);
-            // Without padding (AnimatedLayout's padding is CSS), nothing at all.
+            // Without padding (AnimatedContainer's padding is CSS), nothing at all.
             let c = Config { padding: 0.0, ..cfg(kind, 3) };
             assert_eq!(compute(&c, &[], &[], 300.0, &text_height).1, 0.0);
         }

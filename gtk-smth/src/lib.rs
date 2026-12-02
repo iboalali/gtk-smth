@@ -1,6 +1,6 @@
 //! Smooth layout animation for GTK 4, libadwaita and relm4 apps.
 //!
-//! - [`AnimatedLayout`] is a container that animates its children to wherever its layout
+//! - [`AnimatedContainer`] is a container that animates its children to wherever its layout
 //!   puts them: moves, resizes, inserts, removals, filtering, sorting, drag to reorder
 //!   and layout swaps all glide on springs, and a change in the middle of an animation
 //!   turns the children towards the new target without losing their speed. It does what
@@ -25,10 +25,10 @@
 //! ```no_run
 //! use gtk::prelude::*;
 //! use gtk_smth::prelude::*;
-//! use gtk_smth::{AnimatedLayout, AnimatedLayoutManager, ChildLayout, MasonryLayout};
+//! use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ChildLayout, MasonryLayout};
 //!
 //! fn build(window: &gtk::ApplicationWindow) {
-//!     let container = AnimatedLayout::new();
+//!     let container = AnimatedContainer::new();
 //!     let masonry = MasonryLayout::new();
 //!     masonry.set_columns(3);
 //!     container.set_layout(masonry.upcast_ref::<AnimatedLayoutManager>());
@@ -48,12 +48,12 @@
 //!
 //! # relm4
 //!
-//! With the `relm4` cargo feature, `AnimatedLayout` is a factory view: the order of a
+//! With the `relm4` cargo feature, `AnimatedContainer` is a factory view: the order of a
 //! `FactoryVecDeque` is the layout order, its "position" is each child's
 //! [`ChildLayout`], and every factory edit animates.
 //!
 //! ```ignore
-//! use gtk_smth::{AnimatedLayout, ChildLayout};
+//! use gtk_smth::{AnimatedContainer, ChildLayout};
 //! use relm4::factory::{FactoryComponent, FactorySender, FactoryVecDeque};
 //! use relm4::prelude::*;
 //!
@@ -63,7 +63,7 @@
 //!     type Input = ();
 //!     type Output = ();
 //!     type CommandOutput = ();
-//!     type ParentWidget = AnimatedLayout;
+//!     type ParentWidget = AnimatedContainer;
 //!     type Index = DynamicIndex;
 //!
 //!     view! {
@@ -80,7 +80,7 @@
 //! }
 //!
 //! // In the parent component's `init`:
-//! let cards = FactoryVecDeque::<Card>::builder().launch(AnimatedLayout::new()).detach();
+//! let cards = FactoryVecDeque::<Card>::builder().launch(AnimatedContainer::new()).detach();
 //! cards.guard().push_back("One".into()); // grows in
 //! cards.guard().swap(0, 1);              // both glide to their new places
 //! ```
@@ -88,13 +88,13 @@
 //! # GTK types
 //!
 //! Every GObject type is prefixed `Smth`, in `.ui` files and introspection:
-//! `SmthAnimatedLayout`, `SmthAnimatedLayoutItem`, `SmthAnimatedLayoutManager`,
+//! `SmthAnimatedContainer`, `SmthAnimatedContainerItem`, `SmthAnimatedLayoutManager`,
 //! `SmthTileLayout`, `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`,
 //! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel`, and the
-//! enums and flags `SmthAnimatedLayoutSizeMode`, `SmthTileLayoutKind`,
+//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`. Call [`init`] (or each type's `static_type()`) before building
-//! a `.ui` file that names them. The CSS nodes are `animatedlayout` and
-//! `animatedlayoutitem`.
+//! a `.ui` file that names them. The CSS nodes are `animatedcontainer` and
+//! `animatedcontaineritem`.
 //!
 //! # Versions
 //!
@@ -105,8 +105,8 @@
 #![warn(missing_docs)]
 
 mod a11y;
-mod animated_layout;
-mod animated_layout_item;
+mod animated_container;
+mod animated_container_item;
 mod fast_label;
 mod flow;
 mod layout_manager;
@@ -118,8 +118,8 @@ mod relm4_support;
 pub mod spring;
 mod tile_layouts;
 
-pub use animated_layout::{AnimatedLayout, SizeMode};
-pub use animated_layout_item::AnimatedLayoutItem;
+pub use animated_container::{AnimatedContainer, SizeMode};
+pub use animated_container_item::AnimatedContainerItem;
 pub use fast_label::FastLabel;
 pub use layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerClass, Arrangement, ChildPlacement, ChildTransform, LayoutChildren,
@@ -133,8 +133,8 @@ pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, Mason
 /// template) can name them. Call it after `gtk::init()`; calling it again is harmless.
 pub fn init() {
     use gtk::prelude::StaticType;
-    AnimatedLayout::static_type();
-    AnimatedLayoutItem::static_type();
+    AnimatedContainer::static_type();
+    AnimatedContainerItem::static_type();
     AnimatedLayoutManager::static_type();
     TileLayout::static_type();
     GridLayout::static_type();

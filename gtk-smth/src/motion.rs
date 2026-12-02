@@ -1,6 +1,6 @@
 //! Motion presets and reduced motion.
 //!
-//! [`Preset`] names the springs an app is likely to want: the ones [`AnimatedLayout`]
+//! [`Preset`] names the springs an app is likely to want: the ones [`AnimatedContainer`]
 //! uses by default, a smooth one without overshoot, and Material 3's motion scheme
 //! springs (standard and expressive, spatial and effects, fast, default and slow), so a
 //! Linux app can move like its Android version.
@@ -8,7 +8,7 @@
 //! [`level`] is the one switch for how much an app should animate. It follows two GTK
 //! settings: `gtk-enable-animations` (off: [`MotionLevel::Off`]) and, on GTK 4.20 and
 //! later, `gtk-interface-reduced-motion` (reduce: [`MotionLevel::Reduced`]). Everything in
-//! this crate follows it: [`AnimatedLayout`] and [`SpringAnimation`] move only at
+//! this crate follows it: [`AnimatedContainer`] and [`SpringAnimation`] move only at
 //! [`MotionLevel::Full`] and otherwise jump to their targets. An app that draws its own
 //! content can do the same, or crossfade instead of moving at
 //! [`MotionLevel::Reduced`].
@@ -26,7 +26,7 @@
 //! # }
 //! ```
 //!
-//! [`AnimatedLayout`]: crate::AnimatedLayout
+//! [`AnimatedContainer`]: crate::AnimatedContainer
 //! [`SpringAnimation`]: crate::spring::SpringAnimation
 
 use gtk::{glib, prelude::*};
@@ -94,10 +94,10 @@ pub fn connect_level_changed<F: Fn(MotionLevel) + 'static>(widget: &impl IsA<gtk
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Preset {
-    /// [`AnimatedLayout`](crate::AnimatedLayout)'s default for layout changes: damping
+    /// [`AnimatedContainer`](crate::AnimatedContainer)'s default for layout changes: damping
     /// ratio 0.75, stiffness 300 (a little bounce).
     Layout,
-    /// [`AnimatedLayout`](crate::AnimatedLayout)'s default for drag to reorder and the
+    /// [`AnimatedContainer`](crate::AnimatedContainer)'s default for drag to reorder and the
     /// drop, like SwiftUI's `spring(duration: 0.4, bounce: 0.05)`.
     Reorder,
     /// Critically damped, stiffness 300: no overshoot ([`SpringParams::default`]).

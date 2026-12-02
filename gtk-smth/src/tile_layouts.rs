@@ -3,7 +3,7 @@
 //!
 //! - `GridLayout`: cells in equal columns and rows alike (every row as tall as the
 //!   tallest needs); children span cells (`column-span`, `row-span` on their items),
-//!   first-fit packing. What `AnimatedLayout` always did.
+//!   first-fit packing. What `AnimatedContainer` always did.
 //! - `ListLayout`: one child per row, full width.
 //! - `MasonryLayout`: equal columns, each child as tall as its content, in the shortest
 //!   column.

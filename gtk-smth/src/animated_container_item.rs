@@ -1,7 +1,7 @@
-//! `AnimatedLayoutItem`: one child slot of an `AnimatedLayout`, like `GtkFlowBoxChild` is
+//! `AnimatedContainerItem`: one child slot of an `AnimatedContainer`, like `GtkFlowBoxChild` is
 //! for `GtkFlowBox`.
 //!
-//! `AnimatedLayout` wraps every child it is given in an item (unless the child already is
+//! `AnimatedContainer` wraps every child it is given in an item (unless the child already is
 //! one). The item:
 //!
 //! - holds the child's layout data as properties (`column-span`, `row-span`,
@@ -12,13 +12,13 @@
 //!   announce "item 3 of 14";
 //! - is focusable, so keyboard focus can rest on the item as a whole (to move it with the
 //!   container's reorder shortcuts, or to activate it with Enter or Space, which emits
-//!   `AnimatedLayout::child-activated`); Tab then continues into the child's widgets;
+//!   `AnimatedContainer::child-activated`); Tab then continues into the child's widgets;
 //! - takes the child's visibility: a hidden child takes no space in the layout, and
 //!   neither does an item the container's filter function filters out (like
 //!   `GtkFlowBoxChild`, whose `child-visible` the filter sets; here a separate flag, so
 //!   the app's own `visible` and the filter don't overwrite each other);
 //! - carries the selection: `is_selected()`, the `:selected` CSS state and the accessible
-//!   `selected` state, set by the container (see `AnimatedLayout`'s selection), like
+//!   `selected` state, set by the container (see `AnimatedContainer`'s selection), like
 //!   `GtkFlowBoxChild`;
 //! - `changed()` re-sorts and re-filters it, like `gtk_flow_box_child_changed`.
 
@@ -27,7 +27,7 @@ use std::cell::{Cell, RefCell};
 use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
 
 /// The container's padding, and the items' focus ring, selection and drag shadow, at the
-/// lowest priority so themes and apps can override them (`animatedlayout { padding: 0; }`
+/// lowest priority so themes and apps can override them (`animatedcontainer { padding: 0; }`
 /// takes the padding away, like on any stock widget). The colours match GTK's and
 /// libadwaita's focus rings and selection; the radius matches a `.card`. An item usually
 /// holds a card that covers it, so the selection is a ring around the item rather than
@@ -35,36 +35,36 @@ use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
 /// letting go would select (`:active`); an item being dragged to a new place has the
 /// `dragging` style class and a lifted shadow.
 const CSS: &str = "
-animatedlayout {
+animatedcontainer {
   padding: 12px;
 }
-animatedlayoutitem {
+animatedcontaineritem {
   border-radius: 12px;
   outline: 0 solid transparent;
   outline-offset: 6px;
   transition: outline-color 200ms ease-out, outline-width 200ms ease-out, outline-offset 200ms ease-out;
 }
-animatedlayoutitem:focus-visible {
+animatedcontaineritem:focus-visible {
   outline-color: alpha(@accent_color, 0.5);
   outline-width: 2px;
   outline-offset: 2px;
 }
-animatedlayoutitem:selected {
+animatedcontaineritem:selected {
   box-shadow: 0 0 0 3px @accent_bg_color;
 }
-animatedlayoutitem:selected:focus-visible {
+animatedcontaineritem:selected:focus-visible {
   outline-offset: 5px;
 }
-animatedlayout.rubberband-active > animatedlayoutitem:selected {
+animatedcontainer.rubberband-active > animatedcontaineritem:selected {
   box-shadow: none;
 }
-animatedlayout.rubberband-active > animatedlayoutitem:active {
+animatedcontainer.rubberband-active > animatedcontaineritem:active {
   box-shadow: 0 0 0 3px alpha(@accent_bg_color, 0.6);
 }
-animatedlayoutitem.dragging {
+animatedcontaineritem.dragging {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
 }
-animatedlayoutitem.dragging:selected {
+animatedcontaineritem.dragging:selected {
   box-shadow: 0 0 0 3px @accent_bg_color, 0 10px 28px rgba(0, 0, 0, 0.28);
 }
 ";
@@ -93,8 +93,8 @@ mod imp {
     use super::*;
 
     #[derive(glib::Properties)]
-    #[properties(wrapper_type = super::AnimatedLayoutItem)]
-    pub struct AnimatedLayoutItem {
+    #[properties(wrapper_type = super::AnimatedContainerItem)]
+    pub struct AnimatedContainerItem {
         /// The widget shown in this slot.
         #[property(get, set = Self::set_child, nullable, explicit_notify)]
         pub(super) child: RefCell<Option<gtk::Widget>>,
@@ -107,7 +107,7 @@ mod imp {
         /// Shown large across the top in the Featured layout.
         #[property(get, set = Self::set_featured, explicit_notify)]
         pub(super) featured: Cell<bool>,
-        /// Selected in its container (see `AnimatedLayout`'s selection).
+        /// Selected in its container (see `AnimatedContainer`'s selection).
         pub(super) selected: Cell<bool>,
         /// Filtered out by the container's filter function.
         pub(super) filtered: Cell<bool>,
@@ -118,7 +118,7 @@ mod imp {
         pub(super) visible_handler: RefCell<Option<glib::SignalHandlerId>>,
     }
 
-    impl Default for AnimatedLayoutItem {
+    impl Default for AnimatedContainerItem {
         fn default() -> Self {
             Self {
                 child: RefCell::default(),
@@ -135,15 +135,15 @@ mod imp {
     }
 
     #[glib::object_subclass]
-    impl ObjectSubclass for AnimatedLayoutItem {
-        const NAME: &'static str = "SmthAnimatedLayoutItem";
-        type Type = super::AnimatedLayoutItem;
+    impl ObjectSubclass for AnimatedContainerItem {
+        const NAME: &'static str = "SmthAnimatedContainerItem";
+        type Type = super::AnimatedContainerItem;
         type ParentType = gtk::Widget;
         type Interfaces = (gtk::Buildable, gtk::Accessible);
 
         fn class_init(klass: &mut Self::Class) {
             klass.set_layout_manager_type::<gtk::BinLayout>();
-            klass.set_css_name("animatedlayoutitem");
+            klass.set_css_name("animatedcontaineritem");
             klass.set_accessible_role(gtk::AccessibleRole::ListItem);
             klass.set_activate_signal_from_name("activate");
             for key in [gdk::Key::Return, gdk::Key::ISO_Enter, gdk::Key::KP_Enter, gdk::Key::space, gdk::Key::KP_Space] {
@@ -153,7 +153,7 @@ mod imp {
     }
 
     #[glib::derived_properties]
-    impl ObjectImpl for AnimatedLayoutItem {
+    impl ObjectImpl for AnimatedContainerItem {
         fn signals() -> &'static [Signal] {
             static SIGNALS: OnceLock<Vec<Signal>> = OnceLock::new();
             SIGNALS.get_or_init(|| {
@@ -164,8 +164,8 @@ mod imp {
                     .run_first()
                     .action()
                     .class_handler(|args| {
-                        let item = args[0].get::<super::AnimatedLayoutItem>().expect("item");
-                        if let Some(layout) = item.parent().and_downcast::<crate::animated_layout::AnimatedLayout>() {
+                        let item = args[0].get::<super::AnimatedContainerItem>().expect("item");
+                        if let Some(layout) = item.parent().and_downcast::<crate::animated_container::AnimatedContainer>() {
                             layout.activate_item(&item);
                         }
                         None
@@ -189,7 +189,7 @@ mod imp {
             // Selectable, like `GtkFlowBoxChild`: the state is always there, false or true.
             obj.update_state(&[gtk::accessible::State::Selected(Some(false))]);
             // Reorderable by default (the layout may say otherwise).
-            obj.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_layout::REORDER_SHORTCUTS)]);
+            obj.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_container::REORDER_SHORTCUTS)]);
             if let Some(display) = gdk::Display::default() {
                 ensure_css(&display);
             }
@@ -201,15 +201,15 @@ mod imp {
         }
     }
 
-    impl WidgetImpl for AnimatedLayoutItem {}
+    impl WidgetImpl for AnimatedContainerItem {}
 
-    impl AccessibleImpl for AnimatedLayoutItem {
+    impl AccessibleImpl for AnimatedContainerItem {
         fn at_context(&self) -> Option<gtk::ATContext> {
             crate::a11y::context_override(self.obj().upcast_ref()).or_else(|| self.parent_at_context())
         }
     }
 
-    impl BuildableImpl for AnimatedLayoutItem {
+    impl BuildableImpl for AnimatedContainerItem {
         fn add_child(&self, builder: &gtk::Builder, child: &glib::Object, type_: Option<&str>) {
             match child.downcast_ref::<gtk::Widget>() {
                 Some(widget) => self.set_child(Some(widget)),
@@ -218,7 +218,7 @@ mod imp {
         }
     }
 
-    impl AnimatedLayoutItem {
+    impl AnimatedContainerItem {
         fn set_child(&self, child: Option<&gtk::Widget>) {
             let obj = self.obj();
             if self.child.borrow().as_ref() == child {
@@ -238,7 +238,7 @@ mod imp {
                     obj.imp().update_child_visible();
                     obj.queue_resize();
                     // Showing or hiding a child changes the arrangement, not only sizes.
-                    if let Some(parent) = obj.parent().and_downcast::<crate::animated_layout::AnimatedLayout>() {
+                    if let Some(parent) = obj.parent().and_downcast::<crate::animated_container::AnimatedContainer>() {
                         parent.relayout();
                     }
                 }));
@@ -270,7 +270,7 @@ mod imp {
                 gtk::accessible::State::Disabled(!obj.is_sensitive()),
             ]);
             if features.contains(crate::layout_manager::LayoutFeatures::REORDER) {
-                obj.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_layout::REORDER_SHORTCUTS)]);
+                obj.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_container::REORDER_SHORTCUTS)]);
             }
         }
 
@@ -297,7 +297,7 @@ mod imp {
 
         /// The item's own size doesn't change, but its slot does: lay the container out.
         fn layout_changed(&self) {
-            if let Some(parent) = self.obj().parent().and_downcast::<crate::animated_layout::AnimatedLayout>() {
+            if let Some(parent) = self.obj().parent().and_downcast::<crate::animated_container::AnimatedContainer>() {
                 parent.relayout();
             }
         }
@@ -305,28 +305,28 @@ mod imp {
 }
 
 glib::wrapper! {
-    pub struct AnimatedLayoutItem(ObjectSubclass<imp::AnimatedLayoutItem>)
+    pub struct AnimatedContainerItem(ObjectSubclass<imp::AnimatedContainerItem>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
-impl Default for AnimatedLayoutItem {
+impl Default for AnimatedContainerItem {
     fn default() -> Self {
         glib::Object::new()
     }
 }
 
-impl AnimatedLayoutItem {
+impl AnimatedContainerItem {
     /// An item holding `child` (spans 1 × 1, not featured). Add it to an
-    /// [`AnimatedLayout`](crate::AnimatedLayout) to set its span before it arrives.
+    /// [`AnimatedContainer`](crate::AnimatedContainer) to set its span before it arrives.
     pub fn new(child: Option<&impl IsA<gtk::Widget>>) -> Self {
         glib::Object::builder().property("child", child.map(|c| c.as_ref().clone())).build()
     }
 
     /// The item's span and featured flag.
-    pub fn child_layout(&self) -> crate::animated_layout::ChildLayout {
+    pub fn child_layout(&self) -> crate::animated_container::ChildLayout {
         let imp = self.imp();
-        crate::animated_layout::ChildLayout {
+        crate::animated_container::ChildLayout {
             columns: imp.column_span.get(),
             rows: imp.row_span.get(),
             featured: imp.featured.get(),
@@ -334,7 +334,7 @@ impl AnimatedLayoutItem {
     }
 
     /// Set span and featured flag at once (one relayout, one notify each).
-    pub fn set_child_layout(&self, layout: crate::animated_layout::ChildLayout) {
+    pub fn set_child_layout(&self, layout: crate::animated_container::ChildLayout) {
         let _guard = self.freeze_notify();
         self.set_column_span(layout.columns.clamp(1, 64));
         self.set_row_span(layout.rows.clamp(1, 64));
@@ -350,7 +350,7 @@ impl AnimatedLayoutItem {
     /// `GtkFlowBoxChild::index`).
     pub fn index(&self) -> i32 {
         self.parent()
-            .and_downcast::<crate::animated_layout::AnimatedLayout>()
+            .and_downcast::<crate::animated_container::AnimatedContainer>()
             .and_then(|l| l.layout_children_items().iter().position(|i| i == self))
             .map_or(-1, |n| n as i32)
     }
@@ -385,7 +385,7 @@ impl AnimatedLayoutItem {
         }
         if old.contains(LayoutFeatures::REORDER) != features.contains(LayoutFeatures::REORDER) {
             if features.contains(LayoutFeatures::REORDER) {
-                self.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_layout::REORDER_SHORTCUTS)]);
+                self.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_container::REORDER_SHORTCUTS)]);
             } else {
                 self.reset_property(gtk::AccessibleProperty::KeyShortcuts);
             }
@@ -411,7 +411,7 @@ impl AnimatedLayoutItem {
     /// function looks at changes for this item only; `invalidate_sort` and
     /// `invalidate_filter` redo every item.
     pub fn changed(&self) {
-        if let Some(layout) = self.parent().and_downcast::<crate::animated_layout::AnimatedLayout>() {
+        if let Some(layout) = self.parent().and_downcast::<crate::animated_container::AnimatedContainer>() {
             layout.child_changed(self);
         }
     }

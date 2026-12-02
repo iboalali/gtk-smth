@@ -1,4 +1,4 @@
-//! `RadialLayout`: an app's own layout for `AnimatedLayout`, far from a grid, written
+//! `RadialLayout`: an app's own layout for `AnimatedContainer`, far from a grid, written
 //! with nothing but the public interface (`AnimatedLayoutManager` and
 //! `AnimatedLayoutManagerImpl`), the way any app would.
 //!
@@ -20,7 +20,7 @@ use std::cell::{Cell, RefCell};
 use gtk::{glib, prelude::*, subclass::prelude::*};
 use gtk_smth::prelude::*;
 use gtk_smth::subclass::prelude::*;
-use gtk_smth::{AnimatedLayout, AnimatedLayoutManager, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures, Rect};
+use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures, Rect};
 
 /// The widest a card gets on the ring.
 const CARD_WIDTH: i32 = 240;
@@ -52,7 +52,7 @@ mod imp {
         #[property(get, set = Self::set_turn, minimum = -3600.0, maximum = 3600.0, default = 0.0)]
         pub(super) turn: Cell<f64>,
         /// The container whose selection we follow.
-        pub(super) watched: RefCell<Option<(glib::WeakRef<AnimatedLayout>, glib::SignalHandlerId)>>,
+        pub(super) watched: RefCell<Option<(glib::WeakRef<AnimatedContainer>, glib::SignalHandlerId)>>,
         /// The front child last time (it stays in front when nothing new is selected, and
         /// when children move).
         pub(super) front: RefCell<Option<gtk::Widget>>,
@@ -101,7 +101,7 @@ mod imp {
 
         /// Follow the selection of the container we serve: a newly selected child turns
         /// to the front.
-        fn watch(&self, container: &AnimatedLayout) {
+        fn watch(&self, container: &AnimatedContainer) {
             let same = self.watched.borrow().as_ref().and_then(|(c, _)| c.upgrade()).is_some_and(|c| &c == container);
             if same {
                 return;
