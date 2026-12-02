@@ -1,0 +1,429 @@
+//! `ListAnimator` on real `GtkListView`s and `GtkGridView`s: rows glide after model
+//! changes, new items grow in, removed ones leave pictures that fade, rows coming from out
+//! of view slide in, the selection and sections pass through, scrolling keeps the offsets,
+//! grid reflow, reduced motion. Needs a display (skipped without one) and fails on any GTK
+//! warning or critical. Own `main` (`harness = false`): GTK runs on the main thread.
+
+use std::time::{Duration, Instant};
+
+use gtk::{gio, glib, graphene, prelude::*};
+use gtk_smth::{ListAnimator, ListAnimatorModel};
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+    }
+}
+
+fn iterate(ms: u64) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(ms) {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Run until the next frame has been laid out.
+fn next_frame(widget: &impl IsA<gtk::Widget>) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    widget.queue_draw();
+    wait_for("a frame", || clock.frame_counter() > start + 1);
+}
+
+fn strings(n: usize, prefix: &str) -> Vec<glib::Object> {
+    (0..n).map(|i| gtk::StringObject::new(&format!("{prefix}{i}")).upcast()).collect()
+}
+
+fn store_of(items: &[glib::Object]) -> gio::ListStore {
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    store.extend_from_slice(items);
+    store
+}
+
+/// A label per row, 40 px tall.
+fn label_factory() -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let label = gtk::Label::builder().height_request(40).width_request(80).build();
+        item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let text = item.item().and_downcast::<gtk::StringObject>().unwrap().string();
+        item.child().and_downcast::<gtk::Label>().unwrap().set_label(&text);
+    });
+    factory
+}
+
+struct Fixture {
+    window: gtk::Window,
+    animator: ListAnimator,
+    list: gtk::Widget,
+}
+
+fn window_with(list: &impl IsA<gtk::Widget>, width: i32, height: i32) -> Fixture {
+    let list = list.as_ref().clone();
+    let scrolled = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let animator = ListAnimator::new();
+    animator.set_child(Some(&scrolled));
+    animator.set_list(Some(&list));
+    let window = gtk::Window::builder().child(&animator).default_width(width).default_height(height).build();
+    window.present();
+    wait_for("rows", || list.first_child().is_some() && list.height() > 0);
+    iterate(50);
+    assert!(!animator.is_animating(), "nothing animates when the window opens");
+    Fixture { window, animator, list }
+}
+
+fn list_window(items: &[glib::Object]) -> (Fixture, gio::ListStore, gtk::MultiSelection) {
+    let store = store_of(items);
+    let selection = gtk::MultiSelection::new(Some(store.clone()));
+    let list = gtk::ListView::new(Some(selection.clone()), Some(label_factory()));
+    (window_with(&list, 300, 400), store, selection)
+}
+
+/// Where the row widget showing `item` is drawn: its content origin in list coordinates.
+fn drawn_origin(f: &Fixture, item: &glib::Object) -> Option<(f64, f64)> {
+    let widget = f.animator.row_widget(item)?;
+    let p = widget.compute_point(&f.list, &graphene::Point::new(0.0, 0.0))?;
+    Some((p.x() as f64, p.y() as f64))
+}
+
+fn settle(f: &Fixture) {
+    wait_for("animations to settle", || !f.animator.is_animating() && f.animator.n_ghosts() == 0);
+    iterate(30);
+}
+
+fn removal_and_insertion_animate() {
+    let items = strings(200, "item ");
+    let (f, store, _) = list_window(&items);
+    assert!(f.list.property::<Option<gtk::SelectionModel>>("model").is_some_and(|m| m.is::<ListAnimatorModel>()), "the list shows the animator's model");
+    let (_, base5) = f.animator.row_rects(&items[5]).expect("row 5 bound");
+    let before5 = drawn_origin(&f, &items[5]).unwrap();
+
+    // Remove item 2: rows below move up by one row, item 2 leaves a fading picture.
+    store.remove(2);
+    next_frame(&f.window);
+    assert!(f.animator.is_animating());
+    assert_eq!(f.animator.n_ghosts(), 1, "a picture of the removed row");
+    let (drawn, base) = f.animator.row_rects(&items[5]).unwrap();
+    assert!((base.y - (base5.y - base5.h)).abs() < 0.5, "the list view put it one row up: {base:?} vs {base5:?}");
+    assert!(drawn.y > base.y + 20.0, "still drawn near its old place: {drawn:?}");
+    // The row widget really is drawn there.
+    let origin = drawn_origin(&f, &items[5]).unwrap();
+    assert!((origin.1 - before5.1).abs() < 20.0, "widget drawn at {origin:?}, was {before5:?}");
+    settle(&f);
+    let (drawn, base) = f.animator.row_rects(&items[5]).unwrap();
+    assert_eq!(drawn, base);
+    let row = f.animator.row_widget(&items[5]).unwrap();
+    assert_eq!(row.opacity(), 1.0);
+    assert!((drawn_origin(&f, &items[5]).unwrap().1 - (before5.1 - base5.h)).abs() < 0.5);
+
+    // Insert at 1: a new row grows in, the ones below move down.
+    let new = gtk::StringObject::new("new");
+    store.insert(1, &new);
+    next_frame(&f.window);
+    let row = f.animator.row_widget(&new).expect("new row bound");
+    assert!(row.opacity() < 1.0, "fading in: {}", row.opacity());
+    let (drawn, base) = f.animator.row_rects(&items[5]).unwrap();
+    assert!(drawn.y < base.y - 20.0, "item 5 starts above its new place");
+    settle(&f);
+    assert_eq!(row.opacity(), 1.0);
+    f.window.destroy();
+}
+
+fn moves_keep_their_row() {
+    let items = strings(100, "item ");
+    let (f, store, selection) = list_window(&items);
+    selection.select_item(3, true);
+    // A GListStore move: remove and insert in one main loop turn.
+    let item = items[3].clone();
+    let start = drawn_origin(&f, &item).unwrap();
+    store.remove(3);
+    store.insert(7, &item);
+    next_frame(&f.window);
+    assert_eq!(f.animator.n_ghosts(), 0, "a move is not a removal");
+    let (drawn, base) = f.animator.row_rects(&item).unwrap();
+    assert!(base.y > drawn.y + 100.0, "moves down from where it was: {drawn:?} → {base:?}");
+    let origin = drawn_origin(&f, &item).unwrap();
+    assert!((origin.1 - start.1).abs() < 30.0);
+    let row = f.animator.row_widget(&item).unwrap();
+    assert_eq!(row.opacity(), 1.0, "a moved row doesn't fade");
+    settle(&f);
+
+    // A splice that reverses the first six (a sort): every one of them moves.
+    let mut first: Vec<glib::Object> = (0..6).map(|i| store.item(i).unwrap()).collect();
+    first.reverse();
+    let top = first[5].clone();
+    store.splice(0, 6, &first);
+    next_frame(&f.window);
+    let (drawn, base) = f.animator.row_rects(&top).unwrap();
+    assert!(base.y > drawn.y + 150.0, "the first item moves to the sixth place: {drawn:?} → {base:?}");
+    settle(&f);
+    f.window.destroy();
+}
+
+fn selection_passes_through() {
+    let items = strings(50, "item ");
+    let (f, store, selection) = list_window(&items);
+    let model = f.animator.animator_model().unwrap();
+    assert_eq!(model.model().unwrap(), selection.clone().upcast::<gio::ListModel>());
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let c = changes.clone();
+    model.connect_selection_changed(move |_, _, _| c.set(c.get() + 1));
+    // Through the wrapper (as the list view does on a click)…
+    assert!(model.select_item(4, false));
+    assert!(selection.is_selected(4));
+    // …and from the app.
+    selection.select_item(6, false);
+    assert!(model.is_selected(6) && model.is_selected(4));
+    assert_eq!(changes.get(), 2, "selection-changed comes through");
+    assert_eq!(model.selection().size(), 2);
+    // The list view's row knows (`:selected`).
+    next_frame(&f.window);
+    assert!(f.animator.row_widget(&items[6]).unwrap().state_flags().contains(gtk::StateFlags::SELECTED));
+    // Items and changes pass through.
+    store.remove(0);
+    assert_eq!(model.n_items(), 49);
+    assert_eq!(model.item(0), Some(items[1].clone()));
+    settle(&f);
+
+    // Without the animator the list view gets its model back.
+    f.animator.set_list(None::<&gtk::Widget>);
+    assert_eq!(f.list.property::<gtk::SelectionModel>("model"), selection.upcast::<gtk::SelectionModel>());
+    f.window.destroy();
+}
+
+fn arrivals_from_out_of_view() {
+    let items = strings(200, "item ");
+    let (f, store, _) = list_window(&items);
+    // The view shows ten rows; GTK binds a few more past the edge.
+    let height = f.list.height() as f64;
+    // Move item 150 (far away) to the top: it slides in from below the view, not from
+    // thousands of pixels away.
+    let far = items[150].clone();
+    store.remove(150);
+    store.insert(0, &far);
+    next_frame(&f.window);
+    let (drawn, base) = f.animator.row_rects(&far).expect("bound now");
+    assert!(drawn.y >= height - 1.0 && drawn.y <= height + 1.0, "starts just below the view: {drawn:?} (view {height})");
+    assert!(base.y < 1.0);
+    settle(&f);
+
+    // Move item 0 (on screen) far down: it slides out as a picture, no fade.
+    store.remove(0);
+    store.insert(180, &far);
+    next_frame(&f.window);
+    assert_eq!(f.animator.n_ghosts(), 1);
+    settle(&f);
+    f.window.destroy();
+}
+
+fn scrolling_keeps_the_offsets() {
+    let items = strings(200, "item ");
+    let (f, store, _) = list_window(&items);
+    f.animator.set_time_scale(0.1);
+    store.remove(0);
+    next_frame(&f.window);
+    let (drawn, base) = f.animator.row_rects(&items[5]).unwrap();
+    let offset = drawn.y - base.y;
+    assert!(offset > 20.0);
+    // Scroll while it moves: the list view lays its rows out again; the offsets stay.
+    let adj = f.list.property::<gtk::Adjustment>("vadjustment");
+    adj.set_value(adj.value() + 30.0);
+    next_frame(&f.window);
+    let (drawn, base) = f.animator.row_rects(&items[5]).unwrap();
+    assert!((drawn.y - base.y - offset).abs() < 10.0, "offset {offset} → {}", drawn.y - base.y);
+    let origin = drawn_origin(&f, &items[5]).unwrap();
+    let row = f.animator.row_widget(&items[5]).unwrap();
+    #[allow(deprecated)]
+    let inset = origin.1 - row.allocation().y() as f64;
+    let _ = inset;
+    assert!(origin.1 > base.y + 10.0, "the widget is drawn with the offset after scrolling: {origin:?} base {base:?}");
+    f.animator.set_time_scale(1.0);
+    settle(&f);
+    f.window.destroy();
+}
+
+fn rows_created_mid_flight() {
+    let items = strings(200, "item ");
+    let (f, store, _) = list_window(&items);
+    f.animator.set_time_scale(0.05);
+    // Insert 5 rows after the third: everything below moves down by five rows. (At the
+    // very top GTK would keep the first row where it is and put the new ones above.)
+    for i in 0..5 {
+        store.insert(3 + i, &gtk::StringObject::new(&format!("new {i}")));
+    }
+    next_frame(&f.window);
+    assert!(f.animator.is_animating());
+    // Scroll far down mid-flight: newly bound rows start mid-way too.
+    let adj = f.list.property::<gtk::Adjustment>("vadjustment");
+    adj.set_value(2000.0);
+    iterate(100);
+    let item = (40..120).map(|i| items[i].clone()).find(|it| f.animator.row_widget(it).is_some()).expect("rows near 2000 px");
+    let (drawn, base) = f.animator.row_rects(&item).unwrap();
+    assert!(drawn.y < base.y - 50.0, "a row bound mid-flight starts from where the change found it: {drawn:?} {base:?}");
+    f.animator.set_time_scale(1.0);
+    settle(&f);
+    f.window.destroy();
+}
+
+fn filter_and_sort_models() {
+    let items = strings(300, "");
+    let store = store_of(&items);
+    let filter = gtk::CustomFilter::new(|_| true);
+    let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
+    let sorter = gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal);
+    let sorted = gtk::SortListModel::new(Some(filtered), Some(sorter.clone()));
+    let selection = gtk::SingleSelection::new(Some(sorted));
+    let list = gtk::ListView::new(Some(selection), Some(label_factory()));
+    let f = window_with(&list, 300, 400);
+    // Keep the even ones: odd rows fade out, even ones close up.
+    filter.set_filter_func(|o| o.downcast_ref::<gtk::StringObject>().unwrap().string().parse::<u32>().unwrap() % 2 == 0);
+    next_frame(&f.window);
+    assert!(f.animator.n_ghosts() > 3, "pictures of the filtered rows: {}", f.animator.n_ghosts());
+    let (drawn, base) = f.animator.row_rects(&items[6]).unwrap();
+    assert!(drawn.y > base.y + 50.0);
+    settle(&f);
+    // Sort backwards: the first rows come from the far end.
+    sorter.set_sort_func(|a, b| {
+        let n = |o: &glib::Object| o.downcast_ref::<gtk::StringObject>().unwrap().string().parse::<u32>().unwrap();
+        n(b).cmp(&n(a)).into()
+    });
+    next_frame(&f.window);
+    assert!(f.animator.is_animating());
+    settle(&f);
+    f.window.destroy();
+}
+
+fn sections_and_headers() {
+    let items = strings(120, "");
+    let store = store_of(&items);
+    let section = gtk::CustomSorter::new(|a, b| {
+        let n = |o: &glib::Object| o.downcast_ref::<gtk::StringObject>().unwrap().string().parse::<u32>().unwrap() / 10;
+        n(a).cmp(&n(b)).into()
+    });
+    let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
+    sorted.set_section_sorter(Some(&section));
+    let selection = gtk::NoSelection::new(Some(sorted));
+    let list = gtk::ListView::new(Some(selection), Some(label_factory()));
+    let headers = gtk::SignalListItemFactory::new();
+    headers.connect_setup(|_, h| {
+        h.downcast_ref::<gtk::ListHeader>().unwrap().set_child(Some(&gtk::Label::new(Some("header"))));
+    });
+    list.set_header_factory(Some(&headers));
+    let f = window_with(&list, 300, 400);
+    let model = f.animator.animator_model().unwrap();
+    assert_eq!(model.section(3), (0, 10), "sections pass through");
+    store.remove(2);
+    next_frame(&f.window);
+    let (drawn, base) = f.animator.row_rects(&items[5]).unwrap();
+    assert!(drawn.y > base.y + 20.0);
+    settle(&f);
+    f.window.destroy();
+}
+
+fn grid_view_moves_and_reflows() {
+    let items = strings(300, "");
+    let store = store_of(&items);
+    let grid = gtk::GridView::new(Some(gtk::NoSelection::new(Some(store.clone()))), Some(label_factory()));
+    grid.set_max_columns(10);
+    let f = window_with(&grid, 400, 400);
+    let cols = |f: &Fixture| {
+        let mut xs: Vec<i32> = (0..30).filter_map(|i| f.animator.row_rects(&items[i])).map(|(_, b)| b.x as i32).collect();
+        xs.sort();
+        xs.dedup();
+        xs.len()
+    };
+    let before = cols(&f);
+    assert!(before > 1, "a grid: {before} columns");
+    // Remove the first: every cell moves one back, the first of a line to the end of the
+    // line above.
+    f.animator.set_time_scale(0.2);
+    store.remove(0);
+    next_frame(&f.window);
+    let wrap = before; // item `before` was first on line 2, now last on line 1.
+    let (drawn, base) = f.animator.row_rects(&items[wrap]).unwrap();
+    assert!(drawn.x < base.x - 50.0 && drawn.y > base.y + 10.0, "wraps up a line: {drawn:?} → {base:?}");
+    f.animator.set_time_scale(1.0);
+    settle(&f);
+    // Narrower: fewer columns; the cells move to their new places.
+    f.window.set_default_size(200, 400);
+    wait_for("fewer columns", || cols(&f) < before);
+    assert!(f.animator.is_animating(), "a column change animates");
+    settle(&f);
+    f.window.destroy();
+}
+
+fn reduced_motion_fades_only() {
+    let settings = gtk::Settings::default().unwrap();
+    let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") else {
+        println!("  (no gtk-interface-reduced-motion before GTK 4.20: skipped)");
+        return;
+    };
+    let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+    let old = settings.property_value("gtk-interface-reduced-motion");
+    let items = strings(100, "item ");
+    let (f, store, _) = list_window(&items);
+    settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+    store.remove(2);
+    next_frame(&f.window);
+    let (drawn, base) = f.animator.row_rects(&items[5]).unwrap();
+    assert_eq!(drawn, base, "no movement at reduced motion");
+    assert_eq!(f.animator.n_ghosts(), 1, "the removed row fades");
+    settle(&f);
+    // Animations off: nothing.
+    settings.set_property_from_value("gtk-interface-reduced-motion", &old);
+    settings.set_gtk_enable_animations(false);
+    store.remove(2);
+    next_frame(&f.window);
+    assert_eq!(f.animator.n_ghosts(), 0);
+    assert!(!f.animator.is_animating());
+    settings.set_gtk_enable_animations(true);
+    f.window.destroy();
+}
+
+static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn main() {
+    if gtk::init().is_err() {
+        println!("no display: skipping the list animator tests");
+        return;
+    }
+    glib::log_set_writer_func(|level, fields| {
+        if matches!(level, glib::LogLevel::Warning | glib::LogLevel::Critical) {
+            let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default().to_string();
+            LOGGED.lock().unwrap().push(format!("{}: {}", field("GLIB_DOMAIN"), field("MESSAGE")));
+        }
+        glib::log_writer_default(level, fields)
+    });
+    let tests: &[(&str, fn())] = &[
+        ("removal_and_insertion_animate", removal_and_insertion_animate),
+        ("moves_keep_their_row", moves_keep_their_row),
+        ("selection_passes_through", selection_passes_through),
+        ("arrivals_from_out_of_view", arrivals_from_out_of_view),
+        ("scrolling_keeps_the_offsets", scrolling_keeps_the_offsets),
+        ("rows_created_mid_flight", rows_created_mid_flight),
+        ("filter_and_sort_models", filter_and_sort_models),
+        ("sections_and_headers", sections_and_headers),
+        ("grid_view_moves_and_reflows", grid_view_moves_and_reflows),
+        ("reduced_motion_fades_only", reduced_motion_fades_only),
+    ];
+    let only = std::env::args().nth(1);
+    for (name, test) in tests {
+        if only.as_deref().is_some_and(|o| !name.contains(o)) {
+            continue;
+        }
+        let before = LOGGED.lock().unwrap().len();
+        test();
+        let mut complaints: Vec<String> = LOGGED.lock().unwrap()[before..].to_vec();
+        complaints.retain(|c| !c.contains("Theme parser error"));
+        assert!(complaints.is_empty(), "{name}: complaints: {complaints:?}");
+        println!("test {name} ... ok");
+    }
+}

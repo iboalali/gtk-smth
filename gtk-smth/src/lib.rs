@@ -121,6 +121,8 @@ mod fast_label;
 mod flow;
 mod layout_manager;
 mod layouts;
+mod list_animator;
+mod list_animator_model;
 pub mod motion;
 mod pane_layout;
 #[cfg(feature = "relm4")]
@@ -136,6 +138,8 @@ pub use layout_manager::{
     LayoutFeatures, Navigation, NavigationContext, Rect, default_navigate,
 };
 pub use layouts::{ChildLayout, TileLayoutKind};
+pub use list_animator::ListAnimator;
+pub use list_animator_model::ListAnimatorModel;
 pub use pane_layout::PaneLayout;
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
 
@@ -154,6 +158,8 @@ pub fn init() {
     FlowLayout::static_type();
     PaneLayout::static_type();
     FastLabel::static_type();
+    ListAnimator::static_type();
+    ListAnimatorModel::static_type();
     SizeMode::static_type();
     TileLayoutKind::static_type();
     LayoutFeatures::static_type();

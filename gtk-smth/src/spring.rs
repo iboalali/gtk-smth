@@ -146,6 +146,11 @@ impl Spring {
         self.target
     }
 
+    /// A spring at `value` with `velocity` at time `start`, heading for `target`.
+    pub(crate) fn moving(params: SpringParams, start: f64, target: f64, value: f64, velocity: f64) -> Self {
+        Self { target, d0: value - target, v0: velocity, start, params }
+    }
+
     /// The parameters of the current segment.
     pub fn params(&self) -> SpringParams {
         self.params

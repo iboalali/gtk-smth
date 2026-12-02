@@ -22,3 +22,7 @@ relm4 = { version = "0.11", default-features = false, optional = true }
 [[test]]
 name = "widget"
 harness = false
+
+[[test]]
+name = "list_animator"
+harness = false

@@ -1,0 +1,1409 @@
+//! `ListAnimator`: animates a stock `GtkListView` or `GtkGridView` from outside, the way
+//! Android's `ItemAnimator` animates a `RecyclerView`.
+//!
+//! GTK keeps doing everything a list view does: it creates widgets only for the rows near
+//! the visible part and recycles them, scrolls, selects (clicks, keyboard, rubber band),
+//! moves keyboard focus, draws sections, and gives assistive technologies the list. The
+//! animator only changes where rows are *drawn* for a moment after a change:
+//!
+//! - **Before** the list view hears of a change to its model (the animator puts a
+//!   pass-through model, [`ListAnimatorModel`], under it), the animator notes where every
+//!   row is drawn, keyed by the row's *item* (rows are recycled, so a row widget says
+//!   nothing about which item it shows next), and takes a picture of each row.
+//! - **After** the list view has laid the rows out again (the animator is the list view's
+//!   ancestor, so its own allocation runs right after the list view's), every row whose
+//!   item was drawn somewhere else gets a transform from the old place to the new one,
+//!   sprung to zero with the crate's springs. New items grow and fade in. Items that went
+//!   away are drawn as their pictures, fading and shrinking on the animator's own layer
+//!   above the scrolled window. Items that moved out of view slide out as pictures; items
+//!   that come into view from further away slide in from the edge they come from.
+//! - Rows the list view creates while an animation runs (scrolling, the gap a removal
+//!   leaves) start mid-flight, from where the change would have put them.
+//!
+//! The transform goes on the list view's own row widget (`GtkListItemWidget`), so the row's
+//! selection and hover background, its focus ring and its click area move with it. GTK
+//! resets that transform whenever the list view lays its rows out (scrolling does); the
+//! animator puts it back in the same frame.
+//!
+//! What it needs: a `GtkListView` or `GtkGridView` inside the animator (usually in a
+//! `GtkScrolledWindow` that is the animator's child), with `GtkSignalListItemFactory`s (the
+//! animator connects to their `bind` and `unbind` to learn which row shows which item;
+//! relm4's typed views use them too). [`ListAnimator::set_list`] wraps the list view's
+//! model; the app keeps its own selection model and items.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+
+use crate::layout_manager::Rect;
+use crate::list_animator_model::{Change, ListAnimatorModel};
+use crate::motion::{self, MotionLevel, Preset};
+use crate::spring::{Spring, SpringParams};
+
+/// `shown` runs from 0 (gone) to this (fully there); percent, so the springs' settle
+/// threshold (0.1) is fine-grained enough.
+const SHOWN: f64 = 100.0;
+/// The scale of a row that has just come in or is about to vanish.
+const EXIT_SCALE: f64 = 0.8;
+/// Offsets below this (pixels) don't animate.
+const MIN_MOVE: f64 = 0.5;
+
+/// Opacity and scale for a `shown` value.
+fn fade(shown: f64) -> (f64, f64) {
+    let p = (shown / SHOWN).clamp(0.0, 1.0);
+    (p, EXIT_SCALE + (1.0 - EXIT_SCALE) * p)
+}
+
+/// An object's identity while a reference to it is held somewhere.
+type Ptr = usize;
+
+fn ptr(object: &glib::Object) -> Ptr {
+    object.as_ptr() as Ptr
+}
+
+/// What a row shows: an item, or the header of the section that starts with an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    Row(Ptr),
+    Header(Ptr),
+}
+
+/// A row the list view has bound: a `GtkListItem` (or `GtkListHeader`) and what we know
+/// about its widget.
+struct Bound {
+    /// The `GtkListItem` or `GtkListHeader`.
+    object: glib::Object,
+    /// What it shows, from `bind`; holds the item.
+    item: Option<glib::Object>,
+    header: bool,
+    /// The last change generation this row was looked at in.
+    seen: u64,
+    /// Where the list view put the row widget (its allocation in list coordinates).
+    base: Option<Rect>,
+    /// Where the row's content origin and a second point ended up after we last moved it,
+    /// to tell whether the list view has laid it out again since.
+    applied: Option<[f32; 4]>,
+    /// We changed its transform or opacity.
+    touched: bool,
+}
+
+impl Bound {
+    fn key(&self) -> Option<Key> {
+        let item = ptr(self.item.as_ref()?);
+        Some(if self.header { Key::Header(item) } else { Key::Row(item) })
+    }
+
+    fn widget(&self) -> Option<gtk::Widget> {
+        self.object.property::<Option<gtk::Widget>>("child")?.parent()
+    }
+
+    /// The item's position (a header: its section's first item).
+    fn position(&self) -> u32 {
+        self.object.property::<u32>(if self.header { "start" } else { "position" })
+    }
+}
+
+/// A running animation of one item's row, as an offset from where the list view puts it.
+#[derive(Clone, Copy, Debug)]
+struct Anim {
+    dx: Spring,
+    dy: Spring,
+    shown: Spring,
+    /// Grow while fading in (off at reduced motion: opacity only).
+    scale: bool,
+}
+
+impl Anim {
+    fn still() -> Self {
+        Self { dx: Spring::at_rest(0.0), dy: Spring::at_rest(0.0), shown: Spring::at_rest(SHOWN), scale: false }
+    }
+
+    fn offset(&self, now: f64) -> (f64, f64) {
+        (self.dx.value(now), self.dy.value(now))
+    }
+
+    fn settled(&self, now: f64) -> bool {
+        self.dx.is_settled(now) && self.dy.is_settled(now) && self.shown.is_settled(now)
+    }
+}
+
+/// A picture of a row whose item went away or out of view, drawn above the list.
+struct Ghost {
+    key: Key,
+    image: gdk::Paintable,
+    /// Where it was, in list coordinates, at scroll position `scroll`.
+    rect: Rect,
+    scroll: (f64, f64),
+    dx: Spring,
+    dy: Spring,
+    shown: Spring,
+    scale: bool,
+}
+
+impl Ghost {
+    fn settled(&self, now: f64) -> bool {
+        self.dx.is_settled(now) && self.dy.is_settled(now) && self.shown.is_settled(now)
+    }
+
+    /// Where it is drawn now, in list coordinates.
+    fn drawn(&self, now: f64, scroll: (f64, f64)) -> Rect {
+        Rect::new(
+            self.rect.x + self.dx.value(now) - (scroll.0 - self.scroll.0),
+            self.rect.y + self.dy.value(now) - (scroll.1 - self.scroll.1),
+            self.rect.w,
+            self.rect.h,
+        )
+    }
+}
+
+/// Where rows were drawn just before a change (or a resize).
+struct Capture {
+    /// Drawn place, position in the model, picture.
+    rows: HashMap<Key, (Rect, u32, Option<gdk::Paintable>)>,
+    /// The model's items before the change; `None` for a resize.
+    before: Option<Vec<glib::Object>>,
+    view: Rect,
+}
+
+/// The last change, kept while its animations run, for rows created mid-flight.
+struct Record {
+    generation: u64,
+    start: f64,
+    before: Rc<Vec<glib::Object>>,
+    old_index: OnceCell<HashMap<Ptr, u32>>,
+    lattice: Option<Lattice>,
+    /// The list's scroll position right after the change was laid out.
+    scroll: (f64, f64),
+    view: Rect,
+}
+
+impl Record {
+    fn old_index(&self, item: Ptr) -> Option<u32> {
+        self.old_index.get_or_init(|| index_map(&self.before)).get(&item).copied()
+    }
+}
+
+fn index_map(items: &[glib::Object]) -> HashMap<Ptr, u32> {
+    items.iter().enumerate().map(|(i, o)| (ptr(o), i as u32)).collect()
+}
+
+/// Guesses where an item at a position is (or was) drawn from the rows that are: the rows
+/// sit on a grid of `cols` columns (1 in a list view) and lines a fixed distance apart, as
+/// in a `GtkGridView`; a `GtkListView` with rows of different heights gets the mean
+/// distance. Positions near a known row are guessed best.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Lattice {
+    vertical: bool,
+    rtl: bool,
+    /// The columns' starts across the main direction, smallest first.
+    crosses: Vec<f64>,
+    /// Main-direction distance from one line to the next (negative when positions run
+    /// backwards, as in a horizontal list right to left).
+    pitch: f64,
+    /// Known positions and their main-direction start, by position.
+    known: Vec<(u32, f64)>,
+}
+
+impl Lattice {
+    /// From rows' positions and outer boxes. `None` without rows.
+    pub(crate) fn new(rows: &[(u32, Rect)], vertical: bool, rtl: bool) -> Option<Self> {
+        if rows.is_empty() {
+            return None;
+        }
+        let main = |r: &Rect| if vertical { r.y } else { r.x };
+        let cross = |r: &Rect| if vertical { r.x } else { r.y };
+        let mut crosses: Vec<f64> = Vec::new();
+        for (_, r) in rows {
+            let c = cross(r);
+            if !crosses.iter().any(|&k| (k - c).abs() < 1.0) {
+                crosses.push(c);
+            }
+        }
+        crosses.sort_by(f64::total_cmp);
+        let cols = crosses.len() as u32;
+        let mut known: Vec<(u32, f64)> = rows.iter().map(|(i, r)| (*i, main(r))).collect();
+        known.sort_by_key(|k| k.0);
+        known.dedup_by_key(|k| k.0);
+        let (first, last) = (known[0], known[known.len() - 1]);
+        let lines = (last.0 / cols) as f64 - (first.0 / cols) as f64;
+        let pitch = if lines > 0.0 {
+            (last.1 - first.1) / lines
+        } else {
+            // One line: a row's own size is the best guess.
+            rows.iter().map(|(_, r)| if vertical { r.h } else { r.w }).fold(0.0, f64::max)
+        };
+        Some(Self { vertical, rtl, crosses, pitch, known })
+    }
+
+    pub(crate) fn columns(&self) -> usize {
+        self.crosses.len()
+    }
+
+    /// The guessed top left corner of the item at `position`.
+    pub(crate) fn estimate(&self, position: u32) -> (f64, f64) {
+        let cols = self.crosses.len() as u32;
+        let near = match self.known.binary_search_by_key(&position, |k| k.0) {
+            Ok(n) => self.known[n],
+            Err(n) => {
+                let below = n.checked_sub(1).map(|k| self.known[k]);
+                let above = self.known.get(n).copied();
+                match (below, above) {
+                    (Some(b), Some(a)) => {
+                        if position - b.0 <= a.0 - position {
+                            b
+                        } else {
+                            a
+                        }
+                    }
+                    (Some(b), None) => b,
+                    (None, Some(a)) => a,
+                    (None, None) => unreachable!("a lattice has known positions"),
+                }
+            }
+        };
+        let main = near.1 + ((position / cols) as f64 - (near.0 / cols) as f64) * self.pitch;
+        let col = (position % cols) as usize;
+        let rank = if self.rtl && self.vertical { self.crosses.len() - 1 - col } else { col };
+        let cross = self.crosses[rank];
+        if self.vertical { (cross, main) } else { (main, cross) }
+    }
+}
+
+/// Keep a guessed place within one row's size of the view, so a row coming from far away
+/// slides in from the edge instead of racing across thousands of pixels. Returns whether
+/// the place is outside the view.
+fn clamp_outside(place: &mut (f64, f64), size: (f64, f64), view: Rect, vertical: bool) -> bool {
+    let (p, s, len) = if vertical { (&mut place.1, size.1, view.h) } else { (&mut place.0, size.0, view.w) };
+    if *p >= len {
+        *p = len;
+        true
+    } else if *p + s <= 0.0 {
+        *p = -s;
+        true
+    } else {
+        false
+    }
+}
+
+mod imp {
+    use super::*;
+
+    pub struct ListAnimator {
+        /// The widget inside, usually a `GtkScrolledWindow` with the list view.
+        pub(super) child: RefCell<Option<gtk::Widget>>,
+        /// The `GtkListView` or `GtkGridView` to animate, somewhere inside `child`.
+        pub(super) list: RefCell<Option<gtk::Widget>>,
+        /// Animation speed: 1 is normal, 0.2 a fifth (to watch), 0 stops them.
+        pub(super) time_scale: Cell<f64>,
+        pub(super) spring: Cell<SpringParams>,
+        pub(super) model: RefCell<Option<ListAnimatorModel>>,
+        /// Handlers on the list view, and on its factories (with the factory).
+        pub(super) list_handlers: RefCell<Vec<glib::SignalHandlerId>>,
+        pub(super) factory_handlers: RefCell<Vec<(glib::Object, Vec<glib::SignalHandlerId>)>>,
+        pub(super) bound: RefCell<HashMap<Ptr, Bound>>,
+        pub(super) anims: RefCell<HashMap<Key, Anim>>,
+        pub(super) ghosts: RefCell<Vec<Ghost>>,
+        pub(super) capture: RefCell<Option<Capture>>,
+        pub(super) record: RefCell<Option<Record>>,
+        pub(super) generation: Cell<u64>,
+        /// Animation time in seconds (frame time scaled by `time_scale`).
+        pub(super) now: Cell<f64>,
+        pub(super) last_frame_time: Cell<Option<i64>>,
+        pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
+        pub(super) last_size: Cell<(i32, i32)>,
+        pub(super) drawn_size: Cell<(i32, i32)>,
+        pub(super) warned: Cell<bool>,
+    }
+
+    impl Default for ListAnimator {
+        fn default() -> Self {
+            Self {
+                child: RefCell::default(),
+                list: RefCell::default(),
+                time_scale: Cell::new(1.0),
+                spring: Cell::new(Preset::Layout.params()),
+                model: RefCell::default(),
+                list_handlers: RefCell::default(),
+                factory_handlers: RefCell::default(),
+                bound: RefCell::default(),
+                anims: RefCell::default(),
+                ghosts: RefCell::default(),
+                capture: RefCell::default(),
+                record: RefCell::default(),
+                generation: Cell::new(0),
+                now: Cell::new(0.0),
+                last_frame_time: Cell::new(None),
+                tick: RefCell::default(),
+                last_size: Cell::new((0, 0)),
+                drawn_size: Cell::new((-1, -1)),
+                warned: Cell::new(false),
+            }
+        }
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for ListAnimator {
+        const NAME: &'static str = "SmthListAnimator";
+        type Type = super::ListAnimator;
+        type ParentType = gtk::Widget;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_css_name("listanimator");
+            // Not in the accessibility tree itself: the list view is what matters.
+            klass.set_accessible_role(gtk::AccessibleRole::Generic);
+        }
+    }
+
+    impl ObjectImpl for ListAnimator {
+        fn properties() -> &'static [glib::ParamSpec] {
+            static PROPS: std::sync::OnceLock<Vec<glib::ParamSpec>> = std::sync::OnceLock::new();
+            PROPS.get_or_init(|| {
+                vec![
+                    glib::ParamSpecObject::builder::<gtk::Widget>("child").explicit_notify().build(),
+                    glib::ParamSpecObject::builder::<gtk::Widget>("list").explicit_notify().build(),
+                    glib::ParamSpecDouble::builder("time-scale").minimum(0.0).maximum(100.0).default_value(1.0).explicit_notify().build(),
+                ]
+            })
+        }
+
+        fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+            match pspec.name() {
+                "child" => self.set_child(value.get().unwrap()),
+                "list" => self.set_list(value.get().unwrap()),
+                "time-scale" => self.set_time_scale(value.get().unwrap()),
+                _ => unreachable!(),
+            }
+        }
+
+        fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+            match pspec.name() {
+                "child" => self.child.borrow().to_value(),
+                "list" => self.list.borrow().to_value(),
+                "time-scale" => self.time_scale.get().to_value(),
+                _ => unreachable!(),
+            }
+        }
+
+        fn dispose(&self) {
+            self.set_list(None);
+            if let Some(child) = self.child.take() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for ListAnimator {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            self.child.borrow().as_ref().map_or(gtk::SizeRequestMode::ConstantSize, |c| c.request_mode())
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            match self.child.borrow().as_ref() {
+                Some(child) if child.should_layout() => child.measure(orientation, for_size),
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            let old_size = self.last_size.replace((width, height));
+            // Only a size that was drawn: no animation when the window first opens.
+            if old_size != (width, height) && self.drawn_size.get() == old_size && self.capture.borrow().is_none() && self.moves() {
+                // A grid view may get another column count: note where rows are.
+                self.capture_rows(None);
+            }
+            let child = self.child.borrow().clone();
+            if let Some(child) = child
+                && child.should_layout()
+            {
+                child.allocate(width, height, baseline, None);
+            }
+            self.after_layout();
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            self.drawn_size.set((obj.width(), obj.height()));
+            if let Some(child) = self.child.borrow().as_ref() {
+                obj.snapshot_child(child, snapshot);
+            }
+            let ghosts = self.ghosts.borrow();
+            let list = self.list.borrow().clone();
+            let (Some(list), false) = (list, ghosts.is_empty()) else { return };
+            let Some(bounds) = list.compute_bounds(&*obj) else { return };
+            let Some(origin) = list.compute_point(&*obj, &graphene::Point::new(0.0, 0.0)) else { return };
+            let now = self.now.get();
+            let scroll = scroll_of(&list);
+            // Above the scrolled window, but only over the list view, as its rows are.
+            snapshot.push_clip(&bounds);
+            for ghost in ghosts.iter() {
+                let (opacity, scale) = fade(ghost.shown.value(now));
+                if opacity <= 0.0 {
+                    continue;
+                }
+                let scale = if ghost.scale { scale } else { 1.0 };
+                let r = ghost.drawn(now, scroll);
+                snapshot.save();
+                snapshot.translate(&graphene::Point::new(origin.x() + r.x as f32, origin.y() + r.y as f32));
+                if scale != 1.0 {
+                    snapshot.translate(&graphene::Point::new((r.w / 2.0) as f32, (r.h / 2.0) as f32));
+                    snapshot.scale(scale as f32, scale as f32);
+                    snapshot.translate(&graphene::Point::new((-r.w / 2.0) as f32, (-r.h / 2.0) as f32));
+                }
+                snapshot.push_opacity(opacity);
+                ghost.image.snapshot(snapshot, r.w, r.h);
+                snapshot.pop();
+                snapshot.restore();
+            }
+            snapshot.pop();
+        }
+
+        fn unmap(&self) {
+            // Nothing is drawn while unmapped: finish everything.
+            self.finish();
+            self.parent_unmap();
+        }
+    }
+
+    impl ListAnimator {
+        pub(super) fn set_child(&self, child: Option<gtk::Widget>) {
+            if *self.child.borrow() == child {
+                return;
+            }
+            if let Some(old) = self.child.take() {
+                old.unparent();
+            }
+            if let Some(child) = &child {
+                child.set_parent(&*self.obj());
+            }
+            self.child.replace(child);
+            self.obj().notify("child");
+        }
+
+        pub(super) fn set_time_scale(&self, value: f64) {
+            if self.time_scale.replace(value) != value {
+                self.obj().notify("time-scale");
+            }
+        }
+
+        pub(super) fn set_list(&self, list: Option<gtk::Widget>) {
+            if *self.list.borrow() == list {
+                return;
+            }
+            if let Some(list) = &list
+                && !(list.is::<gtk::ListView>() || list.is::<gtk::GridView>())
+            {
+                glib::g_critical!("ListAnimator", "ListAnimator animates a GtkListView or a GtkGridView, not a {}", list.type_().name());
+                return;
+            }
+            self.finish();
+            if let Some(old) = self.list.take() {
+                for id in self.list_handlers.take() {
+                    old.disconnect(id);
+                }
+                self.disconnect_factories();
+                // Give the list view its own model back.
+                if let Some(model) = self.model.take() {
+                    model.set_hook(None);
+                    let inner = model.model().and_then(|m| m.downcast::<gtk::SelectionModel>().ok());
+                    if old.property::<Option<gtk::SelectionModel>>("model").as_ref() == Some(model.upcast_ref()) {
+                        old.set_property("model", inner);
+                    }
+                }
+            }
+            self.bound.borrow_mut().clear();
+            self.list.replace(list.clone());
+            if let Some(list) = &list {
+                self.wrap_model(list);
+                self.connect_factories(list);
+                let weak = self.obj().downgrade();
+                let ids = vec![
+                    list.connect_notify_local(Some("model"), move |list, _| {
+                        if let Some(obj) = weak.upgrade() {
+                            obj.imp().wrap_model(list);
+                        }
+                    }),
+                    {
+                        let weak = self.obj().downgrade();
+                        list.connect_notify_local(Some("factory"), move |list, _| {
+                            if let Some(obj) = weak.upgrade() {
+                                obj.imp().connect_factories(list);
+                            }
+                        })
+                    },
+                ];
+                let mut ids = ids;
+                if list.find_property("header-factory").is_some() {
+                    let weak = self.obj().downgrade();
+                    ids.push(list.connect_notify_local(Some("header-factory"), move |list, _| {
+                        if let Some(obj) = weak.upgrade() {
+                            obj.imp().connect_factories(list);
+                        }
+                    }));
+                }
+                // While rows are moved, the list view lays them out again when it scrolls;
+                // put the offsets back in the same frame.
+                for name in ["hadjustment", "vadjustment"] {
+                    let weak = self.obj().downgrade();
+                    ids.push(list.connect_notify_local(Some(name), move |list, _| {
+                        if let Some(obj) = weak.upgrade() {
+                            obj.imp().watch_adjustments(list);
+                        }
+                    }));
+                }
+                self.list_handlers.replace(ids);
+                self.watch_adjustments(list);
+            }
+            self.obj().notify("list");
+        }
+
+        /// Put a `ListAnimatorModel` between the list view and its model (again, if the
+        /// app set a new one).
+        fn wrap_model(&self, list: &gtk::Widget) {
+            let current = list.property::<Option<gtk::SelectionModel>>("model");
+            if let Some(current) = &current
+                && let Some(ours) = current.downcast_ref::<ListAnimatorModel>()
+                && self.model.borrow().as_ref() == Some(ours)
+            {
+                return;
+            }
+            if let Some(old) = self.model.take() {
+                old.set_hook(None);
+            }
+            let Some(current) = current else { return };
+            let model = match current.downcast::<ListAnimatorModel>() {
+                Ok(model) => model,
+                Err(current) => ListAnimatorModel::new(Some(&current)),
+            };
+            let weak = self.obj().downgrade();
+            model.set_hook(Some(Rc::new(move |change: &Change<'_>| {
+                if let Some(obj) = weak.upgrade() {
+                    obj.imp().before_change(change);
+                }
+            })));
+            self.model.replace(Some(model.clone()));
+            if list.property::<Option<gtk::SelectionModel>>("model").as_ref() != Some(model.upcast_ref()) {
+                list.set_property("model", &model);
+            }
+        }
+
+        fn disconnect_factories(&self) {
+            for (factory, ids) in self.factory_handlers.take() {
+                for id in ids {
+                    factory.disconnect(id);
+                }
+            }
+        }
+
+        /// Learn which row shows which item from the factories' `bind` and `unbind`.
+        fn connect_factories(&self, list: &gtk::Widget) {
+            self.disconnect_factories();
+            self.bound.borrow_mut().clear();
+            let mut names = vec!["factory"];
+            if list.find_property("header-factory").is_some() {
+                names.push("header-factory");
+            }
+            let mut rebind = false;
+            for name in names {
+                let Some(factory) = list.property::<Option<gtk::ListItemFactory>>(name) else { continue };
+                let Some(signals) = factory.downcast_ref::<gtk::SignalListItemFactory>() else {
+                    if !self.warned.replace(true) {
+                        glib::g_warning!(
+                            "ListAnimator",
+                            "ListAnimator needs a GtkSignalListItemFactory to know which row shows which item; the list's {name} is a {}",
+                            factory.type_().name()
+                        );
+                    }
+                    continue;
+                };
+                let header = name == "header-factory";
+                let weak = self.obj().downgrade();
+                let bind = signals.connect_bind(move |_, object| {
+                    if let Some(obj) = weak.upgrade() {
+                        obj.imp().bind(object, header);
+                    }
+                });
+                let weak = self.obj().downgrade();
+                let unbind = signals.connect_unbind(move |_, object| {
+                    if let Some(obj) = weak.upgrade() {
+                        obj.imp().unbind(object);
+                    }
+                });
+                self.factory_handlers.borrow_mut().push((factory.clone().upcast(), vec![bind, unbind]));
+                rebind = true;
+            }
+            // Rows bound before we listened: have the list view bind them again.
+            if rebind && list.first_child().is_some() {
+                let factory = list.property::<Option<gtk::ListItemFactory>>("factory");
+                let handlers = std::mem::take(&mut *self.list_handlers.borrow_mut());
+                list.set_property("factory", None::<gtk::ListItemFactory>);
+                list.set_property("factory", factory);
+                self.list_handlers.replace(handlers);
+            }
+        }
+
+        fn watch_adjustments(&self, list: &gtk::Widget) {
+            for name in ["hadjustment", "vadjustment"] {
+                let Some(adj) = list.property::<Option<gtk::Adjustment>>(name) else { continue };
+                // Once per adjustment.
+                if unsafe { adj.data::<()>("smth-list-animator") }.is_some() {
+                    continue;
+                }
+                unsafe { adj.set_data("smth-list-animator", ()) };
+                let weak = self.obj().downgrade();
+                adj.connect_value_changed(move |_| {
+                    if let Some(obj) = weak.upgrade()
+                        && (obj.imp().is_animating() || !obj.imp().ghosts.borrow().is_empty())
+                    {
+                        obj.queue_allocate();
+                        obj.queue_draw();
+                    }
+                });
+            }
+        }
+
+        fn bind(&self, object: &glib::Object, header: bool) {
+            let item = object.property::<Option<glib::Object>>("item");
+            let mut bound = self.bound.borrow_mut();
+            let entry = bound.entry(ptr(object)).or_insert_with(|| Bound {
+                object: object.clone(),
+                item: None,
+                header,
+                seen: 0,
+                base: None,
+                applied: None,
+                touched: false,
+            });
+            entry.item = item;
+            entry.seen = 0;
+            entry.applied = None;
+        }
+
+        fn unbind(&self, object: &glib::Object) {
+            let removed = self.bound.borrow_mut().remove(&ptr(object));
+            if let Some(b) = removed
+                && b.touched
+                && let Some(widget) = b.widget()
+            {
+                widget.set_opacity(1.0);
+            }
+        }
+
+        pub(super) fn moves(&self) -> bool {
+            motion::level(&*self.obj()) == MotionLevel::Full
+        }
+
+        fn vertical(&self, list: &gtk::Widget) -> bool {
+            list.property::<gtk::Orientation>("orientation") == gtk::Orientation::Vertical
+        }
+
+        /// The outer box of `b`'s widget as drawn now, in list coordinates.
+        fn drawn_rect(&self, b: &Bound, widget: &gtk::Widget, list: &gtk::Widget) -> Option<Rect> {
+            let base = self.current_base(b, widget, list)?;
+            let (dx, dy) = b.key().and_then(|k| self.anims.borrow().get(&k).map(|a| a.offset(self.now.get()))).unwrap_or((0.0, 0.0));
+            Some(Rect::new(base.x + dx, base.y + dy, base.w, base.h))
+        }
+
+        /// Where the list view put `widget`: what we noted, unless it laid it out again.
+        fn current_base(&self, b: &Bound, widget: &gtk::Widget, list: &gtk::Widget) -> Option<Rect> {
+            // The list view hides rows fully out of view and stops laying them out:
+            // their allocation is stale.
+            if widget.parent().as_ref() != Some(list) || !widget.is_child_visible() {
+                return None;
+            }
+            if let (Some(base), Some(applied)) = (b.base, b.applied)
+                && points(widget, list) == Some(applied)
+            {
+                return Some(base);
+            }
+            #[allow(deprecated)]
+            let a = widget.allocation();
+            Some(Rect::new(a.x() as f64, a.y() as f64, a.width() as f64, a.height() as f64))
+        }
+
+        /// Note where every row is drawn (and take its picture, for a model change).
+        fn capture_rows(&self, before: Option<&[glib::Object]>) {
+            let Some(list) = self.list.borrow().clone() else { return };
+            if !list.is_mapped() {
+                return;
+            }
+            let mut rows = HashMap::new();
+            for b in self.bound.borrow().values() {
+                let (Some(key), Some(widget)) = (b.key(), b.widget()) else { continue };
+                if !widget.is_mapped() {
+                    continue;
+                }
+                let Some(rect) = self.drawn_rect(b, &widget, &list) else { continue };
+                let image = before.map(|_| gtk::WidgetPaintable::new(Some(&widget)).current_image());
+                rows.insert(key, (rect, b.position(), image));
+            }
+            let view = Rect::new(0.0, 0.0, list.width() as f64, list.height() as f64);
+            self.capture.replace(Some(Capture { rows, before: before.map(<[glib::Object]>::to_vec), view }));
+        }
+
+        /// The model is about to change: note where rows are drawn, unless this main loop
+        /// turn already did (rows then show other items than where they are drawn).
+        fn before_change(&self, change: &Change<'_>) {
+            let _ = (change.position, change.removed, change.added);
+            if motion::level(&*self.obj()) == MotionLevel::Off {
+                return;
+            }
+            let pending_model_change = self.capture.borrow().as_ref().is_some_and(|c| c.before.is_some());
+            if !pending_model_change {
+                self.capture_rows(Some(change.before));
+            }
+            self.obj().queue_allocate();
+        }
+
+        /// Note where the list view put each row, if it laid it out again.
+        fn refresh_bases(&self, list: &gtk::Widget) {
+            // Rows the list view let go of (unparented) but something else keeps alive:
+            // their `unbind` comes only when they are disposed.
+            self.bound.borrow_mut().retain(|_, b| b.object.property::<Option<gtk::Widget>>("child").is_none_or(|c| c.parent().is_some_and(|row| row.parent().is_some())));
+            for b in self.bound.borrow_mut().values_mut() {
+                let Some(widget) = b.widget() else { continue };
+                let base = self.current_base(b, &widget, list);
+                if base != b.base {
+                    b.base = base;
+                    b.applied = None;
+                }
+            }
+        }
+
+        /// Start a move of `key`'s row from `from` to `base` (outer boxes, list
+        /// coordinates), starting at `start`, keeping a running move's speed.
+        fn start_move(&self, key: Key, from: (f64, f64), base: Rect, start: f64) {
+            let (ox, oy) = (from.0 - base.x, from.1 - base.y);
+            let now = self.now.get();
+            let params = self.spring.get();
+            let mut anims = self.anims.borrow_mut();
+            let anim = anims.entry(key).or_insert_with(Anim::still);
+            let (vx, vy) = (anim.dx.velocity(now), anim.dy.velocity(now));
+            if ox.abs() < MIN_MOVE && oy.abs() < MIN_MOVE && vx == 0.0 && vy == 0.0 {
+                anim.dx = Spring::at_rest(0.0);
+                anim.dy = Spring::at_rest(0.0);
+                return;
+            }
+            anim.dx = Spring::moving(params, start, 0.0, ox, vx);
+            anim.dy = Spring::moving(params, start, 0.0, oy, vy);
+        }
+
+        fn start_fade_in(&self, key: Key, start: f64, scale: bool) {
+            let mut anims = self.anims.borrow_mut();
+            let anim = anims.entry(key).or_insert_with(Anim::still);
+            anim.shown = Spring::moving(self.fade_params(), start, SHOWN, 0.0, 0.0);
+            anim.scale = scale;
+        }
+
+        fn fade_params(&self) -> SpringParams {
+            let (damping, mass, stiffness) = self.spring.get().parts();
+            SpringParams::new(damping.max(1.0), mass, stiffness)
+        }
+
+        /// Carry on from a ghost: its row is back. Returns where the ghost is drawn.
+        fn take_ghost(&self, key: Key) -> Option<(Rect, Spring)> {
+            let mut ghosts = self.ghosts.borrow_mut();
+            let n = ghosts.iter().position(|g| g.key == key)?;
+            let ghost = ghosts.remove(n);
+            let scroll = self.list.borrow().as_ref().map(scroll_of).unwrap_or_default();
+            Some((ghost.drawn(self.now.get(), scroll), ghost.shown))
+        }
+
+        /// Pick up a row from its ghost: from where the ghost is, growing back in.
+        fn adopt(&self, key: Key, ghost: (Rect, Spring), base: Rect) {
+            let now = self.now.get();
+            if self.moves() {
+                self.start_move(key, (ghost.0.x, ghost.0.y), base, now);
+            }
+            let mut anims = self.anims.borrow_mut();
+            let anim = anims.entry(key).or_insert_with(Anim::still);
+            let mut shown = ghost.1;
+            shown.retarget(self.fade_params(), now, SHOWN);
+            anim.shown = shown;
+            anim.scale = self.moves();
+        }
+
+        /// After the list view laid out its rows: start animations for a change, start
+        /// rows created mid-flight, and move every animating row to where it is drawn now.
+        fn after_layout(&self) {
+            let Some(list) = self.list.borrow().clone() else { return };
+            self.refresh_bases(&list);
+            let capture = self.capture.take();
+            let level = motion::level(&*self.obj());
+            if level == MotionLevel::Off || !list.is_mapped() {
+                if capture.is_some() {
+                    self.finish();
+                }
+                return;
+            }
+            let moves = level == MotionLevel::Full;
+            let now = self.now.get();
+            let vertical = self.vertical(&list);
+            let rtl = list.direction() == gtk::TextDirection::Rtl;
+            let scroll = scroll_of(&list);
+
+            if let Some(capture) = capture {
+                match capture.before {
+                    Some(before) => self.animate_change(&list, capture.rows, before, capture.view, vertical, rtl, scroll, moves),
+                    None => self.animate_reflow(&list, &capture.rows, vertical, rtl),
+                }
+            } else {
+                self.start_newcomers(&list, vertical, scroll, moves);
+            }
+            let _ = now;
+            self.apply(&list);
+            if self.is_animating() || !self.ghosts.borrow().is_empty() {
+                self.ensure_tick();
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn animate_change(
+            &self,
+            list: &gtk::Widget,
+            rows: HashMap<Key, (Rect, u32, Option<gdk::Paintable>)>,
+            before: Vec<glib::Object>,
+            view: Rect,
+            vertical: bool,
+            rtl: bool,
+            scroll: (f64, f64),
+            moves: bool,
+        ) {
+            let generation = self.generation.get() + 1;
+            self.generation.set(generation);
+            let now = self.now.get();
+            let before = Rc::new(before);
+            let lattice_before = {
+                let points: Vec<(u32, Rect)> =
+                    rows.iter().filter(|(k, _)| matches!(k, Key::Row(_))).map(|(_, (r, i, _))| (*i, *r)).collect();
+                Lattice::new(&points, vertical, rtl)
+            };
+            let record = Record {
+                generation,
+                start: now,
+                before: before.clone(),
+                old_index: OnceCell::new(),
+                lattice: lattice_before.clone(),
+                scroll,
+                view,
+            };
+
+            // Rows there now.
+            let mut present: HashSet<Key> = HashSet::new();
+            let mut after_points = Vec::new();
+            let now_rows: Vec<(Key, Rect, u32)> = {
+                let mut bound = self.bound.borrow_mut();
+                bound
+                    .values_mut()
+                    .filter_map(|b| {
+                        let key = b.key()?;
+                        let base = b.base?;
+                        b.seen = generation;
+                        Some((key, base, b.position()))
+                    })
+                    .collect()
+            };
+            for (key, base, position) in &now_rows {
+                present.insert(*key);
+                if matches!(key, Key::Row(_)) {
+                    after_points.push((*position, *base));
+                }
+                if let Some((from, _, _)) = rows.get(key) {
+                    if moves {
+                        self.start_move(*key, (from.x, from.y), *base, now);
+                    }
+                    continue;
+                }
+                if let Some(ghost) = self.take_ghost(*key) {
+                    self.adopt(*key, ghost, *base);
+                    continue;
+                }
+                let item = match key {
+                    Key::Row(p) | Key::Header(p) => *p,
+                };
+                match (record.old_index(item), key) {
+                    // In the model before, but not drawn: it comes from out of view.
+                    (Some(old), Key::Row(_)) if moves => {
+                        if let Some(lattice) = &lattice_before {
+                            let mut from = lattice.estimate(old);
+                            clamp_outside(&mut from, (base.w, base.h), view, vertical);
+                            self.start_move(*key, from, *base, now);
+                        }
+                    }
+                    (Some(_), _) => {}
+                    // New: grow in.
+                    (None, _) => self.start_fade_in(*key, now, moves),
+                }
+            }
+
+            // Rows gone: removed, or moved out of view.
+            let gone: Vec<_> = rows.into_iter().filter(|(k, _)| !present.contains(k)).collect();
+            if !gone.is_empty() {
+                let model = self.model.borrow().clone();
+                let new_index = model.map(|m| index_map(&m.items())).unwrap_or_default();
+                let lattice_after = Lattice::new(&after_points, vertical, rtl);
+                let fade = self.fade_params();
+                let params = self.spring.get();
+                let mut ghosts = self.ghosts.borrow_mut();
+                for (key, (rect, _, image)) in gone {
+                    let Some(image) = image else { continue };
+                    self.anims.borrow_mut().remove(&key);
+                    ghosts.retain(|g| g.key != key);
+                    let mut ghost = Ghost {
+                        key,
+                        image,
+                        rect,
+                        scroll,
+                        dx: Spring::at_rest(0.0),
+                        dy: Spring::at_rest(0.0),
+                        shown: Spring::moving(fade, now, 0.0, SHOWN, 0.0),
+                        scale: moves,
+                    };
+                    if let (Key::Row(item), true, Some(lattice)) = (key, moves, &lattice_after)
+                        && let Some(&index) = new_index.get(&item)
+                    {
+                        // Still there, out of view: slide out towards it.
+                        let mut to = lattice.estimate(index);
+                        if clamp_outside(&mut to, (rect.w, rect.h), view, vertical) {
+                            ghost.dx = Spring::moving(params, now, to.0 - rect.x, 0.0, 0.0);
+                            ghost.dy = Spring::moving(params, now, to.1 - rect.y, 0.0, 0.0);
+                            ghost.shown = Spring::at_rest(SHOWN);
+                            ghost.scale = false;
+                        }
+                    }
+                    ghosts.push(ghost);
+                }
+            }
+            let _ = list;
+            self.record.replace(Some(record));
+        }
+
+        /// A resize: a grid view that changed its column count moves its rows there.
+        fn animate_reflow(&self, list: &gtk::Widget, rows: &HashMap<Key, (Rect, u32, Option<gdk::Paintable>)>, vertical: bool, rtl: bool) {
+            let points = |iter: &mut dyn Iterator<Item = (u32, Rect)>| -> Vec<(u32, Rect)> { iter.collect() };
+            let before = points(&mut rows.iter().filter(|(k, _)| matches!(k, Key::Row(_))).map(|(_, (r, i, _))| (*i, *r)));
+            let now_rows: Vec<(Key, Rect, u32)> =
+                self.bound.borrow().values().filter_map(|b| Some((b.key()?, b.base?, b.position()))).collect();
+            let after = points(&mut now_rows.iter().filter(|(k, _, _)| matches!(k, Key::Row(_))).map(|(_, r, i)| (*i, *r)));
+            let cols = |p: &[(u32, Rect)]| Lattice::new(p, vertical, rtl).map(|l| l.columns());
+            if !list.is::<gtk::GridView>() || cols(&before) == cols(&after) {
+                return;
+            }
+            let now = self.now.get();
+            for (key, base, _) in now_rows {
+                if let Some((from, _, _)) = rows.get(&key) {
+                    self.start_move(key, (from.x, from.y), base, now);
+                }
+            }
+        }
+
+        /// Rows the list view created since the last change while it still animates (by
+        /// scrolling, or to fill a gap): start them mid-flight.
+        fn start_newcomers(&self, list: &gtk::Widget, vertical: bool, scroll: (f64, f64), moves: bool) {
+            let record = self.record.borrow();
+            let Some(record) = record.as_ref() else { return };
+            let now = self.now.get();
+            let fresh: Vec<(Key, Rect, u32)> = {
+                let mut bound = self.bound.borrow_mut();
+                bound
+                    .values_mut()
+                    .filter(|b| b.seen < record.generation)
+                    .filter_map(|b| {
+                        // Rows the list view hides (out of view) count once it shows them.
+                        let base = b.base?;
+                        b.seen = record.generation;
+                        Some((b.key()?, base, b.position()))
+                    })
+                    .collect()
+            };
+            for (key, base, position) in fresh {
+                if self.anims.borrow().contains_key(&key) {
+                    continue;
+                }
+                if let Some(ghost) = self.take_ghost(key) {
+                    self.adopt(key, ghost, base);
+                    continue;
+                }
+                let Key::Row(item) = key else { continue };
+                match record.old_index(item) {
+                    None => {
+                        // New in that change: growing in.
+                        if !Spring::moving(self.fade_params(), record.start, SHOWN, 0.0, 0.0).is_settled(now) {
+                            self.start_fade_in(key, record.start, moves);
+                        }
+                    }
+                    Some(old) if old != position && moves => {
+                        let Some(lattice) = &record.lattice else { continue };
+                        let from = lattice.estimate(old);
+                        // The lattice is in the view as it was right after the change.
+                        let from = (from.0 - (scroll.0 - record.scroll.0), from.1 - (scroll.1 - record.scroll.1));
+                        // From far away: no further than a view's length.
+                        let len = if vertical { record.view.h } else { record.view.w };
+                        let (ox, oy) = ((from.0 - base.x).clamp(-len, len), (from.1 - base.y).clamp(-len, len));
+                        let probe = Spring::moving(self.spring.get(), record.start, 0.0, if vertical { oy } else { ox }, 0.0);
+                        if !probe.is_settled(now) {
+                            self.start_move(key, (base.x + ox, base.y + oy), base, record.start);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            let _ = list;
+        }
+
+        /// Move every animating row to where it is drawn now; put finished ones back.
+        fn apply(&self, list: &gtk::Widget) {
+            let now = self.now.get();
+            let anims = self.anims.borrow();
+            for b in self.bound.borrow_mut().values_mut() {
+                let Some(widget) = b.widget() else { continue };
+                if widget.parent().as_ref() != Some(list) {
+                    continue;
+                }
+                let Some(base) = b.base else {
+                    // Hidden by the list view: it lays it out again when it shows it.
+                    if b.touched {
+                        widget.set_opacity(1.0);
+                        b.touched = false;
+                        b.applied = None;
+                    }
+                    continue;
+                };
+                let anim = b.key().and_then(|k| anims.get(&k).copied());
+                match anim {
+                    Some(anim) => {
+                        let (dx, dy) = anim.offset(now);
+                        let (opacity, scale) = fade(anim.shown.value(now));
+                        let scale = if anim.scale { scale } else { 1.0 };
+                        place(&widget, base, dx, dy, scale);
+                        widget.set_opacity(opacity);
+                        b.applied = points(&widget, list);
+                        b.touched = true;
+                    }
+                    None if b.touched => {
+                        place(&widget, base, 0.0, 0.0, 1.0);
+                        widget.set_opacity(1.0);
+                        b.applied = None;
+                        b.touched = false;
+                    }
+                    None => {}
+                }
+            }
+        }
+
+        pub(super) fn is_animating(&self) -> bool {
+            !self.anims.borrow().is_empty()
+        }
+
+        fn ensure_tick(&self) {
+            if self.tick.borrow().is_some() {
+                return;
+            }
+            self.last_frame_time.set(None);
+            let id = self.obj().add_tick_callback(|obj, clock| obj.imp().on_tick(clock));
+            self.tick.replace(Some(id));
+        }
+
+        fn on_tick(&self, clock: &gdk::FrameClock) -> glib::ControlFlow {
+            let frame_time = clock.frame_time();
+            if let Some(last) = self.last_frame_time.get() {
+                let dt_us = (frame_time - last).max(0);
+                self.now.set(self.now.get() + dt_us as f64 / 1e6 * self.time_scale.get());
+            }
+            self.last_frame_time.set(Some(frame_time));
+            let now = self.now.get();
+            self.anims.borrow_mut().retain(|_, a| !a.settled(now));
+            let had_ghosts = !self.ghosts.borrow().is_empty();
+            self.ghosts.borrow_mut().retain(|g| !g.settled(now));
+            let touched = self.bound.borrow().values().any(|b| b.touched);
+            let obj = self.obj();
+            if had_ghosts {
+                obj.queue_draw();
+            }
+            if self.anims.borrow().is_empty() && self.ghosts.borrow().is_empty() {
+                if touched {
+                    // One more layout puts the last rows back.
+                    obj.queue_allocate();
+                    return glib::ControlFlow::Continue;
+                }
+                self.record.take();
+                self.tick.take();
+                self.last_frame_time.set(None);
+                return glib::ControlFlow::Break;
+            }
+            obj.queue_allocate();
+            glib::ControlFlow::Continue
+        }
+
+        /// Stop every animation: rows to their places, ghosts gone.
+        pub(super) fn finish(&self) {
+            self.capture.take();
+            self.record.take();
+            self.anims.borrow_mut().clear();
+            self.ghosts.borrow_mut().clear();
+            let list = self.list.borrow().clone();
+            if let Some(list) = list {
+                for b in self.bound.borrow_mut().values_mut() {
+                    if !b.touched {
+                        continue;
+                    }
+                    b.touched = false;
+                    b.applied = None;
+                    if let (Some(widget), Some(base)) = (b.widget(), b.base)
+                        && widget.parent().as_ref() == Some(&list)
+                    {
+                        widget.set_opacity(1.0);
+                        if list.is_mapped() {
+                            place(&widget, base, 0.0, 0.0, 1.0);
+                        }
+                    }
+                }
+            }
+            if let Some(id) = self.tick.take() {
+                id.remove();
+            }
+            self.last_frame_time.set(None);
+            self.obj().queue_draw();
+        }
+    }
+}
+
+/// The list's scroll position.
+fn scroll_of(list: &gtk::Widget) -> (f64, f64) {
+    let value = |name: &str| list.property::<Option<gtk::Adjustment>>(name).map_or(0.0, |a| a.value());
+    (value("hadjustment"), value("vadjustment"))
+}
+
+/// Where two points of a row's content ended up in list coordinates: changes whenever its
+/// transform does.
+fn points(widget: &gtk::Widget, list: &gtk::Widget) -> Option<[f32; 4]> {
+    let a = widget.compute_point(list, &graphene::Point::new(0.0, 0.0))?;
+    let b = widget.compute_point(list, &graphene::Point::new(100.0, 100.0))?;
+    Some([a.x(), a.y(), b.x(), b.y()])
+}
+
+/// Lay a row out where the list view put it (`base`), moved by an offset and scaled
+/// around its middle. The list view does the same with no offset whenever it lays out its
+/// rows; we do it right after it, from our own allocation.
+fn place(widget: &gtk::Widget, base: Rect, dx: f64, dy: f64, scale: f64) {
+    let mut t = gsk::Transform::new().translate(&graphene::Point::new((base.x + dx) as f32, (base.y + dy) as f32));
+    if scale != 1.0 {
+        let (cx, cy) = ((base.w / 2.0) as f32, (base.h / 2.0) as f32);
+        t = t
+            .translate(&graphene::Point::new(cx, cy))
+            .scale(scale as f32, scale as f32)
+            .translate(&graphene::Point::new(-cx, -cy));
+    }
+    widget.allocate(base.w as i32, base.h as i32, -1, Some(t));
+}
+
+glib::wrapper! {
+    /// Animates a stock `GtkListView` or `GtkGridView`: rows glide to new places when the
+    /// model changes, new items grow in, removed ones fade out, while GTK keeps doing the
+    /// virtualization, recycling, scrolling, selection, keyboard navigation, sections and
+    /// accessibility.
+    ///
+    /// Put the list view (usually in its `GtkScrolledWindow`) into the animator with
+    /// [`set_child`](Self::set_child) and tell it which list view to animate with
+    /// [`set_list`](Self::set_list). That wraps the list view's model in a pass-through
+    /// [`ListAnimatorModel`] which hears of each change before the list view does; the
+    /// list view's `model` property then returns it (its `model` is the original). The
+    /// item factory (and a list view's header factory) must be
+    /// `GtkSignalListItemFactory`s.
+    ///
+    /// ```no_run
+    /// use gtk::{gio, prelude::*};
+    /// use gtk_smth::ListAnimator;
+    ///
+    /// # fn f(store: &gio::ListStore, factory: &gtk::SignalListItemFactory) -> gtk::Widget {
+    /// let selection = gtk::MultiSelection::new(Some(store.clone()));
+    /// let list = gtk::ListView::new(Some(selection), Some(factory.clone()));
+    /// let scrolled = gtk::ScrolledWindow::builder().child(&list).build();
+    ///
+    /// let animator = ListAnimator::new();
+    /// animator.set_child(Some(&scrolled));
+    /// animator.set_list(Some(&list));
+    /// // Inserts, removals, moves, filter and sort changes in `store` (or in a
+    /// // GtkFilterListModel / GtkSortListModel over it) now animate.
+    /// # animator.upcast()
+    /// # }
+    /// ```
+    ///
+    /// Moves follow [`motion::level`]: at reduced motion rows go straight to their places
+    /// and only fade in and out; with animations off nothing animates.
+    ///
+    /// How a row is moved: the list view's own row widget gets a transform, so its
+    /// selection background, focus ring and click area move with it. Removed rows and rows
+    /// that move out of view are drawn as pictures on the animator's own layer, clipped to
+    /// the list view. See the repository's TODO for what this approach can't do.
+    pub struct ListAnimator(ObjectSubclass<imp::ListAnimator>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Default for ListAnimator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListAnimator {
+    /// An animator without a child or list.
+    pub fn new() -> Self {
+        glib::Object::new()
+    }
+
+    /// The widget inside: usually the `GtkScrolledWindow` holding the list view.
+    pub fn set_child(&self, child: Option<&impl IsA<gtk::Widget>>) {
+        self.imp().set_child(child.map(|c| c.as_ref().clone()));
+    }
+
+    /// The widget inside.
+    pub fn child(&self) -> Option<gtk::Widget> {
+        self.imp().child.borrow().clone()
+    }
+
+    /// The `GtkListView` or `GtkGridView` to animate, somewhere inside the child (or the
+    /// child itself). Its model is wrapped in a [`ListAnimatorModel`] (the list view's
+    /// `model` property returns the wrapper from then on; a model set later is wrapped
+    /// too), and its factories are watched. `None` gives the list view its model back.
+    pub fn set_list(&self, list: Option<&impl IsA<gtk::Widget>>) {
+        self.imp().set_list(list.map(|l| l.as_ref().clone()));
+    }
+
+    /// The list view it animates.
+    pub fn list(&self) -> Option<gtk::Widget> {
+        self.imp().list.borrow().clone()
+    }
+
+    /// Animation speed: 1 is normal, 0.2 a fifth (to watch them), 0 holds them.
+    pub fn set_time_scale(&self, scale: f64) {
+        self.imp().set_time_scale(scale);
+    }
+
+    /// Animation speed.
+    pub fn time_scale(&self) -> f64 {
+        self.imp().time_scale.get()
+    }
+
+    /// The spring for moves (the fades use the same one, critically damped). Default:
+    /// [`Preset::Layout`].
+    pub fn set_spring(&self, params: impl Into<SpringParams>) {
+        self.imp().spring.set(params.into());
+    }
+
+    /// The spring for moves.
+    pub fn spring(&self) -> SpringParams {
+        self.imp().spring.get()
+    }
+
+    /// Whether rows are moving or fading in (pictures of removed rows aside).
+    pub fn is_animating(&self) -> bool {
+        self.imp().is_animating()
+    }
+
+    /// Jump every animation to its end.
+    pub fn finish(&self) {
+        self.imp().finish();
+        self.queue_allocate();
+    }
+
+    /// The wrapped model the list view shows, as the animator set it (`None` without a
+    /// list).
+    pub fn animator_model(&self) -> Option<ListAnimatorModel> {
+        self.imp().model.borrow().clone()
+    }
+
+    #[doc(hidden)]
+    pub fn row_widget(&self, item: &impl IsA<glib::Object>) -> Option<gtk::Widget> {
+        let key = Key::Row(ptr(item.upcast_ref()));
+        let list = self.imp().list.borrow().clone()?;
+        self.imp().bound.borrow().values().filter(|b| b.key() == Some(key)).filter_map(Bound::widget).find(|w| w.parent().as_ref() == Some(&list))
+    }
+
+    #[doc(hidden)]
+    pub fn n_ghosts(&self) -> usize {
+        self.imp().ghosts.borrow().len()
+    }
+
+    /// For tests: where the row showing `item` is drawn now (its outer box, in list
+    /// coordinates), and where the list view put it.
+    #[doc(hidden)]
+    pub fn row_rects(&self, item: &impl IsA<glib::Object>) -> Option<(Rect, Rect)> {
+        let imp = self.imp();
+        let key = Key::Row(ptr(item.upcast_ref()));
+        let bound = imp.bound.borrow();
+        let base = bound.values().filter(|b| b.key() == Some(key)).find_map(|b| b.base)?;
+        let anim = imp.anims.borrow().get(&key).copied();
+        let (dx, dy) = anim.map_or((0.0, 0.0), |a| a.offset(imp.now.get()));
+        Some((Rect::new(base.x + dx, base.y + dy, base.w, base.h), base))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64, y: f64) -> Rect {
+        Rect::new(x, y, 100.0, 40.0)
+    }
+
+    #[test]
+    fn lattice_of_a_list() {
+        let rows: Vec<(u32, Rect)> = (10..20).map(|i| (i, rect(0.0, (i - 10) as f64 * 40.0 - 15.0))).collect();
+        let l = Lattice::new(&rows, true, false).unwrap();
+        assert_eq!(l.columns(), 1);
+        assert_eq!(l.estimate(12), (0.0, 65.0));
+        assert_eq!(l.estimate(25), (0.0, 585.0));
+        assert_eq!(l.estimate(5), (0.0, -215.0));
+    }
+
+    #[test]
+    fn lattice_of_a_grid() {
+        // Three columns, 120 px apart, lines 50 px apart, positions 6..14 shown.
+        let rows: Vec<(u32, Rect)> = (6..15).map(|i| (i, rect((i % 3) as f64 * 120.0, (i / 3) as f64 * 50.0))).collect();
+        let l = Lattice::new(&rows, true, false).unwrap();
+        assert_eq!(l.columns(), 3);
+        assert_eq!(l.estimate(16), (120.0, 250.0));
+        assert_eq!(l.estimate(0), (0.0, 0.0));
+        // Right to left: position 0 in the rightmost column.
+        let rows: Vec<(u32, Rect)> = (6..15).map(|i| (i, rect((2 - i % 3) as f64 * 120.0, (i / 3) as f64 * 50.0))).collect();
+        let l = Lattice::new(&rows, true, true).unwrap();
+        assert_eq!(l.estimate(16), (120.0, 250.0));
+        assert_eq!(l.estimate(15), (240.0, 250.0));
+    }
+
+    #[test]
+    fn lattice_of_a_horizontal_list_and_one_line() {
+        // Horizontal, right to left: positions run towards smaller x.
+        let rows: Vec<(u32, Rect)> = (0..4).map(|i| (i, rect(300.0 - i as f64 * 100.0, 0.0))).collect();
+        let l = Lattice::new(&rows, false, true).unwrap();
+        assert_eq!(l.estimate(6), (-300.0, 0.0));
+        // A single row: its size is the distance.
+        let l = Lattice::new(&[(3, rect(0.0, 80.0))], true, false).unwrap();
+        assert_eq!(l.estimate(5), (0.0, 160.0));
+        assert!(Lattice::new(&[], true, false).is_none());
+    }
+
+    #[test]
+    fn far_places_are_kept_near_the_view() {
+        let view = Rect::new(0.0, 0.0, 300.0, 400.0);
+        let mut p = (0.0, 9000.0);
+        assert!(clamp_outside(&mut p, (300.0, 40.0), view, true));
+        assert_eq!(p, (0.0, 400.0));
+        let mut p = (0.0, -9000.0);
+        assert!(clamp_outside(&mut p, (300.0, 40.0), view, true));
+        assert_eq!(p, (0.0, -40.0));
+        let mut p = (0.0, 100.0);
+        assert!(!clamp_outside(&mut p, (300.0, 40.0), view, true));
+        assert_eq!(p, (0.0, 100.0));
+    }
+
+    #[test]
+    fn fades() {
+        assert_eq!(fade(SHOWN), (1.0, 1.0));
+        assert_eq!(fade(0.0), (0.0, EXIT_SCALE));
+        assert_eq!(fade(-3.0), (0.0, EXIT_SCALE));
+    }
+}
