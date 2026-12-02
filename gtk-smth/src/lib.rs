@@ -12,6 +12,10 @@
 //!   app's own subclass ([`subclass::prelude::AnimatedLayoutManagerImpl`]). A layout
 //!   answers sizes, places every child with a box, a transform, an opacity and a drawing
 //!   order, and the container animates all of it.
+//! - [`ListAnimator`] animates a stock `GtkListView` or `GtkGridView` from outside, for
+//!   long lists: GTK keeps virtualizing, recycling, scrolling, selecting and the
+//!   accessibility tree; rows glide to their new places after a model change, new ones
+//!   fade in, removed ones fade out.
 //! - [`spring`] has the closed-form springs the container runs on, on their own: a value
 //!   ([`spring::SpringValue`]) stepped by time for custom-drawn canvases, or driven by a
 //!   widget's frame clock ([`spring::SpringAnimation`]), for one number or several
@@ -97,11 +101,12 @@
 //! Every GObject type is prefixed `Smth`, in `.ui` files and introspection:
 //! `SmthAnimatedContainer`, `SmthAnimatedContainerItem`, `SmthAnimatedLayoutManager`,
 //! `SmthTileLayout`, `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`,
-//! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel`, and the
+//! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel`,
+//! `SmthListAnimator`, `SmthListAnimatorModel`, and the
 //! enums and flags `SmthAnimatedContainerSizeMode`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`. Call [`init`] (or each type's `static_type()`) before building
-//! a `.ui` file that names them. The CSS nodes are `animatedcontainer` and
-//! `animatedcontaineritem`.
+//! a `.ui` file that names them. The CSS nodes are `animatedcontainer`,
+//! `animatedcontaineritem` and `listanimator`.
 //!
 //! # Versions
 //!

@@ -4,6 +4,25 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Added
+
+- `ListAnimator`: animates a stock `GtkListView` or `GtkGridView` from outside, the way
+  Android's `ItemAnimator` animates a `RecyclerView`. GTK keeps the virtualization,
+  recycling, scrolling, selection, keyboard navigation, sections and accessibility; after
+  a model change rows glide from their old place to the new one, new rows fade in, removed
+  rows fade out as pictures above the list, rows coming from out of view slide in from the
+  edge and rows going out of view slide out. Rows the list view creates mid-flight
+  (scrolling, a gap filling) start mid-flight; a grid view that changes its column count on
+  resize reflows. Follows `motion::level` (reduced motion: fades only; animations off:
+  nothing). Needs `GtkSignalListItemFactory`s; works with relm4's `TypedListView` /
+  `TypedGridView`.
+- `ListAnimatorModel`: the pass-through list, selection and section model `ListAnimator`
+  puts between the list view and its model, so it hears of each change first.
+- The `long-list` demo: 5000 rows in a list or grid view with filter, sort, shuffle, live
+  changes while scrolling, sections, and a benchmark against the stock list view.
+
 ## 0.1.0 — 2026-12-02
 
 The first version as a library. Until now everything lived in one research crate,

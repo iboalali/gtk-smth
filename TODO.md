@@ -130,16 +130,13 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       animations, selection and accessibility of the non-virtual container: live
       arrivals grow in, deletes fade, filter changes and moves animate, rows keep being
       recycled
-    - [ ] Try first: animate a stock `GtkListView` / `GtkGridView` from outside, the way
-          Android's `ItemAnimator` animates a `RecyclerView`. A wrapper widget per row
-          remembers each item's last on-screen position (keyed by item, not by row
-          widget, since rows are recycled) and springs a transform from old to new
-          place after each layout; new items grow in; removed items are drawn as
-          snapshot ghosts on an overlay above the list. GTK keeps doing the
-          virtualization, scrolling, selection and accessibility. Find out where it
-          breaks (rows created mid-animation, scrolling during a move, items moving
-          off-screen, sections, keyboard focus) before building a virtualized
-          `AnimatedContainer` of our own
+    - [x] Try first: animate a stock `GtkListView` / `GtkGridView` from outside, the way
+          Android's `ItemAnimator` animates a `RecyclerView`: **`ListAnimator`** (with the
+          pass-through `ListAnimatorModel`), `long-list` demo, tests in
+          `gtk-smth/tests/list_animator.rs` and `demos/tests/relm4_list.rs`. Findings below
+    - [ ] Decide with a real app whether a virtualized `AnimatedContainer` is still
+          needed (recommendation in the findings: not for list and grid views)
+
 - [x] **Springs on their own.** `gtk_smth::spring`: `Spring` (one number),
       `SpringValue<T>` stepped by time for canvases that drive many values from one
       tick, `SpringAnimation<T>` on a widget's frame clock with value-changed and settled
@@ -247,6 +244,109 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - The Ring demo layout (3D tilt and perspective on every card) draws at ~8–11 fps in the
   headless software renderer while it turns, against 26–60 for flat layouts: transformed
   nodes in 3D are costly for GSK's software path; check on a GPU renderer
+
+## Findings from animating a stock list view (`ListAnimator`)
+
+How it works: the animator is an ancestor of the list view (usually around its scrolled
+window) and puts a pass-through model (`ListAnimatorModel`: list, selection and section
+model) between the list view and the app's selection model. Before the list view hears
+of a change, the animator notes where each row is drawn, keyed by *item* (from the
+`GtkSignalListItemFactory`'s `bind`/`unbind`), and takes pictures of the rows. Its own
+allocation runs right after the list view's, so it then compares, and moves each row
+widget (`GtkListItemWidget`, GTK's own) with `gtk_widget_allocate` and a translation:
+selection background, focus ring and click area move with the row. The list view resets
+that transform whenever it lays out its rows (every scroll step); the animator puts it
+back in the same frame (it queues its own allocation every frame while anything moves,
+and on every scroll step).
+
+What works, checked by tests and the demo's scripted tour:
+
+- Inserts fade in, removals fade out as pictures (above the list, clipped to it), moves
+  glide: in one `items-changed` (a `splice`, a sort) and as remove + insert in one main
+  loop turn (`GListStore` has no move). `GtkFilterListModel` / `GtkSortListModel`
+  changes, relm4's `TypedListView` (insert, remove, filters, which swap the selection
+  model's model: the wrapper stays), sections and their headers (keyed by their first
+  item), `GtkGridView` including rows that wrap to the line above, and a grid that changes
+  its column count on resize.
+- Scrolling while rows move: the offsets are kept (the list view lays rows out again,
+  the animator re-applies them in the same frame).
+- Rows from out of view slide in from the edge they come from; rows going out of view
+  slide out as pictures. Rows the list view creates mid-flight (scrolling, a gap left by
+  a removal) start mid-flight, from where the change would have put them. Where the row
+  was or goes is guessed from the visible rows (a grid of equal cells; the mean row height
+  in a list), and kept within one view's length, so a row from 3000 items away comes in
+  from the edge instead of racing across.
+- Selection, keyboard navigation, rubber band, sections, activation: GTK's, untouched.
+  Keyboard focus stays on a moved row (GTK keeps the row widget when an item moves in one
+  change). Accessibility over AT-SPI is the stock list's (list / list item roles, names,
+  `posinset`/`setsize`, `selected`, `multiselectable`), plus one generic node for the
+  animator; the pictures are not in the tree.
+- `motion::level`: at reduced motion rows only fade (no movement), with animations off
+  nothing animates.
+
+Where it breaks, or can't be fixed from outside:
+
+- **Needs a `GtkSignalListItemFactory`** (also for headers). A `GtkBuilderListItemFactory`
+  has no signals, and GTK has no public way to ask which item a row widget shows. The
+  animator warns once and animates nothing.
+- **It allocates GTK's private row widgets from outside.** `gtk_widget_allocate` is meant
+  for the parent; it works on GTK 4.22 because the list view allocates rows with a plain
+  translation and keeps no other state about it, but it is not a documented contract.
+- **The list view's `model` property returns the wrapper** from `set_list` on (the
+  original is `ListAnimatorModel::model`). GTK sets `multiselectable` only for a model that
+  is a `GtkMultiSelection`; the animator sets it from the wrapped model.
+- **Rows out of view are hidden by GTK** (`child-visible` off, not allocated, beyond a
+  small overdraw margin), so a row moving into or out of view can't be drawn by GTK at its
+  in-between place. Leaving rows are static pictures (their content doesn't update during
+  the ~0.4 s slide); arriving rows start at the edge.
+- **Guessed places off screen**: rows of different heights, or section headers, make the
+  guess for rows arriving from out of view a little off (they are moving anyway).
+- **GTK's anchor**: GTK keeps the row it scrolls by (the top one, or the focused one) where
+  it is on screen. Inserting above it puts the new rows above the view (nothing visibly
+  moves); moving the focused row scrolls the view by the distance it moved, so the focused
+  row stays and the others glide. Stock behaviour, kept.
+- **Pictures fade above the list**: a removed row's fading picture covers what moves in
+  beneath it for a moment (`AnimatedContainer` draws its pictures below). Drawing below
+  rows isn't possible from outside: the list view draws its rows itself.
+- The rubber band and GTK's scroll-to-item use the final places (mid-animation a rubber
+  band selects by where rows will be); clicks hit rows where they are drawn.
+- Setting a header factory or another item factory rebuilds the rows (no animation for
+  that change); so does `set_list` (it has the list view bind its rows again).
+- `GtkColumnView` isn't covered (its rows hold cells per column; it could be added the
+  same way).
+- **A stock GTK 4.22 bug** found on the way: after a `splice` of thousands of items where
+  the row GTK scrolls by moves far away (a reversal or shuffle of a 5000-item store), a
+  stock `GtkListView` shows no rows until it is scrolled (1 px is enough). Happens without
+  the animator, with or without sort and filter models; 200 items don't trigger it.
+  Reproduction: `captures/` (not committed); worth reporting upstream.
+
+Cost, `long-list` benchmark (`PROTO_BENCH=8 PROTO_SEED=7`: scrolling 600 px/s the whole
+time while inserting, removing, filtering, sorting or shuffling every 150 ms, so rows are
+nearly always moving; 5000 items; headless GNOME Shell; CPU time of the GTK thread per
+frame, median of 5 interleaved rounds, min–max; the machine shares its CPU with a VM):
+
+| | Stock | Animated (first version) | Animated |
+|---|---|---|---|
+| `GtkListView` | 3.11 (2.94–3.19) ms | 7.23 (6.94–7.45) ms | 4.10 (4.02–4.27) ms |
+| `GtkGridView` | 6.79 (6.07–6.82) ms | 11.80 (10.27–13.59) ms | 8.22 (7.39–8.26) ms |
+
+Between changes the animator costs nothing per frame. The first version scaled rows
+while they faded (GSK then rasterizes their text again every frame: ~1.6 ms) and drew
+removed rows as fading render-node pictures (each replayed every frame: ~1.2 ms). Rows
+now only fade, like Android's `DefaultItemAnimator`, and a picture is rendered to a
+texture once. What is left is the animator's own work (~0.8 ms per frame: allocating
+moving rows, matching items after a change, pictures of the visible rows at each change)
+and drawing translated, fading rows.
+
+**Recommendation.** For list and grid views a virtualized `AnimatedContainer` of our own
+is not needed: the stock widgets keep every feature (virtualization, selection, keyboard,
+sections, accessibility) and `ListAnimator` adds the motion for about 1 ms per frame
+while rows move. Build our own only if an app needs what a stock list view can't do:
+virtualized custom layouts (masonry, spans, featured), drag to reorder with the rows
+gliding out of the way in a long list, rows with live content while they move in and out
+of view, or `GtkBuilderListItemFactory` templates. Open questions for the owner: whether
+any app needs one of those; whether relying on allocating GTK's row widgets from outside
+is acceptable (an upstream GTK API for item animations would make it safe)
 
 ## Animation features
 

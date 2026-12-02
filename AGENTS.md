@@ -30,8 +30,10 @@ changes per version in `CHANGELOG.md`.
   stay at zero warnings; `RUSTDOCFLAGS="-D warnings" cargo doc -p gtk-smth --no-deps
   --features relm4` stays clean (every public item documented, no broken links).
 - `cargo test --workspace` covers the springs, the layouts, the motion presets, the
-  `AnimatedContainer` widget and springs on a frame clock (`gtk-smth/tests/widget.rs`), and
-  the demo's ring layout (`demos/tests/ring.rs`). The widget tests need a display (they skip
+  `AnimatedContainer` widget and springs on a frame clock (`gtk-smth/tests/widget.rs`), `ListAnimator`
+  on real list and grid views (`gtk-smth/tests/list_animator.rs`), the demo's ring layout
+  (`demos/tests/ring.rs`) and `ListAnimator` on relm4's `TypedListView`
+  (`demos/tests/relm4_list.rs`). The widget tests need a display (they skip
   themselves without one) and fail on any GTK warning or critical.
 - The public API is what `gtk-smth/src/lib.rs` re-exports. GObject type names use the
   `Smth` prefix. Demo-only hooks are `#[doc(hidden)]` or in `gtk_smth::__private`.

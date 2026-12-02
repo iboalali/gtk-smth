@@ -15,8 +15,8 @@ A Cargo workspace:
 
 | Path | What |
 |---|---|
-| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`); the springs on their own (`gtk_smth::spring`); motion presets and reduced motion (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
-| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes and springs demos, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
+| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`); motion presets and reduced motion (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
+| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes and springs demos, a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
 | [shared-elements.md](shared-elements.md) | Research for shared element transitions |
 
@@ -59,6 +59,24 @@ zoom.set_precision(0.0005);
 zoom.connect_value_changed(glib::clone!(#[weak] drawing_area, move |_| drawing_area.queue_draw()));
 zoom.animate_to(2.0); // again mid-flight: it turns around, keeping its speed
 ```
+
+A long list stays a stock `GtkListView` (or `GtkGridView`), so GTK keeps creating widgets
+only for the visible rows, scrolling, selecting and reporting it to screen readers;
+`ListAnimator` makes its model changes glide:
+
+```rust
+let selection = gtk::MultiSelection::new(Some(filter_model));
+let list = gtk::ListView::new(Some(selection), Some(signal_factory)); // a GtkSignalListItemFactory
+let scrolled = gtk::ScrolledWindow::builder().child(&list).build();
+let animator = gtk_smth::ListAnimator::new();
+animator.set_child(Some(&scrolled));
+animator.set_list(Some(&list)); // wraps the list's model in a pass-through ListAnimatorModel
+// put `animator` where the scrolled window would go
+```
+
+With relm4, pass a `TypedListView`'s or `TypedGridView`'s `view` to `set_list`. What it
+can't do (and why a virtualized `AnimatedContainer` may still be needed for some apps) is
+in [TODO.md](TODO.md).
 
 The API docs: `cargo doc -p gtk-smth --features relm4 --open`. They start with an overview
 and both examples in full. In `.ui` files the types are `SmthAnimatedContainer`,

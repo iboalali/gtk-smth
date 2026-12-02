@@ -35,6 +35,7 @@ cards come from.
 | `tiles-relm4` | The same as `tiles-prototype`, written as a [relm4](https://relm4.org) app: a `FactoryVecDeque` of card components (stock widgets only) inside an `AnimatedContainer` ([src/relm4_support.rs](../gtk-smth/src/relm4_support.rs) implements relm4's `FactoryView`). Shuffling, sorting and drag to reorder (the container's, `reorderable`, through `reorder`) are plain factory operations; the filter is the container's filter function; homogeneous and spacing are `#[watch]`ed properties; the trash button removes the selected cards from the factory. |
 | `panes` | `PaneLayout` in an `AnimatedContainer` ([src/bin/panes.rs](src/bin/panes.rs)), a layout far from tiles: two to four panes side by side that become a horizontal, snap-scrolling row, one view wide, when the view is too narrow (**Narrow** squeezes it). **+** opens a pane, ✕ closes one, the arrows (or Alt+Shift+←/→) move the focused pane; the drop-down swaps the same container to Grid or List and back. All of it animates. |
 | `tiles-model` | `AnimatedContainer` driven by a `gio::ListStore` of `TileObject`s through `bind_model`, for apps without relm4 ([src/bin/tiles-model.rs](src/bin/tiles-model.rs)). Every button changes the store: shuffle and sort (one `splice`), move the first card to the end (remove + insert), insert, remove the selected. Spans are object properties bound to the items. Keyboard reordering and dragging (the container's, `reorderable`) move the item in the store, through `reorder`. The search field and sort drop-down use a `GtkFilterListModel` over a `GtkSortListModel` over the store, as `GtkFlowBox` wants it with a model. |
+| `long-list` | A long list (5000 rows) in a stock `GtkListView` or `GtkGridView`, animated from outside by `ListAnimator` ([src/bin/long-list.rs](src/bin/long-list.rs)). GTK does the virtualization, recycling, scrolling, selection (multiple, rubber band), sections and accessibility. The model chain is an app's: `gio::ListStore` → `GtkSortListModel` (drop-down; **Sections** by hundreds) → `GtkFilterListModel` (search field) → `GtkMultiSelection`. **+** inserts near the top of the view, the bin removes the selected rows, ✕ on a row removes it, **Shuffle** is one `splice`, **Live** inserts and removes near the view every 300 ms (also while scrolling), **List / Grid** swaps the view, a narrower window changes the grid's column count (animated), **Animate** off shows the stock list view, **Slow** runs at 20%. |
 | `springs` | Springs without a container ([src/bin/springs.rs](src/bin/springs.rs)), on a cairo `DrawingArea`: click and six boxes spring to a ring around the point, each a little softer than the one before; click again while they move and they turn towards the new point keeping their speed (`SpringValue<graphene::Point>`s stepped from one tick callback). Ctrl+scroll, a pinch, or Ctrl+plus/minus/0 spring the zoom (`SpringAnimation<f64>` on the area's frame clock). The drop-down picks the spring from `motion::Preset` (Material 3's included), **Slow** runs at 20%; with reduced motion or animations off everything jumps. |
 
 What to try:
@@ -137,6 +138,7 @@ LD_LIBRARY_PATH=$PANGO target/release/tiles-relm4
 LD_LIBRARY_PATH=$PANGO target/release/tiles-model
 target/release/panes
 target/release/springs
+target/release/long-list
 
 LD_LIBRARY_PATH=$PANGO target/release/examples/pango_breakdown
 LD_LIBRARY_PATH=$PANGO target/release/examples/pango_cache_check
@@ -163,6 +165,8 @@ To compare the two parts of the Pango change separately, switch one off with
 | `PROTO_A11Y_CYCLE=<seconds>` | `panes`: the next layout every few seconds (Panes, Grid, List, ...), for watching the roles change in an AT-SPI client. |
 | `PROTO_SELECTION_MODE=none\|single\|browse\|multiple` | `tiles-prototype`: start in that selection mode (default multiple). |
 | `PROTO_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step prints whether the container matches the store. |
+| `PROTO_BENCH=<seconds>` (`long-list`) | Scrolls up and down continuously (10 px per frame over 6000 px) while inserting, removing, filtering, sorting and shuffling every 150 ms; prints the frame stats and quits. `PROTO_ANIMATE=0` runs it on the stock list view (no animator in the widget tree), `PROTO_GRID=1` on a grid view, `PROTO_ITEMS=<n>` with another size. |
+| `PROTO_DEMO=<file.mp4>` (`long-list`) | Records a tour (insert, remove, move, filter, sort, shuffle, sections, live changes while scrolling, grid view, removal and reflow in the grid) and prints, a few frames after each step, whether rows move and how many pictures of gone rows fade. `-` for no video; `PROTO_CAPTURE=<dir>` saves PNGs mid-animation. |
 | `PROTO_RTL=1` | Starts right to left (`gtk::Widget::set_default_direction`); `PROTO_DRAG` mirrors its path. |
 | `PROTO_SEED=<n>` | Fixes the random cards and choices, so different binaries and Pango builds run the same sequence. |
 | `PROTO_SIZE_MODE=text` or `clip` | Starts `tiles-prototype` in that size mode (default: exact). |
@@ -475,6 +479,12 @@ and these demos. Behaviour is the same; names changed:
 | `layouts::{compute, Config, PADDING, SPACING, ROW_HEIGHT}`, the flow and pane arithmetic | private (the libadwaita demo and the tests use `gtk_smth::__private`) |
 | animations off only with `gtk-enable-animations` | also with `gtk-interface-reduced-motion` set to reduce (GTK ≥ 4.20): children go straight to their places |
 
+`ListAnimator` has its own widget tests ([`gtk-smth/tests/list_animator.rs`](../gtk-smth/tests/list_animator.rs):
+removal, insertion, moves by splice and by remove + insert, the selection and sections
+passing through, rows arriving from and leaving out of view, scrolling during a move, rows
+created mid-flight, filter and sort models, grid moves and reflow, keyboard focus on a moved
+row, reduced motion) and a relm4 one ([`tests/relm4_list.rs`](tests/relm4_list.rs)).
+
 Tests: `cargo test --workspace` runs the layout, spring, motion, keyboard-target and
 rubber-band unit tests, `demos/tests/ring.rs` (the ring below in a real container) and
 [`gtk-smth/tests/widget.rs`](../gtk-smth/tests/widget.rs), which drives the real widget (measure in a box and a window, a `.ui`
@@ -499,6 +509,32 @@ also cover the default navigation, transforms (matrix round trip, pivots, mirror
 or critical. Clicks and rubber bands go through the same
 code as the gestures (`script_click`, `script_rubberband_*`; GTK 4 can't synthesize
 pointer events). It needs a display and skips itself without one.
+
+## ListAnimator: a stock list view, animated
+
+For long lists the widget stays a stock `GtkListView` or `GtkGridView`
+([src/list_animator.rs](../gtk-smth/src/list_animator.rs)), so nothing of what GTK does
+for lists is lost: widgets only for the rows near the view, recycled; scrolling;
+selection with clicks, keys and the rubber band; sections; the accessibility tree.
+`ListAnimator` sits around the scrolled window and makes model changes move, like
+Android's `ItemAnimator` does for a `RecyclerView`:
+
+- `set_child(scrolled_window)`, `set_list(list_view)`: the list view's model is wrapped
+  in a pass-through `ListAnimatorModel` (list, selection and section model), so the
+  animator hears of a change before the list view and notes where each item's row is
+  drawn (and takes pictures of the rows). The factories must be
+  `GtkSignalListItemFactory`s: their `bind`/`unbind` say which row shows which item.
+- After the list view lays out again, each row whose item was drawn elsewhere glides
+  there (a translation on GTK's own row widget, so its background, focus ring and click
+  area move along); new rows fade in; removed rows fade out as pictures above the list;
+  rows come into view from the edge they come from and leave as pictures; rows the list
+  view creates while others move start mid-flight; a grid that changes its column count
+  reflows.
+- `set_spring`, `time-scale` (the demo's **Slow**), `is_animating`, `finish`. Reduced
+  motion: fades only; animations off: nothing.
+
+What it can't do, the benchmark against the stock list view, and whether a virtualized
+`AnimatedContainer` is still needed: [TODO.md](../TODO.md#findings-from-animating-a-stock-list-view-listanimator).
 
 ## Status
 
