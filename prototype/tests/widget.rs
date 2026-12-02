@@ -1,5 +1,7 @@
 //! `AnimatedLayout` as a widget: measure, properties and `.ui` files, keyboard reordering,
-//! removal and hidden children, selection (clicks, keys, rubber band) and model binding. GTK runs on the main thread, so this test has its own
+//! removal and hidden children, selection (clicks, keys, rubber band), model binding,
+//! filter and sort functions, the GtkFlowBox layout properties and drag to reorder. GTK
+//! runs on the main thread, so this test has its own
 //! `main` (`harness = false` in Cargo.toml). Without a display it is skipped.
 
 use std::cell::{Cell, RefCell};
@@ -55,11 +57,15 @@ fn measure_works_without_a_scrolled_window() {
     assert_eq!(layout.measure(gtk::Orientation::Vertical, 400).0, three_rows);
     layout.set_columns(2);
 
-    // A child that needs more than a row: rows grow, nothing overlaps.
+    // A child that needs more than a row: every row grows (Grid is homogeneous whatever
+    // the property says). The padding is CSS, and measure includes it.
     let tall = block(80, 260);
     layout.append(&tall, span(1, 1));
     let h = layout.measure(gtk::Orientation::Vertical, min_w).0;
     assert_eq!(h, (2.0 * PADDING + 2.0 * 260.0 + SPACING) as i32);
+    layout.set_homogeneous(true);
+    assert_eq!(layout.measure(gtk::Orientation::Vertical, min_w).0, h);
+    layout.set_homogeneous(false);
 
     // In a vertical box in a window: allocated at least its minimum, and the window
     // can't get narrower than that.
@@ -68,10 +74,17 @@ fn measure_works_without_a_scrolled_window() {
     let window = gtk::Window::builder().child(&vbox).default_width(10).default_height(10).build();
     window.present();
     wait_for("allocation", || layout.width() > 0);
-    assert!(layout.width() >= min_w, "{} < {min_w}", layout.width());
-    assert!(layout.height() >= h);
+    // `width()` is the content box: the CSS padding is around it.
+    let pad = 2 * PADDING as i32;
+    assert!(layout.width() + pad >= min_w, "{} < {min_w}", layout.width() + pad);
+    assert!(layout.height() + pad >= h);
     let (min, _, _, _) = window.measure(gtk::Orientation::Horizontal, -1);
     assert!(min >= min_w);
+    // Children are placed inside the padding.
+    let first = layout.layout_children()[0].clone();
+    assert_eq!(layout.position_of(&first), Some((0.0, 0.0)));
+    let bounds = layout.compute_bounds(&layout).unwrap();
+    assert_eq!((bounds.x(), bounds.y()), (-PADDING as f32, -PADDING as f32), "the border box starts before the padding");
 
     // Hiding a child takes it out of the layout (and of the size).
     tall.set_visible(false);
@@ -260,7 +273,7 @@ fn removal_fades_out_and_can_come_back() {
 
     layout.remove_all();
     assert!(layout.layout_children().is_empty());
-    assert_eq!(layout.measure(gtk::Orientation::Vertical, 300).0, (2.0 * PADDING) as i32);
+    assert_eq!(layout.measure(gtk::Orientation::Vertical, 300).0, (2.0 * PADDING) as i32, "just the CSS padding");
     window.destroy();
 }
 
@@ -438,7 +451,8 @@ fn rubberband() {
     let pos = |n: usize| center(&layout, &children[n]);
 
     // From the padding above child 0 to the middle of child 4: 0, 1, 3, 4.
-    layout.script_rubberband_begin((PADDING / 2.0, PADDING / 2.0), NONE);
+    // From the padding (outside the content box, so negative).
+    layout.script_rubberband_begin((-PADDING / 2.0, -PADDING / 2.0), NONE);
     layout.script_rubberband_to(pos(4));
     iterate(30);
     let band = layout.first_child().into_iter().chain(std::iter::successors(layout.first_child(), |w| w.next_sibling())).find(|w| w.css_name() == "rubberband");
@@ -479,7 +493,7 @@ fn rubberband() {
     wait_for("the mirrored layout", || layout.position_of(&children[0]).is_some_and(|p| p.0 > layout.width() as f64 / 2.0));
     wait_for("the mirror animation", || !layout.is_animating());
     let w = layout.width() as f64;
-    layout.script_rubberband_begin((w - PADDING / 2.0, PADDING / 2.0), NONE);
+    layout.script_rubberband_begin((w + PADDING / 2.0, -PADDING / 2.0), NONE);
     layout.script_rubberband_to(pos(0));
     layout.script_rubberband_end(true);
     assert_eq!(selected(&layout, &children), [0]);
@@ -611,12 +625,392 @@ fn model_binding() {
     window.destroy();
 }
 
+/// Labels named after their index, 60×40, in a 3-column window; settled.
+fn named_window(names: &[&str]) -> (gtk::Window, AnimatedLayout) {
+    let layout = AnimatedLayout::new();
+    layout.set_columns(3);
+    for n in names {
+        layout.append(&gtk::Label::builder().label(*n).width_request(60).height_request(40).build(), span(1, 1));
+    }
+    let window = gtk::Window::builder().child(&layout).default_width(500).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    (window, layout)
+}
+
+fn label_of(item: &AnimatedLayoutItem) -> String {
+    item.child().and_downcast::<gtk::Label>().unwrap().label().to_string()
+}
+
+/// The names of the children that are laid out, in order.
+fn shown(layout: &AnimatedLayout) -> Vec<String> {
+    layout.layout_children_items().iter().filter(|i| !i.is_filtered_out() && i.is_child_visible()).map(label_of).collect()
+}
+
+fn filter_and_sort() {
+    let (window, layout) = named_window(&["a", "b", "c", "d", "e", "f"]);
+    layout.set_selection_mode(gtk::SelectionMode::Multiple);
+    let label = |name: &str| layout.layout_children_items().into_iter().find(|i| label_of(i) == name).unwrap();
+    let animations = layout.settings().is_gtk_enable_animations();
+    let h_all = layout.measure(gtk::Orientation::Vertical, 300).0;
+
+    // Filter: the others close the gap; those filtered out fade away (a picture of each).
+    layout.select_child(&label("b"));
+    label("b").grab_focus();
+    let hide: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(vec!["b", "d", "f"]));
+    let h = hide.clone();
+    layout.set_filter_func(move |item| !h.borrow().contains(&label_of(item).as_str()));
+    assert_eq!(shown(&layout), ["a", "c", "e"]);
+    assert_eq!(layout.n_fading(), if animations { 3 } else { 0 });
+    assert!(layout.measure(gtk::Orientation::Vertical, 300).0 < h_all, "one row fewer");
+    // As in GtkFlowBox, a filtered-out child keeps its selection...
+    assert!(label("b").is_selected());
+    assert_eq!(layout.selected_children().len(), 1);
+    // ...but keyboard focus moves on to the next shown child, as on removal.
+    assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(label("c").upcast_ref()));
+    // Keyboard navigation, select-all and the rubber band skip filtered-out children.
+    layout.unselect_all();
+    layout.select_all();
+    let mut selected: Vec<String> = layout.selected_children().iter().map(label_of).collect();
+    selected.sort();
+    assert_eq!(selected, ["a", "c", "e"]);
+    layout.unselect_all();
+    label("a").grab_focus();
+    move_cursor(&layout, gtk::MovementStep::VisualPositions, 1, false, false);
+    assert_eq!(layout.selected_children(), [label("c")]);
+    // Keyboard reordering steps over them (to the next shown child's index).
+    label("a").grab_focus();
+    layout.activate_action("animated-layout.move-right", None).unwrap();
+    let order: Vec<String> = layout.layout_children_items().iter().map(label_of).collect();
+    assert_eq!(order, ["b", "c", "a", "d", "e", "f"], "a takes c's index: shown, a moved past c");
+    assert_eq!(shown(&layout), ["c", "a", "e"]);
+    wait_for("the fade", || layout.n_fading() == 0);
+
+    // A new child is filtered when it is added.
+    hide.borrow_mut().push("b2");
+    layout.append(&gtk::Label::builder().label("b2").width_request(60).height_request(40).build(), span(1, 1));
+    assert!(label("b2").is_filtered_out());
+    // `changed()` filters one item again; `invalidate_filter` all of them.
+    hide.borrow_mut().retain(|n| *n != "d");
+    label("d").changed();
+    assert!(shown(&layout).contains(&"d".to_string()));
+    iterate(50);
+    // Filtered back in while still fading: it turns around (the picture is picked up).
+    hide.borrow_mut().push("d");
+    layout.invalidate_filter();
+    assert_eq!(layout.n_fading(), usize::from(animations));
+    hide.borrow_mut().retain(|n| *n != "d");
+    layout.invalidate_filter();
+    iterate(20);
+    assert_eq!(layout.n_fading(), 0, "the picture became the child again");
+    layout.unset_filter_func();
+    assert_eq!(shown(&layout).len(), 7);
+
+    // Sort: every child moves to its place; GTK's sibling order follows.
+    layout.set_sort_func(|a, b| label_of(b).cmp(&label_of(a)));
+    let order: Vec<String> = layout.layout_children_items().iter().map(label_of).collect();
+    assert_eq!(order, ["f", "e", "d", "c", "b2", "b", "a"]);
+    let siblings: Vec<String> = std::iter::successors(layout.first_child(), |w| w.next_sibling())
+        .filter_map(|w| w.downcast::<AnimatedLayoutItem>().ok())
+        .map(|i| label_of(&i))
+        .collect();
+    assert_eq!(siblings, order);
+    assert!(layout.is_animating());
+    // Added children go where they sort, whatever position is asked for.
+    layout.insert(&gtk::Label::new(Some("cc")), 0, span(1, 1));
+    assert_eq!(layout.layout_children_items()[3..5].iter().map(label_of).collect::<Vec<_>>(), ["cc", "c"]);
+    // Moves don't fight the sort; keyboard reordering is refused (no handler takes it).
+    layout.move_to(&label("a"), 0);
+    assert_eq!(label_of(&layout.layout_children_items()[0]), "f");
+    label("e").grab_focus();
+    layout.activate_action("animated-layout.move-left", None).unwrap();
+    assert_eq!(label_of(&layout.layout_children_items()[1]), "e");
+    // A handler can take it by changing what the sort compares: a rank on the side.
+    let rank: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(layout.layout_children_items().iter().map(label_of).collect()));
+    let r = rank.clone();
+    layout.set_sort_func(move |a, b| {
+        let pos = |i: &AnimatedLayoutItem| r.borrow().iter().position(|n| *n == label_of(i));
+        pos(a).cmp(&pos(b))
+    });
+    let r = rank.clone();
+    let id = layout.connect_reorder(move |layout, item, position| {
+        let name = label_of(item);
+        let mut rank = r.borrow_mut();
+        rank.retain(|n| *n != name);
+        rank.insert(position as usize, name);
+        drop(rank);
+        layout.invalidate_sort();
+        true
+    });
+    label("e").grab_focus();
+    layout.activate_action("animated-layout.move-left", None).unwrap();
+    assert_eq!(label_of(&layout.layout_children_items()[0]), "e");
+    layout.disconnect(id);
+    // `changed()` puts one child where it sorts now.
+    rank.borrow_mut().retain(|n| n != "a");
+    rank.borrow_mut().insert(0, "a".into());
+    label("a").changed();
+    assert_eq!(label_of(&layout.layout_children_items()[0]), "a");
+    // Unsorted, moves work again.
+    layout.unset_sort_func();
+    layout.move_to(&label("a"), 3);
+    assert_eq!(label_of(&layout.layout_children_items()[3]), "a");
+    window.destroy();
+}
+
+/// Filtering and sorting through a model, as GtkFlowBox wants it: a GtkFilterListModel and
+/// a GtkSortListModel over a GListStore. The container's own functions are ignored.
+fn filter_and_sort_models() {
+    let store = store_of(&["a", "b", "c", "d", "e"]);
+    let filter = gtk::CustomFilter::new(|_| true);
+    let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
+    let layout = AnimatedLayout::new();
+    layout.set_columns(3);
+    layout.bind_model(Some(&filtered), |object| {
+        let s = object.downcast_ref::<gtk::StringObject>().unwrap().string();
+        gtk::Label::builder().label(s.as_str()).width_request(60).height_request(40).build().upcast()
+    });
+    let window = gtk::Window::builder().child(&layout).default_width(500).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    let animations = layout.settings().is_gtk_enable_animations();
+    let label = |name: &str| layout.layout_children().into_iter().find(|w| w.downcast_ref::<gtk::Label>().unwrap().label() == name).unwrap();
+
+    // The container's filter and sort functions are ignored while bound, with GtkFlowBox's
+    // warning.
+    let warnings: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let w = warnings.clone();
+    let handler = glib::log_set_handler(Some("AnimatedLayout"), glib::LogLevels::LEVEL_WARNING, false, false, move |_, _, message| {
+        w.lock().unwrap().push(message.to_string());
+    });
+    layout.set_filter_func(|_| false);
+    layout.set_sort_func(|a, b| label_of(b).cmp(&label_of(a)));
+    glib::log_remove_handler(Some("AnimatedLayout"), handler);
+    assert_eq!(*warnings.lock().unwrap(), ["AnimatedLayout with a model will ignore sort and filter functions"; 2]);
+    assert_eq!(names(&layout), ["a", "b", "c", "d", "e"]);
+    layout.unset_filter_func();
+    layout.unset_sort_func();
+
+    // Filtering the model: the items it drops fade out, the rest close the gap.
+    filter.set_filter_func(|o| o.downcast_ref::<gtk::StringObject>().unwrap().string() != "b");
+    assert_eq!(names(&layout), ["a", "c", "d", "e"]);
+    assert_eq!(layout.n_fading(), usize::from(animations));
+    // Keyboard reordering in the filtered view moves the item in the store under it.
+    layout.item_for(&label("a")).unwrap().grab_focus();
+    layout.activate_action("animated-layout.move-right", None).unwrap();
+    let in_store: Vec<String> = (0..store.n_items()).map(|n| store.item(n).and_downcast::<gtk::StringObject>().unwrap().string().to_string()).collect();
+    assert_eq!(in_store, ["b", "c", "a", "d", "e"]);
+    assert_eq!(names(&layout), ["c", "a", "d", "e"]);
+    filter.set_filter_func(|_| true);
+    assert_eq!(names(&layout), ["b", "c", "a", "d", "e"]);
+
+    // A sort model with a sorter decides the order: reordering is refused.
+    let sorter = gtk::StringSorter::new(Some(gtk::PropertyExpression::new(gtk::StringObject::static_type(), None::<gtk::Expression>, "string")));
+    let sorted = gtk::SortListModel::new(Some(store.clone()), Some(sorter.clone()));
+    layout.bind_model(Some(&sorted), |object| {
+        let s = object.downcast_ref::<gtk::StringObject>().unwrap().string();
+        gtk::Label::builder().label(s.as_str()).width_request(60).height_request(40).build().upcast()
+    });
+    assert_eq!(names(&layout), ["a", "b", "c", "d", "e"]);
+    assert!(!layout.request_reorder(&label("a"), 3));
+    // Re-sorting moves the same widgets (one items-changed: removed and added again).
+    let a = label("a");
+    sorter.set_ignore_case(false);
+    sorter.set_expression(Some(gtk::ClosureExpression::new::<String>(
+        &[] as &[gtk::Expression],
+        glib::closure!(|o: glib::Object| {
+            let s = o.downcast_ref::<gtk::StringObject>().unwrap().string().to_string();
+            if s == "a" { "z".to_string() } else { s }
+        }),
+    )));
+    assert_eq!(names(&layout), ["b", "c", "d", "e", "a"]);
+    assert_eq!(label("a"), a, "moved, not re-created");
+    window.destroy();
+}
+
+fn flowbox_properties() {
+    AnimatedLayout::static_type();
+    let ui = r#"
+<interface>
+  <object class="ProtoAnimatedLayout" id="layout">
+    <property name="homogeneous">true</property>
+    <property name="row-spacing">4</property>
+    <property name="column-spacing">20</property>
+    <property name="min-children-per-line">2</property>
+    <property name="max-children-per-line">5</property>
+    <property name="reorderable">true</property>
+    <child><object class="GtkLabel"><property name="label">A</property><property name="width-request">80</property></object></child>
+    <child><object class="GtkLabel"><property name="label">B</property><property name="width-request">80</property></object></child>
+    <child><object class="GtkLabel"><property name="label">C</property><property name="width-request">80</property></object></child>
+  </object>
+</interface>"#;
+    let builder = gtk::Builder::from_string(ui);
+    let layout: AnimatedLayout = builder.object("layout").unwrap();
+    assert!(layout.homogeneous());
+    assert_eq!((layout.row_spacing(), layout.column_spacing()), (4, 20));
+    assert_eq!((layout.min_children_per_line(), layout.max_children_per_line()), (2, 5));
+    assert_eq!(layout.columns(), 0, "children per line switch columns to fitting");
+    assert!(layout.reorderable());
+    // Minimum: 2 per line; natural: 5 per line (like GtkFlowBox, not capped by the count).
+    let (min, nat, _, _) = layout.measure(gtk::Orientation::Horizontal, -1);
+    assert_eq!(min, (2.0 * PADDING + 2.0 * 80.0 + 20.0) as i32);
+    assert_eq!(nat, (2.0 * PADDING + 5.0 * 80.0 + 4.0 * 20.0) as i32);
+    // In a window as wide as three: three per line.
+    let window = gtk::Window::builder().child(&layout).default_width((2.0 * PADDING + 3.0 * 80.0 + 2.0 * 20.0) as i32 + 30).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0);
+    assert_eq!(layout.columns_in_use(), 3);
+    window.set_child(None::<&gtk::Widget>);
+    window.destroy();
+    // `columns` back to a number fixes the count again.
+    layout.set_columns(1);
+    assert_eq!(layout.columns_in_use(), 1);
+    assert_eq!(layout.measure(gtk::Orientation::Horizontal, -1).0, (2.0 * PADDING + 80.0) as i32);
+
+    // Notify once per change; bindings work.
+    let notified = Rc::new(Cell::new(0));
+    let n = notified.clone();
+    layout.connect_row_spacing_notify(move |_| n.set(n.get() + 1));
+    layout.set_row_spacing(8);
+    layout.set_row_spacing(8);
+    assert_eq!(notified.get(), 1);
+    let toggle = gtk::CheckButton::new();
+    toggle.bind_property("active", &layout, "homogeneous").sync_create().build();
+    assert!(!layout.homogeneous());
+}
+
+fn spacing_animates() {
+    let (window, layout) = named_window(&["a", "b", "c", "d"]);
+    let second = layout.layout_children()[1].clone();
+    let before = layout.position_of(&second).unwrap().0;
+    layout.set_column_spacing(60);
+    // The cells get narrower, the spacing wider: the second column starts later, and gets
+    // there with the springs (not in one jump).
+    let animations = layout.settings().is_gtk_enable_animations();
+    wait_for("the first frame", || layout.position_of(&second).unwrap().0 != before);
+    let mid = layout.position_of(&second).unwrap().0;
+    assert!(layout.is_animating() || !animations, "a spacing change moves the children with the springs");
+    wait_for("settling", || !layout.is_animating());
+    let after = layout.position_of(&second).unwrap().0;
+    assert!(after > before);
+    assert!(mid < after || !animations, "{before} {mid} {after}");
+    window.destroy();
+}
+
+fn drag_to_reorder() {
+    let (window, layout) = named_window(&["a", "b", "c", "d", "e", "f"]);
+    let order = |l: &AnimatedLayout| l.layout_children_items().iter().map(label_of).collect::<Vec<_>>();
+    let item = |name: &str| layout.layout_children_items().into_iter().find(|i| label_of(i) == name).unwrap();
+    let centre = |name: &str| center(&layout, &item(name).child().unwrap());
+    // Off: a press on a child is not a drag.
+    assert!(!layout.script_drag_begin(centre("a")));
+    layout.set_reorderable(true);
+    layout.set_selection_mode(gtk::SelectionMode::Multiple);
+    layout.select_child(&item("a").child().unwrap());
+
+    // Within the drag threshold nothing happens; past it the child follows the pointer.
+    let (ax, ay) = centre("a");
+    assert!(layout.script_drag_begin((ax, ay)));
+    layout.script_drag_to((ax + 2.0, ay));
+    assert!(layout.dragged_child().is_none());
+    layout.script_drag_to((ax + 20.0, ay + 5.0));
+    assert_eq!(layout.dragged_child(), Some(item("a")));
+    assert!(item("a").has_css_class("dragging"));
+    iterate(30);
+    let (px, py) = layout.position_of(&item("a")).unwrap();
+    assert_eq!((px, py), (20.0, 5.0), "drawn where the pointer took it");
+    // Over another child's place it takes that place (through `reorder`), the others make room.
+    let reordered = Rc::new(Cell::new(0));
+    let r = reordered.clone();
+    let id = layout.connect_reorder(move |_, _, _| {
+        r.set(r.get() + 1);
+        false
+    });
+    let (cx, cy) = centre("c");
+    layout.script_drag_to((cx, cy));
+    assert_eq!(order(&layout), ["b", "c", "a", "d", "e", "f"]);
+    assert_eq!(reordered.get(), 1);
+    // Staying over it doesn't swap back and forth.
+    layout.script_drag_to((cx + 1.0, cy));
+    assert_eq!(reordered.get(), 1);
+    layout.disconnect(id);
+    // Let go: it settles into its slot, the selection is as before.
+    layout.script_drag_end(true);
+    assert!(layout.dragged_child().is_none());
+    assert!(!item("a").has_css_class("dragging"));
+    iterate(50);
+    wait_for("the drop to settle", || !layout.is_animating());
+    assert_eq!(layout.position_of(&item("a")), layout.child_at_slot(cx, cy).and_then(|w| layout.position_of(&w)));
+    let slot = layout.child_at_slot(cx, cy).unwrap();
+    assert_eq!(slot, item("a").child().unwrap());
+    assert_eq!(layout.selected_children(), [item("a")]);
+
+    // Escape puts it back where it started.
+    let (ex, ey) = centre("e");
+    layout.script_drag_begin((ex, ey));
+    let (bx, by) = centre("b");
+    layout.script_drag_to((bx, by));
+    assert_eq!(order(&layout)[0], "e");
+    layout.script_drag_end(false);
+    assert_eq!(order(&layout), ["b", "c", "a", "d", "e", "f"]);
+
+    // From a gap it isn't a drag to reorder: in multiple mode that is a rubber band.
+    let w = layout.width() as f64;
+    assert!(!layout.script_drag_begin((w + PADDING / 2.0, -PADDING / 2.0)));
+
+    // Right to left: the first child is on the right; dragging it left moves it forward.
+    layout.set_direction(gtk::TextDirection::Rtl);
+    wait_for("the mirror", || layout.position_of(&item("b")).is_some_and(|p| p.0 > w / 2.0));
+    wait_for("settling", || !layout.is_animating());
+    let (bx, by) = centre("b");
+    let (cx, cy) = centre("a");
+    assert!(cx < bx, "a is left of b");
+    layout.script_drag_begin((bx, by));
+    layout.script_drag_to((cx, cy));
+    layout.script_drag_end(true);
+    assert_eq!(order(&layout), ["c", "a", "b", "d", "e", "f"]);
+    layout.set_direction(gtk::TextDirection::Ltr);
+
+    // With a sort function the order is the sort's: the drag is refused, the child goes back.
+    layout.set_sort_func(|a, b| label_of(a).cmp(&label_of(b)));
+    let (ax, ay) = centre("a");
+    let (fx, fy) = centre("f");
+    layout.script_drag_begin((ax, ay));
+    layout.script_drag_to((fx, fy));
+    layout.script_drag_end(true);
+    assert_eq!(order(&layout), ["a", "b", "c", "d", "e", "f"]);
+    layout.unset_sort_func();
+    window.destroy();
+
+    // Bound to a GListStore, the drag moves the item in the store.
+    let store = store_of(&["p", "q", "r", "s"]);
+    let layout = AnimatedLayout::new();
+    layout.set_columns(3);
+    layout.set_reorderable(true);
+    layout.bind_model(Some(&store), |object| {
+        let s = object.downcast_ref::<gtk::StringObject>().unwrap().string();
+        gtk::Label::builder().label(s.as_str()).width_request(60).height_request(40).build().upcast()
+    });
+    let window = gtk::Window::builder().child(&layout).default_width(500).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    let first = layout.layout_children()[0].clone();
+    let last = layout.layout_children()[3].clone();
+    layout.script_drag_begin(center(&layout, &first));
+    layout.script_drag_to(center(&layout, &last));
+    layout.script_drag_end(true);
+    let in_store: Vec<String> = (0..store.n_items()).map(|n| store.item(n).and_downcast::<gtk::StringObject>().unwrap().string().to_string()).collect();
+    assert_eq!(in_store, ["q", "r", "s", "p"]);
+    assert_eq!(names(&layout), in_store);
+    window.destroy();
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the widget tests");
         return;
     }
-    let tests: [(&str, fn()); 7] = [
+    let tests: [(&str, fn()); 12] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -624,6 +1018,11 @@ fn main() {
         ("selection_like_flowbox", selection_like_flowbox),
         ("rubberband", rubberband),
         ("model_binding", model_binding),
+        ("filter_and_sort", filter_and_sort),
+        ("filter_and_sort_models", filter_and_sort_models),
+        ("flowbox_properties", flowbox_properties),
+        ("spacing_animates", spacing_animates),
+        ("drag_to_reorder", drag_to_reorder),
     ];
     for (name, test) in tests {
         test();

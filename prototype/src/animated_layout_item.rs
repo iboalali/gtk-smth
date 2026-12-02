@@ -11,21 +11,31 @@
 //! - is focusable, so keyboard focus can rest on the item as a whole (to move it with the
 //!   container's reorder shortcuts, or to activate it with Enter or Space, which emits
 //!   `AnimatedLayout::child-activated`); Tab then continues into the child's widgets;
-//! - takes the child's visibility: a hidden child takes no space in the layout;
+//! - takes the child's visibility: a hidden child takes no space in the layout, and
+//!   neither does an item the container's filter function filters out (like
+//!   `GtkFlowBoxChild`, whose `child-visible` the filter sets; here a separate flag, so
+//!   the app's own `visible` and the filter don't overwrite each other);
 //! - carries the selection: `is_selected()`, the `:selected` CSS state and the accessible
 //!   `selected` state, set by the container (see `AnimatedLayout`'s selection), like
-//!   `GtkFlowBoxChild`.
+//!   `GtkFlowBoxChild`;
+//! - `changed()` re-sorts and re-filters it, like `gtk_flow_box_child_changed`.
 
 use std::cell::{Cell, RefCell};
 
 use gtk::{gdk, glib, prelude::*, subclass::prelude::*};
 
-/// Focus ring and selection for items, at the lowest priority so themes and apps can
-/// override them. The colours match GTK's and libadwaita's focus rings and selection; the
-/// radius matches a `.card`. An item usually holds a card that covers it, so the selection
-/// is a ring around the item rather than `GtkFlowBoxChild`'s background tint. While a
-/// rubber band is dragged, the ring shows what letting go would select (`:active`).
+/// The container's padding, and the items' focus ring, selection and drag shadow, at the
+/// lowest priority so themes and apps can override them (`animatedlayout { padding: 0; }`
+/// takes the padding away, like on any stock widget). The colours match GTK's and
+/// libadwaita's focus rings and selection; the radius matches a `.card`. An item usually
+/// holds a card that covers it, so the selection is a ring around the item rather than
+/// `GtkFlowBoxChild`'s background tint. While a rubber band is dragged, the ring shows what
+/// letting go would select (`:active`); an item being dragged to a new place has the
+/// `dragging` style class and a lifted shadow.
 const CSS: &str = "
+animatedlayout {
+  padding: 12px;
+}
 animatedlayoutitem {
   border-radius: 12px;
   outline: 0 solid transparent;
@@ -49,13 +59,19 @@ animatedlayout.rubberband-active > animatedlayoutitem:selected {
 animatedlayout.rubberband-active > animatedlayoutitem:active {
   box-shadow: 0 0 0 3px alpha(@accent_bg_color, 0.6);
 }
+animatedlayoutitem.dragging {
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}
+animatedlayoutitem.dragging:selected {
+  box-shadow: 0 0 0 3px @accent_bg_color, 0 10px 28px rgba(0, 0, 0, 0.28);
+}
 ";
 
 thread_local! {
     static CSS_DISPLAYS: RefCell<Vec<gdk::Display>> = const { RefCell::new(Vec::new()) };
 }
 
-fn ensure_css(display: &gdk::Display) {
+pub(crate) fn ensure_css(display: &gdk::Display) {
     CSS_DISPLAYS.with_borrow_mut(|displays| {
         if displays.contains(display) {
             return;
@@ -91,6 +107,8 @@ mod imp {
         pub(super) featured: Cell<bool>,
         /// Selected in its container (see `AnimatedLayout`'s selection).
         pub(super) selected: Cell<bool>,
+        /// Filtered out by the container's filter function.
+        pub(super) filtered: Cell<bool>,
         pub(super) visible_handler: RefCell<Option<glib::SignalHandlerId>>,
     }
 
@@ -102,6 +120,7 @@ mod imp {
                 row_span: Cell::new(1),
                 featured: Cell::new(false),
                 selected: Cell::new(false),
+                filtered: Cell::new(false),
                 visible_handler: RefCell::default(),
             }
         }
@@ -190,17 +209,26 @@ mod imp {
                 child.set_parent(&*obj);
                 // A hidden child takes no space: the item follows its visibility without
                 // touching its own `visible` (which stays the app's to set).
-                obj.set_child_visible(child.is_visible());
-                let id = child.connect_visible_notify(glib::clone!(#[weak] obj, move |child| {
-                    obj.set_child_visible(child.is_visible());
+                let id = child.connect_visible_notify(glib::clone!(#[weak] obj, move |_| {
+                    obj.imp().update_child_visible();
                     obj.queue_resize();
                 }));
                 self.visible_handler.replace(Some(id));
                 self.child.replace(Some(child.clone()));
-            } else {
-                obj.set_child_visible(true);
             }
+            self.update_child_visible();
             obj.notify_child();
+        }
+
+        /// Laid out when the child is visible and the filter keeps it.
+        pub(super) fn update_child_visible(&self) {
+            let child_visible = self.child.borrow().as_ref().is_none_or(|c| c.is_visible());
+            let shown = child_visible && !self.filtered.get();
+            let obj = self.obj();
+            obj.set_child_visible(shown);
+            // `child-visible` alone keeps a widget in the accessibility tree
+            // (`gtk_accessible_should_present` only looks at `visible`): say it's hidden.
+            obj.update_state(&[gtk::accessible::State::Hidden(!shown)]);
         }
 
         fn set_column_span(&self, span: u32) {
@@ -294,6 +322,30 @@ impl AnimatedLayoutItem {
             self.unset_state_flags(gtk::StateFlags::SELECTED);
         }
         self.update_state(&[gtk::accessible::State::Selected(Some(selected))]);
+        true
+    }
+
+    /// Marks the item as changed, so the container sorts and filters it again (like
+    /// `gtk_flow_box_child_changed`). Call it when the data its container's sort or filter
+    /// function looks at changes for this item only; `invalidate_sort` and
+    /// `invalidate_filter` redo every item.
+    pub fn changed(&self) {
+        if let Some(layout) = self.parent().and_downcast::<crate::animated_layout::AnimatedLayout>() {
+            layout.child_changed(self);
+        }
+    }
+
+    /// Filtered out by the container's filter function (it takes no space).
+    pub fn is_filtered_out(&self) -> bool {
+        self.imp().filtered.get()
+    }
+
+    /// Only the container calls this; true if it changed.
+    pub(crate) fn set_filtered(&self, filtered: bool) -> bool {
+        if self.imp().filtered.replace(filtered) == filtered {
+            return false;
+        }
+        self.imp().update_child_visible();
         true
     }
 
