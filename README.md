@@ -362,9 +362,9 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | Hidden children take no space | done; tested hiding and showing mid-animation, and hiding the focused child |
 | Right-to-left: layout mirrors | done; tested with drag, keyboard reordering (Left moves forward) and switching direction mid-run |
 | relm4 factory parent (`FactoryView`), `#[watch]`able properties | done, `tiles-relm4` |
-| GObject properties (`layout-kind`, `columns`, `size-mode`, `spring-*`, `time-scale`; `column-span`, `row-span`, `featured` per item) with notify, `.ui` / `GtkBuildable` support, bindings | done; tested from a `.ui` file and with bindings |
+| GObject properties (`layout`, `size-mode`, `spring-*`, `time-scale`; `columns`, `homogeneous`, spacing and children per line on the layout object; `column-span`, `row-span`, `featured` per item) with notify, `.ui` / `GtkBuildable` support (a layout object inside `<property name="layout">`), bindings | done; tested from a `.ui` file and with bindings |
 | Children wrapped in an item widget, like `GtkFlowBoxChild`: focusable, Enter/Space emit `child-activated` | done |
-| Accessible roles (`list` / `list-item`), position in set, key shortcuts; keyboard reordering (Alt+Shift+arrows, Home, End) through a `reorder` signal, announced | done; checked over AT-SPI |
+| Accessible roles (`list` / `list-item` by default; the layout decides, and they change with it while shown), position in set (layouts with list semantics), key shortcuts; keyboard reordering (Alt+Shift+arrows, Home, End) through a `reorder` signal, announced | done; checked over AT-SPI |
 | Scroll a focused child into view (its final place, also while it moves) | done |
 | Proper size measurement (height-for-width; no child below its minimum) | done; works in a box, a window, a pane |
 | Removal animation (a picture of the child fades out; adding it back mid-fade turns it around) | done, also through relm4's factory |
@@ -373,8 +373,9 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | Accessible selection: `selected` / `selectable` on items, `multiselectable` on the container | done; checked over AT-SPI. The AT-SPI `Selection` interface is not possible: GTK implements it only for its own widget types |
 | List model: `bind_model(model, create_widget_func)` like `GtkFlowBox::bind_model`, following `items-changed` | done; insertions grow in, removals fade out, an item removed and re-added in one change or one main loop turn moves (same widget, selection and focus kept); keyboard reordering moves the item in a bound `GListStore` |
 | Filter and sort functions (`set_filter_func`, `set_sort_func`, `invalidate_*`, `AnimatedLayoutItem::changed`) like `GtkFlowBox`; with a bound model ignored with `GtkFlowBox`'s warning | done; filtering animates like removal (fade out, grow back in, turns around mid-fade), sorting moves; filtered-out children keep their selection and leave keyboard navigation, the rubber band and the accessibility tree (checked over AT-SPI) |
-| `homogeneous`, `min/max-children-per-line` (with `columns` 0: `GtkFlowBox`'s line length), `row-spacing` / `column-spacing` | done; spacing changes animate. Grid is always homogeneous (its existing look); columns are always equal cells because children span cells (see below) |
+| `homogeneous`, `min/max-children-per-line` (with `columns` 0: `GtkFlowBox`'s line length), `row-spacing` / `column-spacing` | done, on the layout objects; spacing changes animate. `GridLayout` keeps all rows alike (its existing look; columns are equal cells because children span cells, see below); `FlowLayout` is `GtkFlowBox`'s own allocation (each line sized on its own, aligned columns, both orientations), tested against a real `GtkFlowBox` |
 | Drag to reorder (`reorderable`, opt-in) | done; through `reorder` (factory, bound `GListStore`, or the container), autoscroll, right to left, Escape, rubber band from the gaps, touch via long press; all demos use it. Drags between containers: not yet (TODO) |
+| Any layout, like `GtkLayoutManager`: a public layout object (`AnimatedLayoutManager`) apps subclass, swappable at run time with animation | done; measure in both directions, a box plus a full transform, opacity and drawing order per child (all animated), keyboard navigation, accessible roles and which tile features apply are up to the layout. Built in: Grid, Flow, List, Masonry, Featured, Panes (side by side, a snap-scrolling row when narrow); the `tiles-prototype` demo adds its own ring layout. Wrapping GTK's own layout managers: not directly possible (see TODO.md) |
 
 Details for the last round (2026-12-02):
 
@@ -518,6 +519,20 @@ It works without changes to relm4. Selection needs nothing from relm4 either: it
 the container's items, which follow the factory's moves, and the container's child order is
 the factory order, so the app reads factory indices from the container when it needs them
 ("Remove selected" in `tiles-relm4`).
+
+**Layouts** (2026-12-02): the arrangement moved out of the container into a layout object.
+`AnimatedLayout` keeps the machinery (springs, size modes, removal fade, selection,
+keyboard, drag, accessibility, model binding, filter and sort) and asks its `layout` for
+sizes, places and the rest; swapping the layout animates every child to its new place. The
+built-in tile layouts keep their settings (`columns`, spacing, ...) as their own
+properties. A layout can return a full transform per child (rotation, scale, skew, a 3D tilt
+with perspective, around a pivot), an opacity and a drawing order; the springs animate all
+of them, clicks and the rubber band hit what is drawn. It names its main direction (paging,
+scrolling the focus into view, autoscroll), can size by what the scrolling view shows, ask
+for snapping, answer keyboard navigation and the accessible roles, and turn tile features
+(selection, rubber band, reordering, spans, positions in a set) on or off. `PaneLayout` and
+the demo's ring are the proof that it isn't only for tiles. The interface, the built-in
+layouts and how to move existing code over are in the [prototype README](prototype/README.md).
 
 **List model** (added with selection): `tiles-model` is the same demo for apps without
 relm4: `TileObject`s in a `gio::ListStore`, shown through `bind_model`. Shuffle and sort are

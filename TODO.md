@@ -28,8 +28,9 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 ## Match stock widgets
 
-- [x] GObject properties (layout kind, columns, size mode, spring) usable from `.ui` files
-      and bindings; span and featured as properties of each child's `AnimatedLayoutItem`
+- [x] GObject properties (layout, size mode, spring; columns and the rest on the layout
+      object) usable from `.ui` files and bindings; span and featured as properties of each
+      child's `AnimatedLayoutItem`
 - [x] Accessibility: list / list-item roles, item positions, keyboard reorder
       (Alt+Shift+arrows), announced; checked over AT-SPI
 - [x] Scroll the focused tile into view (its final place, also while it moves)
@@ -50,39 +51,112 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       autoscroll, right to left, Escape, touch via long press; the demos use it
 - [ ] Drags between containers (`GtkDragSource` / `GtkDropTarget`, a content provider for
       the item), e.g. moving a tile from one `AnimatedLayout` to another
-- [ ] Decide: Grid with `homogeneous` off could size each row on its own, like
-      `GtkFlowBox`'s lines; kept as before (all rows alike) so existing grids don't change.
-      The custom-layout redesign below settles it: a Grid layout and a Flow layout
+- [x] Decide: Grid with `homogeneous` off could size each row on its own, like
+      `GtkFlowBox`'s lines. Settled by the layout objects: `GridLayout` keeps all rows
+      alike (existing grids don't change), `FlowLayout` is `GtkFlowBox`'s allocation
+      ported line for line from GTK 4.22 `gtkflowbox.c` (each line sized on its own,
+      aligned columns, both orientations, `homogeneous`, children per line, spacing,
+      `halign`/`valign` as item and line alignment); a widget test checks it gives every
+      child the same box as a real `GtkFlowBox`
 - [ ] Accessibility: GTK implements the AT-SPI `Selection` interface only for its own
       widget types (`gtkatspiselection.c`), so screen readers get per-item `selected`
       states but can't select through AT-SPI; needs a `GtkAccessible` hook upstream
 
 ## Architecture
 
-- [ ] **Custom layouts.** `AnimatedLayout` keeps the shared machinery (springs and
+- [x] **Custom layouts.** `AnimatedLayout` keeps the shared machinery (springs and
       retargeting, size modes, removal fade, selection, accessibility, keyboard, drag,
-      `bind_model`, filter and sort); the arrangement becomes a public, pluggable layout
-      object (like `GtkLayoutManager` or `RecyclerView.LayoutManager`), switchable at run
-      time with animation. Any layout must be possible, not only tiles:
-  - [ ] Measure in both directions and place each child with a full transform (not only
-        a rectangle), plus opacity and drawing order, all animated
-  - [ ] Not tied to vertical flow and vertical scrolling: horizontal rows, fixed canvases
-  - [ ] The layout answers keyboard navigation (the next child in a direction) and the
-        accessible role (list, grid, group or none), with defaults
-  - [ ] Tile features (selection, drag to reorder, spans, list semantics) are opt-in for
-        layouts that want them
-  - [ ] Built-in layouts on the same public interface: Grid (rows alike), Flow (each row
-        sized on its own, like `GtkFlowBox`), List, Masonry, Featured, and a test layout
-        far from tiles (e.g. side-by-side panes that turn into a horizontal snap-scrolling
-        row when narrow) to prove the interface is general
-  - [ ] Find out whether the animation can also wrap GTK's own layout managers
-        (`GtkBoxLayout`, `GtkGridLayout`, custom ones), so plain containers glide too
+      `bind_model`, filter and sort); the arrangement is a public, pluggable layout object,
+      `AnimatedLayoutManager` (an abstract GObject class apps subclass, like
+      `GtkLayoutManager`), set with the container's `layout` property and switchable at run
+      time with animation. See the prototype README for the interface and migration
+  - [x] Measure in both directions (minimum and natural, height-for-width and
+        width-for-height) and place each child with a box, a full transform (translate,
+        rotate, scale, skew, 3D tilt with perspective, around a pivot), opacity and
+        drawing order, all animated with the springs; picking (clicks, drop targets,
+        rubber band) follows the drawn shape
+  - [x] Not tied to vertical flow: the layout names its main direction (keyboard paging,
+        scroll-to-focus margins, autoscroll in both directions), can size by what the
+        scrolling view shows (`LayoutChildren::scroll_extent`), and can ask the view to
+        snap to the nearest child edge when scrolling stops
+  - [x] The layout answers keyboard navigation (direction, Home/End, page) and the
+        accessible roles of the container and its children, with defaults (spatial
+        navigation; list and list item). Roles can change while shown (see findings)
+  - [x] Tile features (selection, rubber band, drag to reorder, spans, list semantics
+        such as positions in the set) are opt-in through `features()`
+  - [x] Built-in layouts on the same public interface: `GridLayout` (rows alike),
+        `FlowLayout` (`GtkFlowBox`'s lines), `ListLayout`, `MasonryLayout`,
+        `FeaturedLayout`, and `PaneLayout`: 2–4 panes side by side that become a
+        horizontal snap-scrolling row, one view wide, when narrow; open, close, reorder
+        and the switch animate (`panes` demo). An app's own layout, `RadialLayout` (a
+        ring with 3D tilt, the selected child in front), lives in the `tiles-prototype`
+        demo, outside the library
+  - [x] Find out whether the animation can also wrap GTK's own layout managers
+        (`GtkBoxLayout`, `GtkGridLayout`, custom ones), so plain containers glide too.
+        **Not directly; only through stand-ins.** Read in GTK 4.22:
+        - A widget with a layout manager never runs its own code: `gtk_widget_allocate`
+          calls `gtk_layout_manager_allocate` *instead of* the class `size_allocate`
+          (`gtkwidget.c`), and measuring and the request mode go to the manager too
+          (`gtksizerequest.c`). So the container can't set a GTK manager on itself and
+          still step in.
+        - A manager places children by calling `gtk_widget_size_allocate` /
+          `gtk_widget_allocate` on the real children of the widget it serves (it walks
+          `_gtk_widget_get_first_child`); there is no call that only computes the boxes.
+        - It only works on that widget: `gtk_layout_manager_set_widget` is private and
+          refuses a second widget, and `gtk_layout_manager_get_layout_child` (the
+          per-child properties of `GtkGridLayout`, `GtkConstraintLayout`, ...) is a
+          critical for any other parent; `get_request_mode` fails without a widget.
+        - All GTK managers are final types (`G_DECLARE_FINAL_TYPE`), so they can't be
+          subclassed to catch the allocation either.
+        - What would work: an `AnimatedLayoutManager` adapter that keeps a hidden host
+          widget with the GTK manager and one stand-in widget per child; a stand-in
+          forwards measure, request mode, baselines, expand and visibility to its child,
+          the manager allocates the stand-ins, and the adapter reads their boxes and
+          transforms (`gtk_widget_compute_transform`) as the targets. Costs: per-child
+          layout properties go on the stand-ins (so `<layout>` in a `.ui` file needs a
+          forwarding step), one extra widget per child, and the host has to be a child of
+          the container that is never drawn or reachable. Not built here; worth it if an
+          app wants a `GtkConstraintLayout` or `GtkGridLayout` to glide
 - [ ] **A library crate.** Split the container, layouts, springs and `FastLabel` out of
       `gtk-smth-prototype` into a library crate (demos stay separate), with versions and
       docs, so apps can depend on it through git
 - [ ] **A virtualized mode** for long lists (thousands of items): create widgets only for
       the visible part and recycle them, like `GtkListView` / `GtkGridView`, keeping the
       animations, selection and accessibility of the non-virtual container
+
+## Findings from the layout interface
+
+- GTK 4.22 fixes a widget's accessible role once its `GtkATContext` is realized
+  (`gtk_widget_set_accessible_role` is then a critical, and there is no public way to
+  unrealize or copy a context). Swapping to a layout with other roles gives the widget a new
+  context through the `GtkAccessible` `get_at_context` virtual method (`a11y.rs`). Checked
+  over AT-SPI: the old objects leave, the new ones arrive with the new roles, no stale
+  objects. Two limits: accessible properties an app set on the container or an item itself
+  (a label, say) can't be carried over (no getter), so set them again on
+  `notify::accessible-role`; and `gtk_accessible_get_accessible_role` reports GTK's stored
+  role until an assistive technology realizes the new context. GTK unrealizes its own
+  context only after the `unroot` virtual method, so the role goes back on it from
+  `notify::root`
+- GTK skips `size_allocate` when a widget's size doesn't change, and keeps measurements until
+  a resize is queued. A layout that sizes by the scrolling view (`PaneLayout`) needs a new
+  measure when the view changes: the container watches the view's page size, and compares
+  what the first measure since the last resize saw with what the view shows at allocation
+- `GtkFlowBox` fits columns by the children's natural widths, not their minimums: one child
+  wider than the view puts every line down to one child. `FlowLayout` does the same
+- Snapping: GTK has no "scrolling ended" signal (kinetic scrolling keeps changing the value
+  after the finger lifts, and a scrollbar held still changes nothing). The view snaps
+  150 ms after the last change of the scroll value, with a critically damped spring on the
+  adjustment, and not while a button or finger is down on the scrolled window (a
+  non-claiming `GtkEventControllerLegacy` in the capture phase counts presses, scrollbars
+  included); the release starts the wait
+- No cost from the layout objects: `PROTO_SEED=7 PROTO_BENCH=6`, before (3e89921) and after
+  interleaved, 8 rounds each, headless gnome-shell, no compiler running in any round (other
+  load on the machine, so the spread is wide). CPU per frame, median (min–max): system
+  Pango 7.68 (6.62–10.79) ms before, 7.45 (6.39–12.20) after; Pango fork 5.55
+  (4.63–8.23) before, 5.37 (4.68–8.02) after
+- The Ring demo layout (3D tilt and perspective on every card) draws at ~8–11 fps in the
+  headless software renderer while it turns, against 26–60 for flat layouts: transformed
+  nodes in 3D are costly for GSK's software path; check on a GPU renderer
 
 ## Animation features
 

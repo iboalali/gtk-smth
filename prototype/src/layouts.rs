@@ -1,7 +1,9 @@
-//! The layouts. Each one turns the children (in order) and the available width into one
-//! rectangle per child plus the total height. `AnimatedLayout` and the libadwaita demo
-//! use these, so they put tiles in exactly the same places and only differ in how they
-//! animate there.
+//! The tile arrangements. Each one turns the children (in order) and the available width
+//! into one rectangle per child plus the total height. `AnimatedLayout` uses them through
+//! the tile layout objects (`tile_layouts.rs`: `GridLayout`, `ListLayout`,
+//! `MasonryLayout`, `FeaturedLayout`), and the libadwaita demo calls them directly, so
+//! both put tiles in exactly the same places and only differ in how they animate there.
+//! Lines sized on their own, exactly like `GtkFlowBox`, are `FlowLayout` (`flow.rs`).
 //!
 //! What `GtkFlowBox` has, ported from GTK 4.22's `gtkflowbox.c` (`size_allocate`,
 //! `measure`, `fit_aligned_item_requests`):
@@ -17,7 +19,8 @@
 //!   `row-homogeneous`, so the grid stays a grid (and a tile that spans two rows is
 //!   always two cells tall). `GtkFlowBox` off (its default) sizes each line on its own;
 //!   doing that here would change how every existing Grid looks, so the property applies
-//!   to the layouts where children have their own sizes (below).
+//!   to the layouts where children have their own sizes (below), and `FlowLayout` is the
+//!   layout for lines sized on their own.
 //! - **Columns are equal cells** either way, sharing the width evenly (like `GtkFlowBox`
 //!   with `halign: fill` when homogeneous), because children span cells: a 2-wide tile is
 //!   two cells and the spacing between them. `GtkFlowBox` without `homogeneous` makes each
