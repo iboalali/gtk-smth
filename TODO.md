@@ -1,6 +1,6 @@
 # gtk-smth — to do
 
-What's left before `AnimatedLayout` can be the base of real apps. The rule: it has to
+What's left before `AnimatedContainer` can be the base of real apps. The rule: it has to
 match stock GTK widgets in functionality, so no shortcuts that drop features.
 
 ## Text reflow cost (in progress)
@@ -8,7 +8,7 @@ match stock GTK widgets in functionality, so no shortcuts that drop features.
 Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 - [x] Measure where Pango's re-layout at a new width goes
-      ([pango_breakdown.rs](prototype/examples/pango_breakdown.rs))
+      ([pango_breakdown.rs](demos/examples/pango_breakdown.rs))
 - [x] Check upstream: Pango main (unreleased 1.59) already halves plain wrapping
 - [x] Ellipsized labels (what the tiles use) got none of that speed-up: allow glyph reuse
       when ellipsizing (local patch)
@@ -16,7 +16,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       [pango-patches/](pango-patches/)): ellipsized re-layout 87 → 22 µs, demo frame
       ~7 → ~4.5 ms
 - [x] Correctness check against fresh layouts
-      ([pango_cache_check.rs](prototype/examples/pango_cache_check.rs)) and Pango's tests
+      ([pango_cache_check.rs](demos/examples/pango_cache_check.rs)) and Pango's tests
 - [x] Extend the check: vertical text, `pango_layout_copy`, context and font map changes,
       each layout setter on its own, with negative controls
 - [x] Re-measure the low-end setup: the machine was busy, so the bench now counts CPU time
@@ -30,7 +30,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 - [x] GObject properties (layout, size mode, spring; columns and the rest on the layout
       object) usable from `.ui` files and bindings; span and featured as properties of each
-      child's `AnimatedLayoutItem`
+      child's `AnimatedContainerItem`
 - [x] Accessibility: list / list-item roles, item positions, keyboard reorder
       (Alt+Shift+arrows), announced; checked over AT-SPI
 - [x] Scroll the focused tile into view (its final place, also while it moves)
@@ -50,7 +50,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [x] Drag to reorder in the container (`reorderable`, opt-in, through `reorder`):
       autoscroll, right to left, Escape, touch via long press; the demos use it
 - [ ] Drags between containers (`GtkDragSource` / `GtkDropTarget`, a content provider for
-      the item), e.g. moving a tile from one `AnimatedLayout` to another
+      the item), e.g. moving a tile from one `AnimatedContainer` to another
 - [x] Decide: Grid with `homogeneous` off could size each row on its own, like
       `GtkFlowBox`'s lines. Settled by the layout objects: `GridLayout` keeps all rows
       alike (existing grids don't change), `FlowLayout` is `GtkFlowBox`'s allocation
@@ -64,7 +64,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 ## Architecture
 
-- [x] **Custom layouts.** `AnimatedLayout` keeps the shared machinery (springs and
+- [x] **Custom layouts.** `AnimatedContainer` keeps the shared machinery (springs and
       retargeting, size modes, removal fade, selection, accessibility, keyboard, drag,
       `bind_model`, filter and sort); the arrangement is a public, pluggable layout object,
       `AnimatedLayoutManager` (an abstract GObject class apps subclass, like
@@ -117,27 +117,92 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
           forwarding step), one extra widget per child, and the host has to be a child of
           the container that is never drawn or reachable. Not built here; worth it if an
           app wants a `GtkConstraintLayout` or `GtkGridLayout` to glide
-- [ ] **A library crate.** Split the container, layouts, springs and `FastLabel` out of
-      `gtk-smth-prototype` into a library crate (demos stay separate), with versions and
-      docs, so apps can depend on it through git
+- [x] **A library crate.** `gtk-smth` (`gtk-smth/`), 0.1.0, tag `v0.1.0`: the
+      container, the layout objects, the springs, `FastLabel`, relm4 support behind the
+      `relm4` feature; the demos, Pango examples and scripted runs are `gtk-smth-demos`
+      (`demos/`). Public API reviewed (root re-exports, preludes, `Smth` GTypes, the
+      container renamed `AnimatedContainer`), rustdoc for every public item, CHANGELOG,
+      versioning policy and "Using it in an app" in the README. A separate app crate on
+      gtk4-rs `gnome_50`, libadwaita `v1_9` and relm4 builds and runs against it (see
+      findings below)
 - [ ] **A virtualized mode** for long lists (thousands of items): create widgets only for
       the visible part and recycle them, like `GtkListView` / `GtkGridView`, keeping the
       animations, selection and accessibility of the non-virtual container: live
       arrivals grow in, deletes fade, filter changes and moves animate, rows keep being
       recycled
-- [ ] **Springs on their own.** The closed-form springs with retargeting as a small API
-      that needs no container, for apps that draw their own content (a cairo canvas:
-      zoom, items settling after a drop, page changes) and for one-off values
+- [x] **Springs on their own.** `gtk_smth::spring`: `Spring` (one number),
+      `SpringValue<T>` stepped by time for canvases that drive many values from one
+      tick, `SpringAnimation<T>` on a widget's frame clock with value-changed and settled
+      callbacks; any `Animatable` value (numbers, points, sizes, rects, colours,
+      `ChildTransform`, an app's own). Retargeting keeps position and velocity; settling
+      by a precision per value. Demo: `springs` (boxes on a `DrawingArea`, zoom with
+      Ctrl+scroll or a pinch)
 - [ ] **Motion presets and reduced motion.** Named spring and easing presets (including
       Material 3's standard/emphasized springs and 150/300/450 ms emphasized easing, so
       Linux apps can match their Android versions), and one switch that follows
       `gtk-enable-animations` and `gtk-interface-reduced-motion` (crossfade or instant)
+  - [x] Spring presets, `gtk_smth::motion::Preset`: the container's two springs, a smooth
+        one, and Material 3's motion scheme springs (standard and expressive; spatial
+        fast/default/slow, effects fast/default/slow)
+  - [x] One switch, `motion::level()` (`Full`, `Reduced`, `Off`) from
+        `gtk-enable-animations` and, on GTK ≥ 4.20, `gtk-interface-reduced-motion` (read by
+        name, so it works at the library's `v4_14` feature level), with
+        `connect_level_changed`. The container and `SpringAnimation` move only at `Full`
+        and otherwise jump; an app's own drawing can crossfade at `Reduced`
+  - [ ] Easing presets (Material 3's emphasized, emphasized decelerate/accelerate and
+        standard curves at 150/300/450 ms): needs a timed animation type next to the
+        springs (cubic Bézier and Material's path-based emphasized curve, and an answer for
+        retargeting a timed curve mid-flight, which springs don't need). Left open to keep
+        the spring API small
+  - [ ] Crossfade instead of jumping in the container at `Reduced` (moves are instant
+        now; fades of removed and filtered children could stay)
 - [ ] **Frame-pacing guard.** An animation started in a slow frame (one that builds many
       widgets or decodes pictures) must not jump: start timing from the first presented
-      frame
+      frame. (The container and `SpringAnimation` already start their clock at the first
+      tick after a change, not at the change, so a gap before the first frame doesn't
+      count; a slow first frame still does, because the second tick's frame time includes
+      it.)
 - [ ] **A test layout like a tab strip:** variable-width items in groups, a live drag
       where the others glide into their slots, open/close/pin animated, scrolling when
       too many
+
+## Findings from the library split
+
+- **No performance change from the split.** `PROTO_SEED=7 PROTO_BENCH=6`, the
+  pre-split `tiles-prototype` against the 0.1.0 one, interleaved, headless shell, no
+  build running, CPU ms per frame (medians; the machine shared the CPU with a VM, so the
+  level moved between batches and only pairs within a batch compare):
+
+  | Batch | System Pango before → after | Pango fork before → after |
+  |---|---|---|
+  | 1 (6 rounds) | 5.26 → 5.24 | 3.83 → 3.90 |
+  | 2 (5 rounds, fork only) | | 5.25 → 5.68 |
+  | 3 (5–6 rounds) | 6.74 → 6.64 | 5.69 → 5.54 |
+
+  Batch 2 leaned one way, batch 3 the other; one failed run (no frames counted) was
+  thrown out. The only code on the frame path that changed is the motion check, once
+  per allocation instead of reading `gtk-enable-animations` directly.
+- `glib::wrapper!` documents every wrapper type as "GLib type: GObject with reference
+  counted clone semantics", so `missing_docs` never fires for an undocumented GObject
+  type; `glib::flags` drops the enum's own docs. Check the rendered pages, not only the
+  lint (the flags type is documented on its re-export).
+- The generated property setter of an object-typed property takes
+  `impl Borrow<AnimatedLayoutManager>`, so `set_layout(&masonry)` doesn't compile; it needs
+  `masonry.upcast_ref()`. A second `set_layout` taking `&impl IsA<…>` would clash with the
+  generated one; left as is.
+- relm4's factory position is a separate `Position<ChildLayout, DynamicIndex>` impl, not a
+  `FactoryComponent` method (an early crate-docs example had it wrong; the consumer check
+  caught it).
+- Toolchain floor: gtk4-rs 0.11.5 declares Rust 1.92 and relm4 0.11 declares 1.93; the
+  library uses let-chains (1.88), so its MSRV is gtk4-rs's: 1.92, 1.93 with `relm4`
+  (checked with both toolchains).
+- Changing a `GtkSettings` property (reduced motion in the tests) reloads the theme; in the
+  headless shell the Yaru theme's resources aren't there and GTK warns about it. The
+  reduced-motion widget test ignores only that warning.
+- The in-app recorder writes an idle stretch's frames in one go when drawing resumes;
+  ffmpeg backs up and the frame clock stalls for a moment. Animations that start after an
+  idle period look delayed in recordings (the springs demo shows it); its PNGs come from
+  a run without the recorder.
 
 ## Findings from the layout interface
 
@@ -202,20 +267,20 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
   - [ ] Take the best ideas from both and design it for GTK4 / libadwaita: matching
         elements by key across widget trees, drawing the element above both views while it
         moves, interruption and retargeting with springs like the rest of the prototype,
-        and how it fits `AnimatedLayout`, `AdwNavigationView` and relm4
-  - Plan (before the research): `AnimatedLayout` is not the container for this. It
+        and how it fits `AnimatedContainer`, `AdwNavigationView` and relm4
+  - Plan (before the research): `AnimatedContainer` is not the container for this. It
     animates children inside one container, while a shared element moves between
     containers, often on different screens, and either end may be a stock widget. The
     transition needs its own component: a layer drawn above both views, elements paired
     by key, bounds in window coordinates, and hooks into page navigation (including
     holding the transition until the new page is ready, like `postponeEnterTransition`)
-  - [ ] First move the pieces both need out of `AnimatedLayout` into shared modules:
+  - [ ] First move the pieces both need out of `AnimatedContainer` into shared modules:
         the closed-form springs with retargeting, the lookahead for the end position,
         positioning through the allocation transform, the snapshot used by removal (a
         picture of the outgoing element), and the size modes (Exact, ReflowWidth and Clip
         match Compose's resize modes)
   - [ ] Build the transition on those shared modules so it works with any widget, and
-        with `AnimatedLayout` too: a tile moving within the grid and a tile flying to a
+        with `AnimatedContainer` too: a tile moving within the grid and a tile flying to a
         detail page should feel the same
   - [ ] Requirements found in real apps:
     - [ ] The target can be a row in a virtualized list that isn't built or mapped yet,
@@ -252,7 +317,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 ## Done
 
-- [x] Prototype tile demo, stock libadwaita vs `AnimatedLayout`, drag to reorder
+- [x] Prototype tile demo, stock libadwaita vs `AnimatedContainer`, drag to reorder
       (400 ms, bounce 0.05), text reflow, Grid/List/Masonry/Featured, relm4 version
 - [x] Exact size mode as default: no settle jump
 - [x] No clip on moving tiles unless needed: card and drag shadows no longer pop in

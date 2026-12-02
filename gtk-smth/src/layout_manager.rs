@@ -105,6 +105,11 @@ mod features {
         LIST_SEMANTICS = 1 << 4,
     }
 }
+/// What a layout wants from the container beyond placing children (a set of flags, the
+/// GType `SmthLayoutFeatures`): [`SELECTION`](LayoutFeatures::SELECTION),
+/// [`RUBBERBAND`](LayoutFeatures::RUBBERBAND), [`REORDER`](LayoutFeatures::REORDER),
+/// [`SPANS`](LayoutFeatures::SPANS) and [`LIST_SEMANTICS`](LayoutFeatures::LIST_SEMANTICS).
+/// Built-in tile layouts want all of it; a layout that leaves something out doesn't get it.
 pub use features::LayoutFeatures;
 
 impl Default for LayoutFeatures {

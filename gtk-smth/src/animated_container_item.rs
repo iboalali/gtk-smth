@@ -305,6 +305,18 @@ mod imp {
 }
 
 glib::wrapper! {
+    /// One child slot of an [`AnimatedContainer`](crate::AnimatedContainer), like
+    /// `GtkFlowBoxChild` for `GtkFlowBox`: the container wraps every child it is given in
+    /// one (unless the child already is one).
+    ///
+    /// It holds the per-child layout data as properties (`column-span`, `row-span`,
+    /// `featured`; see [`ChildLayout`](crate::ChildLayout)), which the tile layouts read
+    /// and others ignore; it is focusable (Enter or Space activates it), carries the
+    /// selection ([`is_selected`](Self::is_selected), `:selected`, the accessible
+    /// `selected` state) and the accessible role and position in the set its container's
+    /// layout gives children. Call [`changed`](Self::changed) when something the
+    /// container's filter or sort function looks at changed. CSS node:
+    /// `animatedcontaineritem`.
     pub struct AnimatedContainerItem(ObjectSubclass<imp::AnimatedContainerItem>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;

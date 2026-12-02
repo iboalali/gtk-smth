@@ -58,7 +58,7 @@ use crate::motion::{self, MotionLevel};
 /// A spring's physical parameters: damping ratio, mass and stiffness.
 ///
 /// A damping ratio below 1 overshoots and bounces, 1 is critically damped (the fastest
-/// without overshoot), above 1 creeps in. See [`motion::Preset`](crate::motion::Preset)
+/// without overshoot), above 1 creeps in. See [`motion::Preset`]
 /// for named ones.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringParams {

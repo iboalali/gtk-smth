@@ -54,8 +54,10 @@
 //!
 //! ```ignore
 //! use gtk_smth::{AnimatedContainer, ChildLayout};
-//! use relm4::factory::{FactoryComponent, FactorySender, FactoryVecDeque};
+//! use relm4::factory::{DynamicIndex, FactoryComponent, FactorySender, FactoryVecDeque, Position};
 //! use relm4::prelude::*;
+//!
+//! struct Card(String);
 //!
 //! #[relm4::factory]
 //! impl FactoryComponent for Card {
@@ -73,16 +75,21 @@
 //!     fn init_model(text: String, _: &DynamicIndex, _: FactorySender<Self>) -> Self {
 //!         Card(text)
 //!     }
+//! }
 //!
+//! // The factory "position" is the child's span, like `GridPosition` for `gtk::Grid`.
+//! impl Position<ChildLayout, DynamicIndex> for Card {
 //!     fn position(&self, _: &DynamicIndex) -> ChildLayout {
 //!         ChildLayout::default()
 //!     }
 //! }
 //!
 //! // In the parent component's `init`:
-//! let cards = FactoryVecDeque::<Card>::builder().launch(AnimatedContainer::new()).detach();
+//! let mut cards = FactoryVecDeque::<Card>::builder().launch(AnimatedContainer::new()).detach();
 //! cards.guard().push_back("One".into()); // grows in
+//! cards.guard().push_back("Two".into());
 //! cards.guard().swap(0, 1);              // both glide to their new places
+//! // Put `cards.widget()` into the view (`#[local_ref]`), keep `cards` in the model.
 //! ```
 //!
 //! # GTK types
@@ -99,8 +106,11 @@
 //! # Versions
 //!
 //! Builds against gtk4-rs 0.11 with GTK ≥ 4.14 (the `v4_14` feature; apps can enable any
-//! later one, up to `v4_22` / `gnome_50`), and, with the `relm4` feature, relm4 0.11.
-//! The minimum Rust version is 1.85 (edition 2024).
+//! later one, up to `v4_22` / `gnome_50`), and, with the `relm4` feature, relm4 0.11. It
+//! doesn't need libadwaita. Rust ≥ 1.92 (gtk4-rs 0.11's minimum), ≥ 1.93 with the
+//! `relm4` feature (relm4 0.11's). Releases are git tags; while the version is 0.x a
+//! breaking change bumps the minor version. Items hidden from these docs and
+//! `__private` are for the repository's demos and tests, not part of the API.
 
 #![warn(missing_docs)]
 

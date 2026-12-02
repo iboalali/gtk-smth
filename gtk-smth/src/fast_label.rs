@@ -237,6 +237,15 @@ mod imp {
 }
 
 glib::wrapper! {
+    /// A wrapping label whose re-wrap at a new width costs a few microseconds: it shapes
+    /// its text once as one line and re-breaks it with arithmetic, like Android's
+    /// `PrecomputedText`.
+    ///
+    /// **A measuring stick, not a label to ship.** It shows the lower bound for text cost
+    /// during layout animations, and lacks most of `GtkLabel`: left-to-right text only,
+    /// breaks after whitespace only, no selection or markup, long words are cut. Use
+    /// `GtkLabel` in apps; the real fix for its re-wrap cost belongs in Pango (see the
+    /// repository's Pango fork).
     pub struct FastLabel(ObjectSubclass<imp::FastLabel>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;

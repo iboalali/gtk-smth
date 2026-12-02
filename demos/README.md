@@ -1,13 +1,17 @@
-# Prototype: animated layouts and Pango benchmarks
+# gtk-smth demos: animated layouts, springs and Pango benchmarks
 
-A tile demo that animates layout changes with springs, and three small Pango programs
+The demo apps of the [gtk-smth library](../gtk-smth/) (crate `gtk-smth-demos`, in the
+repository's Cargo workspace): a tile demo that animates layout changes with springs, a
+panes demo, a springs demo on a cairo canvas, and three small Pango programs
 that measure the cost of re-laying out text and check the
 [Pango fork](https://github.com/iboalali/pango)'s shaping cache for correctness. They use
 stock GTK 4, libadwaita and Pango through gtk-rs, so they run against either the system
 Pango or the fork's build.
 
-Written in Rust (edition 2024): gtk4-rs 0.11 (GTK ≥ 4.12), libadwaita-rs 0.9
-(libadwaita ≥ 1.6) and relm4 0.11.
+Written in Rust (edition 2024): gtk4-rs 0.11 (GTK ≥ 4.14), libadwaita-rs 0.9
+(libadwaita ≥ 1.6) and relm4 0.11. The library's API docs:
+`cargo doc -p gtk-smth --features relm4 --open`; how an app depends on it: the
+[repository README](../README.md#using-it-in-an-app).
 
 ## Why a tile demo
 
@@ -27,10 +31,11 @@ cards come from.
 | Binary | How layout changes animate |
 |---|---|
 | `tiles-libadwaita` | What an app can do with stock libadwaita today: the cards sit in a `gtk::Fixed`, each with four `AdwSpringAnimation`s (x, y, width, height). A change in the middle of an animation starts new springs from the current value and velocity. |
-| `tiles-prototype` | `AnimatedLayout` ([src/animated_layout.rs](src/animated_layout.rs)), a container that owns the layout and animates every child that moves or resizes: one frame clock callback for the whole container, closed-form springs ([src/spring.rs](src/spring.rs)), position through the allocation transform. Child order is layout order and focus order; hidden children take no space; the layout mirrors for right-to-left. It measures like a stock container (height-for-width), has GObject properties, accessible roles and keyboard reordering, and fades removed children out ([below](#animatedlayout-as-a-container)). |
-| `tiles-relm4` | The same as `tiles-prototype`, written as a [relm4](https://relm4.org) app: a `FactoryVecDeque` of card components (stock widgets only) inside an `AnimatedLayout` ([src/relm4_support.rs](src/relm4_support.rs) implements relm4's `FactoryView`). Shuffling, sorting and drag to reorder (the container's, `reorderable`, through `reorder`) are plain factory operations; the filter is the container's filter function; homogeneous and spacing are `#[watch]`ed properties; the trash button removes the selected cards from the factory. |
-| `panes` | `PaneLayout` in an `AnimatedLayout` ([src/bin/panes.rs](src/bin/panes.rs)), a layout far from tiles: two to four panes side by side that become a horizontal, snap-scrolling row, one view wide, when the view is too narrow (**Narrow** squeezes it). **+** opens a pane, ✕ closes one, the arrows (or Alt+Shift+←/→) move the focused pane; the drop-down swaps the same container to Grid or List and back. All of it animates. |
-| `tiles-model` | `AnimatedLayout` driven by a `gio::ListStore` of `TileObject`s through `bind_model`, for apps without relm4 ([src/bin/tiles-model.rs](src/bin/tiles-model.rs)). Every button changes the store: shuffle and sort (one `splice`), move the first card to the end (remove + insert), insert, remove the selected. Spans are object properties bound to the items. Keyboard reordering and dragging (the container's, `reorderable`) move the item in the store, through `reorder`. The search field and sort drop-down use a `GtkFilterListModel` over a `GtkSortListModel` over the store, as `GtkFlowBox` wants it with a model. |
+| `tiles-prototype` | `AnimatedContainer` ([../gtk-smth/src/animated_container.rs](../gtk-smth/src/animated_container.rs)), a container that owns the layout and animates every child that moves or resizes: one frame clock callback for the whole container, closed-form springs ([src/spring.rs](../gtk-smth/src/spring.rs)), position through the allocation transform. Child order is layout order and focus order; hidden children take no space; the layout mirrors for right-to-left. It measures like a stock container (height-for-width), has GObject properties, accessible roles and keyboard reordering, and fades removed children out ([below](#animatedcontainer-as-a-container)). |
+| `tiles-relm4` | The same as `tiles-prototype`, written as a [relm4](https://relm4.org) app: a `FactoryVecDeque` of card components (stock widgets only) inside an `AnimatedContainer` ([src/relm4_support.rs](../gtk-smth/src/relm4_support.rs) implements relm4's `FactoryView`). Shuffling, sorting and drag to reorder (the container's, `reorderable`, through `reorder`) are plain factory operations; the filter is the container's filter function; homogeneous and spacing are `#[watch]`ed properties; the trash button removes the selected cards from the factory. |
+| `panes` | `PaneLayout` in an `AnimatedContainer` ([src/bin/panes.rs](src/bin/panes.rs)), a layout far from tiles: two to four panes side by side that become a horizontal, snap-scrolling row, one view wide, when the view is too narrow (**Narrow** squeezes it). **+** opens a pane, ✕ closes one, the arrows (or Alt+Shift+←/→) move the focused pane; the drop-down swaps the same container to Grid or List and back. All of it animates. |
+| `tiles-model` | `AnimatedContainer` driven by a `gio::ListStore` of `TileObject`s through `bind_model`, for apps without relm4 ([src/bin/tiles-model.rs](src/bin/tiles-model.rs)). Every button changes the store: shuffle and sort (one `splice`), move the first card to the end (remove + insert), insert, remove the selected. Spans are object properties bound to the items. Keyboard reordering and dragging (the container's, `reorderable`) move the item in the store, through `reorder`. The search field and sort drop-down use a `GtkFilterListModel` over a `GtkSortListModel` over the store, as `GtkFlowBox` wants it with a model. |
+| `springs` | Springs without a container ([src/bin/springs.rs](src/bin/springs.rs)), on a cairo `DrawingArea`: click and six boxes spring to a ring around the point, each a little softer than the one before; click again while they move and they turn towards the new point keeping their speed (`SpringValue<graphene::Point>`s stepped from one tick callback). Ctrl+scroll, a pinch, or Ctrl+plus/minus/0 spring the zoom (`SpringAnimation<f64>` on the area's frame clock). The drop-down picks the spring from `motion::Preset` (Material 3's included), **Slow** runs at 20%; with reduced motion or animations off everything jumps. |
 
 What to try:
 
@@ -45,7 +50,7 @@ What to try:
 - On a card: **↔** wider or narrower, **↕** taller or shorter, **★** star, **✕** remove.
 - **Drag a card** anywhere on it (buttons too, once the pointer moves past the drag
   threshold). The others make room; past the bottom of the view it scrolls; Escape puts
-  the card back; a drag from a gap draws a rubber band instead. In `AnimatedLayout` this
+  the card back; a drag from a gap draws a rubber band instead. In `AnimatedContainer` this
   is the container's own drag (`reorderable`); the libadwaita variant has no container,
   so there it is app code. Drag uses a spring defined like SwiftUI's
   `spring(duration: 0.4, bounce: 0.05)`; everything else uses a bouncier one (damping
@@ -95,7 +100,7 @@ What to try:
 
 ### FastLabel
 
-[src/fast_label.rs](src/fast_label.rs) is a measuring stick, not a widget to use. It
+[src/fast_label.rs](../gtk-smth/src/fast_label.rs) is a measuring stick, not a widget to use. It
 shapes its text once as a single line and re-wraps at a new width with arithmetic, the
 way Android's `PrecomputedText` does, so it shows the lower bound for text cost. It lacks
 most of `GtkLabel` (right-to-left, full Unicode line breaking, selection, markup), which
@@ -117,9 +122,10 @@ took effect: the fork reports 1.59.0.
 To run against the patched Pango, build the fork first (see its README) and set
 `PANGO=/path/to/pango/build/pango`. Then:
 
+From the repository root (the workspace puts everything in `target/` there):
+
 ```bash
-cd prototype
-cargo build --release --bins --examples
+cargo build --release --workspace --bins --examples
 
 # Against the system Pango
 target/release/tiles-prototype
@@ -129,6 +135,8 @@ LD_LIBRARY_PATH=$PANGO target/release/tiles-prototype
 LD_LIBRARY_PATH=$PANGO target/release/tiles-libadwaita
 LD_LIBRARY_PATH=$PANGO target/release/tiles-relm4
 LD_LIBRARY_PATH=$PANGO target/release/tiles-model
+target/release/panes
+target/release/springs
 
 LD_LIBRARY_PATH=$PANGO target/release/examples/pango_breakdown
 LD_LIBRARY_PATH=$PANGO target/release/examples/pango_cache_check
@@ -150,6 +158,8 @@ To compare the two parts of the Pango change separately, switch one off with
 | `PROTO_FLOWBOX=<file.mp4>` | `tiles-prototype`: records what came from `GtkFlowBox`: filtering (and turning around mid-fade), sorting by number and size and back, homogeneous Masonry, spacing, children per line, a drag to reorder that autoscrolls and is cancelled with Escape. With `PROTO_CAPTURE`, saves PNGs of each step. The `tiles-model` and `tiles-relm4` scripted runs also filter, sort, and change homogeneous and spacing. |
 | `PROTO_LAYOUTS=<file.mp4>` | `tiles-prototype`: swaps the container through every layout in the drop-down (Flow and the ring included), selecting three cards in turn on the ring so it turns (once mid-turn), and prints each layout's roles and features. With `PROTO_CAPTURE`, saves each swap mid-animation and settled. |
 | `PROTO_PANES=<file.mp4>` | `panes`: opens and closes panes, reorders one, squeezes the view into the row, scrolls to a focused pane, lets go between two (it snaps), swaps to Grid and back and widens again, printing the boxes and the scroll position after each step. With `PROTO_CAPTURE`, saves PNGs of each step. |
+| `PROTO_SPRINGS=<file.mp4>` | `springs`: clicks (the second one mid-flight), zooms in and back out mid-flight, sends the boxes while zoomed out, printing box 1's position and velocity around each retarget, and quits. With `PROTO_CAPTURE`, saves PNGs. `PROTO_SPRINGS=-` runs it without a video: the recorder writes an idle stretch's frames in one go when drawing resumes, which stalls the frame clock for a moment, so take PNGs from a run without it. |
+| `PROTO_REDUCED_MOTION=1` | `springs`: asks GTK for reduced motion first (GTK ≥ 4.20); everything jumps. |
 | `PROTO_A11Y_CYCLE=<seconds>` | `panes`: the next layout every few seconds (Panes, Grid, List, ...), for watching the roles change in an AT-SPI client. |
 | `PROTO_SELECTION_MODE=none\|single\|browse\|multiple` | `tiles-prototype`: start in that selection mode (default multiple). |
 | `PROTO_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step prints whether the container matches the store. |
@@ -190,7 +200,7 @@ details are in [shaping-cache.md](../shaping-cache.md) and the fork's README.
   → 17.8 ms). There `FastLabel` doesn't do better, so the rest of the frame is rendering,
   not text.
 
-## AnimatedLayout as a container
+## AnimatedContainer as a container
 
 What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
 
@@ -198,7 +208,7 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   width in its cell for the column count, the natural width its natural width, and the
   height at a width is the layout's height there; rows grow so no child gets less than its
   minimum height. It works in a `GtkScrolledWindow`, a box, a window or a pane.
-- **Items.** Every child is wrapped in an `AnimatedLayoutItem`, like `GtkFlowBoxChild`.
+- **Items.** Every child is wrapped in an `AnimatedContainerItem`, like `GtkFlowBoxChild`.
   Methods take the app's widget or its item; `layout_children()` returns the app's widgets.
   API: `append`, `prepend`, `insert`, `insert_after`, `move_after`, `move_to`, `set_order`,
   `remove`, `remove_all`, `item_for`, `child_at_index`, `child_at_pos`, `scroll_to`,
@@ -210,18 +220,18 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   `time-scale`, `selection-mode`, `activate-on-single-click`; on each item
   `column-span`, `row-span`, `featured`. The layout's own settings (`columns`, spacing,
   ...) are properties of the layout object. In a `.ui` file a plain `<child>` is wrapped;
-  a `ProtoAnimatedLayoutItem` child keeps its span:
+  a `SmthAnimatedContainerItem` child keeps its span:
 
   ```xml
-  <object class="ProtoAnimatedLayout">
+  <object class="SmthAnimatedContainer">
     <property name="layout">
-      <object class="ProtoMasonryLayout">
+      <object class="SmthMasonryLayout">
         <property name="columns">3</property>
       </object>
     </property>
     <child><object class="GtkLabel"><property name="label">One cell</property></object></child>
     <child>
-      <object class="ProtoAnimatedLayoutItem">
+      <object class="SmthAnimatedContainerItem">
         <property name="column-span">2</property>
         <child><object class="GtkLabel"><property name="label">Two cells</property></object></child>
       </object>
@@ -229,13 +239,12 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   </object>
   ```
 
-  (Call `AnimatedLayout::static_type()`, `AnimatedLayoutItem::static_type()` and the
-  layout types' `static_type()` before building, so GtkBuilder knows the names.)
+  (Call `gtk_smth::init()` before building, so GtkBuilder knows the names.)
 - **Accessibility.** The layout decides the roles; the tile layouts use `list` and
   `list-item`, with position in set and set size (`posinset` / `setsize` over AT-SPI), and
   the reorder shortcuts as `keyshortcuts`. Swapping to a layout with other roles changes
   them while shown (see [Layouts](#layouts)).
-- **Keyboard.** Items are focusable (focus ring `animatedlayoutitem:focus-visible`, at the
+- **Keyboard.** Items are focusable (focus ring `animatedcontaineritem:focus-visible`, at the
   lowest style priority so themes override it); Enter or Space select the item and emit
   `child-activated`. Alt+Shift+arrows, Home and End emit `reorder(item, position) -> bool`: return true when
   the app moved the child in its own model (the demos do), otherwise the container moves
@@ -271,7 +280,7 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   or sits on the item, as in the demos.
 - **List models.** `bind_model(model, create_widget_func)` like `GtkFlowBox::bind_model`
   (`unbind_model()`, `model()`): the function makes each item's widget (return an
-  `AnimatedLayoutItem` to set its span, or bind its properties). `items-changed` animates:
+  `AnimatedContainerItem` to set its span, or bind its properties). `items-changed` animates:
   new items grow in, removed ones fade out, and an item removed and added again in the same
   change, or in the same main loop turn (`GListStore` has no move), keeps its widget and
   moves, with its selection and focus. While bound, `append`, `insert`, `remove`,
@@ -282,7 +291,7 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   items as in `GtkFlowBox` (see the repository README for why).
 - **Filter and sort functions**, like `GtkFlowBox`: `set_filter_func`,
   `unset_filter_func`, `invalidate_filter`, `set_sort_func`, `unset_sort_func`,
-  `invalidate_sort`, and `AnimatedLayoutItem::changed()` to re-check one child. Children
+  `invalidate_sort`, and `AnimatedContainerItem::changed()` to re-check one child. Children
   filtered out fade and shrink away (the removal animation) and grow back in; they keep
   their selection, as in `GtkFlowBox`, but keyboard navigation, `select_all`, the rubber
   band and the accessibility tree skip them (position in the set counts shown children).
@@ -291,7 +300,7 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   with a warning, as in `GtkFlowBox`: use `GtkFilterListModel` / `GtkSortListModel`.
 - **Spacing and padding.** Spacing is the layout's (the tile layouts' `row-spacing` and
   `column-spacing` animate when they change). The padding around the children is CSS:
-  `animatedlayout { padding: 12px; }` at the lowest priority, so an app or theme sets its
+  `animatedcontainer { padding: 12px; }` at the lowest priority, so an app or theme sets its
   own.
 - **Drag to reorder** (`reorderable`, default off: no stock container reorders by
   itself, so an app opts in): a drag on a child past the drag threshold lifts it (style class `dragging`, a
@@ -307,7 +316,7 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
 ## Layouts
 
 The container animates whatever its layout decides. The layout is a GObject,
-`AnimatedLayoutManager` ([src/layout_manager.rs](src/layout_manager.rs)), an abstract class
+`AnimatedLayoutManager` ([src/layout_manager.rs](../gtk-smth/src/layout_manager.rs)), an abstract class
 like `GtkLayoutManager`: an app subclasses it, or uses a built-in one, and sets it with the
 container's `layout` property (`.ui` files and bindings work, relm4 `#[watch]`es it).
 Setting another layout animates every child from where it is to its new place, also in
@@ -393,7 +402,7 @@ container.set_layout(glib::Object::new::<Diagonal>().upcast_ref::<AnimatedLayout
 | `ListLayout` | One child per row, full width; each row as tall as its child (`homogeneous`: all as tall as the tallest) | the same |
 | `MasonryLayout` | Each child at its natural height in the shortest column (`homogeneous`: a packed grid) | the same |
 | `FeaturedLayout` | Featured children large across the top, the rest in a grid below | the same |
-| `FlowLayout` | `GtkFlowBox`'s allocation, ported line for line from GTK 4.22 ([src/flow.rs](src/flow.rs)): lines that each take their tallest child, aligned columns, horizontal or vertical, `halign`/`valign` of the container as item and line alignment; no spans | `orientation`, `homogeneous`, `min-children-per-line` (0), `max-children-per-line` (7), `row-spacing`, `column-spacing` (0), as `GtkFlowBox`; `children_per_line()` |
+| `FlowLayout` | `GtkFlowBox`'s allocation, ported line for line from GTK 4.22 ([src/flow.rs](../gtk-smth/src/flow.rs)): lines that each take their tallest child, aligned columns, horizontal or vertical, `halign`/`valign` of the container as item and line alignment; no spans | `orientation`, `homogeneous`, `min-children-per-line` (0), `max-children-per-line` (7), `row-spacing`, `column-spacing` (0), as `GtkFlowBox`; `children_per_line()` |
 | `PaneLayout` | Panes side by side, sharing the width; when the scrolling view is narrower than all of them at `min-pane-width`, a horizontal row of panes one view wide that snaps to a pane when scrolling stops. Roles `group`; reordering only | `min-pane-width` (320), `spacing` (12), read-only `narrow` |
 
 The five tile layouts share `TileLayout` (`TileLayoutExt` has the setters, `columns_in_use()`
@@ -433,20 +442,42 @@ has asked for the object.
 
 | Before | Now |
 |---|---|
-| `layout-kind` property, `set_layout_kind(TileLayoutKind::Masonry)` | `layout` property: `container.set_layout(MasonryLayout::new().upcast_ref())`, or `TileLayoutKind::Masonry.create()` |
+| `layout-kind` property, `set_layout_kind(LayoutKind::Masonry)` | `layout` property: `container.set_layout(MasonryLayout::new().upcast_ref())`, or `TileLayoutKind::Masonry.create()` |
 | `columns`, `min-children-per-line`, `max-children-per-line`, `homogeneous`, `row-spacing`, `column-spacing` on the container | the same properties on the tile layout (`TileLayoutExt`): `GridLayout::new().set_columns(3)`; for the current one, `container.layout().downcast::<TileLayout>()` |
 | `container.columns_in_use()` | `tile_layout.columns_in_use()` |
-| `.ui`: `<property name="layout-kind">masonry</property>` | `<property name="layout"><object class="ProtoMasonryLayout">…</object></property>` |
+| `.ui`: `<property name="layout-kind">masonry</property>` | `<property name="layout"><object class="ProtoMasonryLayout">…</object></property>` (now `SmthMasonryLayout`, see below) |
 | Switching kinds and keeping `columns` and spacing | one layout object per kind, settings bound or copied (`copy_settings_from`), or keep one object and only change its settings |
 | relm4: `#[watch] set_layout_kind: model.kind`, `#[watch] set_columns: model.columns` | `#[watch] set_layout: model.layout()`, where `layout()` returns the current layout object with its settings applied (see `tiles-relm4`) |
-| `animated_layout::Rect` | still there (re-exported from `layout_manager`) |
+| `animated_layout::Rect` | still there (now `gtk_smth::Rect`) |
 
 Nothing else changed: springs, retargeting, size modes, removal, selection, rubber band,
 keyboard, drag, scroll-to-focus, model binding, filter and sort, right to left and hidden
 children work as before with every layout, as far as its features allow.
 
-Tests: `cargo test` runs the layout, spring, keyboard-target and rubber-band unit tests
-and `tests/widget.rs`, which drives the real widget (measure in a box and a window, a `.ui`
+### Moving to the library (0.1.0)
+
+The prototype crate (`gtk-smth-prototype`, `prototype/`) became the library `gtk-smth`
+and these demos. Behaviour is the same; names changed:
+
+| Prototype | gtk-smth 0.1.0 |
+|---|---|
+| `gtk_smth_prototype::animated_layout::AnimatedLayout`, `...::AnimatedLayoutItem` | `gtk_smth::AnimatedContainer`, `gtk_smth::AnimatedContainerItem` |
+| other paths (`layout_manager::`, `tile_layouts::`, `pane_layout::`, `layouts::`, `fast_label::`) | the crate root: `gtk_smth::GridLayout`, `gtk_smth::Arrangement`, ...; extension traits in `gtk_smth::prelude`, subclassing traits in `gtk_smth::subclass::prelude`, springs in `gtk_smth::spring` |
+| `LayoutKind` | `TileLayoutKind` |
+| `ChildLayout` (alias of `layouts::Item`) | `ChildLayout`, a struct of its own |
+| GTypes `ProtoAnimatedLayout`, `ProtoAnimatedLayoutItem`, `ProtoAnimatedLayoutManager`, `ProtoTileLayout`, `ProtoGridLayout`, `ProtoListLayout`, `ProtoMasonryLayout`, `ProtoFeaturedLayout`, `ProtoFlowLayout`, `ProtoPaneLayout`, `ProtoFastLabel` (in `.ui` files) | `SmthAnimatedContainer`, `SmthAnimatedContainerItem`, `SmthAnimatedLayoutManager`, `SmthTileLayout`, `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`, `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel` |
+| enums and flags `ProtoAnimatedLayoutSizeMode`, `ProtoLayoutKind`, `ProtoLayoutFeatures` | `SmthAnimatedContainerSizeMode`, `SmthTileLayoutKind`, `SmthLayoutFeatures` |
+| CSS nodes `animatedlayout`, `animatedlayoutitem` | `animatedcontainer`, `animatedcontaineritem` |
+| log domain `AnimatedLayout` | `AnimatedContainer` |
+| relm4 support always built | the `relm4` cargo feature |
+| calling each type's `static_type()` before GtkBuilder | `gtk_smth::init()` |
+| `AnimatedLayout::script_*`, `child_at_slot`, `n_fading`, `avg_snapshot_ms` | still there for the demos and tests, hidden from the docs, not part of the API |
+| `layouts::{compute, Config, PADDING, SPACING, ROW_HEIGHT}`, the flow and pane arithmetic | private (the libadwaita demo and the tests use `gtk_smth::__private`) |
+| animations off only with `gtk-enable-animations` | also with `gtk-interface-reduced-motion` set to reduce (GTK ≥ 4.20): children go straight to their places |
+
+Tests: `cargo test --workspace` runs the layout, spring, motion, keyboard-target and
+rubber-band unit tests, `demos/tests/ring.rs` (the ring below in a real container) and
+[`gtk-smth/tests/widget.rs`](../gtk-smth/tests/widget.rs), which drives the real widget (measure in a box and a window, a `.ui`
 file, notify and bindings, keyboard reordering with and without a `reorder` handler, right
 to left, removal and re-adding, hidden children; selection in every mode with clicks,
 modifiers and keys, through moves, reordering, removal and right to left; the rubber band
@@ -460,7 +491,9 @@ animates, one layout per container; a test layout with transforms, opacity, draw
 picking by the drawn shape and its own navigation; features turned off (selection, rubber
 band, reordering); roles changing while shown and after leaving the window; `FlowLayout`
 against a real `GtkFlowBox` at three widths, homogeneous or not; `PaneLayout` turning into
-a row, scrolling to focus sideways, snapping and back; the demo's ring). The unit tests
+a row, scrolling to focus sideways, snapping and back; a `SpringAnimation` on a real frame
+clock, retargeted, unmapped and dropped; reduced motion making the container and springs
+jump). The unit tests
 also cover the default navigation, transforms (matrix round trip, pivots, mirroring), the
 `GtkFlowBox` port and the pane arithmetic. Every widget test also fails on any GTK warning
 or critical. Clicks and rubber bands go through the same
@@ -469,7 +502,8 @@ pointer events). It needs a display and skips itself without one.
 
 ## Status
 
-A research prototype, not a library. `AnimatedLayout` covers the stock container
-behaviour above, `GtkFlowBox`'s included, with any layout. What's left is in [TODO.md](../TODO.md).
+The library is at 0.1.0 (see [CHANGELOG.md](../CHANGELOG.md)). `AnimatedContainer` covers
+the stock container behaviour above, `GtkFlowBox`'s included, with any layout. What's left
+is in [TODO.md](../TODO.md).
 
 License: LGPL-2.1-or-later, like the rest of this repository.

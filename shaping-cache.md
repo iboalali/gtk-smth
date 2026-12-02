@@ -18,7 +18,7 @@ what is already being worked on upstream?
 
 ## Measurements
 
-[prototype/examples/pango_breakdown.rs](prototype/examples/pango_breakdown.rs), the demo's
+[demos/examples/pango_breakdown.rs](demos/examples/pango_breakdown.rs), the demo's
 150-character tile text, average of 4000 runs, two runs per build. The two upstream builds
 are local release builds; 1.57 is the distribution's.
 
@@ -109,7 +109,7 @@ Patch on Pango main (9902da6):
 
 - Pango's test suite gives the same result as unmodified main: 25 pass, `test-font` fails
   on both (font description round trips, unrelated), 3 skipped.
-- [prototype/examples/pango_cache_check.rs](prototype/examples/pango_cache_check.rs) re-uses
+- [demos/examples/pango_cache_check.rs](demos/examples/pango_cache_check.rs) re-uses
   one layout across 95 width steps per text, mixed with wrap, ellipsize (end, middle,
   start), height, indent and justify changes, and every few steps a text or font change.
   At every step it compares lines, runs, fonts, positions and every glyph with a fresh

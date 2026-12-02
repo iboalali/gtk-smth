@@ -1,0 +1,68 @@
+# Changelog
+
+Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`. While
+the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
+bumps the patch version.
+
+## 0.1.0 — 2026-12-02
+
+The first version as a library. Until now everything lived in one research crate,
+`gtk-smth-prototype` (`prototype/`), with the demos mixed in.
+
+### Added
+
+- The library crate `gtk-smth` and a separate demo crate, `gtk-smth-demos` (`demos/`), in
+  one Cargo workspace.
+- `AnimatedContainer`: a container that animates its children to wherever its layout puts
+  them, with the stock-container behaviour of `GtkFlowBox` (selection, rubber band,
+  keyboard, list models, filter and sort functions, drag to reorder, accessibility), and
+  its child wrapper `AnimatedContainerItem`.
+- Pluggable layouts: `AnimatedLayoutManager` (subclass it through
+  `gtk_smth::subclass::prelude`) and the built-in `GridLayout`, `FlowLayout`,
+  `ListLayout`, `MasonryLayout`, `FeaturedLayout` (the `TileLayout` family) and
+  `PaneLayout`.
+- `gtk_smth::spring`: the closed-form springs on their own. `Spring`, `SpringValue<T>`
+  (stepped by time, for custom-drawn canvases), `SpringAnimation<T>` (driven by a
+  widget's frame clock, with value-changed and settled callbacks), the `Animatable` trait
+  with implementations for numbers, points, sizes, rects, `gdk::RGBA` and
+  `ChildTransform`. Retargeting keeps position and velocity.
+- `gtk_smth::motion`: spring presets (`Preset`: the container's springs, a smooth one,
+  Material 3's standard and expressive springs) and `motion::level()`, one switch that
+  follows `gtk-enable-animations` and `gtk-interface-reduced-motion`.
+- `AnimatedContainer::set_reorder_spring` / `reorder_spring`.
+- relm4 support (`AnimatedContainer` as a factory view) behind the `relm4` cargo feature,
+  off by default.
+- `gtk_smth::init()` registers every GObject type for `GtkBuilder`.
+- Rustdoc for every public item, with a crate overview and examples.
+- The `springs` demo: boxes on a `DrawingArea` spring to clicked points, the zoom springs
+  with Ctrl+scroll or a pinch.
+
+### Changed (from the prototype)
+
+- `AnimatedLayout` is now `AnimatedContainer`, `AnimatedLayoutItem` is now
+  `AnimatedContainerItem`: the widget is a container that takes a layout, not a layout.
+  `AnimatedLayoutManager` and the layout classes keep their names.
+- Everything is re-exported at the crate root (`gtk_smth::GridLayout`, ...); the
+  extension traits are in `gtk_smth::prelude`; the modules are private.
+- GObject type names: `Proto*` → `Smth*`. In `.ui` files: `SmthAnimatedContainer`,
+  `SmthAnimatedContainerItem`, `SmthAnimatedLayoutManager`, `SmthTileLayout`,
+  `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`, `SmthFeaturedLayout`,
+  `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel`; enums and flags
+  `SmthAnimatedContainerSizeMode`, `SmthTileLayoutKind`, `SmthLayoutFeatures`.
+- CSS nodes: `animatedlayout` → `animatedcontainer`, `animatedlayoutitem` →
+  `animatedcontaineritem`. Log domain `AnimatedLayout` → `AnimatedContainer`.
+- `LayoutKind` → `TileLayoutKind`; `ChildLayout` is a struct of its own (it was an alias
+  of `layouts::Item`).
+- The container treats reduced motion like disabled animations: children go straight to
+  their places.
+
+### Removed from the public API
+
+- The tile, flow and pane arithmetic (`layouts::compute`, `flow::*`,
+  `pane_layout::share_width`, ...), `TileLayoutImpl` (`TileLayout` can't be subclassed
+  outside the crate), `AnimatedContainer::scroll_extent`, and the class-struct helpers
+  of the layout traits.
+- The scripting hooks (`script_*`, `child_at_slot`, `n_fading`, `avg_snapshot_ms`) are
+  hidden from the docs and not covered by versioning; they stay for the demos and tests.
+
+The full old → new table is in [demos/README.md](demos/README.md#moving-to-the-library-010).

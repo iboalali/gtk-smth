@@ -1,13 +1,15 @@
 # gtk-smth
 
-Smooth GTK: animation and performance work for GTK4 / libadwaita / relm4 apps. The
-research is in `README.md`, the Rust prototype and demo apps in `prototype/`, the Pango
-shaping cache in `shaping-cache.md` and `pango-patches/`, and what's left in `TODO.md`.
+Smooth GTK: animation and performance work for GTK4 / libadwaita / relm4 apps. A Cargo
+workspace: the library in `gtk-smth/` (crate `gtk-smth`), the demo apps, Pango benchmarks
+and scripted runs in `demos/` (crate `gtk-smth-demos`). The research is in `README.md`, the
+Pango shaping cache in `shaping-cache.md` and `pango-patches/`, what's left in `TODO.md`,
+changes per version in `CHANGELOG.md`.
 
 ## Rules
 
 - **Match stock widgets.** This is meant to become the base of real desktop apps, so
-  anything built here (e.g. `AnimatedLayout`) must match the stock GTK widgets in
+  anything built here (e.g. `AnimatedContainer`) must match the stock GTK widgets in
   functionality. No shortcuts that drop features; tools like `FastLabel` are measuring
   sticks only.
 - **The Pango fork** is [iboalali/pango](https://github.com/iboalali/pango), branch
@@ -20,12 +22,23 @@ shaping cache in `shaping-cache.md` and `pango-patches/`, and what's left in `TO
   git config), here and in the Pango fork.
 - **Screenshots and recordings** go to `captures/` (ignored by git), never committed.
 
-## Working on the prototype
+## Working on the code
 
-- Rust lives in `~/.cargo/bin`; add it to `PATH` if `cargo` isn't found.
-- `cargo clippy --release --all-targets` should stay at zero warnings; `cargo test` covers
-  the springs, the layouts and the `AnimatedLayout` widget (`tests/widget.rs`, needs a
-  display; it skips itself without one).
+- Rust lives in `~/.cargo/bin`; add it to `PATH` if `cargo` isn't found. Run cargo from the
+  repository root; binaries land in `target/release/` there.
+- `cargo clippy --workspace --all-targets` and the same with `--features gtk-smth/relm4`
+  stay at zero warnings; `RUSTDOCFLAGS="-D warnings" cargo doc -p gtk-smth --no-deps
+  --features relm4` stays clean (every public item documented, no broken links).
+- `cargo test --workspace` covers the springs, the layouts, the motion presets, the
+  `AnimatedContainer` widget and springs on a frame clock (`gtk-smth/tests/widget.rs`), and
+  the demo's ring layout (`demos/tests/ring.rs`). The widget tests need a display (they skip
+  themselves without one) and fail on any GTK warning or critical.
+- The public API is what `gtk-smth/src/lib.rs` re-exports. GObject type names use the
+  `Smth` prefix. Demo-only hooks are `#[doc(hidden)]` or in `gtk_smth::__private`.
+- Releases: bump the version in `gtk-smth/Cargo.toml`, add a `CHANGELOG.md` entry, tag
+  `vX.Y.Z` once tests, clippy, docs, the scripted runs and the benchmark check out. 0.x: a
+  breaking change bumps the minor version.
+- MSRV: Rust 1.92 (gtk4-rs 0.11), 1.93 with the `relm4` feature (relm4 0.11).
 - A locked screen stops frame callbacks: run benchmarks and recordings in a headless GNOME
-  Shell (see `prototype/README.md`).
+  Shell (see `demos/README.md`).
 - The display is 60 Hz; the frame stats count frames drawn, not presented.

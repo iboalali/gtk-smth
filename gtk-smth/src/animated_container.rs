@@ -3000,6 +3000,60 @@ fn underlying_store(model: &gio::ListModel) -> Option<gio::ListStore> {
 }
 
 glib::wrapper! {
+    /// A container that animates its children to wherever its layout puts them.
+    ///
+    /// The arrangement is the `layout` property, an [`AnimatedLayoutManager`]
+    /// ([`GridLayout`] by default; [`FlowLayout`](crate::FlowLayout),
+    /// [`ListLayout`](crate::ListLayout), [`MasonryLayout`](crate::MasonryLayout),
+    /// [`FeaturedLayout`](crate::FeaturedLayout), [`PaneLayout`](crate::PaneLayout) or an
+    /// app's own). Inserting, removing, moving, re-spanning, hiding, filtering or sorting
+    /// children, changing the layout's settings and swapping the layout all animate on
+    /// springs, and a change mid-flight turns the children towards their new places
+    /// keeping their speed. With reduced motion or animations off
+    /// ([`motion::level`](crate::motion::level)) children go straight to their places.
+    ///
+    /// It works like `GtkFlowBox`: every child is wrapped in an [`AnimatedContainerItem`]
+    /// (methods take the app's widget or its item); the child order is the layout order and
+    /// the focus order; it measures like a stock container (height-for-width for the tile
+    /// layouts) and works in a `GtkScrolledWindow`, a box or a window; hidden children take
+    /// no space; it mirrors for right to left. Selection (`selection-mode`,
+    /// `activate-on-single-click`, clicks with Ctrl and Shift, keyboard, a rubber band in
+    /// multiple mode), list models ([`bind_model`](Self::bind_model)), filter and sort
+    /// functions, keyboard reordering (Alt+Shift+arrows, through the `reorder` signal), drag
+    /// to reorder (`reorderable`) and accessibility (the layout's roles, positions in the
+    /// set) are built in. A removed child is unparented at once; a picture of it fades out.
+    ///
+    /// Properties: `layout`, `reorderable`, `size-mode` ([`SizeMode`]), `spring-damping-ratio`,
+    /// `spring-mass`, `spring-stiffness`, `reorder-spring-damping-ratio`,
+    /// `reorder-spring-mass`, `reorder-spring-stiffness`, `time-scale`, `selection-mode`,
+    /// `activate-on-single-click`. Signals: `child-activated`, `selected-children-changed`,
+    /// `reorder(item, position) -> bool` (return true when the app moved the child in its
+    /// own model), and `GtkFlowBox`'s keybinding signals `move-cursor`,
+    /// `toggle-cursor-child`, `activate-cursor-child`, `select-all`, `unselect-all`.
+    ///
+    /// CSS: the node is `animatedcontainer`, with the padding around the children
+    /// (`animatedcontainer { padding: 12px; }` at the lowest priority, so apps and themes set
+    /// their own) and the class `rubberband-active` while a rubber band is dragged; items are
+    /// `animatedcontaineritem` (`:selected`, `:focus-visible`, the class `dragging` while
+    /// dragged); the rubber band is the stock `rubberband` node.
+    ///
+    /// In a `.ui` file (call [`crate::init`] first), a plain `<child>` is wrapped, and an
+    /// item child keeps its span:
+    ///
+    /// ```xml
+    /// <object class="SmthAnimatedContainer">
+    ///   <property name="layout">
+    ///     <object class="SmthMasonryLayout"><property name="columns">3</property></object>
+    ///   </property>
+    ///   <child><object class="GtkLabel"><property name="label">One cell</property></object></child>
+    ///   <child>
+    ///     <object class="SmthAnimatedContainerItem">
+    ///       <property name="column-span">2</property>
+    ///       <child><object class="GtkLabel"><property name="label">Two cells</property></object></child>
+    ///     </object>
+    ///   </child>
+    /// </object>
+    /// ```
     pub struct AnimatedContainer(ObjectSubclass<imp::AnimatedContainer>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
