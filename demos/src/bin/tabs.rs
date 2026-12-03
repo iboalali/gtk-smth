@@ -16,6 +16,12 @@
 //!   Ctrl+Shift+Page Up/Down move the selected tab; in the strip, arrows move between
 //!   tabs and Shift+arrows move the focused one.
 //! - **Natural widths** sizes tabs by their titles instead of all alike.
+//! - **Ping** marks the tab furthest out of sight as wanting attention: a mark under it
+//!   (sized from its icon and title, `set_tab_content`) and at the view's edge.
+//! - `SMTH_TABS_MODEL=1` binds every window's strip to a list model (a `GListStore`):
+//!   opening, closing, pinning and dragging tabs between windows go through the model
+//!   (a tab dropped in is inserted with `finish_drop_with`); groups need headers outside
+//!   the model, so **Group** is off then.
 //!
 //! `SMTH_TABS=<file.mp4>` (or `-` for no video) runs a scripted tour and prints what it
 //! checks; `SMTH_CAPTURE=<dir>` saves PNGs of each step. `SMTH_TIMED`,
@@ -66,6 +72,10 @@ struct Window {
     state: gtk::Label,
     /// Tab widget → page.
     pages: RefCell<Vec<(gtk::Widget, gtk::Widget)>>,
+    /// With `SMTH_TABS_MODEL`: the model the strip is bound to ("icon\ntitle" strings),
+    /// and which item each tab widget shows.
+    store: Option<gtk::gio::ListStore>,
+    objects: RefCell<Vec<(glib::WeakRef<gtk::Widget>, glib::Object)>>,
     windows: Rc<RefCell<Vec<Rc<Window>>>>,
 }
 
@@ -73,15 +83,18 @@ thread_local! {
     static NEXT: Cell<usize> = const { Cell::new(0) };
 }
 
-/// A tab's widget: icon, title, close button (the drag icon uses one too).
+/// A tab's widget: its content (icon and title, what the attention mark is sized from),
+/// then a close button (the drag icon uses one too).
 fn tab_widget(title: &str, icon: &str) -> gtk::Box {
     let tab = gtk::Box::builder().spacing(6).margin_start(8).margin_end(4).build();
-    tab.append(&gtk::Image::from_icon_name(icon));
+    let content = gtk::Box::builder().spacing(6).hexpand(true).css_classes(["tab-content"]).build();
+    content.append(&gtk::Image::from_icon_name(icon));
     let label = gtk::Label::builder().label(title).ellipsize(gtk::pango::EllipsizeMode::End).xalign(0.0).hexpand(true).css_classes(["tab-title"]).build();
     // Natural widths: up to about 18 characters of title.
     label.set_width_chars(4);
     label.set_max_width_chars(18);
-    tab.append(&label);
+    content.append(&label);
+    tab.append(&content);
     let close = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Close tab").valign(gtk::Align::Center).css_classes(["flat", "circular", "tab-close"]).build();
     tab.append(&close);
     tab.set_tooltip_text(Some(title));
@@ -104,6 +117,25 @@ struct CurrentDrag {
 
 thread_local! {
     static DRAG: RefCell<Option<CurrentDrag>> = const { RefCell::new(None) };
+}
+
+/// A tab's icon and title (from its content box).
+fn tab_parts(tab: &gtk::Widget) -> (String, String) {
+    let title = tab.tooltip_text().map(|t| t.to_string()).unwrap_or_default();
+    let icon = tab.first_child().and_then(|c| c.first_child()).and_downcast::<gtk::Image>().and_then(|i| i.icon_name()).map(|s| s.to_string()).unwrap_or_default();
+    (icon, title)
+}
+
+/// The model item for a tab: "icon\ntitle".
+fn tab_object(icon: &str, title: &str) -> glib::Object {
+    gtk::StringObject::new(&format!("{icon}\n{title}")).upcast()
+}
+
+thread_local! {
+    /// The scripted tour runs: a drag out doesn't start a real drag and drop.
+    static SCRIPTED: Cell<bool> = const { Cell::new(false) };
+    /// What a cancelled drag out does (the tour's stand-in for Escape).
+    static CANCEL_DRAG: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
 }
 
 fn next_title() -> (String, &'static str) {
@@ -151,10 +183,22 @@ impl Window {
     }
 
     fn open_tab(self: &Rc<Self>, title: &str, icon: &str, at: Option<usize>, select: bool) -> gtk::Widget {
-        let tab = self.build_tab(title, icon);
         let len = self.container.layout_children().len();
-        let item = self.container.insert(&tab, at.map_or(-1, |a| a.min(len) as i32), ChildLayout::default()).expect("a new tab");
-        self.add_page(&tab, &item, title);
+        let at = at.map_or(len, |a| a.min(len));
+        let (tab, item) = match &self.store {
+            // Through the model: the container makes the tab (`bind_model`).
+            Some(store) => {
+                store.insert(at as u32, &tab_object(icon, title));
+                let item = self.container.child_at_index(at).expect("a new tab");
+                (item.child().and_downcast::<gtk::Box>().expect("a tab"), item)
+            }
+            None => {
+                let tab = self.build_tab(title, icon);
+                let item = self.container.insert(&tab, at as i32, ChildLayout::default()).expect("a new tab");
+                (tab, item)
+            }
+        };
+        self.adopt(&tab, &item, title);
         if select {
             self.container.select_child(&item);
         }
@@ -162,11 +206,29 @@ impl Window {
         tab.upcast()
     }
 
+    /// A new tab joined: its page, and what its attention mark is sized from.
+    fn adopt(&self, tab: &gtk::Box, item: &AnimatedContainerItem, title: &str) {
+        self.add_page(tab, item, title);
+        self.tabs.set_tab_content(tab, tab.first_child().as_ref());
+    }
+
+    /// The model position of a tab (with `SMTH_TABS_MODEL`).
+    fn model_position(&self, tab: &gtk::Widget) -> Option<u32> {
+        let store = self.store.as_ref()?;
+        let objects = self.objects.borrow();
+        let object = objects.iter().find(|(w, _)| w.upgrade().as_ref() == Some(tab)).map(|(_, o)| o.clone())?;
+        store.find(&object)
+    }
+
     fn close_tab(&self, tab: &gtk::Widget) {
         if self.container.item_for(tab).is_none() {
             return;
         }
-        self.container.remove(tab);
+        match self.model_position(tab) {
+            Some(position) => self.store.as_ref().unwrap().remove(position),
+            None => self.container.remove(tab),
+        }
+        self.objects.borrow_mut().retain(|(w, _)| w.upgrade().is_some_and(|w| &w != tab));
         let page = self.page_of(tab);
         self.pages.borrow_mut().retain(|(t, _)| t != tab);
         if let Some(page) = page {
@@ -182,18 +244,20 @@ impl Window {
     fn toggle_pin(&self) {
         let Some(tab) = self.selected_tab() else { return };
         let pinned = !self.tabs.is_tab_pinned(&tab);
-        // A pinned tab shows its icon only.
-        let mut child = tab.first_child().and_then(|c| c.next_sibling());
-        while let Some(c) = child {
-            c.set_visible(!pinned);
-            child = c.next_sibling();
+        // A pinned tab shows its icon only: no title, no close button.
+        let content = tab.first_child();
+        if let Some(title) = content.as_ref().and_then(|c| c.last_child()) {
+            title.set_visible(!pinned);
+        }
+        if let Some(close) = content.and_then(|c| c.next_sibling()) {
+            close.set_visible(!pinned);
         }
         self.tabs.set_tab_pinned(&tab, pinned);
     }
 
     /// Put the selected tab in a new group, with a header before it.
     fn group_selected(self: &Rc<Self>) {
-        let Some(tab) = self.selected_tab() else { return };
+        let Some(tab) = self.selected_tab().filter(|_| self.store.is_none()) else { return };
         if self.tabs.is_tab_pinned(&tab) {
             self.tabs.set_tab_pinned(&tab, false);
         }
@@ -240,8 +304,24 @@ impl Window {
     /// (Escape), it comes back where it was.
     fn drag_out(self: &Rc<Self>, item: &AnimatedContainerItem, x: f64, y: f64) {
         let Some(tab) = self.tab_widget(item) else { return };
-        let title = tab.tooltip_text().map(|t| t.to_string()).unwrap_or_default();
-        let icon = tab.first_child().and_downcast::<gtk::Image>().and_then(|i| i.icon_name()).map(|s| s.to_string()).unwrap_or_default();
+        let (icon, title) = tab_parts(&tab);
+        if SCRIPTED.get() {
+            // The tour: what a drag and drop would do here, without a real pointer.
+            pretend_drag(&title, &icon, &self.window);
+            let index = self.container.layout_children().iter().position(|w| w == &tab).unwrap_or(0);
+            let was_selected = item.is_selected();
+            self.close_tab(&tab);
+            let me = Rc::downgrade(self);
+            CANCEL_DRAG.with_borrow_mut(|c| {
+                *c = Some(Box::new(move || {
+                    DRAG.with_borrow_mut(|d| d.take());
+                    if let Some(me) = me.upgrade() {
+                        me.open_tab(&title, &icon, Some(index), was_selected);
+                    }
+                }))
+            });
+            return;
+        }
         let (Some(surface), Some(device)) = (self.window.surface(), WidgetExt::display(&self.window).default_seat().and_then(|s| s.pointer())) else { return };
         let Some(p) = self.container.compute_point(&self.window, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
         let (sx, sy) = self.window.surface_transform();
@@ -331,10 +411,15 @@ impl Window {
 
     /// Dropped here: the tab stays where it made room, with its page.
     fn drop_done(&self) -> bool {
-        let Some(title) = DRAG.with_borrow(|d| d.as_ref().map(|d| d.title.clone())) else { return false };
-        let Some(item) = self.tabs.finish_drop() else { return false };
+        let Some((title, icon)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.icon.clone()))) else { return false };
+        let item = match &self.store {
+            // Into the model, where the drop made room; the new tab takes over from there.
+            Some(store) => self.tabs.finish_drop_with(|position| store.insert(position, &tab_object(&icon, &title))),
+            None => self.tabs.finish_drop(),
+        };
+        let Some(item) = item else { return false };
         let Some(tab) = item.child().and_downcast::<gtk::Box>() else { return false };
-        self.add_page(&tab, &item, &title);
+        self.adopt(&tab, &item, &title);
         self.container.select_child(&item);
         self.update_state();
         self.window.present();
@@ -392,6 +477,7 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
     let state = gtk::Label::builder().css_classes(["caption", "dim-label"]).margin_start(12).margin_end(12).margin_top(3).margin_bottom(3).xalign(0.0).build();
     let header = adw::HeaderBar::new();
     let window = adw::ApplicationWindow::builder().application(app).title("Tabs").default_width(if first { 1000 } else { 700 }).default_height(480).build();
+    let store = std::env::var_os("SMTH_TABS_MODEL").map(|_| gtk::gio::ListStore::new::<gtk::StringObject>());
     let me = Rc::new(Window {
         app: app.clone(),
         window: window.clone(),
@@ -401,8 +487,21 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
         stack: stack.clone(),
         state: state.clone(),
         pages: RefCell::default(),
+        store: store.clone(),
+        objects: RefCell::default(),
         windows: windows.clone(),
     });
+    if let Some(store) = &store {
+        let m = Rc::downgrade(&me);
+        container.bind_model(Some(store), move |object| {
+            let text = object.downcast_ref::<gtk::StringObject>().map(|s| s.string().to_string()).unwrap_or_default();
+            let (icon, title) = text.split_once('\n').unwrap_or(("", &text));
+            let Some(me) = m.upgrade() else { return gtk::Label::new(Some(title)).upcast() };
+            let tab = me.build_tab(title, icon);
+            me.objects.borrow_mut().push((tab.clone().upcast::<gtk::Widget>().downgrade(), object.clone()));
+            tab.upcast()
+        });
+    }
     windows.borrow_mut().push(me.clone());
 
     let button = |icon: &str, label: Option<&str>, tip: &str| {
@@ -429,6 +528,10 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
         }
     });
     let group = button("", Some("Group"), "Put the selected tab in a new group");
+    if store.is_some() {
+        group.set_sensitive(false);
+        group.set_tooltip_text(Some("Groups need headers outside the model"));
+    }
     let m = Rc::downgrade(&me);
     group.connect_clicked(move |_| {
         if let Some(me) = m.upgrade() {
@@ -577,6 +680,7 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
 
 fn main() -> glib::ExitCode {
     let scripted = std::env::var_os("SMTH_TABS").is_some();
+    SCRIPTED.set(scripted);
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Tabs").flags(flags).build();
     app.connect_activate(|app| {
@@ -756,8 +860,15 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
         ww.container.select_child(&third);
         ww.group_selected();
     }));
+    let model = w.store.is_some();
+    if model {
+        println!("(a model-bound strip: the group steps are skipped)");
+    }
     let ww = w.clone();
     at(6500, Box::new(move || {
+        if model {
+            return;
+        }
         let children = ww.container.layout_children();
         let header = children.iter().find(|c| ww.tabs.group_header_of(*c).is_some()).cloned().unwrap();
         let group = ww.tabs.group_header_of(&header).unwrap();
@@ -771,12 +882,15 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     report(7000, "grouped");
     let ww = w.clone();
     at(7200, Box::new(move || {
+        if model {
+            return;
+        }
         let header = ww.container.layout_children().into_iter().find(|c| ww.tabs.group_header_of(c).is_some()).unwrap();
         ww.tabs.group_header_of(&header).unwrap().set_collapsed(true);
     }));
     shot(7280, "08-collapsing.png");
     report(7900, "collapsed");
-    check(7950, "two tabs hidden", Box::new(|w| w.container.layout_children_items().iter().filter(|i| i.is_hidden_by_layout()).count() == 2));
+    check(7950, "two tabs hidden", Box::new(move |w| model || w.container.layout_children_items().iter().filter(|i| i.is_hidden_by_layout()).count() == 2));
     // Drag the first unpinned tab right past the group (a live drag, the others glide),
     // scrolled to the start so it is in view.
     let ww = w.clone();
@@ -799,6 +913,9 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     // Open the group again; move the selected tab with the keyboard.
     let ww = w.clone();
     at(9700, Box::new(move || {
+        if model {
+            return;
+        }
         let header = ww.container.layout_children().into_iter().find(|c| ww.tabs.group_header_of(c).is_some()).unwrap();
         ww.tabs.group_header_of(&header).unwrap().set_collapsed(false);
     }));
@@ -893,8 +1010,65 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     check(15000, "a tab that only passes by leaves no trace", Box::new(move |_| {
         o.borrow().as_ref().is_some_and(|w2| w2.container.layout_children().len() == 5 && w2.container.n_fading() == 0)
     }));
-    let (r, window, app) = (recorder, w.window.clone(), app.clone());
+    // The source side of a drag out: a tab dragged well off the strip leaves it (here
+    // without a real drag and drop); the strip scrolls back by half the tab and holds the
+    // widths, as `AdwTabBox` does. Cancelled (Escape), it comes back and into view.
+    let scroll_before: Rc<Cell<(f64, f64)>> = Rc::default();
+    let dragged: Rc<RefCell<String>> = Rc::default();
+    let (ww, sb, dt) = (w.clone(), scroll_before.clone(), dragged.clone());
     at(15200, Box::new(move || {
+        let h = ww.scrolled.hadjustment();
+        h.set_value(((h.upper() - h.page_size()) / 2.0).round());
+        let (ww, sb, dt) = (ww.clone(), sb.clone(), dt.clone());
+        glib::timeout_add_local_once(Duration::from_millis(100), move || {
+            let c = &ww.container;
+            let area = c.visible_area();
+            let items = c.layout_children_items();
+            let rects = c.final_rects();
+            let Some(k) = (0..items.len()).find(|&k| {
+                !ww.tabs.is_tab_pinned(&items[k]) && rects[k].is_some_and(|r| r.x > area.x + 20.0 && r.x + r.w < area.x + area.w - 20.0)
+            }) else {
+                return;
+            };
+            let r = rects[k].unwrap();
+            let half = (items[k].measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
+            sb.set((ww.scrolled.hadjustment().value(), half));
+            *dt.borrow_mut() = items[k].child().and_then(|t| t.tooltip_text()).map(|t| t.to_string()).unwrap_or_default();
+            let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            c.script_drag_begin((x, y));
+            for step in 1..=12 {
+                let c = c.clone();
+                glib::timeout_add_local_once(Duration::from_millis(step * 25), move || c.script_drag_to((x + step as f64 * 2.0, y + step as f64 * 12.0)));
+            }
+        });
+    }));
+    shot(15700, "14-dragged-out.png");
+    report(15900, "dragged out");
+    let sb = scroll_before.clone();
+    check(15950, "the source strip scrolled back by half the tab", Box::new(move |w| {
+        let (before, half) = sb.get();
+        let h = w.scrolled.hadjustment();
+        half > 0.0 && (h.value() - (before - half).max(0.0)).abs() < 1.0
+    }));
+    check(15960, "the widths held while it is out", Box::new(|w| w.tabs.resize_frozen()));
+    at(16100, Box::new(|| {
+        if let Some(cancel) = CANCEL_DRAG.with_borrow_mut(|c| c.take()) {
+            cancel();
+        }
+    }));
+    shot(16200, "15-drag-cancelled.png");
+    report(16700, "drag out cancelled");
+    let dt = dragged.clone();
+    check(16750, "it came back, in view", Box::new(move |w| {
+        let area = w.container.visible_area();
+        let title = dt.borrow().clone();
+        let back = w.container.layout_children_items().into_iter().zip(w.container.final_rects()).find(|(i, _)| {
+            i.child().and_then(|t| t.tooltip_text()).is_some_and(|t| t == title)
+        });
+        !title.is_empty() && back.is_some_and(|(_, r)| r.is_some_and(|r| r.x >= area.x - 0.5 && r.x + r.w <= area.x + area.w + 0.5))
+    }));
+    let (r, window, app) = (recorder, w.window.clone(), app.clone());
+    at(16900, Box::new(move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), window.frame_clock()) {
             rec.finish(clock.frame_time());
         }
