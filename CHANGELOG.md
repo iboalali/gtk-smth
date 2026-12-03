@@ -147,8 +147,36 @@ bumps the patch version.
   drop, with and without list models, and a scripted tour) and `expensive` (long
   documents of hundreds of labels with a mode drop-down and a benchmark); tests
   `gtk-smth/tests/moves.rs` and `demos/tests/relm4_moves.rs`.
+- `AnimatedContainer:accept-arrivals` (on by default): off, a child that comes from
+  another container in the same main loop turn grows in like a new one while the old
+  container's picture of it fades out there; explicit `insert_from` / `arrive_with`
+  still fly. `Departure::forget(key)` opts one move out (call it between the removal and
+  the insertion).
+- `AnimatedLayoutManager:can-drag-out` (on the base class, so every layout has it; off by
+  default) with `AnimatedLayoutManagerExt::can_drag_out` / `set_can_drag_out`, and
+  `ReorderContext::is_dragged_out` (the pointer more than four drag thresholds past the
+  visible part): the default `drag_position` ends such a drag in the container's
+  `drag-out` signal, for every built-in layout (Grid, Flow, List, Masonry, Featured,
+  Panes) and an app's own.
+- The `board` demo drags with the container's own drag: within a column, out of it (the
+  column closes the gap) into another column or a second window (**New window**), where
+  the cards glide apart for it; Escape or a drop elsewhere puts it back. Buttons and
+  Ctrl+←/→ still move cards.
+- `gtk_smth_demos::tour`: the demos' scripted runs run their steps in order and each check
+  waits for its condition (up to 15 s) instead of looking at a fixed time, so slow frames
+  (a recording, a busy machine) make a tour longer instead of failing it; tours print
+  `checks: N ok, M failed` and exit with status 1 if one failed (`board`, `tabs`,
+  `tiles-model`; `long-list` looks at a change once two frames have shown it).
 
 ### Changed
+
+- **Breaking:** `TabStripLayout`'s own `can-drag-out` property moved to the layout base
+  class (same name and behaviour): `strip.set_can_drag_out(true)` now needs
+  `gtk_smth::prelude::*` (`AnimatedLayoutManagerExt`); the GObject property and `.ui`
+  files are unaffected.
+- A child taken away by the container's `drag-out` handler leaves no fading picture (the
+  drag icon carries it on), as when `AdwTabBox` detaches a dragged tab; a tab dragged out
+  of a `TabStripLayout` no longer narrows away as a picture.
 
 - **Breaking:** `ChildPlacement` has a new public field `sticky` (a struct literal needs
   `sticky: None`; `ChildPlacement::new(rect).with_…` is unaffected), and `ReorderContext`

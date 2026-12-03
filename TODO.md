@@ -49,8 +49,12 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       (animated); padding is CSS. Filtered children checked over AT-SPI
 - [x] Drag to reorder in the container (`reorderable`, opt-in, through `reorder`):
       autoscroll, right to left, Escape, touch via long press; the demos use it
-- [ ] Drags between containers (`GtkDragSource` / `GtkDropTarget`, a content provider for
-      the item), e.g. moving a tile from one `AnimatedContainer` to another
+- [x] Drags between containers (`GtkDragSource` / `GtkDropTarget`, a content provider for
+      the item), e.g. moving a tile from one `AnimatedContainer` to another: every layout
+      can drag a child out (`can-drag-out` on the layout base class, the `drag-out`
+      signal), any container makes room for one dragged in (`begin_drop`, live), with a
+      model through `finish_drop_with`; the `board` demo drags cards between columns and
+      windows (see "Findings from drag out, drop in and the tours")
 - [x] Decide: Grid with `homogeneous` off could size each row on its own, like
       `GtkFlowBox`'s lines. Settled by the layout objects: `GridLayout` keeps all rows
       alike (existing grids don't change), `FlowLayout` is `GtkFlowBox`'s allocation
@@ -879,6 +883,97 @@ in the demo, also with `SMTH_BOARD_MODEL`, `SMTH_RTL`, `SMTH_REDUCED_MOTION` and
 - [ ] Velocities across a scale between the two containers (now carried unscaled).
 - [ ] The picture is static: content that changes while a child moves as a picture shows
       when it settles; a live child scaled with much text costs rendering (see above).
+
+**Decided by the owner (2026-12-03):**
+- `Scale` keeps the top alignment by default (`scale-yalign` 0), not Compose's centre.
+- `Scale` does not imply `move-as-picture`. The picture is for text-heavy children (live
+  scaling redraws every glyph at each new scale, see the benchmark) and for children
+  whose content may be frozen while they move (what changes inside shows when they
+  settle); otherwise a live `Scale` keeps input, focus, accessibility and the child's own
+  animations working mid-move. The docs of `SizeMode::Scale` and `move-as-picture` say
+  so.
+- The breaking change (`SizeMode` has a new variant, `Scale`) is accepted for the next
+  minor release (0.2).
+
+## Findings from drag out, drop in and the tours
+
+The owner's decisions after "moving children": flying between containers stays the
+default with a switch to turn it off; the tab strip's drag out and live drop in for every
+layout; the board's drag through the container's own; and the board tour's flaky check.
+
+**Opt-out: the receiver decides** (`AnimatedContainer:accept-arrivals`, on by default).
+Off, a child that comes from another container in the same main loop turn grows in like a
+new child, and the old container's picture of it fades out there (the departure is taken
+and dropped, so it can't fly into a third container later in the turn). Why the receiver:
+the arrival is drawn there (in its `TransitionLayer`, from its first layout pass), only
+the receiver can tell whether the old place is visible from where it is (another window,
+a page not shown yet), and "new things grow in here" is a property of the place things go
+to (an archive, a trash list, a collapsed sidebar). A sending-side switch would have to
+reach into the receiver's arrival anyway. Per move: an explicit departure
+(`insert_from`, `arrive_with`) still flies with the switch off (the app asked for this
+move), and `Departure::forget(key)` between the removal and the insertion opts one move
+out while it is on. Test: `accept_arrivals_opt_out` (fails if the receiver uses the
+departure anyway: "off: it doesn't fly").
+
+**Drag out for every layout.** The tab strip's `can-drag-out` became a property of the
+layout base class (same name and default, off): the base class's default `drag_position`
+answers `Out` once the pointer is more than four drag thresholds past the visible part
+(`ReorderContext::is_dragged_out`, the tab strip's old rule, now public for an app's own
+layout). Grid, Flow, List, Masonry, Featured and Panes all use the default, so all can
+drag out; the tab strip keeps its own `drag_position` (on the row, pinned tabs never
+out) and reads the same switch. On the layout rather than the container because where
+"out" is belongs to the layout (a strip's row, pinned tabs), like the rest of the drag
+rules; the price is that an app that swaps layouts sets it on each layout object. The
+Rust accessors moved from `TabStripLayout`'s inherent methods to
+`AnimatedLayoutManagerExt` (breaking only for code without the prelude; the GObject
+property is unchanged).
+
+**No picture for a dragged-out child.** A child the `drag-out` handler takes away
+(removed from the container or its model while the signal runs) leaves no fading picture:
+the drag icon under the pointer is the child now. That is what `AdwTabBox` does (the
+dragged tab goes transparent and its page is detached), and before this the tab strip
+showed the tab narrowing away under the drag icon. A child removed later fades as usual.
+
+**Drop in was already general.** `begin_drop` / `drop_motion` / `finish_drop(_with)` /
+`cancel_drop` only ask the layout's `reorder_target` and `drag_position`, so every layout
+gets the live placeholder (the others glide apart, the gap follows the pointer, autoscroll
+at the edges); a drop settles from where the pointer let it go because the dropped child
+is the placeholder (or, with a model, takes over its slot), so no `Departure` is needed
+there. Where a departure would fit: a cancelled drag and drop could fly back from the
+pointer instead of growing in at its old place (left open below).
+
+**The board** drags with the container's own drag (`reorderable`, `can-drag-out`,
+`drag-out` → `gdk::Drag::begin` with a `GtkDragIcon`, the card leaves its column; a
+`GtkDropTarget` on each column's scrolled window → `begin_drop` with a stand-in card made
+by the receiving board); within a column it reorders like any other drag, between
+columns and into a second window (**New window**) it is a drag and drop, Escape or a
+drop elsewhere puts it back at its index. Buttons and Ctrl+←/→ still move (and fly) cards.
+
+**Accessibility and right to left.** A card dropped into a column gets its position in
+the set at once (`accessible_position`, checked in the tour and in
+`drop_in_settles_from_the_pointer`); drag out leaves through the usual removal (the
+column's set shrinks, focus moves to the neighbour). The drag is pointer-only, like
+every drag and drop in GTK; the keyboard paths (Ctrl+←/→, the buttons, Alt+Shift+↑/↓)
+stay. Drag out is tested in both directions for every layout; the board tour passes with
+`SMTH_RTL=1`.
+
+**Tours.** The board check that failed while recording (README: "a check that waits a
+fixed time can fail while recording") looked at its condition once, a fixed time after
+the step: a recording or a busy machine makes frames slow, the frame-pacing guard
+stretches the first frames, and the card hadn't landed yet. `gtk_smth_demos::tour` runs
+the steps in order with their written spacing, and a check waits for its condition (up
+to 15 s); the steps after it wait too. The board, tabs and tiles-model tours use it
+(tiles-model also waits for its scripted drags and rubber band to end before the next
+step), and `long-list` looks at a change two frames after it, not 60 ms. Tours print
+`checks: N ok, M failed` and the board and tabs exit with 1 on a failure.
+
+**Open:**
+- [ ] A cancelled drag and drop could fly back from where the pointer let go (a
+      `Departure` from the last drop target position) instead of growing in at its old
+      place, as libadwaita's tabs do (they open again).
+- [ ] The board's real drag and drop (a `gdk::Drag` with a real pointer) was tried only
+      through the tour's stand-in for the drop target (headless sessions have no
+      pointer); worth a try by hand.
 
 ## Animation features
 

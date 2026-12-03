@@ -236,9 +236,12 @@ pub enum SizeMode {
     /// doesn't re-wrap mid-flight, and GTK reuses its drawing (only the transform
     /// changes). For children whose layout is expensive (long rich text, many labels).
     /// What sticks out of the box (`FillWidth` with another aspect ratio, `Cover`) is
-    /// clipped to it. Scaling much text live costs rendering instead (the glyphs are drawn
-    /// again at every scale); with `move-as-picture` the child is drawn as a texture
-    /// taken once.
+    /// clipped to it. The child sits at the top of its box by default (`scale-yalign` 0),
+    /// so text reads from its first line. It stays live (input, focus, accessibility and
+    /// its own animations keep working); `Scale` doesn't imply `move-as-picture`. Turn
+    /// that on as well for text-heavy children (scaling much text live costs rendering:
+    /// the glyphs are drawn again at every scale) or children whose content may be frozen
+    /// while they move (a texture taken once; what changes inside shows when it settles).
     Scale,
 }
 
@@ -871,8 +874,9 @@ mod imp {
         /// A moving child (in the `scale` or `clip` size mode) is drawn as a texture,
         /// rendered once when it starts to move, instead of its live drawing: for children
         /// too expensive even to draw every frame (hundreds of labels with software
-        /// rendering). The child stays in place for input and accessibility; what changes
-        /// inside it while it moves shows when it settles.
+        /// rendering, much text scaled), whose content may be frozen while they move. The
+        /// child stays in place for input and accessibility; what changes inside it while
+        /// it moves shows when it settles. Off by default, also with `scale`.
         #[property(get, set = Self::set_move_as_picture, default = false, explicit_notify)]
         pub(super) move_as_picture: Cell<bool>,
         /// A child that left another `AnimatedContainer` (or a `Departure::remember`) in

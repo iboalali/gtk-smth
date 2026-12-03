@@ -18,9 +18,13 @@
 //! - A child moves between containers: removed from one [`AnimatedContainer`] and added
 //!   to another (or a model item moved from one bound model to another), it flies from
 //!   where it was, keeping its speed, drawn above both through a [`TransitionLayer`]; a
-//!   [`Departure`] carries where a widget was from any other parent. Children with
-//!   expensive layout can move laid out once and scaled ([`SizeMode::Scale`], Compose's
-//!   `ScaleToBounds`), or as a picture (`move-as-picture`).
+//!   [`Departure`] carries where a widget was from any other parent. The receiving
+//!   container can turn that off (`accept-arrivals`). Dragged well past its container
+//!   (any layout's `can-drag-out`), a child becomes a drag and drop (the `drag-out`
+//!   signal); a container it is dragged over makes room for it live
+//!   ([`AnimatedContainer::begin_drop`]). Children with expensive layout can move laid
+//!   out once and scaled ([`SizeMode::Scale`], Compose's `ScaleToBounds`), or as a picture
+//!   (`move-as-picture`).
 //! - [`ListAnimator`] animates a stock `GtkListView` or `GtkGridView` from outside, for
 //!   long lists: GTK keeps virtualizing, recycling, scrolling, selecting and the
 //!   accessibility tree; rows glide to their new places after a model change, new ones
