@@ -1494,11 +1494,219 @@ fn reduced_motion_crossfades() {
     anim.animate_to(10.0);
     assert!(!anim.is_animating());
     assert_eq!(anim.value(), 10.0);
+    // An effect (a fade, a colour) still runs at reduced motion.
+    anim.set_kind(gtk_smth::motion::MotionKind::Effect);
+    anim.animate_to(15.0);
+    assert!(anim.is_animating(), "an effect animates at reduced motion");
+    anim.jump_to(10.0);
+    anim.set_kind(gtk_smth::motion::MotionKind::Movement);
     anim.set_follow_motion(false);
     anim.animate_to(20.0);
     assert!(anim.is_animating(), "not following motion: animates anyway");
     settings.set_property_from_value("gtk-interface-reduced-motion", &before);
     assert_eq!(motion::level(&layout), MotionLevel::Full);
+    window.destroy();
+}
+
+/// A drawing area that sleeps once in its next draw after `slow_next_frame`: a slow
+/// frame, like one that builds many widgets or decodes a picture.
+fn slow_painter() -> (gtk::DrawingArea, Rc<Cell<u64>>) {
+    let area = gtk::DrawingArea::builder().width_request(20).height_request(20).build();
+    let armed = Rc::new(Cell::new(0_u64));
+    let a = armed.clone();
+    area.set_draw_func(move |_, _, _, _| {
+        let ms = a.replace(0);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    });
+    (area, armed)
+}
+
+fn slow_next_frame(area: &gtk::DrawingArea, armed: &Cell<u64>, ms: u64) {
+    armed.set(ms);
+    area.queue_draw();
+}
+
+/// Run until `widget`'s frame clock has drawn `n` more frames.
+fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    wait_for("frames", || {
+        widget.as_ref().queue_draw();
+        clock.frame_counter() >= start + n
+    });
+}
+
+fn timed_animation_on_the_frame_clock() {
+    use gtk_smth::motion::{DurationToken, EasingPreset};
+    use gtk_smth::timed::{Easing, TimedAnimation, TimedParams};
+    let area = gtk::DrawingArea::builder().width_request(100).height_request(100).build();
+    let window = gtk::Window::builder().child(&area).build();
+    window.present();
+    wait_for("mapping", || area.is_mapped());
+    let anim = TimedAnimation::new(&area, 0.0_f64);
+    let params = TimedParams::new(DurationToken::Medium2.seconds(), Easing::EMPHASIZED);
+    anim.set_params(params);
+    assert_eq!(anim.params(), params);
+    assert_eq!(EasingPreset::for_easing(anim.params().easing()), EasingPreset::Emphasized);
+    let settled = Rc::new(RefCell::new(Vec::new()));
+    let s = settled.clone();
+    anim.connect_settled(move |v| s.borrow_mut().push(*v));
+    let start = Instant::now();
+    anim.animate_to(100.0);
+    if area.settings().is_gtk_enable_animations() {
+        assert!(anim.is_animating());
+        wait_for("moving", || anim.value() > 20.0);
+        // Retarget mid-flight: no jump, and it keeps going the way it went for now.
+        let before = anim.value();
+        anim.animate_to(-50.0);
+        assert_eq!(anim.value(), before);
+        assert!(anim.velocity() > 0.0, "keeps its speed for now");
+        wait_for("settling", || !anim.is_animating());
+        assert!(start.elapsed() >= Duration::from_millis(300), "one duration after the retarget at least");
+    }
+    assert_eq!(anim.value(), -50.0, "exactly on the target");
+    assert_eq!(settled.borrow().last().copied(), Some(-50.0));
+    window.destroy();
+}
+
+fn slow_first_frame_does_not_jump() {
+    use gtk_smth::spring::SpringAnimation;
+    use gtk_smth::timed::{Easing, TimedAnimation, TimedParams};
+    if !gtk::Settings::default().unwrap().is_gtk_enable_animations() {
+        return;
+    }
+    let (area, armed) = slow_painter();
+    area.set_size_request(100, 100);
+    let window = gtk::Window::builder().child(&area).build();
+    window.present();
+    wait_for("mapping", || area.is_mapped());
+    frames(&area, 2);
+    for guard in [true, false] {
+        gtk_smth::__private::set_frame_pacing_guard(guard);
+        // Linear over a second: the value is the time in milliseconds.
+        let timed = TimedAnimation::new(&area, 0.0_f64);
+        timed.set_params(TimedParams::new(1.0, Easing::LINEAR));
+        let spring = SpringAnimation::new(&area, 0.0_f64);
+        let values = Rc::new(RefCell::new(Vec::new()));
+        let (v, a) = (values.clone(), area.clone());
+        timed.connect_value_changed(move |x| {
+            v.borrow_mut().push((0, *x));
+            a.queue_draw();
+        });
+        let (v, a) = (values.clone(), area.clone());
+        spring.connect_value_changed(move |x| {
+            v.borrow_mut().push((1, *x));
+            a.queue_draw();
+        });
+        // Started, and the first frame that shows it takes 300 ms.
+        slow_next_frame(&area, &armed, 300);
+        timed.animate_to(1000.0);
+        spring.animate_to(1000.0);
+        wait_for("three frames", || values.borrow().iter().filter(|(k, _)| *k == 0).count() >= 3);
+        let of = |k: usize| values.borrow().iter().filter(|(n, _)| *n == k).map(|(_, x)| *x).collect::<Vec<f64>>();
+        let (t, s) = (of(0), of(1));
+        // The spring at 300 ms, for comparison.
+        let mut reference = gtk_smth::spring::SpringValue::new(0.0_f64);
+        reference.animate_to(0.0, 1000.0);
+        if guard {
+            assert!(t[1] < 40.0, "timed: one frame after the slow one, not 300 ms: {t:?}");
+            assert!(s[1] < reference.value(0.04), "spring: {s:?}");
+        } else {
+            assert!(t[1] > 250.0, "without the guard it jumps (the test would see it): {t:?}");
+            assert!(s[1] > reference.value(0.25), "{s:?}");
+        }
+        timed.jump_to(0.0);
+        spring.jump_to(0.0);
+        frames(&area, 2);
+    }
+    gtk_smth::__private::set_frame_pacing_guard(true);
+    window.destroy();
+}
+
+fn container_slow_frame_does_not_jump() {
+    if !gtk::Settings::default().unwrap().is_gtk_enable_animations() {
+        return;
+    }
+    let (area, armed) = slow_painter();
+    let layout = AnimatedContainer::new();
+    tiles(&layout).set_columns(3);
+    for n in ["a", "b", "c", "d", "e", "f"] {
+        layout.append(&gtk::Label::builder().label(n).width_request(60).height_request(40).build(), span(1, 1));
+    }
+    let window = gtk::Window::builder().child(&layout).titlebar(&area).default_width(500).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    for guard in [true, false] {
+        gtk_smth::__private::set_frame_pacing_guard(guard);
+        tiles(&layout).set_columns(1);
+        wait_for("moving", || layout.is_animating());
+        frames(&layout, 3);
+        // Retargeted mid-flight in a frame that takes 300 ms.
+        let before = layout.animation_time();
+        tiles(&layout).set_columns(2);
+        slow_next_frame(&area, &armed, 300);
+        frames(&layout, 3);
+        let elapsed = layout.animation_time() - before;
+        if guard {
+            assert!(elapsed < 0.1, "three frames of animation, not the slow frame: {elapsed}");
+        } else {
+            assert!(elapsed > 0.28, "without the guard: {elapsed}");
+        }
+        wait_for("settling", || !layout.is_animating());
+        tiles(&layout).set_columns(3);
+        wait_for("settling", || !layout.is_animating());
+    }
+    gtk_smth::__private::set_frame_pacing_guard(true);
+    window.destroy();
+}
+
+fn container_timed_curve() {
+    use gtk_smth::motion::{Curve, EasingPreset};
+    use gtk_smth::timed::{Easing, TimedParams};
+    let (window, layout) = named_window(&["a", "b", "c", "d"]);
+    let linear = TimedParams::new(0.5, Easing::LINEAR);
+    layout.set_timed(Some(linear));
+    assert_eq!(layout.timed_duration(), 500);
+    assert_eq!(layout.timed_easing(), EasingPreset::Linear);
+    assert_eq!(layout.curve(), Curve::Timed(linear));
+    // A curve that isn't a preset reads as custom; setting `custom` keeps it.
+    layout.set_timed(Some(TimedParams::new(0.5, Easing::CubicBezier(0.1, 0.2, 0.3, 0.4))));
+    assert_eq!(layout.timed_easing(), EasingPreset::Custom);
+    layout.set_timed_easing(EasingPreset::Custom);
+    assert_eq!(layout.timed().unwrap().easing(), Easing::CubicBezier(0.1, 0.2, 0.3, 0.4));
+    layout.set_timed_easing(EasingPreset::Linear);
+    assert_eq!(layout.timed(), Some(linear));
+    if layout.settings().is_gtk_enable_animations() {
+        let d = layout.layout_children()[3].clone();
+        let from = layout.position_of(&d).unwrap();
+        tiles(&layout).set_columns(1);
+        let samples = Rc::new(RefCell::new(Vec::new()));
+        let start = layout.animation_time();
+        wait_for("settling", || {
+            if layout.is_animating() {
+                samples.borrow_mut().push((layout.animation_time() - start, layout.position_of(&d).unwrap()));
+            }
+            !layout.is_animating() && layout.animation_time() > start
+        });
+        let to = layout.final_rects()[3].unwrap();
+        let mut checked = 0;
+        for (t, (x, y)) in samples.borrow().iter().copied() {
+            if t > 0.0 && t < 0.5 {
+                let f = t / 0.5;
+                let (ex, ey) = (from.0 + (to.x - from.0) * f, from.1 + (to.y - from.1) * f);
+                assert!((x - ex).abs() < 1.5 && (y - ey).abs() < 1.5, "at {t:.3}: ({x:.1}, {y:.1}), linear gives ({ex:.1}, {ey:.1})");
+                checked += 1;
+            }
+            assert!(t <= 0.5 + 0.02, "a timed curve ends on time: still moving at {t}");
+        }
+        assert!(checked >= 5, "{checked} frames checked");
+        assert_eq!(layout.position_of(&d), Some((to.x, to.y)));
+    }
+    layout.set_timed(None);
+    assert_eq!(layout.timed_duration(), 0);
+    assert_eq!(layout.curve(), Curve::Spring(layout.spring()));
     window.destroy();
 }
 
@@ -1515,7 +1723,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 20] = [
+    let tests: [(&str, fn()); 24] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -1536,6 +1744,10 @@ fn main() {
         ("panes_become_a_snapping_row_when_narrow", panes_become_a_snapping_row_when_narrow),
         ("spring_animation_on_the_frame_clock", spring_animation_on_the_frame_clock),
         ("reduced_motion_crossfades", reduced_motion_crossfades),
+        ("timed_animation_on_the_frame_clock", timed_animation_on_the_frame_clock),
+        ("slow_first_frame_does_not_jump", slow_first_frame_does_not_jump),
+        ("container_slow_frame_does_not_jump", container_slow_frame_does_not_jump),
+        ("container_timed_curve", container_timed_curve),
     ];
     for (name, test) in tests {
         let mut complaints = gtk_complaints(test);

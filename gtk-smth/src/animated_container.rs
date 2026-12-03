@@ -3593,6 +3593,12 @@ impl AnimatedContainer {
         self.imp().moving.get()
     }
 
+    /// For tests: the animation clock's time (seconds).
+    #[doc(hidden)]
+    pub fn animation_time(&self) -> f64 {
+        self.imp().now()
+    }
+
     /// For tests: how far a child has faded in (1 when fully shown).
     #[doc(hidden)]
     pub fn shown_fraction(&self, widget: &impl IsA<gtk::Widget>) -> Option<f64> {

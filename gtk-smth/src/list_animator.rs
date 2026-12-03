@@ -1464,6 +1464,12 @@ impl ListAnimator {
         self.imp().bound.borrow().values().filter(|b| b.key() == Some(key)).filter_map(Bound::widget).find(|w| w.parent().as_ref() == Some(&list))
     }
 
+    /// For tests: the animation clock's time (seconds).
+    #[doc(hidden)]
+    pub fn animation_time(&self) -> f64 {
+        self.imp().now()
+    }
+
     #[doc(hidden)]
     pub fn n_ghosts(&self) -> usize {
         self.imp().ghosts.borrow().len()

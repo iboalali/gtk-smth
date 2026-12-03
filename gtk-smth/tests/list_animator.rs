@@ -4,6 +4,8 @@
 //! grid reflow, reduced motion. Needs a display (skipped without one) and fails on any GTK
 //! warning or critical. Own `main` (`harness = false`): GTK runs on the main thread.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gtk::{gio, glib, graphene, prelude::*};
@@ -458,6 +460,106 @@ fn stock_reference() {
     window.destroy();
 }
 
+/// A list window with a drawing area as its title bar that sleeps once in its next draw
+/// when armed: a slow frame in the list's window.
+fn list_window_with_slow_frame(items: &[glib::Object]) -> (Fixture, gio::ListStore, gtk::DrawingArea, Rc<Cell<u64>>) {
+    let store = store_of(items);
+    let list = gtk::ListView::new(Some(gtk::MultiSelection::new(Some(store.clone()))), Some(label_factory()));
+    let scrolled = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let animator = ListAnimator::new();
+    animator.set_child(Some(&scrolled));
+    animator.set_list(Some(&list));
+    let area = gtk::DrawingArea::builder().height_request(10).build();
+    let armed = Rc::new(Cell::new(0_u64));
+    let a = armed.clone();
+    area.set_draw_func(move |_, _, _, _| {
+        let ms = a.replace(0);
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    });
+    let window = gtk::Window::builder().child(&animator).titlebar(&area).default_width(300).default_height(400).build();
+    window.present();
+    let list = list.upcast::<gtk::Widget>();
+    wait_for("rows", || list.first_child().is_some() && list.height() > 0);
+    iterate(50);
+    (Fixture { window, animator, list }, store, area, armed)
+}
+
+fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    wait_for("frames", || {
+        widget.as_ref().queue_draw();
+        clock.frame_counter() >= start + n
+    });
+}
+
+fn slow_frame_does_not_jump() {
+    let items = strings(100, "item ");
+    let (f, store, area, armed) = list_window_with_slow_frame(&items);
+    for guard in [true, false] {
+        gtk_smth::__private::set_frame_pacing_guard(guard);
+        store.remove(0);
+        wait_for("moving", || f.animator.is_animating());
+        frames(&f.window, 3);
+        // Another change mid-flight, in a frame that takes 300 ms.
+        let before = f.animator.animation_time();
+        store.remove(0);
+        armed.set(300);
+        area.queue_draw();
+        frames(&f.window, 3);
+        let elapsed = f.animator.animation_time() - before;
+        if guard {
+            assert!(elapsed < 0.1, "three frames, not the slow one: {elapsed}");
+        } else {
+            assert!(elapsed > 0.28, "without the guard: {elapsed}");
+        }
+        settle(&f);
+    }
+    gtk_smth::__private::set_frame_pacing_guard(true);
+    f.window.destroy();
+}
+
+fn timed_curve() {
+    use gtk_smth::motion::EasingPreset;
+    use gtk_smth::timed::{Easing, TimedParams};
+    let items = strings(100, "item ");
+    let (f, store, _) = list_window(&items);
+    let linear = TimedParams::new(0.4, Easing::LINEAR);
+    f.animator.set_timed(Some(linear));
+    assert_eq!(f.animator.timed(), Some(linear));
+    assert_eq!(f.animator.property::<u32>("timed-duration"), 400);
+    assert_eq!(f.animator.property::<EasingPreset>("timed-easing"), EasingPreset::Linear);
+    f.animator.set_property("timed-easing", EasingPreset::Emphasized);
+    assert_eq!(f.animator.timed().unwrap().easing(), Easing::EMPHASIZED);
+    f.animator.set_timed(Some(linear));
+    let (_, base_before) = f.animator.row_rects(&items[5]).unwrap();
+    store.remove(2);
+    let samples = Rc::new(RefCell::new(Vec::new()));
+    let start = f.animator.animation_time();
+    wait_for("settling", || {
+        if let Some((drawn, base)) = f.animator.row_rects(&items[5]) {
+            samples.borrow_mut().push((f.animator.animation_time() - start, drawn.y, base.y));
+        }
+        !f.animator.is_animating() && f.animator.animation_time() > start
+    });
+    let mut checked = 0;
+    for (t, drawn, base) in samples.borrow().iter().copied() {
+        if t > 0.0 && t < 0.4 {
+            // From its old place to its new one, linearly over 0.4 s.
+            let expected = base_before.y + (base - base_before.y) * t / 0.4;
+            assert!((drawn - expected).abs() < 1.5, "at {t:.3}: {drawn:.1}, linear gives {expected:.1}");
+            checked += 1;
+        }
+        assert!(t <= 0.42, "still moving at {t}");
+    }
+    assert!(checked >= 5, "{checked} frames checked");
+    f.animator.set_timed(None);
+    assert_eq!(f.animator.timed(), None);
+    f.window.destroy();
+}
+
 static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn main() {
@@ -485,6 +587,8 @@ fn main() {
         ("grid_view_moves_and_reflows", grid_view_moves_and_reflows),
         ("focus_follows_a_moved_row", focus_follows_a_moved_row),
         ("reduced_motion_crossfades", reduced_motion_crossfades),
+        ("slow_frame_does_not_jump", slow_frame_does_not_jump),
+        ("timed_curve", timed_curve),
     ];
     let only = std::env::args().nth(1);
     for (name, test) in tests {
