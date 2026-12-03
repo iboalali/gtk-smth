@@ -149,6 +149,8 @@ use crate::layout_manager::{
     LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, ReorderContext, ReorderKind, Sticky,
 };
 use crate::channel::Channel;
+use crate::departure::Departure;
+use crate::transition_layer::TransitionLayer;
 use crate::motion::{AnimationClock, Curve, EasingPreset, MotionLevel};
 use crate::spring::{Spring, SpringParams};
 use crate::tile_layouts::GridLayout;
@@ -188,6 +190,55 @@ pub enum SizeMode {
     /// mode without a jump when a child settles. The default.
     #[default]
     ReflowAll,
+    /// Laid out once at its final size and scaled into the animated box (Jetpack Compose's
+    /// `sharedBounds` resize mode `ScaleToBounds`), with the container's `scale-fit` and
+    /// alignment: the child is never measured or laid out again while it moves, so text
+    /// doesn't re-wrap mid-flight, and GTK reuses its drawing (only the transform
+    /// changes). For children whose layout is expensive (long rich text, many labels).
+    /// What sticks out of the box (`FillWidth` with another aspect ratio, `Cover`) is
+    /// clipped to it. With `move-as-picture` the child is drawn as a texture taken once.
+    Scale,
+}
+
+/// How a child in [`SizeMode::Scale`] is fitted into its animated box, like Jetpack
+/// Compose's `ContentScale`. The child is laid out at its final size; while it moves, that
+/// layout is scaled by this rule into the box drawn now and placed by the container's
+/// `scale-xalign` / `scale-yalign` (what sticks out is clipped to the box).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, glib::Enum)]
+#[enum_type(name = "SmthScaleFit")]
+pub enum ScaleFit {
+    /// Stretched to the box on both axes (the aspect ratio changes).
+    Fill,
+    /// Scaled uniformly to the box's width (Compose's default for `ScaleToBounds`): text
+    /// keeps its proportions, the height follows. The default.
+    #[default]
+    FillWidth,
+    /// Scaled uniformly to the box's height.
+    FillHeight,
+    /// Scaled uniformly to fit inside the box (letterboxed).
+    Contain,
+    /// Scaled uniformly to cover the box (cropped).
+    Cover,
+}
+
+impl ScaleFit {
+    /// The scale (x, y) and offset that put content of size `content` into a box of size
+    /// `bounds` with this fit, aligned by `align` (0 = left/top, 1 = right/bottom).
+    pub(crate) fn place(self, content: (f64, f64), bounds: (f64, f64), align: (f64, f64)) -> (f64, f64, f64, f64) {
+        const MIN: f64 = 1e-3;
+        let (cw, ch) = (content.0.max(1.0), content.1.max(1.0));
+        let (rx, ry) = ((bounds.0 / cw).max(MIN), (bounds.1 / ch).max(MIN));
+        let (sx, sy) = match self {
+            ScaleFit::Fill => (rx, ry),
+            ScaleFit::FillWidth => (rx, rx),
+            ScaleFit::FillHeight => (ry, ry),
+            ScaleFit::Contain => (rx.min(ry), rx.min(ry)),
+            ScaleFit::Cover => (rx.max(ry), rx.max(ry)),
+        };
+        let dx = (bounds.0 - cw * sx) * align.0;
+        let dy = (bounds.1 - ch * sy) * align.1;
+        (sx, sy, dx, dy)
+    }
 }
 
 /// What a rubber band does to the selection when it is let go, like `GtkFlowBox`: without
@@ -297,6 +348,30 @@ struct Slot {
     /// Making room for a child dragged in from outside (`begin_drop`): not drawn, and no
     /// picture of it when it goes.
     placeholder: bool,
+    /// The transform it was last allocated with (its box, the layout's transform, and in
+    /// the `Scale` size mode the content scale).
+    alloc_transform: Option<gsk::Transform>,
+    /// Drawn as a texture while it moves (`move-as-picture`), and the texture once taken:
+    /// with the box it covers in the child's coordinates and the allocation it was taken
+    /// at.
+    picture_mode: bool,
+    picture: RefCell<Option<Picture>>,
+    /// Came from another container: where it left, until the first layout pass that can
+    /// resolve it (mapped).
+    arrival: Option<Departure>,
+    /// Flying in from another container: drawn above everything (through the
+    /// `TransitionLayer`, if there is one) until it settles, clipped to the box from where
+    /// it left to the visible part of this container (container coordinates).
+    flying: Option<Rect>,
+}
+
+/// A texture of a moving child (`move-as-picture`).
+struct Picture {
+    texture: gdk::Texture,
+    /// What it covers, in the child's coordinates (its drawing, shadow included).
+    bounds: graphene::Rect,
+    /// The allocation it was taken at.
+    size: (f64, f64),
 }
 
 impl Slot {
@@ -331,6 +406,11 @@ impl Slot {
             offset: (0.0, 0.0),
             covered: None,
             placeholder: false,
+            alloc_transform: None,
+            picture_mode: false,
+            picture: RefCell::new(None),
+            arrival: None,
+            flying: None,
         }
     }
 
@@ -452,9 +532,42 @@ struct Ghost {
     /// It was a sticky child: drawn with them, where it stuck when it went.
     sticky: bool,
     offset: (f64, f64),
+    /// The picture a child arriving from elsewhere left where it was (reduced motion):
+    /// drawn with the flying children.
+    flying: bool,
 }
 
 impl Ghost {
+    /// The picture a child that moved to this container left where it was (container
+    /// coordinates), fading out without shrinking: the old half of a crossfade.
+    fn leaving(image: gdk::Paintable, at: Rect, curve: Curve, now: f64) -> Self {
+        let identity = tf_values(&ChildPlacement::new(Rect::default()));
+        let mut shown = Channel::at_rest(SHOWN);
+        shown.retarget(curve, now, 0.0);
+        Ghost {
+            widget: glib::WeakRef::new(),
+            image,
+            x: Channel::at_rest(at.x),
+            y: Channel::at_rest(at.y),
+            w: at.w,
+            h: at.h,
+            shown,
+            shrink: false,
+            tf: identity.map(Channel::at_rest),
+            origin: (0.5, 0.5),
+            transform: ChildTransform::IDENTITY,
+            opacity: 1.0,
+            z: 0,
+            current: at,
+            current_shown: SHOWN,
+            clip: None,
+            current_clip: None,
+            sticky: false,
+            offset: (0.0, 0.0),
+            flying: true,
+        }
+    }
+
     fn clip_at(&self, now: f64) -> Option<Rect> {
         self.clip.as_ref().map(|c| Rect::new(c[0].value(now), c[1].value(now), c[2].value(now).max(0.0), c[3].value(now).max(0.0)))
     }
@@ -700,6 +813,25 @@ mod imp {
         /// How a child's size is drawn while it animates.
         #[property(get, set = Self::set_size_mode, explicit_notify, builder(SizeMode::ReflowAll))]
         pub(super) size_mode: Cell<SizeMode>,
+        /// How a child in the `scale` size mode is fitted into its animated box.
+        #[property(get, set = Self::set_scale_fit, explicit_notify, builder(ScaleFit::FillWidth))]
+        pub(super) scale_fit: Cell<ScaleFit>,
+        /// Where a scaled child sits in its box across (0 = the start edge, so the left in
+        /// left to right and the right in right to left; 1 = the end), in the `scale` size
+        /// mode.
+        #[property(get, set = Self::set_scale_xalign, minimum = 0.0, maximum = 1.0, default = 0.5, explicit_notify)]
+        pub(super) scale_xalign: Cell<f64>,
+        /// Where a scaled child sits in its box down (0 = top, 1 = bottom), in the `scale`
+        /// size mode.
+        #[property(get, set = Self::set_scale_yalign, minimum = 0.0, maximum = 1.0, default = 0.5, explicit_notify)]
+        pub(super) scale_yalign: Cell<f64>,
+        /// A moving child (in the `scale` or `clip` size mode) is drawn as a texture,
+        /// rendered once when it starts to move, instead of its live drawing: for children
+        /// too expensive even to draw every frame (hundreds of labels with software
+        /// rendering). The child stays in place for input and accessibility; what changes
+        /// inside it while it moves shows when it settles.
+        #[property(get, set = Self::set_move_as_picture, default = false, explicit_notify)]
+        pub(super) move_as_picture: Cell<bool>,
         /// Damping ratio of the spring for changes from now on (springs already running
         /// keep theirs), as in `AdwSpringParams`.
         #[property(get, set = Self::set_spring_damping_ratio, minimum = 0.0, maximum = 100.0, default = 0.75, explicit_notify)]
@@ -804,6 +936,12 @@ mod imp {
         pub(super) pending_move: RefCell<Option<(AnimatedContainerItem, usize)>>,
         /// Time spent building child render nodes (snapshot) while animating, and frames.
         pub(super) snapshot_us: Cell<(u64, u64)>,
+        /// `arrive_with` / `insert_from`: the departure for the next child that joins, and
+        /// the child that took it.
+        pub(super) arriving: RefCell<Option<Departure>>,
+        pub(super) arrived: RefCell<Option<AnimatedContainerItem>>,
+        /// The layer flying children were last handed to.
+        pub(super) flight_layer: RefCell<Option<glib::WeakRef<TransitionLayer>>>,
     }
 
     impl Default for AnimatedContainer {
@@ -817,6 +955,10 @@ mod imp {
                 reorder_spring_mass: Cell::new(1.0),
                 reorder_spring_stiffness: Cell::new(246.740_110_027_233_96),
                 size_mode: Cell::new(SizeMode::default()),
+                scale_fit: Cell::new(ScaleFit::default()),
+                scale_xalign: Cell::new(0.5),
+                scale_yalign: Cell::new(0.5),
+                move_as_picture: Cell::new(false),
                 spring_damping_ratio: Cell::new(0.75),
                 spring_mass: Cell::new(1.0),
                 spring_stiffness: Cell::new(300.0),
@@ -864,6 +1006,9 @@ mod imp {
                 a11y_positions: RefCell::default(),
                 pending_move: RefCell::default(),
                 snapshot_us: Cell::new((0, 0)),
+                arriving: RefCell::default(),
+                arrived: RefCell::default(),
+                flight_layer: RefCell::default(),
             }
         }
     }
@@ -1236,6 +1381,7 @@ mod imp {
 
         fn unmap(&self) {
             self.stop_autoscroll();
+            self.land_flights();
             self.parent_unmap();
         }
 
@@ -1392,6 +1538,34 @@ mod imp {
             if self.size_mode.replace(mode) != mode {
                 self.obj().queue_allocate();
                 self.obj().notify_size_mode();
+            }
+        }
+
+        fn set_scale_fit(&self, fit: ScaleFit) {
+            if self.scale_fit.replace(fit) != fit {
+                self.obj().queue_allocate();
+                self.obj().notify_scale_fit();
+            }
+        }
+
+        fn set_scale_xalign(&self, value: f64) {
+            if self.scale_xalign.replace(value) != value {
+                self.obj().queue_allocate();
+                self.obj().notify_scale_xalign();
+            }
+        }
+
+        fn set_scale_yalign(&self, value: f64) {
+            if self.scale_yalign.replace(value) != value {
+                self.obj().queue_allocate();
+                self.obj().notify_scale_yalign();
+            }
+        }
+
+        fn set_move_as_picture(&self, value: bool) {
+            if self.move_as_picture.replace(value) != value {
+                self.obj().queue_draw();
+                self.obj().notify_move_as_picture();
             }
         }
 
@@ -1574,6 +1748,11 @@ mod imp {
         /// it goes where the sort puts it instead, like `gtk_flow_box_insert`, and the
         /// filter function decides whether it is shown.
         pub(super) fn insert(&self, widget: &gtk::Widget, layout: Option<ChildLayout>, at: usize) -> Option<AnimatedContainerItem> {
+            self.insert_full(widget, layout, at, None)
+        }
+
+        /// `insert`, for a model item's widget.
+        fn insert_full(&self, widget: &gtk::Widget, layout: Option<ChildLayout>, at: usize, model_item: Option<glib::Object>) -> Option<AnimatedContainerItem> {
             if widget.parent().is_some() {
                 glib::g_critical!("AnimatedContainer", "Can't add a widget that already has a parent");
                 return None;
@@ -1592,7 +1771,9 @@ mod imp {
             if let Some(filter) = self.active_filter() {
                 item.set_filtered(!filter(&item));
             }
-            self.insert_slot(Slot::new(item.clone(), widget.clone(), wrapped), at);
+            let mut slot = Slot::new(item.clone(), widget.clone(), wrapped);
+            slot.model_item = model_item;
+            self.insert_slot(slot, at);
             Some(item)
         }
 
@@ -1608,10 +1789,28 @@ mod imp {
 
             // Added back while its ghost is still fading: carry on from there (unless the
             // filter hides it, then the ghost fades on).
+            let mut adopted = false;
             if item.is_laid_out()
                 && let Some(ghost) = self.take_ghost(&widget)
             {
                 self.adopt_ghost(&mut slot, ghost);
+                adopted = true;
+            }
+            // Coming from another container: start where it was (resolved in the first
+            // layout pass). An explicit departure (`arrive_with`, `insert_from`) comes first,
+            // then one left for the widget or its model item in this main loop turn.
+            let by_key = [slot.model_item.clone(), Some(widget.clone().upcast::<glib::Object>())]
+                .into_iter()
+                .flatten()
+                .fold(None, |found, key| found.or(crate::departure::claim(&key)));
+            let explicit = self.arriving.take();
+            let explicit_taken = explicit.is_some();
+            if let Some(departure) = explicit.or(by_key) {
+                let from_here = departure.source.as_ref().and_then(|(c, _)| c.upgrade()).is_some_and(|c| &c == obj.upcast_ref::<gtk::Widget>());
+                if !adopted && !from_here {
+                    self.take_source_picture(&departure);
+                    slot.arrival = Some(departure);
+                }
             }
 
             let mut slots = self.slots.borrow_mut();
@@ -1620,6 +1819,9 @@ mod imp {
             slots.insert(at, slot);
             drop(slots);
             item.insert_after(&*obj, sibling.as_ref());
+            if explicit_taken {
+                self.arrived.replace(Some(item.clone()));
+            }
             {
                 let mut handover = self.handover.borrow_mut();
                 if matches!(*handover, Some(None)) {
@@ -1671,7 +1873,13 @@ mod imp {
             }
             item.unset_state_flags(gtk::StateFlags::ACTIVE);
 
-            // Keep drawing a picture of it while it fades away where it is now.
+            // Keep drawing a picture of it while it fades away where it is now; if another
+            // container takes it (or its model item) in this main loop turn, it flies from
+            // here instead.
+            if let Some(departure) = self.departure_of_slot(&slot) {
+                let key: glib::Object = slot.model_item.clone().unwrap_or_else(|| slot.widget.clone().upcast());
+                crate::departure::register(&key, departure);
+            }
             self.fade_out(&slot);
 
             // Focus was in the removed item: keyboard users stay where they were, on
@@ -1789,10 +1997,76 @@ mod imp {
                 clip,
                 sticky: slot.sticky.is_some(),
                 offset: slot.offset,
+                flying: false,
             });
             self.clock.borrow_mut().started();
             self.moving.set(true);
             self.ensure_tick();
+        }
+
+        /// Where a child is drawn now, in the window, with its speed, for another container
+        /// to start it there (`Departure`). `None` when there is nothing to start from: not
+        /// shown, not placed, out of sight, animations off, or a stand-in for a drop.
+        pub(super) fn departure_of_slot(&self, slot: &Slot) -> Option<Departure> {
+            let obj = self.obj();
+            if slot.placeholder || !slot.placed || !slot.item.is_laid_out() || !obj.is_mapped() || self.level() == MotionLevel::Off {
+                return None;
+            }
+            if !slot.drawn_bounds().intersects(&self.visible_rect()) {
+                return None;
+            }
+            let native = obj.native()?;
+            let m = obj.compute_transform(&native)?;
+            let r = slot.current;
+            let b = m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
+            let now = self.now();
+            Some(Departure {
+                native: native.downgrade(),
+                rect: Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64),
+                velocity: [slot.x.velocity(now), slot.y.velocity(now), slot.w.velocity(now), slot.h.velocity(now)],
+                tf: Some(slot.tf.iter().map(|c| (c.value(now), c.velocity(now))).collect()),
+                shown: (slot.shown.value(now), slot.shown.velocity(now)),
+                picture: None,
+                time: glib::monotonic_time(),
+                source: Some((obj.upcast_ref::<gtk::Widget>().downgrade(), slot.widget.downgrade())),
+            })
+        }
+
+        /// `departure_of_slot` for the slot of `item`.
+        pub(crate) fn departure_of(&self, item: &AnimatedContainerItem) -> Option<Departure> {
+            let slots = self.slots.borrow();
+            let slot = slots.iter().find(|s| &s.item == item)?;
+            self.departure_of_slot(slot)
+        }
+
+        /// A child arrives from another container that left a fading picture of it: when it
+        /// will fly from there (full motion, this container can see where it was), the
+        /// picture goes; otherwise it stays, for the crossfade.
+        fn take_source_picture(&self, departure: &Departure) {
+            let obj = self.obj();
+            if self.level() != MotionLevel::Full || !departure.usable_for(obj.upcast_ref()) {
+                return;
+            }
+            let Some((container, widget)) = departure.source.as_ref() else { return };
+            let (Some(container), Some(widget)) = (container.upgrade().and_downcast::<super::AnimatedContainer>(), widget.upgrade()) else {
+                return;
+            };
+            if container.imp().take_ghost(&widget).is_some() {
+                container.queue_draw();
+            }
+        }
+
+        /// Children flying in land where they are, with no layer drawing them any more
+        /// (unmapped, disposed).
+        fn land_flights(&self) {
+            for slot in self.slots.borrow_mut().iter_mut() {
+                slot.flying = None;
+            }
+            self.ghosts.borrow_mut().retain(|g| !g.flying);
+            if let Some(layer) = self.flight_layer.take().and_then(|l| l.upgrade()) {
+                layer.set_flight(self.obj().upcast_ref(), None);
+                layer.queue_draw();
+            }
         }
 
         /// Take the fading picture of `widget`, if there is one (it comes back).
@@ -1879,7 +2153,7 @@ mod imp {
             // the layout's drawing order, within one level those at rest first, then moving
             // ones, then the dragged one on top. Sticky children (and their pictures) come
             // last, over the ones that scroll; a dragged child isn't masked.
-            self.snapshot_ghosts(snapshot, false);
+            self.snapshot_ghosts(snapshot, |g| !g.sticky && !g.flying);
             let slots = self.slots.borrow();
             let layer = |s: &Slot| if s.pinned.is_some() { 2 } else if s.settled { 0 } else { 1 };
             let by_order = |mut order: Vec<usize>| {
@@ -1888,7 +2162,7 @@ mod imp {
                 }
                 order
             };
-            let shown = |n: &usize| slots[*n].item.is_laid_out();
+            let shown = |n: &usize| slots[*n].item.is_laid_out() && slots[*n].flying.is_none();
             let scrolling: Vec<usize> = (0..slots.len()).filter(shown).filter(|&n| slots[n].sticky.is_none()).collect();
             let (under_mask, over_mask): (Vec<usize>, Vec<usize>) =
                 if mask.is_some() { scrolling.into_iter().partition(|&n| slots[n].pinned.is_none()) } else { (scrolling, Vec::new()) };
@@ -1904,9 +2178,44 @@ mod imp {
             if clip.is_some() {
                 snapshot.pop();
             }
-            self.snapshot_ghosts(snapshot, true);
+            self.snapshot_ghosts(snapshot, |g| g.sticky && !g.flying);
             for n in by_order((0..slots.len()).filter(shown).filter(|&n| slots[n].sticky.is_some()).collect()) {
                 self.snapshot_slot(&slots[n], snapshot);
+            }
+            // Children flying in from another container: above everything, through the
+            // layer above us if there is one (outside the clips of scrolled windows and
+            // pages on the way), otherwise here, on top.
+            let flying: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out() && slots[n].flying.is_some()).collect();
+            let flying_ghosts = self.ghosts.borrow().iter().any(|g| g.flying);
+            if flying.is_empty() && !flying_ghosts {
+                if let Some(layer) = self.flight_layer.take().and_then(|l| l.upgrade()) {
+                    layer.set_flight(obj.upcast_ref(), None);
+                }
+            } else {
+                let layer = TransitionLayer::above(obj.upcast_ref());
+                let target = if layer.is_some() { gtk::Snapshot::new() } else { snapshot.clone() };
+                // Seen between where they left and this container's visible part: not over
+                // what lies past the far edge of a scrolled view.
+                let clip = layer.as_ref().map(|_| {
+                    let seen = self.visible_rect();
+                    let r = flying.iter().filter_map(|&n| slots[n].flying).fold(seen, |a, b| a.union(&b));
+                    let r = self.ghosts.borrow().iter().filter(|g| g.flying).fold(r, |a, g| a.union(&g.current));
+                    graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)
+                });
+                if let Some(clip) = &clip {
+                    target.push_clip(clip);
+                }
+                self.snapshot_ghosts(&target, |g| g.flying);
+                for n in by_order(flying) {
+                    self.snapshot_slot(&slots[n], &target);
+                }
+                if clip.is_some() {
+                    target.pop();
+                }
+                if let Some(layer) = layer {
+                    layer.set_flight(obj.upcast_ref(), target.to_node());
+                    self.flight_layer.replace(Some(layer.downgrade()));
+                }
             }
             drop(slots);
             for overlay in self.overlays.borrow().iter() {
@@ -1917,9 +2226,10 @@ mod imp {
             }
         }
 
-        /// Draw the pictures of removed children (those of sticky children, or the others).
-        fn snapshot_ghosts(&self, snapshot: &gtk::Snapshot, sticky: bool) {
-            for ghost in self.ghosts.borrow().iter().filter(|g| g.sticky == sticky) {
+        /// Draw the pictures of removed children that `which` picks (those of sticky
+        /// children, the others, those of children that flew in).
+        fn snapshot_ghosts(&self, snapshot: &gtk::Snapshot, which: impl Fn(&Ghost) -> bool) {
+            for ghost in self.ghosts.borrow().iter().filter(|g| which(g)) {
                 let (fade_opacity, scale) = fade(ghost.current_shown);
                 let scale = if ghost.shrink { scale } else { 1.0 };
                 let opacity = fade_opacity * ghost.opacity;
@@ -1951,9 +2261,59 @@ mod imp {
             }
         }
 
+        /// Draw a child's item: live, or as its picture while it moves (`move-as-picture`).
+        fn draw_child(&self, slot: &Slot, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            if slot.picture_mode
+                && let Some(t) = &slot.alloc_transform
+            {
+                if slot.picture.borrow().is_none() {
+                    let picture = self.take_picture(slot, t);
+                    slot.picture.replace(picture);
+                }
+                if let Some(p) = slot.picture.borrow().as_ref() {
+                    snapshot.save();
+                    snapshot.transform(Some(t));
+                    snapshot.translate(&graphene::Point::new(p.bounds.x(), p.bounds.y()));
+                    p.texture.snapshot(snapshot, p.bounds.width() as f64, p.bounds.height() as f64);
+                    snapshot.restore();
+                    return;
+                }
+            }
+            obj.snapshot_child(&slot.item, snapshot);
+        }
+
+        /// A texture of a child as it is laid out now (its drawing at its allocation, from
+        /// this frame: not `GtkWidgetPaintable`'s, which is a frame behind), sharp at the
+        /// largest scale it is drawn at from here on (it only shrinks towards 1 as it
+        /// settles). `None` when it can't be rendered (no renderer yet, nothing drawn).
+        fn take_picture(&self, slot: &Slot, transform: &gsk::Transform) -> Option<Picture> {
+            let obj = self.obj();
+            let native = obj.native()?;
+            let renderer = native.renderer()?;
+            let inverse = transform.clone().invert().ok()?;
+            let (sx, sy) = {
+                let r = transform.transform_bounds(&graphene::Rect::new(0.0, 0.0, 1.0, 1.0));
+                (r.width() as f64, r.height() as f64)
+            };
+            let zoom = (native.surface().map_or(1.0, |s| s.scale()) * sx.max(sy).max(1.0)) as f32;
+            let tmp = gtk::Snapshot::new();
+            tmp.scale(zoom, zoom);
+            tmp.transform(Some(&inverse));
+            obj.snapshot_child(&slot.item, &tmp);
+            let node = tmp.to_node()?;
+            let b = node.bounds();
+            if b.width() < 1.0 || b.height() < 1.0 {
+                return None;
+            }
+            let b = graphene::Rect::new(b.x().floor(), b.y().floor(), (b.x() + b.width()).ceil() - b.x().floor(), (b.y() + b.height()).ceil() - b.y().floor());
+            let texture = renderer.render_texture(node, Some(&b));
+            let bounds = graphene::Rect::new(b.x() / zoom, b.y() / zoom, b.width() / zoom, b.height() / zoom);
+            Some(Picture { texture, bounds, size: (slot.item.width() as f64, slot.item.height() as f64) })
+        }
+
         /// Draw one child where it is now.
         fn snapshot_slot(&self, slot: &Slot, snapshot: &gtk::Snapshot) {
-            let obj = self.obj();
             if slot.placeholder {
                 return;
             }
@@ -1964,7 +2324,7 @@ mod imp {
                 snapshot.push_opacity(opacity);
             }
             if slot.settled || !slot.clipped {
-                obj.snapshot_child(&slot.item, snapshot);
+                self.draw_child(slot, snapshot);
             } else if let Some(t) = &slot.hit {
                 // A transformed child is clipped in its own coordinates.
                 let r = slot.current;
@@ -1975,7 +2335,7 @@ mod imp {
                 if let Ok(inverse) = t.clone().invert() {
                     snapshot.save();
                     snapshot.transform(Some(&inverse));
-                    obj.snapshot_child(&slot.item, snapshot);
+                    self.draw_child(slot, snapshot);
                     snapshot.restore();
                 }
                 snapshot.pop();
@@ -1984,7 +2344,7 @@ mod imp {
                 let r = slot.current;
                 let bounds = graphene::Rect::new(r.x as f32, r.y as f32, r.w.max(0.0) as f32, r.h.max(0.0) as f32);
                 snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, CLIP_RADIUS));
-                obj.snapshot_child(&slot.item, snapshot);
+                self.draw_child(slot, snapshot);
                 snapshot.pop();
             }
             if faded {
@@ -2226,6 +2586,12 @@ mod imp {
             self.reorder_settle.set(false);
             let now = self.now();
             let size_mode = self.size_mode.get();
+            let scale_fit = self.scale_fit.get();
+            let move_as_picture = self.move_as_picture.get();
+            let scale_align = {
+                let x = self.scale_xalign.get();
+                (if self.obj().direction() == gtk::TextDirection::Rtl { 1.0 - x } else { x }, self.scale_yalign.get())
+            };
 
             let (targets, min_widths, arrangement) = self.arrange(width, height);
 
@@ -2269,6 +2635,9 @@ mod imp {
             let edges = if any_sticky { self.sticky_edges() } else { None };
 
             let mut any_moving = false;
+            let obj = self.obj();
+            let mapped = obj.is_mapped();
+            let mut landed = false;
             let mut slots = self.slots.borrow_mut();
 
             for (index, (slot, target)) in slots.iter_mut().zip(targets).enumerate() {
@@ -2304,7 +2673,58 @@ mod imp {
                 slot.offset = offset;
                 slot.origin = (placement.transform.origin_x, placement.transform.origin_y);
                 slot.z = placement.z;
-                if !slot.placed {
+                // Arriving from another container, resolved in the first pass that is
+                // mapped (only then is its place in the window known): fly from where it
+                // was, carrying its speed; crossfade at reduced motion; fade in where it
+                // can't be seen where it was (another window, too long ago).
+                let mut arrived = false;
+                if slot.arrival.is_some() && mapped {
+                    let departure = slot.arrival.take().expect("checked");
+                    let from = departure.usable_for(obj.upcast_ref()).then(|| departure.rect_in(obj.upcast_ref())).flatten();
+                    match (level, from) {
+                        (MotionLevel::Off, _) => {}
+                        (MotionLevel::Full, Some(from)) => {
+                            slot.placed = true;
+                            slot.snap_to(&placement);
+                            let v = departure.velocity;
+                            slot.x = Channel::moving(p, now, t.x, from.x - offset.0, v[0]);
+                            slot.y = Channel::moving(p, now, t.y, from.y - offset.1, v[1]);
+                            slot.w = Channel::moving(p, now, t.w, from.w, v[2]);
+                            slot.h = Channel::moving(p, now, t.h, from.h, v[3]);
+                            if let Some(tf) = &departure.tf {
+                                for ((channel, target), &(value, velocity)) in slot.tf.iter_mut().zip(tf_values(&placement)).zip(tf) {
+                                    *channel = Channel::moving(p, now, target, value, velocity);
+                                }
+                            }
+                            let (shown, speed) = departure.shown;
+                            slot.shown = if shown < SHOWN { Channel::moving(fade_curve, now, SHOWN, shown, speed) } else { Channel::at_rest(SHOWN) };
+                            slot.shrink = true;
+                            // Shrinking: the larger size stays allocated (clip mode).
+                            slot.alloc_w = from.w.max(t.w);
+                            slot.alloc_h = from.h.max(t.h);
+                            let seen = self.visible_rect();
+                            slot.flying = Some(from.union(&seen));
+                            arrived = true;
+                            started = true;
+                        }
+                        (_, from) => {
+                            // Reduced motion (or nowhere to fly from): fade in at the new
+                            // place, and the picture taken where it was fades out.
+                            slot.placed = true;
+                            slot.snap_to(&placement);
+                            slot.shown = Channel::at_rest(0.0);
+                            slot.shown.retarget(fade_curve, now, SHOWN);
+                            slot.shrink = false;
+                            if let (Some(from), Some(picture)) = (from, departure.picture.clone()) {
+                                self.ghosts.borrow_mut().push(Ghost::leaving(picture, from, fade_curve, now));
+                            }
+                            arrived = true;
+                            started = true;
+                        }
+                    }
+                }
+                if arrived {
+                } else if !slot.placed {
                     slot.placed = true;
                     slot.snap_to(&placement);
                     if animate {
@@ -2366,6 +2786,9 @@ mod imp {
 
                 let settled = slot.springs_mut().all(|s| s.is_settled(now));
                 slot.settled = settled;
+                if settled && slot.flying.take().is_some() {
+                    landed = true;
+                }
                 if slot.settled {
                     slot.springs_mut().for_each(|s| s.snap());
                     slot.alloc_w = t.w;
@@ -2382,9 +2805,12 @@ mod imp {
                 slot.current_tf = layout_tf;
                 slot.current_opacity = layout_opacity;
 
-                let (aw, ah) = match size_mode {
+                let mode = slot.item.size_mode_or(size_mode);
+                let (aw, ah) = match mode {
                     _ if slot.settled => (slot.alloc_w, slot.alloc_h),
                     SizeMode::Clip => (slot.alloc_w, slot.alloc_h),
+                    // Laid out once at its final size; the box is drawn by scaling.
+                    SizeMode::Scale => (t.w, t.h),
                     // Real in-between width in steps; the height stays on the clip.
                     SizeMode::ReflowWidth => {
                         let offset = (index * 5) as f64 % REFLOW_STEP;
@@ -2397,8 +2823,24 @@ mod imp {
                 let aw = aw.max(min_widths[index] as f64).ceil();
                 let min_h = slot.item.measure(gtk::Orientation::Vertical, aw as i32).0 as f64;
                 let ah = ah.max(min_h).ceil();
+                // Scaled into the box drawn now: what sticks out is clipped to it.
+                let scaled = (mode == SizeMode::Scale && !slot.settled).then(|| {
+                    let fit = slot.item.scale_fit_or(scale_fit);
+                    fit.place((aw, ah), (cur.w, cur.h), scale_align)
+                });
                 // Allocations are whole pixels; less than one pixel over is not worth a clip.
-                slot.clipped = aw - cur.w >= 1.0 || ah - cur.h >= 1.0;
+                slot.clipped = match scaled {
+                    Some((sx, sy, dx, dy)) => {
+                        dx < -0.5 || dy < -0.5 || dx + aw * sx > cur.w + 0.5 || dy + ah * sy > cur.h + 0.5
+                    }
+                    None => aw - cur.w >= 1.0 || ah - cur.h >= 1.0,
+                };
+                slot.picture_mode = !slot.settled
+                    && matches!(mode, SizeMode::Scale | SizeMode::Clip)
+                    && slot.item.move_as_picture_or(move_as_picture);
+                if !slot.picture_mode || slot.picture.borrow().as_ref().is_some_and(|p| p.size != (aw, ah)) {
+                    slot.picture.take();
+                }
                 let mut transform = gsk::Transform::new().translate(&graphene::Point::new(cur.x as f32, cur.y as f32));
                 let mut plain = true;
                 if !layout_tf.is_identity() {
@@ -2416,11 +2858,22 @@ mod imp {
                     plain = false;
                 }
                 slot.hit = (!plain).then(|| transform.clone());
+                if let Some((sx, sy, dx, dy)) = scaled {
+                    let identity = (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4 && dx.abs() < 0.01 && dy.abs() < 0.01;
+                    if !identity {
+                        transform = transform.translate(&graphene::Point::new(dx as f32, dy as f32)).scale(sx as f32, sy as f32);
+                    }
+                }
+                slot.alloc_transform = Some(transform.clone());
                 slot.item.allocate(aw as i32, ah as i32, -1, Some(transform));
             }
 
             let laid_out: Vec<AnimatedContainerItem> =
                 slots.iter().filter(|s| s.placed).map(|s| s.item.clone()).collect();
+            if landed {
+                // Drawn in place again, from the next frame on.
+                obj.queue_draw();
+            }
             let any_sticky = slots.iter().any(|s| s.placed && s.sticky.is_some());
             drop(slots);
             // Children partly under a sticky child that covers can't be reached by the
@@ -3589,9 +4042,7 @@ mod imp {
                     None => {
                         let widget = create(object);
                         widget.set_visible(true);
-                        if self.insert(&widget, None, at).is_some() {
-                            self.slots.borrow_mut()[at].model_item = Some(object.clone());
-                        }
+                        self.insert_full(&widget, None, at, Some(object.clone()));
                     }
                 }
             }
@@ -4171,6 +4622,95 @@ impl AnimatedContainer {
         let len = self.imp().slots.borrow().len();
         let at = usize::try_from(position).map_or(len, |p| p.min(len));
         self.imp().insert(widget.as_ref(), Some(layout), at)
+    }
+
+    /// Add `widget` at `position` (-1: at the end), starting from where it was somewhere
+    /// else: it flies from `departure` (see [`Departure`]) to its place, above both
+    /// places while it moves (through a [`TransitionLayer`] above this container, if
+    /// there is one). Take the departure with [`Departure::capture`] before the widget
+    /// leaves its old parent. At reduced motion it fades in instead (and a picture of the
+    /// old place, if the departure has one, fades out); with animations off it is just
+    /// added. Where the old place can't be seen from here (another window, or this
+    /// container shows up only later) it fades in.
+    ///
+    /// Moving between two `AnimatedContainer`s needs none of this: see
+    /// [`move_child_to`](Self::move_child_to).
+    pub fn insert_from(&self, widget: &impl IsA<gtk::Widget>, position: i32, layout: ChildLayout, departure: Departure) -> Option<AnimatedContainerItem> {
+        if self.imp().bound() {
+            return None;
+        }
+        self.imp().arriving.replace(Some(departure));
+        let item = self.insert(widget, position, layout);
+        self.imp().arriving.take();
+        self.imp().arrived.take();
+        item
+    }
+
+    /// Run `insert`, in which the app adds a child itself (to its bound model, its relm4
+    /// factory, ...): the first child that joins this container meanwhile starts from
+    /// `departure`, as with [`insert_from`](Self::insert_from). Returns that child's item.
+    /// For a widget that a model or a factory makes anew in its new place, matched by
+    /// the app (a relm4 component moved from one factory to another).
+    pub fn arrive_with<F: FnOnce()>(&self, departure: Departure, insert: F) -> Option<AnimatedContainerItem> {
+        self.imp().arriving.replace(Some(departure));
+        self.imp().arrived.take();
+        insert();
+        self.imp().arriving.take();
+        self.imp().arrived.take()
+    }
+
+    /// Move `widget` (a child of this container) to `to` at `position` (-1: at the end),
+    /// keeping its [`ChildLayout`]: it flies from where it is drawn now, mid-animation
+    /// too, with its speed, to its place in `to`, drawn above both containers while it
+    /// moves. Keyboard focus in it moves with it. The same as removing it here and adding
+    /// it there in one main loop turn, which also flies. Not for a container bound to a
+    /// model: move the item from one model to the other (same item object), which flies
+    /// as well.
+    pub fn move_child_to(&self, widget: &impl IsA<gtk::Widget>, to: &AnimatedContainer, position: i32) -> Option<AnimatedContainerItem> {
+        if self.imp().bound() || to.imp().bound() {
+            return None;
+        }
+        let widget = widget.as_ref();
+        let Some(index) = self.imp().index_of(widget) else {
+            glib::g_critical!("AnimatedContainer", "Tried to move a widget that isn't a child");
+            return None;
+        };
+        let item = self.imp().slots.borrow()[index].item.clone();
+        let layout = item.child_layout();
+        let focus = item.root().and_then(|r| r.focus()).filter(|f| f == item.upcast_ref::<gtk::Widget>() || f.is_ancestor(&item));
+        let had_focus = focus.is_some();
+        self.imp().remove_index(index);
+        let moved = to.insert(widget, position, layout)?;
+        if had_focus {
+            // Back where focus was inside it, or on its item.
+            match focus.filter(|f| f.is_ancestor(&moved) && f.is_focusable()) {
+                Some(f) => {
+                    f.grab_focus();
+                }
+                None => {
+                    moved.grab_focus();
+                }
+            }
+        }
+        Some(moved)
+    }
+
+    /// Whether `widget` is flying in from another container now (for tests and the
+    /// demos' checks).
+    #[doc(hidden)]
+    pub fn is_flying(&self, widget: &impl IsA<gtk::Widget>) -> bool {
+        let imp = self.imp();
+        imp.index_of(widget.as_ref()).is_some_and(|n| {
+            let slots = imp.slots.borrow();
+            slots[n].flying.is_some() || slots[n].arrival.is_some()
+        })
+    }
+
+    /// Whether `widget` is drawn as a picture now (`move-as-picture`; for tests).
+    #[doc(hidden)]
+    pub fn is_drawn_as_picture(&self, widget: &impl IsA<gtk::Widget>) -> bool {
+        let imp = self.imp();
+        imp.index_of(widget.as_ref()).is_some_and(|n| imp.slots.borrow()[n].picture.borrow().is_some())
     }
 
     /// Insert `widget` after `sibling` (`None`: at the start).
@@ -4893,6 +5433,22 @@ impl AnimatedContainer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scale_fits_like_compose() {
+        // Content 200×100 into a box 100×100, centred.
+        let at = |fit: ScaleFit| fit.place((200.0, 100.0), (100.0, 100.0), (0.5, 0.5));
+        assert_eq!(at(ScaleFit::Fill), (0.5, 1.0, 0.0, 0.0));
+        assert_eq!(at(ScaleFit::FillWidth), (0.5, 0.5, 0.0, 25.0), "half as tall, centred down");
+        assert_eq!(at(ScaleFit::FillHeight), (1.0, 1.0, -50.0, 0.0), "sticks out on both sides");
+        assert_eq!(at(ScaleFit::Contain), (0.5, 0.5, 0.0, 25.0));
+        assert_eq!(at(ScaleFit::Cover), (1.0, 1.0, -50.0, 0.0));
+        // Aligned to the start and the bottom.
+        assert_eq!(ScaleFit::Contain.place((200.0, 100.0), (100.0, 100.0), (0.0, 1.0)), (0.5, 0.5, 0.0, 50.0));
+        // A box with no height yet (a child growing in): never a zero scale.
+        let (sx, sy, _, _) = ScaleFit::Fill.place((200.0, 100.0), (100.0, 0.0), (0.5, 0.5));
+        assert!(sx > 0.0 && sy > 0.0);
+    }
 
     #[test]
     fn rubberband_selects_like_flowbox() {

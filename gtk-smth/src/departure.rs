@@ -1,0 +1,268 @@
+//! `Departure`: where a widget was on screen before it moved to another container, so the
+//! container it joins can start it there (see `AnimatedContainer`'s module docs, "Moving
+//! between containers").
+//!
+//! The bounds are captured before the widget leaves (once it is unparented there is
+//! nothing to measure) in the coordinates of its `GtkNative` (the window), and resolved by
+//! the receiving container in its first layout pass while it is mapped: that is the first
+//! moment its own place in the window is known (`compute_bounds` before an allocation is
+//! silently 0×0 or stale). A widget leaving an `AnimatedContainer` also carries its speed
+//! and the layout's transform and opacity, so a move in the middle of a flight carries on
+//! without a jump.
+//!
+//! Hand-over within one main loop turn: a container that loses a child (and a
+//! `Departure::remember`) puts the departure in a list keyed by the widget, or by the model
+//! item for a bound model; a container that gains a child with the same key in the same
+//! turn takes it. That is what makes `a.remove(&w); b.append(&w)`, and an item removed from
+//! one list model and inserted into another, fly without any extra call.
+
+use std::cell::{Cell, RefCell};
+
+use gtk::{gdk, glib, graphene, prelude::*, subclass::prelude::*};
+
+use crate::layout_manager::Rect;
+
+/// A departure older than this when the receiver first lays out can't be trusted (the
+/// window may have scrolled or changed): the child fades in instead.
+const MAX_AGE_US: i64 = 1_000_000;
+
+/// Where a widget was drawn before it moved: its box in its window, its speed, and how it
+/// was drawn (transform and opacity, from an `AnimatedContainer`), plus an optional
+/// picture for a crossfade.
+///
+/// Capture it before the widget leaves its parent, with [`capture`](Self::capture) (any
+/// widget), [`from_bounds`](Self::from_bounds) (a rectangle drawn by a custom widget,
+/// say a cairo canvas) or [`remember`](Self::remember) (capture, and let the next
+/// [`AnimatedContainer`](crate::AnimatedContainer) the widget joins in this main loop turn
+/// pick it up). Give it to the receiver with
+/// [`AnimatedContainer::insert_from`](crate::AnimatedContainer::insert_from),
+/// [`AnimatedContainer::arrive_with`](crate::AnimatedContainer::arrive_with) (the app or a
+/// relm4 factory adds the child) or [`expect`](Self::expect) (keyed by a widget or a model
+/// item). Between two `AnimatedContainer`s none of that is needed: removing a child from
+/// one and adding it to another in the same turn, or moving a model item from one bound
+/// model to another, hands the departure over by itself.
+#[derive(Clone, Debug)]
+pub struct Departure {
+    pub(crate) native: glib::WeakRef<gtk::Native>,
+    /// The box in the native's coordinates, and its speed in px/s (x, y, w, h).
+    pub(crate) rect: Rect,
+    pub(crate) velocity: [f64; 4],
+    /// The layout's transform and opacity channels (container units, see `N_TF`) with
+    /// their speeds, from an `AnimatedContainer`; `None` from anywhere else.
+    pub(crate) tf: Option<Vec<(f64, f64)>>,
+    /// How visible it was (percent) and how fast that changed.
+    pub(crate) shown: (f64, f64),
+    /// A picture of it (for the crossfade at reduced motion when nothing else draws the
+    /// old place), the size it is drawn at.
+    pub(crate) picture: Option<gdk::Paintable>,
+    pub(crate) time: i64,
+    /// The container it left and the widget it was, so the receiver can take away the
+    /// fading picture the container left there (the widget flies instead).
+    pub(crate) source: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>,
+}
+
+impl Departure {
+    /// Where `widget` is drawn now, in its window. Call it before taking the widget out of
+    /// its parent: a widget in an `AnimatedContainer` (the child or its item) gives where
+    /// the container draws it right now, mid-animation, with its speed; any other gives its
+    /// bounds (`gtk_widget_compute_bounds`, transforms included). With reduced motion on,
+    /// it also takes a picture for the crossfade. `None` if the widget isn't shown in a
+    /// window.
+    pub fn capture(widget: &impl IsA<gtk::Widget>) -> Option<Departure> {
+        let widget = widget.as_ref();
+        if let Some((container, item)) = container_of(widget)
+            && let Some(d) = container.imp().departure_of(&item)
+        {
+            return Some(d);
+        }
+        if !widget.is_mapped() {
+            return None;
+        }
+        let native = widget.native()?;
+        let b = widget.compute_bounds(&native)?;
+        let picture = (crate::motion::level(widget) == crate::motion::MotionLevel::Reduced)
+            .then(|| texture_of(widget))
+            .flatten();
+        Some(Departure {
+            native: native.downgrade(),
+            rect: Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64),
+            velocity: [0.0; 4],
+            tf: None,
+            shown: (100.0, 0.0),
+            picture,
+            time: glib::monotonic_time(),
+            source: None,
+        })
+    }
+
+    /// A departure from a rectangle `rect` in `widget`'s coordinates, for a source that
+    /// isn't a widget of its own: an item drawn by a custom widget (a cairo canvas, a
+    /// chart). `picture` is what it looked like, drawn at `rect`'s size, for the
+    /// crossfade at reduced motion. `None` if `widget` isn't in a window.
+    pub fn from_bounds(widget: &impl IsA<gtk::Widget>, rect: Rect, picture: Option<gdk::Paintable>) -> Option<Departure> {
+        let widget = widget.as_ref();
+        let native = widget.native()?;
+        let m = widget.compute_transform(&native)?;
+        let b = m.transform_bounds(&graphene::Rect::new(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32));
+        Some(Departure {
+            native: native.downgrade(),
+            rect: Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64),
+            velocity: [0.0; 4],
+            tf: None,
+            shown: (100.0, 0.0),
+            picture,
+            time: glib::monotonic_time(),
+            source: None,
+        })
+    }
+
+    /// Capture where `widget` is ([`capture`](Self::capture)) and let the next
+    /// `AnimatedContainer` it joins in this main loop turn start it there: the helper for
+    /// moving a widget out of a plain GTK container (a `GtkBox`, a `GtkGrid`, a
+    /// `GtkListBox` row's content). Call it before removing the widget. False if the widget
+    /// isn't shown.
+    ///
+    /// ```no_run
+    /// # use gtk::prelude::*;
+    /// # fn f(sidebar: &gtk::Box, card: &gtk::Widget, board: &gtk_smth::AnimatedContainer) {
+    /// gtk_smth::Departure::remember(card);
+    /// sidebar.remove(card);
+    /// board.append(card, gtk_smth::ChildLayout::default()); // flies from the sidebar
+    /// # }
+    /// ```
+    pub fn remember(widget: &impl IsA<gtk::Widget>) -> bool {
+        match Departure::capture(widget) {
+            Some(d) => {
+                d.expect(widget.as_ref());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Let the next `AnimatedContainer` child with `key` (the widget itself, or the model
+    /// item it shows in a bound model) that joins in this main loop turn start from here.
+    /// A later departure for the same key replaces this one; whatever isn't picked up is
+    /// forgotten when the turn ends.
+    pub fn expect(&self, key: &impl IsA<glib::Object>) {
+        register(key.upcast_ref(), self.clone());
+    }
+
+    /// The box it left from, in its window's coordinates (`GtkNative`).
+    pub fn bounds(&self) -> Rect {
+        self.rect
+    }
+
+    /// Its speed when it left (px/s, in its window's coordinates): left and top edge,
+    /// width and height. Zero for a widget that wasn't moving in an `AnimatedContainer`.
+    pub fn velocity(&self) -> [f64; 4] {
+        self.velocity
+    }
+
+    /// The window it left from.
+    pub fn native(&self) -> Option<gtk::Native> {
+        self.native.upgrade()
+    }
+
+    /// The same departure with `picture` (drawn at the box's size) to crossfade from at
+    /// reduced motion.
+    pub fn with_picture(mut self, picture: Option<gdk::Paintable>) -> Departure {
+        self.picture = picture;
+        self
+    }
+
+    /// Whether the receiver `to` can start from here: the same window, mapped, and not
+    /// too long ago.
+    pub(crate) fn usable_for(&self, to: &gtk::Widget) -> bool {
+        to.is_mapped()
+            && self.native.upgrade().is_some_and(|n| to.native().as_ref() == Some(&n))
+            && glib::monotonic_time() - self.time <= MAX_AGE_US
+    }
+
+    /// The box in `to`'s coordinates (and the speed, unscaled), if `to` can resolve it.
+    pub(crate) fn rect_in(&self, to: &gtk::Widget) -> Option<Rect> {
+        let native = self.native.upgrade()?;
+        let m = native.compute_transform(to)?;
+        let r = self.rect;
+        let b = m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
+        Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))
+    }
+}
+
+/// The `AnimatedContainer` and item that hold `widget` (the item itself, or its child).
+pub(crate) fn container_of(widget: &gtk::Widget) -> Option<(crate::AnimatedContainer, crate::AnimatedContainerItem)> {
+    if let Some(item) = widget.downcast_ref::<crate::AnimatedContainerItem>()
+        && let Some(c) = item.parent().and_downcast::<crate::AnimatedContainer>()
+    {
+        return Some((c, item.clone()));
+    }
+    let item = widget.parent().and_downcast::<crate::AnimatedContainerItem>()?;
+    let c = item.parent().and_downcast::<crate::AnimatedContainer>()?;
+    Some((c, item))
+}
+
+/// A texture of what `widget` draws now (its last drawing: `GtkWidgetPaintable`).
+pub(crate) fn texture_of(widget: &gtk::Widget) -> Option<gdk::Paintable> {
+    let (w, h) = (widget.width() as f64, widget.height() as f64);
+    let picture = gtk::WidgetPaintable::new(Some(widget)).current_image();
+    Some(crate::list_animator::to_texture(&picture, w, h, 1.0, widget).unwrap_or(picture))
+}
+
+thread_local! {
+    /// Departures waiting for a container to pick them up in this main loop turn.
+    static PENDING: RefCell<Vec<(glib::WeakRef<glib::Object>, Departure)>> = const { RefCell::new(Vec::new()) };
+    static CLEAR_SCHEDULED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Put `departure` up for `key` until the end of this main loop turn.
+pub(crate) fn register(key: &glib::Object, departure: Departure) {
+    PENDING.with_borrow_mut(|pending| {
+        pending.retain(|(k, _)| k.upgrade().is_some_and(|k| &k != key));
+        pending.push((key.downgrade(), departure));
+    });
+    if !CLEAR_SCHEDULED.replace(true) {
+        glib::idle_add_local_full(glib::Priority::HIGH_IDLE, || {
+            CLEAR_SCHEDULED.set(false);
+            PENDING.with_borrow_mut(|p| p.clear());
+            glib::ControlFlow::Break
+        });
+    }
+}
+
+/// Take the departure waiting for `key`, if any.
+pub(crate) fn claim(key: &glib::Object) -> Option<Departure> {
+    PENDING.with_borrow_mut(|pending| {
+        let n = pending.iter().position(|(k, _)| k.upgrade().as_ref() == Some(key))?;
+        Some(pending.remove(n).1)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn departures_wait_for_their_key() {
+        let context = glib::MainContext::default();
+        let _owner = context.acquire().expect("the main context");
+        let a: glib::Object = glib::Object::new::<glib::Object>();
+        let b: glib::Object = glib::Object::new::<glib::Object>();
+        let d = Departure {
+            native: glib::WeakRef::new(),
+            rect: Rect::new(1.0, 2.0, 3.0, 4.0),
+            velocity: [0.0; 4],
+            tf: None,
+            shown: (100.0, 0.0),
+            picture: None,
+            time: 0,
+            source: None,
+        };
+        register(&a, d.clone());
+        assert!(claim(&b).is_none());
+        let mut later = d.clone();
+        later.rect.x = 10.0;
+        register(&a, later);
+        assert_eq!(claim(&a).map(|d| d.rect.x), Some(10.0), "the later one replaces the earlier");
+        assert!(claim(&a).is_none(), "taken once");
+    }
+}

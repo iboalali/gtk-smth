@@ -1,0 +1,670 @@
+//! Moving children: the `scale` size mode (laid out once at the final size, drawn scaled),
+//! `move-as-picture` (a texture while moving), and children that move from one container
+//! to another (`Departure`, `move_child_to`, bound models, plain GTK sources, the
+//! `TransitionLayer`), at full and reduced motion, scrolled, right to left, and into
+//! another window. GTK runs on the main thread, so this test has its own `main`
+//! (`harness = false`). Without a display it is skipped.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use gtk::{gio, glib, graphene, prelude::*, subclass::prelude::*};
+use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ChildLayout, Departure, ListLayout, ScaleFit, SizeMode, TileLayout, TransitionLayer};
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+mod counted {
+    use super::*;
+
+    /// A bin that counts how often it is measured and laid out.
+    #[derive(Default)]
+    pub struct Counted {
+        pub allocs: Cell<u32>,
+        pub measures: Cell<u32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Counted {
+        const NAME: &'static str = "TestMovesCounted";
+        type Type = super::Counted;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Counted {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for Counted {
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            self.measures.set(self.measures.get() + 1);
+            self.obj().first_child().map_or((0, 0, -1, -1), |c| c.measure(orientation, for_size))
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.allocs.set(self.allocs.get() + 1);
+            if let Some(c) = self.obj().first_child() {
+                c.allocate(width, height, baseline, None);
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Counted(ObjectSubclass<counted::Counted>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Counted {
+    /// A card of wrapped text that counts its layouts.
+    fn new(words: usize) -> Self {
+        let this: Self = glib::Object::new();
+        let text = (0..words).map(|k| format!("word{k}")).collect::<Vec<_>>().join(" ");
+        let label = gtk::Label::builder().label(text).wrap(true).xalign(0.0).build();
+        label.set_parent(&this);
+        this
+    }
+
+    fn allocs(&self) -> u32 {
+        self.imp().allocs.get()
+    }
+
+    fn reset(&self) {
+        self.imp().allocs.set(0);
+        self.imp().measures.set(0);
+    }
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+    }
+}
+
+/// Run until `widget`'s frame clock has drawn `n` more frames.
+fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    wait_for("frames", || {
+        widget.as_ref().queue_draw();
+        clock.frame_counter() >= start + n
+    });
+}
+
+fn tiles(c: &AnimatedContainer) -> TileLayout {
+    c.layout().downcast().expect("a tile layout")
+}
+
+fn animations() -> bool {
+    gtk::Settings::default().unwrap().is_gtk_enable_animations()
+}
+
+/// A window with a 2-column grid of four wrapped-text cards, settled.
+fn text_grid() -> (gtk::Window, AnimatedContainer, Vec<Counted>) {
+    let c = AnimatedContainer::new();
+    tiles(&c).set_columns(2);
+    let cards: Vec<Counted> = (0..4).map(|_| Counted::new(60)).collect();
+    for card in &cards {
+        c.append(card, ChildLayout::default());
+    }
+    let window = gtk::Window::builder().child(&c).default_width(700).default_height(700).build();
+    window.present();
+    wait_for("settled", || c.width() > 0 && c.is_mapped() && !c.is_animating());
+    frames(&c, 2);
+    (window, c, cards)
+}
+
+fn scale_lays_out_once() {
+    if !animations() {
+        return;
+    }
+    let (window, c, cards) = text_grid();
+    // Exact (the default): the text card is laid out at every in-between width.
+    cards.iter().for_each(Counted::reset);
+    tiles(&c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    frames(&c, 6);
+    assert!(cards[1].allocs() > 3, "exact: laid out every frame ({})", cards[1].allocs());
+    wait_for("settled", || !c.is_animating());
+
+    // Scale: laid out once at the final width, then only the transform changes.
+    c.set_size_mode(SizeMode::Scale);
+    cards.iter().for_each(Counted::reset);
+    tiles(&c).set_columns(2);
+    wait_for("moving", || c.is_animating());
+    frames(&c, 6);
+    assert!(c.is_animating());
+    assert!(cards[1].allocs() <= 1, "scale: laid out once ({})", cards[1].allocs());
+    let item = c.item_for(&cards[1]).unwrap();
+    let final_w = c.final_rects()[1].unwrap().w;
+    assert_eq!(item.width() as f64, final_w.ceil(), "laid out at its final width");
+    let drawn = c.drawn_placement(&cards[1]).unwrap().rect;
+    assert!((drawn.w - final_w).abs() > 2.0, "still between widths: {} vs {final_w}", drawn.w);
+    // Fill width: the item is drawn as wide as its box (the scale is in its transform, so
+    // input and accessibility see where it is drawn).
+    let b = item.compute_bounds(&c).unwrap();
+    assert!((b.width() as f64 - drawn.w).abs() < 1.5, "scaled to the box: {} vs {}", b.width(), drawn.w);
+    assert!((b.x() as f64 - drawn.x).abs() < 1.5);
+    wait_for("settled", || !c.is_animating());
+    assert!(cards[1].allocs() <= 2, "and at most once more when it settles ({})", cards[1].allocs());
+    let b = item.compute_bounds(&c).unwrap();
+    assert!((b.width() as f64 - final_w).abs() < 1.0, "unscaled when settled");
+
+    // Contain keeps the aspect ratio inside the box.
+    c.set_scale_fit(ScaleFit::Contain);
+    tiles(&c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    frames(&c, 3);
+    let drawn = c.drawn_placement(&cards[1]).unwrap().rect;
+    let b = c.item_for(&cards[1]).unwrap().compute_bounds(&c).unwrap();
+    assert!(b.width() as f64 <= drawn.w + 1.0 && b.height() as f64 <= drawn.h + 1.0, "inside the box");
+    wait_for("settled", || !c.is_animating());
+    window.destroy();
+}
+
+fn per_child_size_mode() {
+    if !animations() {
+        return;
+    }
+    let (window, c, cards) = text_grid();
+    let item = c.item_for(&cards[1]).unwrap();
+    item.set_size_mode(SizeMode::Scale);
+    assert!(item.size_mode_set());
+    cards.iter().for_each(Counted::reset);
+    tiles(&c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    frames(&c, 6);
+    assert!(cards[1].allocs() <= 1, "its own mode: scaled ({})", cards[1].allocs());
+    assert!(cards[2].allocs() > 3, "the others: the container's mode ({})", cards[2].allocs());
+    wait_for("settled", || !c.is_animating());
+    // Unset: the container's mode again.
+    item.set_size_mode_set(false);
+    cards.iter().for_each(Counted::reset);
+    tiles(&c).set_columns(2);
+    wait_for("moving", || c.is_animating());
+    frames(&c, 6);
+    assert!(cards[1].allocs() > 3, "back to the container's mode ({})", cards[1].allocs());
+    wait_for("settled", || !c.is_animating());
+    window.destroy();
+}
+
+fn move_as_picture_draws_a_texture() {
+    if !animations() {
+        return;
+    }
+    let c = AnimatedContainer::new();
+    tiles(&c).set_columns(2);
+    c.set_size_mode(SizeMode::Scale);
+    let draws = Rc::new(Cell::new(0_u32));
+    let areas: Vec<gtk::DrawingArea> = (0..4)
+        .map(|_| {
+            let area = gtk::DrawingArea::builder().content_width(100).content_height(80).build();
+            let d = draws.clone();
+            area.set_draw_func(move |_, cr, w, h| {
+                d.set(d.get() + 1);
+                cr.set_source_rgb(0.2, 0.4, 0.8);
+                cr.rectangle(0.0, 0.0, w as f64, h as f64);
+                let _ = cr.fill();
+            });
+            c.append(&area, ChildLayout::default());
+            area
+        })
+        .collect();
+    let window = gtk::Window::builder().child(&c).default_width(600).default_height(500).build();
+    window.present();
+    wait_for("settled", || c.is_mapped() && !c.is_animating());
+    frames(&c, 2);
+
+    // Live: content that changes mid-flight is drawn again.
+    tiles(&c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    frames(&c, 2);
+    let before = draws.get();
+    for _ in 0..4 {
+        areas[1].queue_draw();
+        frames(&c, 1);
+    }
+    assert!(draws.get() > before, "live: redrawn while moving");
+    assert!(!c.is_drawn_as_picture(&areas[1]));
+    wait_for("settled", || !c.is_animating());
+
+    // As a picture: a texture taken once; the child isn't drawn until it settles.
+    c.set_move_as_picture(true);
+    tiles(&c).set_columns(2);
+    wait_for("a picture", || c.is_drawn_as_picture(&areas[1]));
+    let before = draws.get();
+    for _ in 0..4 {
+        areas[1].queue_draw();
+        frames(&c, 1);
+        if !c.is_animating() {
+            break;
+        }
+    }
+    if c.is_animating() {
+        assert_eq!(draws.get(), before, "a picture: not drawn while moving");
+    }
+    wait_for("settled", || !c.is_animating());
+    frames(&c, 2);
+    assert!(!c.is_drawn_as_picture(&areas[1]), "live again once settled");
+    assert!(draws.get() > before, "drawn live again");
+    window.destroy();
+}
+
+/// A card of a fixed size.
+fn card(name: &str) -> gtk::Widget {
+    gtk::Label::builder().label(name).width_request(160).height_request(60).name(name).build().upcast()
+}
+
+struct Board {
+    window: gtk::Window,
+    layer: Option<TransitionLayer>,
+    a: AnimatedContainer,
+    b: AnimatedContainer,
+    sa: gtk::ScrolledWindow,
+    cards: Vec<gtk::Widget>,
+}
+
+fn column() -> AnimatedContainer {
+    let c = AnimatedContainer::new();
+    c.set_layout(ListLayout::new().upcast_ref::<AnimatedLayoutManager>());
+    c
+}
+
+/// Two list columns side by side, each in its own scrolled window (they clip), with or
+/// without a transition layer around them; `n` cards in the left one.
+fn board(n: usize, layer: bool) -> Board {
+    let (a, b) = (column(), column());
+    let cards: Vec<gtk::Widget> = (0..n).map(|k| card(&format!("card{k}"))).collect();
+    for c in &cards {
+        a.append(c, ChildLayout::default());
+    }
+    b.append(&card("b0"), ChildLayout::default());
+    let sa = gtk::ScrolledWindow::builder().child(&a).hexpand(true).build();
+    let sb = gtk::ScrolledWindow::builder().child(&b).hexpand(true).build();
+    let row = gtk::Box::builder().spacing(40).homogeneous(true).build();
+    row.append(&sa);
+    row.append(&sb);
+    let layer = layer.then(TransitionLayer::new);
+    let window = gtk::Window::builder().default_width(800).default_height(500).build();
+    match &layer {
+        Some(l) => {
+            l.set_child(Some(&row));
+            window.set_child(Some(l));
+        }
+        None => window.set_child(Some(&row)),
+    }
+    window.present();
+    wait_for("settled", || a.is_mapped() && b.is_mapped() && !a.is_animating() && !b.is_animating());
+    frames(&a, 2);
+    Board { window, layer, a, b, sa, cards }
+}
+
+/// Where `w` is drawn by `c`, in the window.
+fn in_window(c: &AnimatedContainer, w: &impl IsA<gtk::Widget>, window: &gtk::Window) -> (f64, f64) {
+    let r = c.drawn_placement(w).expect("a child").rect;
+    let p = c.compute_point(window, &graphene::Point::new(r.x as f32, r.y as f32)).unwrap();
+    (p.x() as f64, p.y() as f64)
+}
+
+fn final_in_window(c: &AnimatedContainer, w: &impl IsA<gtk::Widget>, window: &gtk::Window) -> (f64, f64) {
+    let n = c.layout_children().iter().position(|x| x == w.as_ref()).expect("a child");
+    let r = c.final_rects()[n].unwrap();
+    let p = c.compute_point(window, &graphene::Point::new(r.x as f32, r.y as f32)).unwrap();
+    (p.x() as f64, p.y() as f64)
+}
+
+fn dist(a: (f64, f64), b: (f64, f64)) -> f64 {
+    ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+}
+
+/// After one frame, a card that left `from` is drawn near there, far from its new place.
+fn starts_near(to: &AnimatedContainer, w: &gtk::Widget, window: &gtk::Window, from: (f64, f64)) {
+    frames(to, 1);
+    let now = in_window(to, w, window);
+    let target = final_in_window(to, w, window);
+    let far = dist(from, target);
+    assert!(far > 100.0, "a real move ({far})");
+    assert!(dist(now, from) < far * 0.35, "starts where it was: {now:?}, was {from:?}, goes to {target:?}");
+}
+
+fn moves_between_containers() {
+    if !animations() {
+        return;
+    }
+    let board = board(4, true);
+    let (a, b, layer) = (&board.a, &board.b, board.layer.as_ref().unwrap());
+    let w = board.cards[1].clone();
+    let from = in_window(a, &w, &board.window);
+    let moved = a.move_child_to(&w, b, 0).expect("moved");
+    assert_eq!(w.parent().as_ref(), Some(moved.upcast_ref()));
+    assert_eq!(a.n_fading(), 0, "no picture left behind: the widget itself flies");
+    assert!(b.is_flying(&w));
+    starts_near(b, &w, &board.window, from);
+    assert_eq!(layer.n_flights(), 1, "drawn by the layer, above both scrolled windows");
+    // The layer draws it outside the receiving column's scrolled window.
+    let sb = b.ancestor(gtk::ScrolledWindow::static_type()).unwrap();
+    let sb_bounds = sb.compute_bounds(layer).unwrap();
+    let flight = layer.flight_bounds()[0];
+    assert!(flight.x() < sb_bounds.x() - 10.0, "outside the receiver's clip: {flight:?} vs {sb_bounds:?}");
+    wait_for("landing", || !b.is_flying(&w) && !b.is_animating());
+    frames(b, 2);
+    assert_eq!(layer.n_flights(), 0, "landed: drawn in place again");
+    let landed = in_window(b, &w, &board.window);
+    assert!(dist(landed, final_in_window(b, &w, &board.window)) < 1.0);
+
+    // Remove and add in one turn: the same.
+    let w2 = board.cards[2].clone();
+    let from = in_window(a, &w2, &board.window);
+    a.remove(&w2);
+    b.append(&w2, ChildLayout::default());
+    assert!(b.is_flying(&w2));
+    starts_near(b, &w2, &board.window, from);
+    wait_for("landing", || !b.is_animating());
+
+    // In different turns: no flight (it just grows in).
+    let w3 = board.cards[3].clone();
+    a.remove(&w3);
+    frames(a, 2);
+    b.append(&w3, ChildLayout::default());
+    assert!(!b.is_flying(&w3), "a later add doesn't fly");
+    wait_for("settled", || !b.is_animating() && !a.is_animating());
+
+    // Focus moves with it.
+    let w0 = board.cards[0].clone();
+    a.item_for(&w0).unwrap().grab_focus();
+    let moved = a.move_child_to(&w0, b, -1).unwrap();
+    assert_eq!(gtk::prelude::GtkWindowExt::focus(&board.window).as_ref(), Some(moved.upcast_ref()), "focus follows the moved child");
+    wait_for("settled", || !b.is_animating());
+    board.window.destroy();
+}
+
+fn retarget_mid_flight_keeps_speed() {
+    if !animations() {
+        return;
+    }
+    let board = board(3, true);
+    let (a, b, window) = (&board.a, &board.b, &board.window);
+    let w = board.cards[0].clone();
+    a.move_child_to(&w, b, 0).unwrap();
+    frames(b, 4);
+    let p0 = in_window(b, &w, window);
+    frames(b, 1);
+    let p1 = in_window(b, &w, window);
+    let dx = p1.0 - p0.0;
+    assert!(dx > 2.0, "moving right ({dx})");
+    let departure = Departure::capture(&w).expect("drawn");
+    assert!(departure.velocity()[0] > 100.0, "the departure carries the speed: {:?}", departure.velocity());
+    // Back to where it came from, mid-flight: it carries on from where it is, and keeps
+    // going right for a moment (its speed), instead of jumping or stopping.
+    b.move_child_to(&w, a, 0).unwrap();
+    frames(a, 1);
+    let p2 = in_window(a, &w, window);
+    assert!((p2.0 - p1.0).abs() < dx.abs() * 3.0 + 4.0, "no jump: {p1:?} -> {p2:?}");
+    frames(a, 1);
+    let p3 = in_window(a, &w, window);
+    assert!(p3.0 > p2.0 + 0.5, "still moving right after the turn: {p1:?} -> {p2:?} -> {p3:?}");
+    wait_for("settled", || !a.is_animating() && !b.is_animating());
+    let landed = in_window(a, &w, window);
+    assert!(dist(landed, final_in_window(a, &w, window)) < 1.0);
+    window.destroy();
+}
+
+fn from_a_plain_container_and_models() {
+    if !animations() {
+        return;
+    }
+    // A plain GTK box: remember the bounds, then move.
+    let (b, plain) = (column(), gtk::Box::new(gtk::Orientation::Vertical, 0));
+    plain.set_margin_top(200);
+    let w = card("plain");
+    plain.append(&w);
+    let row = gtk::Box::builder().spacing(200).build();
+    row.append(&plain);
+    row.append(&gtk::ScrolledWindow::builder().child(&b).hexpand(true).build());
+    let layer = TransitionLayer::new();
+    layer.set_child(Some(&row));
+    let window = gtk::Window::builder().child(&layer).default_width(800).default_height(500).build();
+    window.present();
+    wait_for("mapped", || w.is_mapped() && b.is_mapped());
+    frames(&b, 2);
+    let from = w.compute_point(&window, &graphene::Point::new(0.0, 0.0)).map(|p| (p.x() as f64, p.y() as f64)).unwrap();
+    assert!(Departure::remember(&w));
+    plain.remove(&w);
+    b.append(&w, ChildLayout::default());
+    assert!(b.is_flying(&w));
+    starts_near(&b, &w, &window, from);
+    wait_for("settled", || !b.is_animating());
+
+    // Bound models: the same item object removed from one and inserted into the other.
+    let strings = |names: &[&str]| {
+        let store = gio::ListStore::new::<gtk::StringObject>();
+        for n in names {
+            store.append(&gtk::StringObject::new(n));
+        }
+        store
+    };
+    let (ma, mb) = (strings(&["x", "y", "z"]), strings(&["p"]));
+    let (a2, b2) = (column(), column());
+    let make = |o: &glib::Object| card(&o.downcast_ref::<gtk::StringObject>().unwrap().string());
+    a2.bind_model(Some(&ma), make);
+    b2.bind_model(Some(&mb), make);
+    let row2 = gtk::Box::builder().spacing(200).homogeneous(true).build();
+    row2.append(&a2);
+    row2.append(&b2);
+    let layer2 = TransitionLayer::new();
+    layer2.set_child(Some(&row2));
+    let window2 = gtk::Window::builder().child(&layer2).default_width(800).default_height(500).build();
+    window2.present();
+    wait_for("mapped", || a2.is_mapped() && b2.is_mapped() && !a2.is_animating() && !b2.is_animating());
+    frames(&a2, 2);
+    let y_widget = a2.layout_children()[1].clone();
+    let from = in_window(&a2, &y_widget, &window2);
+    let y = ma.item(1).unwrap();
+    ma.remove(1);
+    mb.insert(0, &y);
+    let new_widget = b2.layout_children()[0].clone();
+    assert_ne!(new_widget, y_widget, "the model made a new widget");
+    assert!(b2.is_flying(&new_widget), "matched by the model item");
+    assert_eq!(a2.n_fading(), 0, "no picture left behind");
+    starts_near(&b2, &new_widget, &window2, from);
+    wait_for("settled", || !b2.is_animating() && !a2.is_animating());
+
+    // `arrive_with`: the app adds the child itself (a factory making a new widget).
+    let x_widget = a2.layout_children()[0].clone();
+    let from = in_window(&a2, &x_widget, &window2);
+    let departure = Departure::capture(&x_widget).unwrap();
+    let x = ma.item(0).unwrap();
+    ma.remove(0);
+    let item = b2.arrive_with(departure, || mb.append(&gtk::StringObject::new(&x.downcast_ref::<gtk::StringObject>().unwrap().string())));
+    let item = item.expect("the first child that joined");
+    let new_widget = item.child().unwrap();
+    assert!(b2.is_flying(&new_widget));
+    starts_near(&b2, &new_widget, &window2, from);
+    wait_for("settled", || !b2.is_animating() && !a2.is_animating());
+    window.destroy();
+    window2.destroy();
+}
+
+fn scrolled_and_right_to_left() {
+    if !animations() {
+        return;
+    }
+    for rtl in [false, true] {
+        let board = board(12, true);
+        let (a, b, window) = (&board.a, &board.b, &board.window);
+        if rtl {
+            window.child().unwrap().set_direction(gtk::TextDirection::Rtl);
+            for w in [a.upcast_ref::<gtk::Widget>(), b.upcast_ref(), board.sa.upcast_ref()] {
+                w.set_direction(gtk::TextDirection::Rtl);
+            }
+            wait_for("mirrored", || !a.is_animating() && !b.is_animating());
+            frames(a, 2);
+        }
+        // Scroll the left column down: a card in view now is not where it is in the column.
+        let adj = board.sa.vadjustment();
+        adj.set_value(250.0);
+        frames(a, 3);
+        let w = a.layout_children().into_iter().find(|c| {
+            let r = c.compute_bounds(&board.sa).unwrap();
+            r.y() > 20.0 && r.y() + r.height() < board.sa.height() as f32 - 20.0
+        });
+        let w = w.expect("a card in view");
+        let from = in_window(a, &w, window);
+        a.move_child_to(&w, b, 1).unwrap();
+        assert!(b.is_flying(&w), "rtl {rtl}");
+        starts_near(b, &w, window, from);
+        wait_for("settled", || !b.is_animating() && !a.is_animating());
+        // Scrolled out of sight: nothing to fly from, it grows in where it goes.
+        let hidden = a.layout_children()[0].clone();
+        assert!(hidden.compute_bounds(&board.sa).unwrap().y() < 0.0, "scrolled out");
+        a.move_child_to(&hidden, b, 0).unwrap();
+        assert!(!b.is_flying(&hidden));
+        wait_for("settled", || !b.is_animating() && !a.is_animating());
+        window.destroy();
+    }
+}
+
+fn without_a_layer_and_in_another_window() {
+    if !animations() {
+        return;
+    }
+    let board = board(3, false);
+    let (a, b, window) = (&board.a, &board.b, &board.window);
+    let w = board.cards[0].clone();
+    let from = in_window(a, &w, window);
+    a.move_child_to(&w, b, 0).unwrap();
+    starts_near(b, &w, window, from);
+    wait_for("settled", || !b.is_animating());
+
+    // Into another window: it fades in there, the picture fades out here.
+    let other = column();
+    let other_window = gtk::Window::builder().child(&other).default_width(300).default_height(300).build();
+    other_window.present();
+    wait_for("mapped", || other.is_mapped());
+    frames(&other, 2);
+    let w1 = board.cards[1].clone();
+    a.move_child_to(&w1, &other, 0).unwrap();
+    assert_eq!(a.n_fading(), 1, "the old place fades out");
+    frames(&other, 1);
+    assert!(!other.is_flying(&w1));
+    let f = other.shown_fraction(&w1).unwrap();
+    assert!(f < 1.0, "fades in ({f})");
+    wait_for("settled", || !other.is_animating() && !a.is_animating() && a.n_fading() == 0);
+    other_window.destroy();
+
+    // Into a container that isn't shown yet: when it shows, too late to fly: it fades in.
+    let stack = gtk::Stack::new();
+    let hidden = column();
+    stack.add_named(&gtk::Label::new(Some("first")), Some("first"));
+    stack.add_named(&hidden, Some("second"));
+    let box_ = board.window.child().unwrap().downcast::<gtk::Box>().unwrap();
+    box_.append(&stack);
+    frames(a, 2);
+    let w2 = board.cards[2].clone();
+    a.move_child_to(&w2, &hidden, 0).unwrap();
+    assert!(hidden.is_flying(&w2), "waits for the receiver to show");
+    std::thread::sleep(Duration::from_millis(1100));
+    stack.set_visible_child_name("second");
+    wait_for("shown", || hidden.is_mapped());
+    frames(&hidden, 2);
+    assert!(!hidden.is_flying(&w2));
+    window.destroy();
+}
+
+fn reduced_motion_and_off() {
+    let settings = gtk::Settings::default().unwrap();
+    if !settings.is_gtk_enable_animations() {
+        return;
+    }
+    let board = board(3, true);
+    let (a, b) = (&board.a, &board.b);
+    if let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") {
+        let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+        let before = settings.property_value("gtk-interface-reduced-motion");
+        settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+        frames(a, 3);
+        wait_for("calm", || !a.is_animating() && !b.is_animating() && a.n_fading() == 0 && b.n_fading() == 0);
+        let w = board.cards[0].clone();
+        a.move_child_to(&w, b, 0).unwrap();
+        assert_eq!(a.n_fading(), 1, "reduced: the old place fades out");
+        frames(b, 1);
+        assert!(!b.is_flying(&w), "reduced: nothing flies");
+        let f = b.shown_fraction(&w).unwrap();
+        assert!(f < 1.0, "reduced: fades in where it goes ({f})");
+        let at = in_window(b, &w, &board.window);
+        assert!(dist(at, final_in_window(b, &w, &board.window)) < 1.0, "already in its place");
+        wait_for("settled", || !b.is_animating() && !a.is_animating() && a.n_fading() == 0);
+        // From a plain container: the picture taken there fades out in the receiver.
+        let plain = card("plain");
+        let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        host.append(&plain);
+        board.window.child().unwrap().downcast::<TransitionLayer>().unwrap().child().unwrap().downcast::<gtk::Box>().unwrap().append(&host);
+        wait_for("mapped", || plain.is_mapped());
+        frames(&plain, 2);
+        assert!(Departure::remember(&plain));
+        host.remove(&plain);
+        b.append(&plain, ChildLayout::default());
+        frames(b, 1);
+        assert_eq!(b.n_fading(), 1, "reduced: the departure's picture fades out");
+        wait_for("settled", || !b.is_animating() && b.n_fading() == 0);
+        settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+    }
+    settings.set_gtk_enable_animations(false);
+    let w = board.cards[1].clone();
+    a.move_child_to(&w, b, 0).unwrap();
+    assert_eq!(a.n_fading(), 0);
+    frames(b, 1);
+    assert!(!b.is_flying(&w) && !b.is_animating(), "off: it jumps");
+    settings.set_gtk_enable_animations(true);
+    board.window.destroy();
+}
+
+fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
+    LOGGED.lock().unwrap().clear();
+    f();
+    std::mem::take(&mut *LOGGED.lock().unwrap())
+}
+
+fn main() {
+    if gtk::init().is_err() {
+        println!("no display: skipping the move tests");
+        return;
+    }
+    glib::log_set_writer_func(|level, fields| {
+        if matches!(level, glib::LogLevel::Warning | glib::LogLevel::Critical) {
+            let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default().to_string();
+            LOGGED.lock().unwrap().push(format!("{}: {}", field("GLIB_DOMAIN"), field("MESSAGE")));
+        }
+        glib::log_writer_default(level, fields)
+    });
+    let tests: [(&str, fn()); 8] = [
+        ("scale_lays_out_once", scale_lays_out_once),
+        ("per_child_size_mode", per_child_size_mode),
+        ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
+        ("moves_between_containers", moves_between_containers),
+        ("retarget_mid_flight_keeps_speed", retarget_mid_flight_keeps_speed),
+        ("from_a_plain_container_and_models", from_a_plain_container_and_models),
+        ("scrolled_and_right_to_left", scrolled_and_right_to_left),
+        ("without_a_layer_and_in_another_window", without_a_layer_and_in_another_window),
+    ];
+    for (name, test) in tests {
+        let complaints = gtk_complaints(test);
+        assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
+        println!("test {name} ... ok");
+    }
+    let mut complaints = gtk_complaints(reduced_motion_and_off);
+    complaints.retain(|c| !c.contains("Theme parser error"));
+    assert!(complaints.is_empty(), "reduced_motion_and_off: GTK complained: {complaints:?}");
+    println!("test reduced_motion_and_off ... ok");
+}

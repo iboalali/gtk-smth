@@ -135,6 +135,7 @@ mod a11y;
 mod animated_container;
 mod animated_container_item;
 mod channel;
+mod departure;
 mod driver;
 mod fast_label;
 mod flow;
@@ -150,9 +151,11 @@ pub mod spring;
 mod tab_strip;
 mod tile_layouts;
 pub mod timed;
+mod transition_layer;
 
-pub use animated_container::{AnimatedContainer, SizeMode};
+pub use animated_container::{AnimatedContainer, ScaleFit, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
+pub use departure::Departure;
 pub use fast_label::FastLabel;
 pub use layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerClass, Arrangement, ChildPlacement, ChildTransform, LayoutChildren,
@@ -165,6 +168,7 @@ pub use list_animator_model::ListAnimatorModel;
 pub use pane_layout::PaneLayout;
 pub use tab_strip::{TabGroup, TabStripLayout};
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
+pub use transition_layer::TransitionLayer;
 
 /// Registers every GObject type of this crate, so a `GtkBuilder` (a `.ui` file, a
 /// template) can name them. Call it after `gtk::init()`; calling it again is harmless.
@@ -185,7 +189,9 @@ pub fn init() {
     FastLabel::static_type();
     ListAnimator::static_type();
     ListAnimatorModel::static_type();
+    TransitionLayer::static_type();
     SizeMode::static_type();
+    ScaleFit::static_type();
     TileLayoutKind::static_type();
     LayoutFeatures::static_type();
     motion::EasingPreset::static_type();

@@ -30,3 +30,7 @@ harness = false
 [[test]]
 name = "tab_strip"
 harness = false
+
+[[test]]
+name = "moves"
+harness = false

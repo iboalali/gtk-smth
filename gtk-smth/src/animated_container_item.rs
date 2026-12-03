@@ -137,6 +137,29 @@ mod imp {
         /// view's edge while it is scrolled out of sight).
         #[property(get, set = Self::set_needs_attention, explicit_notify)]
         pub(super) needs_attention: Cell<bool>,
+        /// How this child's size is drawn while it moves, instead of the container's
+        /// `size-mode` (setting it sets `size-mode-set`). The `scale` mode is for a child
+        /// with expensive layout among cheap ones.
+        #[property(get, set = Self::set_size_mode, explicit_notify, builder(crate::animated_container::SizeMode::ReflowAll))]
+        pub(super) size_mode: Cell<crate::animated_container::SizeMode>,
+        /// Whether `size-mode` applies (otherwise the container's does).
+        #[property(get, set = Self::set_size_mode_set, explicit_notify)]
+        pub(super) size_mode_set: Cell<bool>,
+        /// How this child is fitted into its box in the `scale` size mode, instead of the
+        /// container's `scale-fit` (setting it sets `scale-fit-set`): `cover` for a photo,
+        /// `fill-width` for text.
+        #[property(get, set = Self::set_scale_fit, explicit_notify, builder(crate::animated_container::ScaleFit::FillWidth))]
+        pub(super) scale_fit: Cell<crate::animated_container::ScaleFit>,
+        /// Whether `scale-fit` applies (otherwise the container's does).
+        #[property(get, set = Self::set_scale_fit_set, explicit_notify)]
+        pub(super) scale_fit_set: Cell<bool>,
+        /// Drawn as a texture while it moves, instead of the container's
+        /// `move-as-picture` (setting it sets `move-as-picture-set`).
+        #[property(get, set = Self::set_move_as_picture, explicit_notify)]
+        pub(super) move_as_picture: Cell<bool>,
+        /// Whether `move-as-picture` applies (otherwise the container's does).
+        #[property(get, set = Self::set_move_as_picture_set, explicit_notify)]
+        pub(super) move_as_picture_set: Cell<bool>,
         /// Selected in its container (see `AnimatedContainer`'s selection).
         pub(super) selected: Cell<bool>,
         /// Filtered out by the container's filter function.
@@ -159,6 +182,12 @@ mod imp {
                 featured: Cell::new(false),
                 selectable: Cell::new(true),
                 needs_attention: Cell::new(false),
+                size_mode: Cell::new(crate::animated_container::SizeMode::ReflowAll),
+                size_mode_set: Cell::new(false),
+                scale_fit: Cell::new(crate::animated_container::ScaleFit::FillWidth),
+                scale_fit_set: Cell::new(false),
+                move_as_picture: Cell::new(false),
+                move_as_picture_set: Cell::new(false),
                 selected: Cell::new(false),
                 filtered: Cell::new(false),
                 layout_hidden: Cell::new(false),
@@ -309,6 +338,62 @@ mod imp {
             }
         }
 
+        /// The container draws it differently from the next frame on.
+        fn motion_changed(&self) {
+            if let Some(parent) = self.obj().parent() {
+                parent.queue_allocate();
+                parent.queue_draw();
+            }
+        }
+
+        fn set_size_mode(&self, mode: crate::animated_container::SizeMode) {
+            let changed = self.size_mode.replace(mode) != mode;
+            self.set_size_mode_set(true);
+            if changed {
+                self.motion_changed();
+                self.obj().notify_size_mode();
+            }
+        }
+
+        fn set_size_mode_set(&self, value: bool) {
+            if self.size_mode_set.replace(value) != value {
+                self.motion_changed();
+                self.obj().notify_size_mode_set();
+            }
+        }
+
+        fn set_scale_fit(&self, fit: crate::animated_container::ScaleFit) {
+            let changed = self.scale_fit.replace(fit) != fit;
+            self.set_scale_fit_set(true);
+            if changed {
+                self.motion_changed();
+                self.obj().notify_scale_fit();
+            }
+        }
+
+        fn set_scale_fit_set(&self, value: bool) {
+            if self.scale_fit_set.replace(value) != value {
+                self.motion_changed();
+                self.obj().notify_scale_fit_set();
+            }
+        }
+
+        fn set_move_as_picture(&self, value: bool) {
+            let changed = self.move_as_picture.replace(value) != value;
+            self.set_move_as_picture_set(true);
+            if changed {
+                self.motion_changed();
+                self.obj().notify_move_as_picture();
+            }
+        }
+
+        fn set_move_as_picture_set(&self, value: bool) {
+            if self.move_as_picture_set.replace(value) != value {
+                self.motion_changed();
+                self.obj().notify_move_as_picture_set();
+            }
+        }
+
         fn set_selectable(&self, selectable: bool) {
             if self.selectable.replace(selectable) == selectable {
                 return;
@@ -386,7 +471,10 @@ glib::wrapper! {
     /// of the selection (`selectable`, like `GtkListBoxRow`), carries the selection ([`is_selected`](Self::is_selected), `:selected`, the accessible
     /// `selected` state) and the accessible role and position in the set its container's
     /// layout gives children. Call [`changed`](Self::changed) when something the
-    /// container's filter or sort function looks at changed. CSS node:
+    /// container's filter or sort function looks at changed. How it moves can differ from
+    /// its siblings: `size-mode`, `scale-fit` and `move-as-picture` override the
+    /// container's for this child (a long document among small cards scales instead of
+    /// re-wrapping, see [`SizeMode::Scale`](crate::SizeMode::Scale)). CSS node:
     /// `animatedcontaineritem`.
     pub struct AnimatedContainerItem(ObjectSubclass<imp::AnimatedContainerItem>)
         @extends gtk::Widget,
@@ -400,6 +488,24 @@ impl Default for AnimatedContainerItem {
 }
 
 impl AnimatedContainerItem {
+    /// The size mode it moves in: its own if set, otherwise `container`'s.
+    pub(crate) fn size_mode_or(&self, container: crate::animated_container::SizeMode) -> crate::animated_container::SizeMode {
+        let imp = self.imp();
+        if imp.size_mode_set.get() { imp.size_mode.get() } else { container }
+    }
+
+    /// Its scale fit: its own if set, otherwise `container`'s.
+    pub(crate) fn scale_fit_or(&self, container: crate::animated_container::ScaleFit) -> crate::animated_container::ScaleFit {
+        let imp = self.imp();
+        if imp.scale_fit_set.get() { imp.scale_fit.get() } else { container }
+    }
+
+    /// Whether it moves as a picture: its own choice if set, otherwise `container`'s.
+    pub(crate) fn move_as_picture_or(&self, container: bool) -> bool {
+        let imp = self.imp();
+        if imp.move_as_picture_set.get() { imp.move_as_picture.get() } else { container }
+    }
+
     /// An item holding `child` (spans 1 × 1, not featured). Add it to an
     /// [`AnimatedContainer`](crate::AnimatedContainer) to set its span before it arrives.
     pub fn new(child: Option<&impl IsA<gtk::Widget>>) -> Self {
