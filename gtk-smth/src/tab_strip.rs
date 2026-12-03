@@ -595,7 +595,7 @@ mod imp {
             // Gone from its container (it may be gone altogether), not just hidden.
             let closed = last.iter().any(|(w, _)| w.upgrade().is_none_or(|i| i.parent().is_none()));
             let opened = present.iter().any(|i| self.kind(i) == Kind::Tab && !last.iter().any(|(w, _)| w.upgrade().as_ref() == Some(i)));
-            if !last.is_empty() {
+            if opened && !last.is_empty() {
                 let drop_child = children.container().drop_child();
                 let mut dropped = self.dropped.borrow_mut();
                 dropped.retain(|w| w.upgrade().is_some_and(|i| i.parent().is_some()));
