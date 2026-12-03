@@ -1,0 +1,123 @@
+//! Motion toggles for the demos' scripted runs: a timed curve instead of the springs, and
+//! slow first frames on purpose, to see what gtk-smth's frame-pacing guard prevents.
+//!
+//! `PROTO_REDUCED_MOTION=1` asks GTK for reduced motion ([`reduced_motion_from_env`]).
+//! `PROTO_TIMED=<ms>[,<easing>]` runs the container or list animator on a timed curve
+//! ([`timed_from_env`]); the easing is a preset's label in lower case with dashes, such as
+//! `emphasized` (the default), `standard-decelerate` or `ease-in-out`.
+//!
+//! A real app's first frame of an animation is often slow: it built the widgets the change
+//! brought in, or decoded a picture. [`SlowStart`] stands in for that: whenever a watched
+//! animation starts, the frame that first shows it sleeps for a while (after painting, so
+//! the next frame comes that much later). With the guard on, the animation carries on
+//! from its start after the pause; with it off
+//! (`gtk_smth::__private::set_frame_pacing_guard(false)`), it skips ahead by the pause.
+//!
+//! `PROTO_SLOW_FIRST_FRAME=<ms>` turns it on in the demos that use it;
+//! `PROTO_PACING_GUARD=0` turns the guard off.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gtk::prelude::*;
+use gtk_smth::motion::EasingPreset;
+use gtk_smth::timed::TimedParams;
+
+/// `PROTO_REDUCED_MOTION=1`: ask GTK for reduced motion (GTK ≥ 4.20), so the container
+/// and the list animator crossfade instead of moving.
+pub fn reduced_motion_from_env() {
+    if std::env::var_os("PROTO_REDUCED_MOTION").is_some()
+        && let Some(settings) = gtk::Settings::default()
+        && let Some(pspec) = settings.find_property("gtk-interface-reduced-motion")
+        && let Some(class) = gtk::glib::EnumClass::with_type(pspec.value_type())
+        && let Some(value) = class.to_value(1)
+    {
+        settings.set_property_from_value("gtk-interface-reduced-motion", &value);
+    }
+}
+
+/// `PROTO_TIMED=<ms>[,<easing>]`, if set (see the module docs).
+pub fn timed_from_env() -> Option<TimedParams> {
+    let value = std::env::var("PROTO_TIMED").ok()?;
+    let mut parts = value.split(',');
+    let ms: f64 = parts.next()?.trim().parse().ok()?;
+    let easing = match parts.next() {
+        None => EasingPreset::Emphasized,
+        Some(name) => {
+            let name = name.trim().to_lowercase();
+            let found = EasingPreset::ALL.into_iter().find(|p| p.label().to_lowercase().replace(' ', "-") == name);
+            match found {
+                Some(p) => p,
+                None => {
+                    eprintln!("PROTO_TIMED: no easing called {name:?}; using emphasized");
+                    EasingPreset::Emphasized
+                }
+            }
+        }
+    };
+    Some(TimedParams::new(ms / 1000.0, easing.easing()?))
+}
+
+/// How long the first frame of each animation takes (0: as long as it takes).
+#[derive(Default)]
+pub struct SlowStart {
+    ms: Cell<u64>,
+}
+
+impl SlowStart {
+    /// From `PROTO_SLOW_FIRST_FRAME` (and `PROTO_PACING_GUARD=0` turns the guard off).
+    pub fn from_env() -> Rc<Self> {
+        if std::env::var("PROTO_PACING_GUARD").is_ok_and(|v| v == "0") {
+            gtk_smth::__private::set_frame_pacing_guard(false);
+        }
+        let ms = std::env::var("PROTO_SLOW_FIRST_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        Rc::new(Self { ms: Cell::new(ms) })
+    }
+
+    pub fn set_ms(&self, ms: u64) {
+        self.ms.set(ms);
+    }
+
+    pub fn ms(&self) -> u64 {
+        self.ms.get()
+    }
+
+    /// Sleep now if on (call it where the first frame of an animation is drawn).
+    pub fn stall(&self) {
+        let ms = self.ms.get();
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+
+    /// Watch `widget`'s frame clock (once it is realized): after painting the first frame
+    /// in which `is_animating` turned true, stall.
+    pub fn watch(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>, is_animating: impl Fn() -> bool + 'static) {
+        let this = self.clone();
+        let is_animating = Rc::new(is_animating);
+        let connect = move |widget: &gtk::Widget| {
+            let Some(clock) = widget.frame_clock() else { return };
+            let (this, is_animating) = (this.clone(), is_animating.clone());
+            let was = Cell::new(false);
+            clock.connect_after_paint(move |_| {
+                let now = is_animating();
+                if now && !was.get() {
+                    this.stall();
+                }
+                was.set(now);
+            });
+        };
+        let widget = widget.as_ref();
+        if widget.is_realized() {
+            connect(widget);
+        } else {
+            let done = Cell::new(false);
+            widget.connect_realize(move |w| {
+                if !done.replace(true) {
+                    connect(w);
+                }
+            });
+        }
+    }
+}

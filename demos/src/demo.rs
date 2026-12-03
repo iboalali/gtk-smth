@@ -901,6 +901,17 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
     }
     let demo = Demo::new(variant, extra);
+    // PROTO_TIMED: a timed curve instead of the springs; PROTO_SLOW_FIRST_FRAME: the first
+    // frame of each animation is slow (see `toggles`).
+    let slow_start = crate::toggles::SlowStart::from_env();
+    crate::toggles::reduced_motion_from_env();
+    if let Host::Prototype(grid) = &demo.host {
+        if let Some(timed) = crate::toggles::timed_from_env() {
+            grid.set_timed(Some(timed));
+        }
+        let g = grid.clone();
+        slow_start.watch(grid, move || g.is_animating());
+    }
     let scrolled = gtk::ScrolledWindow::builder()
         // External: the viewport width never follows the content's width. gtk::Fixed
         // measures itself from its children, so with Never a tile moving past the right

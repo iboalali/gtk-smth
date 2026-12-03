@@ -25,6 +25,10 @@
 //!   tree), `PROTO_GRID=1` on a grid view.
 //! - `PROTO_DEMO=<file.mp4>` records a tour (`-` for none; `PROTO_CAPTURE=<dir>` saves PNGs
 //!   mid-animation) and prints checks after each step.
+//! - `PROTO_TIMED=<ms>[,<easing>]` runs the animator on a timed curve, and
+//!   `PROTO_SLOW_FIRST_FRAME=<ms>` makes the first frame of each animation slow
+//!   (`PROTO_PACING_GUARD=0` turns the frame-pacing guard off): see
+//!   `gtk_smth_demos::toggles`.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -384,6 +388,17 @@ fn build_ui(app: &adw::Application) {
     });
     let rows: Vec<RowObject> = (0..n).map(|_| demo.random_row()).collect();
     store.extend_from_slice(&rows);
+    // PROTO_TIMED: a timed curve instead of the spring; PROTO_SLOW_FIRST_FRAME: the first
+    // frame of each animation is slow (see `gtk_smth_demos::toggles`).
+    let slow_start = gtk_smth_demos::toggles::SlowStart::from_env();
+    gtk_smth_demos::toggles::reduced_motion_from_env();
+    if let Some(animator) = &demo.animator {
+        if let Some(timed) = gtk_smth_demos::toggles::timed_from_env() {
+            animator.set_timed(Some(timed));
+        }
+        let a = animator.clone();
+        slow_start.watch(animator, move || a.is_animating());
+    }
     let d = Rc::downgrade(&demo);
     filter.set_filter_func(move |o| {
         let Some(d) = d.upgrade() else { return true };

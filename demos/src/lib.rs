@@ -4,4 +4,5 @@
 
 pub mod demo;
 pub mod record;
+pub mod toggles;
 pub mod stats;
