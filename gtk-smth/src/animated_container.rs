@@ -284,6 +284,9 @@ struct Slot {
     /// Partly hidden under a sticky child that covers: the pointer can't reach it (its
     /// `can-target` before, to put back).
     covered: Option<bool>,
+    /// Making room for a child dragged in from outside (`begin_drop`): not drawn, and no
+    /// picture of it when it goes.
+    placeholder: bool,
 }
 
 impl Slot {
@@ -317,6 +320,7 @@ impl Slot {
             sticky: None,
             offset: (0.0, 0.0),
             covered: None,
+            placeholder: false,
         }
     }
 
@@ -511,6 +515,9 @@ struct ReorderDrag {
     last_swap: Option<AnimatedContainerItem>,
     /// Its size when the drag started.
     size: (f64, f64),
+    /// Driven by a drag and drop from outside (`begin_drop`), not by the container's own
+    /// gesture: it can't be dragged out.
+    external: bool,
 }
 
 /// Autoscroll while a rubber band or a drag is past the view's edge: pixels per frame
@@ -1698,6 +1705,9 @@ mod imp {
         /// there is nothing to draw.
         fn fade_out(&self, slot: &Slot) {
             let item = &slot.item;
+            if slot.placeholder {
+                return;
+            }
             let level = self.level();
             if !(level != MotionLevel::Off && self.obj().is_mapped() && slot.placed && item.is_laid_out() && item.is_mapped()) {
                 return;
@@ -1920,6 +1930,9 @@ mod imp {
         /// Draw one child where it is now.
         fn snapshot_slot(&self, slot: &Slot, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
+            if slot.placeholder {
+                return;
+            }
             let (fade_opacity, _) = fade(slot.current_shown);
             let opacity = fade_opacity * slot.current_opacity;
             let faded = opacity < 1.0;
@@ -3755,6 +3768,7 @@ mod imp {
                 from,
                 last_swap: None,
                 size,
+                external: false,
             }));
             true
         }
@@ -3785,9 +3799,12 @@ mod imp {
             let drawn = Rect::new(proposed.0, proposed.1, size.0, size.1);
             let parts = self.reorder_parts();
             let answer = self.ask_reorder(&parts, index, ReorderKind::Drag { drawn, pointer: (x, y), last_swap }, |layout, cx| layout.drag_position(cx));
+            let external = self.reorder_drag.borrow().as_ref().is_some_and(|d| d.external);
             let position = match answer {
                 DragPosition::At(px, py) => (px, py),
                 DragPosition::Refuse => self.slots.borrow()[index].pinned.unwrap_or(proposed),
+                // A drag from outside leaves through the drop target's leave instead.
+                DragPosition::Out if external => self.slots.borrow()[index].pinned.unwrap_or(proposed),
                 DragPosition::Out => {
                     // Out of the container: the drag ends here (the child settles in its
                     // place), and the app can take it from there. No rubber band from this
@@ -3829,6 +3846,16 @@ mod imp {
             if !drag.active {
                 return;
             }
+            if drag.external {
+                // A drag from outside that something else ends (a layout swap, a press):
+                // it didn't drop here.
+                self.stop_autoscroll();
+                drag.item.remove_css_class("dragging");
+                if let Some(n) = self.index_of(drag.item.upcast_ref()) {
+                    self.remove_index(n);
+                }
+                return;
+            }
             self.stop_autoscroll();
             drag.item.remove_css_class("dragging");
             self.reorder_settle.set(true);
@@ -3837,6 +3864,64 @@ mod imp {
                 obj.emit_by_name::<bool>("reorder", &[&drag.item, &(drag.from as u32)]);
             }
             self.set_pinned(&drag.item, None);
+        }
+
+        /// `begin_drop`: add `widget` as an invisible child at the end, then drag it from
+        /// the pointer like one of ours, so the layout's reorder rule puts it in place.
+        pub(super) fn begin_drop(&self, widget: &gtk::Widget, x: f64, y: f64, hotspot: (f64, f64)) -> Option<AnimatedContainerItem> {
+            if self.bound() {
+                glib::g_critical!("AnimatedContainer", "begin_drop doesn't work with a bound model: add the item to the model on drop");
+                return None;
+            }
+            self.end_drop(false);
+            self.rubberband_end(false);
+            self.reorder_drag_end(true);
+            let at = self.slots.borrow().len();
+            let item = self.insert(widget, None, at)?;
+            let index = self.index_of(item.upcast_ref())?;
+            self.slots.borrow_mut()[index].placeholder = true;
+            let size = self.final_rects()[index].map_or((0.0, 0.0), |r| (r.w, r.h));
+            let start = (x - hotspot.0, y - hotspot.1);
+            item.add_css_class("dragging");
+            self.reorder_drag.replace(Some(ReorderDrag {
+                item: item.clone(),
+                item_start: start,
+                pointer_start: (x, y),
+                pointer: (x, y),
+                active: true,
+                from: index,
+                last_swap: None,
+                size,
+                external: true,
+            }));
+            self.reorder_drag_update(x, y);
+            Some(item)
+        }
+
+        /// End a drag from outside: dropped (`keep`: the child shows and settles into its
+        /// place) or gone (its place closes, the widget leaves). The item, if kept.
+        pub(super) fn end_drop(&self, keep: bool) -> Option<AnimatedContainerItem> {
+            let external = self.reorder_drag.borrow().as_ref().is_some_and(|d| d.external);
+            if !external {
+                return None;
+            }
+            let item = self.reorder_drag.borrow().as_ref().map(|d| d.item.clone())?;
+            let index = self.index_of(item.upcast_ref());
+            if keep {
+                if let Some(n) = index {
+                    self.slots.borrow_mut()[n].placeholder = false;
+                }
+                // From here on like the end of one of our own drags.
+                if let Some(d) = self.reorder_drag.borrow_mut().as_mut() {
+                    d.external = false;
+                }
+                self.reorder_drag_end(true);
+                self.obj().queue_draw();
+                Some(item)
+            } else {
+                self.reorder_drag_end(false);
+                None
+            }
         }
     }
 }
@@ -4314,6 +4399,46 @@ impl AnimatedContainer {
     /// The child being dragged to a new place (`reorderable`), once the drag started.
     pub fn dragged_child(&self) -> Option<AnimatedContainerItem> {
         self.imp().reorder_drag.borrow().as_ref().filter(|d| d.active).map(|d| d.item.clone())
+    }
+
+    /// Make room for a child dragged in from outside, while a drag and drop hovers over the
+    /// container (a tab from another window's strip, say; call it from a
+    /// `GtkDropTarget`'s `enter`): `widget` joins as an invisible child where the layout's
+    /// reorder rule puts a child drawn at the pointer `(x, y)` (container coordinates),
+    /// held at `hotspot` (where the pointer holds the drag's picture, from its top left
+    /// corner). Its place opens like a new child's, the others make room, and it follows
+    /// [`drop_motion`](Self::drop_motion) like a dragged child (autoscrolling at the view's
+    /// edges). End it with [`finish_drop`](Self::finish_drop) (dropped) or
+    /// [`cancel_drop`](Self::cancel_drop) (the drag left). Moves go through `reorder` as
+    /// usual. Not with a bound model (add the item to the model on drop instead). Returns
+    /// the new item.
+    pub fn begin_drop(&self, widget: &impl IsA<gtk::Widget>, x: f64, y: f64, hotspot: (f64, f64)) -> Option<AnimatedContainerItem> {
+        self.imp().begin_drop(widget.as_ref(), x, y, hotspot)
+    }
+
+    /// The drag from outside moved to `(x, y)` (container coordinates).
+    pub fn drop_motion(&self, x: f64, y: f64) {
+        let imp = self.imp();
+        if imp.reorder_drag.borrow().as_ref().is_some_and(|d| d.external) {
+            imp.reorder_drag_update(x, y);
+        }
+    }
+
+    /// The drag from outside was dropped here: the child shows and settles into its place
+    /// from where the pointer let it go. Returns its item.
+    pub fn finish_drop(&self) -> Option<AnimatedContainerItem> {
+        self.imp().end_drop(true)
+    }
+
+    /// The drag from outside left (or was cancelled): its place closes and the widget
+    /// leaves the container (no picture of it fades, there was nothing to see).
+    pub fn cancel_drop(&self) {
+        self.imp().end_drop(false);
+    }
+
+    /// The child a drag from outside is making room for, if one is.
+    pub fn drop_child(&self) -> Option<AnimatedContainerItem> {
+        self.imp().reorder_drag.borrow().as_ref().filter(|d| d.external).map(|d| d.item.clone())
     }
 
     /// Add a widget drawn above the children that stays in view while they scroll (an

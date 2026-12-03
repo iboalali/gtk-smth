@@ -602,6 +602,69 @@ fn timing_like_libadwaita() {
     s.window.destroy();
 }
 
+fn drop_from_outside() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string("animatedcontainer.solid > animatedcontaineritem { background: rgb(200, 0, 0); }");
+    let display = gdk::Display::default().unwrap();
+    gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let s = strip(4, 900);
+    s.container.add_css_class("solid");
+    s.settle();
+    let (one, two) = (s.tab("1"), s.tab("2"));
+    let (r1, r2) = (s.rect(&one), s.rect(&two));
+    let y = r1.y + r1.h / 2.0;
+    // A tab dragged in over the gap between tabs 1 and 2, held by its middle: it makes room
+    // there, invisible (the drag's own picture shows it).
+    let label = gtk::Label::builder().label("in").height_request(30).build();
+    let hold = (60.0, 15.0);
+    let item = s.tabs.begin_drop(&label, r2.x - 3.0, y, hold).expect("an item");
+    assert_eq!(s.container.drop_child().as_ref(), Some(&item));
+    assert_eq!(s.titles(), ["0", "1", "in", "2", "3"], "where the pointer is");
+    assert!(s.rect(&two).x > r2.x, "the others make room");
+    s.settle();
+    let middle = s.rect(&item);
+    assert!(alpha_at(&s.container, middle.x + middle.w / 2.0, y) < 0.05, "not drawn");
+    // It follows the pointer like a dragged tab.
+    s.container.drop_motion(s.rect(&s.tab("3")).x + 80.0, y);
+    iterate(20);
+    assert_eq!(s.titles(), ["0", "1", "2", "3", "in"]);
+    // The drag leaves: its place closes, with no picture fading.
+    s.tabs.cancel_drop();
+    assert_eq!(s.titles(), ["0", "1", "2", "3"]);
+    assert_eq!(s.container.n_fading(), 0);
+    assert!(label.parent().is_none(), "the widget left");
+    assert!(s.container.drop_child().is_none());
+    s.settle();
+    // Back and dropped: it stays, shows and settles into its place.
+    let label = gtk::Label::builder().label("in").height_request(30).build();
+    s.tabs.begin_drop(&label, r1.x + 10.0, y, hold).unwrap();
+    assert_eq!(s.titles(), ["0", "in", "1", "2", "3"]);
+    let item = s.tabs.finish_drop().expect("kept");
+    assert!(s.container.drop_child().is_none() && s.container.dragged_child().is_none());
+    assert!(!item.has_css_class("dragging"));
+    s.settle();
+    let r = s.rect(&item);
+    assert_eq!(s.container.drawn_placement(&item).unwrap().rect, r, "in its place");
+    assert!(alpha_at(&s.container, r.x + r.w / 2.0, y) > 0.95, "and drawn");
+    gtk::style_context_remove_provider_for_display(&display, &provider);
+    s.window.destroy();
+
+    // In a strip that scrolls the view moves by half the new tab, and back if it leaves.
+    let s = strip(14, 500);
+    let adjustment = s.scrolled.hadjustment();
+    adjustment.set_value(300.0);
+    iterate(30);
+    let r = s.rect(&s.tab("5"));
+    let label = gtk::Label::builder().label("in").height_request(30).build();
+    s.tabs.begin_drop(&label, r.x + 10.0, r.y + 10.0, hold).unwrap();
+    let half = (label.parent().unwrap().measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
+    wait_for("the scroll", || (adjustment.value() - (300.0 + half)).abs() < 1.0);
+    s.tabs.cancel_drop();
+    wait_for("the scroll back", || (adjustment.value() - 300.0).abs() < 1.0);
+    s.settle();
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -621,7 +684,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 13] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -634,6 +697,7 @@ fn main() {
         ("right_to_left", right_to_left),
         ("swapping_layouts_and_selectable", swapping_layouts_and_selectable),
         ("timing_like_libadwaita", timing_like_libadwaita),
+        ("drop_from_outside", drop_from_outside),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

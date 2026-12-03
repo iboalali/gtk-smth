@@ -352,6 +352,9 @@ mod imp {
         /// each should show.
         indicators: RefCell<Option<[gtk::Revealer; 2]>>,
         indicators_wanted: Cell<(bool, bool)>,
+        /// How far the view scrolled to open room for a tab dragged in (`begin_drop`), to
+        /// scroll back if it leaves.
+        pub(super) drop_scroll: Cell<f64>,
         /// Each tab's attention mark under it, growing and shrinking.
         attention: RefCell<Vec<(glib::WeakRef<AnimatedContainerItem>, TimedAnimation<f64>)>>,
     }
@@ -381,6 +384,7 @@ mod imp {
                 global_shortcuts: RefCell::default(),
                 indicators: RefCell::default(),
                 indicators_wanted: Cell::new((false, false)),
+                drop_scroll: Cell::new(0.0),
                 attention: RefCell::default(),
             }
         }
@@ -1589,6 +1593,51 @@ impl TabStripLayout {
     /// The group a child is the header of.
     pub fn group_header_of(&self, widget: &impl IsA<gtk::Widget>) -> Option<TabGroup> {
         self.container().and_then(|c| c.item_for(widget)).and_then(|i| self.imp().info(&i).header_of)
+    }
+
+    /// A tab dragged in from another strip (a drag and drop hovering over this one; call
+    /// it from a `GtkDropTarget`'s `enter`): `widget` joins as an invisible tab where a tab
+    /// drawn at the pointer `(x, y)` (container coordinates, held at `hotspot` from its top
+    /// left corner) would go, its place opens and the others glide apart, then it follows
+    /// [`AnimatedContainer::drop_motion`] like a dragged tab, as in `AdwTabBar`. When the
+    /// strip scrolls, the view also scrolls by half the new tab, so the room opens around
+    /// the pointer. End it with [`finish_drop`](Self::finish_drop) or
+    /// [`cancel_drop`](Self::cancel_drop). See [`AnimatedContainer::begin_drop`].
+    pub fn begin_drop(&self, widget: &impl IsA<gtk::Widget>, x: f64, y: f64, hotspot: (f64, f64)) -> Option<AnimatedContainerItem> {
+        let container = self.container()?;
+        let item = container.begin_drop(widget, x, y, hotspot)?;
+        if let Some((_, adjustment)) = horizontal_view(&container)
+            && adjustment.upper() > adjustment.page_size()
+        {
+            let half = (item.measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
+            self.imp().drop_scroll.set(half);
+            container.animate_scroll_by(&adjustment, half);
+        }
+        Some(item)
+    }
+
+    /// The tab dragged in was dropped here: it shows and settles into its place.
+    pub fn finish_drop(&self) -> Option<AnimatedContainerItem> {
+        self.imp().drop_scroll.set(0.0);
+        self.container()?.finish_drop()
+    }
+
+    /// The tab dragged in left: its place closes, and the view scrolls back.
+    pub fn cancel_drop(&self) {
+        let Some(container) = self.container() else { return };
+        container.cancel_drop();
+        let half = self.imp().drop_scroll.replace(0.0);
+        if half != 0.0 {
+            // Once the strip is shorter again.
+            let weak = container.downgrade();
+            glib::idle_add_local_once(move || {
+                if let Some(c) = weak.upgrade()
+                    && let Some((_, adjustment)) = horizontal_view(&c)
+                {
+                    c.animate_scroll_by(&adjustment, -half);
+                }
+            });
+        }
     }
 
     /// Select the next tab (wrapping), as Ctrl+Page Down does. False with fewer than two.
