@@ -180,9 +180,21 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       interval each. Tests simulate a 300 ms first frame (and check that the test would see
       the jump with the guard off); the `springs` demo has a "Slow start" and a "Guard"
       switch, the tile demos and `long-list` take `SMTH_SLOW_FIRST_FRAME`
-- [ ] **A test layout like a tab strip:** variable-width items in groups, a live drag
+- [x] **A test layout like a tab strip:** variable-width items in groups, a live drag
       where the others glide into their slots, open/close/pin animated, scrolling when
-      too many
+      too many. `TabStripLayout` and `TabGroup`, `tabs` demo, `gtk-smth/tests/tab_strip.rs`;
+      the interface changes it needed are in the findings below
+  - [ ] Pinned tabs that stay in view while the others scroll (libadwaita puts them in a
+        box of their own); needs placement by scroll position that doesn't animate (see
+        findings)
+  - [ ] Edge fades and "needs attention" marks at the strip's scrolled edges (a mask over
+        the children: a `snapshot_above` or mask hook)
+  - [ ] Dragging a tab into another strip with a live placeholder that grows and follows
+        the pointer (libadwaita does); today the demo inserts on drop. Part of drags
+        between containers (above)
+  - [ ] Dragging a group header moves the whole group; dragging a tab into or out of a
+        group (today a grouped tab drags inside its group, and joins or leaves through the
+        API)
 
 ## Findings from the library split
 
@@ -447,6 +459,107 @@ is acceptable (an upstream GTK API for item animations would make it safe)
   which may resize rows and labels; at reduced motion that resize is itself a crossfade,
   so the tests wait for it to pass before changing anything.
 
+## Findings from the tab strip
+
+`TabStripLayout` was written as a test of the public layout interface: a layout that
+behaves like libadwaita 1.9's `AdwTabBar` / `AdwTabBox` (behaviour read from its source:
+widths, closing with the pointer, drag rules, shortcuts, scrolling; no code taken, the
+licences don't matter for that) plus browser-style groups. What it needed that the
+interface didn't have, and what changed:
+
+- **The layout couldn't hear anything.** It answered questions during layout passes, but a
+  tab strip has to track the pointer (hold widths after a close until it leaves; hide the
+  separators next to the hovered tab), add its own shortcuts (window-wide Ctrl+Page Up and
+  friends, Shift+arrows in the strip), take a middle click, turn a vertical mouse wheel
+  into sideways scrolling, make a click on a half-hidden tab only scroll, and follow the
+  selection. **New: `attached(container)` / `detached(container)`**, called when the
+  layout is set and taken off (and on dispose), so it can install controllers and
+  handlers and remove them again. A test checks they come and go with a layout swap.
+- **Hiding children (a collapsed group).** A zero-width placement would have left the tabs
+  focusable, in keyboard navigation and in the accessibility tree; the filter function is
+  the app's (and ignored with a bound model). **New: `hides_child(item)`**, asked on
+  `layout_changed` / `features_changed` and for new children; a hidden child goes the
+  filter's way (its picture leaves, focus moves on, `hidden` for AT-SPI, no space, no
+  keyboard stop) through a second flag on the item (`is_hidden_by_layout`), so the app's
+  filter and the layout's hiding don't overwrite each other.
+- **One role for every child.** A group header among tabs is a button with an `expanded`
+  state. **New: `child_accessible_role_for(item)`** (default the old
+  `child_accessible_role`). Two limits: positions in the set (`LIST_SEMANTICS`) count
+  every shown child, headers included ("tab 4 of 13" when one of them is a header); and a
+  role change gives the item a new accessible object, so properties the app set before
+  are gone (the demo sets the header's label after `set_group_header`).
+- **Children appeared and left one way.** A new child grew down from no height, a removed
+  one's picture shrank around its centre. Tabs open and close sideways. **New:
+  `enter_rect(rect)`** (where a new child starts; default no height) and
+  **`exit_rect(rect)`** (a box the removed child's picture is clipped to as it animates
+  there, without fading; default `None`, the old shrink and fade), in layout coordinates
+  before mirroring. libadwaita lays a tab's content out at its final width and reveals it
+  from the middle; here it is revealed from its start edge.
+- **The drag rule was fixed.** A drag took the place of the child under the pointer, with
+  a hysteresis (not the one just swapped with) that stops it flipping between children of
+  different sizes. A tab strip needs libadwaita's rule (take a neighbour's place once the
+  dragged tab, widened by the spacing, covers that neighbour's middle; no hysteresis
+  needed), sections (pinned tabs among themselves), groups passed as a whole (also a
+  collapsed one: indices into *all* children, so a tab can move past hidden ones), and the
+  dragged tab kept on the row and inside the visible strip. **New: `reorder_target(cx)`**
+  (the target index; `ReorderContext` with every child's item and final box, a drag's
+  drawn box, pointer and last swap, or a keyboard step with `navigate`'s answer;
+  `default_reorder_target` is the old rule) and **`drag_position(cx)`** (where the
+  dragged child is drawn, or `Refuse` for one that can't be dragged, or `Out`). Keyboard
+  reordering asks the same `reorder_target`, so sections and groups hold there too.
+- **Dragging out.** Only the container owns the gesture, so only it can end a reorder
+  drag cleanly. **New: `DragPosition::Out` and the container's `drag-out` signal**: the
+  drag ends (the child settles back, no rubber band from that press) and the app takes
+  over. The demo starts a real drag and drop (`GdkDrag`, the tab's picture as the icon):
+  dropped on another window's strip it opens there, dropped nowhere in a new window,
+  cancelled (Escape) back where it was. libadwaita's live placeholder in the receiving
+  strip is not done (it is the open "drags between containers" item).
+- **Decorations.** Separators (hidden next to the selected, hovered or dragged tab) and a
+  group's colour line follow the tabs as they move, so they need the drawn places, not
+  the final ones. **New: `snapshot_below(cx, snapshot)`** with `DecorationContext`
+  (every child's drawn placement, lazily: nothing is collected for layouts without
+  decorations), like `RecyclerView.ItemDecoration`.
+- **Smooth scrolling.** `AdwTabBox` scrolls to the selected tab over 200 ms; the
+  container's scroll to a child was instant (`clamp_page`) and gave up when the viewport's
+  `scroll-to-focus` was off. **New: `scroll_animated()`**: the container then animates the
+  adjustment on its own curve without overshoot (at full motion), retargets a running
+  scroll, stops when someone else scrolls, and scrolls even with `scroll-to-focus` off
+  (which such a layout asks for, so GTK doesn't jump first).
+- Outside the layout interface: **`AnimatedContainerItem:selectable`** (like
+  `GtkListBoxRow`; headers are focused and activated, never selected) and
+  **`AnimatedContainer::reorder_step`** (window-wide Ctrl+Shift+Page Up moves the selected
+  tab, not the focused child).
+- Needed nothing new: widths and scrolling (the minimum width is every tab at its minimum;
+  a scrolled window gives the container at least that and the view's width), holding the
+  widths after a close (layout state, and `measure` keeps the strip's width so the view
+  doesn't scroll under the pointer), pinning and grouping moves (`request_reorder`, so a
+  bound model follows), the selection passing on, right to left (the container mirrors;
+  the drag rule is geometric).
+- **Still missing for full `AdwTabBar` parity:** pinned tabs that stay put while the rest
+  scrolls (libadwaita gives them a box of their own; a layout here can't place by the
+  scroll position without every scroll step becoming an animated change), edge fades and
+  "needs attention" marks at the scrolled edges (a mask over the children), the live
+  placeholder, a context menu (the app's), and touch-only details (libadwaita drags out
+  only with a mouse; the layout doesn't know the device). Timing: libadwaita uses 200 ms
+  (250 ms for reorders) of `ease`; here the container's spring or timed curve.
+- Checked: unit tests of the widths and the drag rule; nine widget tests
+  (`tests/tab_strip.rs`: widths and scrolling, open and close sideways, closing with the
+  pointer, pinned sections, a drag on the row with drag out, groups and collapse, the
+  selection passing on and smooth scrolling, right to left, a layout swap and
+  `selectable`); the scripted tour (`SMTH_TABS`); over AT-SPI (a `page tab list` of
+  `page tab`s with `selected` and `controller-for` the page, the header a `button` with
+  `expandable`/`expanded`, collapsed tabs gone from the tree).
+- **Cost** of the interface hooks on a layout that doesn't use them: `tiles-prototype`
+  (`SMTH_SEED=7 SMTH_BENCH=6`, system Pango), before (aec4c82) and after, interleaved, 7
+  rounds per batch, headless GNOME Shell, nothing compiling, CPU ms per frame, median
+  (min–max): batch 1 (before first in each pair) 6.35 (6.17–6.59) → 6.47 (6.20–6.64),
+  after higher in 6 of 7; batch 2 (after first) 6.46 (6.29–6.54) → 6.51 (6.13–6.67), after
+  higher in 4 of 7. Snapshot time per frame unchanged (4.16 → 4.11, 4.13 → 4.15) once the
+  decorations context became lazy (a first version that collected every child's drawn
+  place each frame showed ~0.1 ms more there). Nothing on the frame path does more than a
+  virtual call and a borrow; the remaining ~1 % (0.05–0.12 ms, inside the spread; the
+  binary also grew by 160 kB) goes with the deferred idle-machine re-check.
+
 ## Animation features
 
 - [x] Animate removal: a picture of the removed child fades and shrinks away, the
@@ -536,7 +649,9 @@ is acceptable (an upstream GTK API for item animations would make it safe)
 
 - [ ] Re-check the possible ~2 % (~0.1 ms) `tiles-prototype` cost of the curve enum
       (b0763f0 against the timed-curves commit; see "Findings from timed curves") on an
-      idle machine, in the same session as the Pango benchmark below
+      idle machine, in the same session as the Pango benchmark below, and the possible
+      ~1 % of the tab-strip interface hooks (aec4c82 against the tab-strip commits; see
+      "Findings from the tab strip")
 
 - [ ] Benchmark the patched Pango on an idle machine (fps on the low-end setup; the
       2026-12-01 runs had other builds and an emulator competing, so only CPU time per

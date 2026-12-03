@@ -18,6 +18,35 @@ bumps the patch version.
   resize reflows. Follows `motion::level` (reduced motion: fades only; animations off:
   nothing). Needs `GtkSignalListItemFactory`s; works with relm4's `TypedListView` /
   `TypedGridView`.
+- `TabStripLayout`: a row of tabs, like libadwaita's `AdwTabBar` or a browser's tab
+  strip, on the public layout interface. Tabs share the width between `min-tab-width` and
+  `max-tab-width` (or by their natural widths, `homogeneous` off), then the strip scrolls;
+  a tab closed with the pointer over the strip leaves the others' widths (and the strip's)
+  until the pointer leaves (`resize-frozen`); pinned tabs sit narrow at the start
+  (`set_tab_pinned`); groups (`TabGroup`: title, colour, `collapsed`) with a header
+  (`set_group_header`), a line in the group's colour and collapse (the tabs narrow away and
+  leave the keyboard order and the accessibility tree); tabs open and close sideways; a
+  drag stays on the row inside its section, takes a place once it covers a neighbour's
+  middle and passes a group as a whole, and with `can-drag-out` a drag well off the strip
+  ends in `drag-out`; libadwaita's shortcuts (Ctrl+Page Up/Down, Ctrl+Tab, Ctrl+Home/End,
+  Alt+1…0, Ctrl+Shift+Page Up/Down/Home/End; Shift+arrows in the strip); the selection
+  passes on when the selected tab closes or its group collapses and is scrolled into view
+  smoothly; a vertical mouse wheel scrolls sideways; a middle click emits `close-request`;
+  roles `tab-list`, `tab` and `button` (headers, with `expanded`).
+- Layout interface (`AnimatedLayoutManagerImpl`), each with a default that keeps the old
+  behaviour: `attached` / `detached` (the layout installs controllers and handlers on its
+  container), `hides_child` (a child the layout hides is treated like a filtered-out one),
+  `child_accessible_role_for` (a role per child), `enter_rect` / `exit_rect` (where new
+  children start and removed ones' pictures go), `reorder_target` and `drag_position`
+  with `ReorderContext`, `ReorderKind`, `DragPosition` and `default_reorder_target` (where
+  a dragged or keyboard-moved child goes, keeping a drag on the row, dragging out),
+  `snapshot_below` with `DecorationContext` (decorations at the children's drawn places),
+  `scroll_animated` (smooth scrolling to a child).
+- `AnimatedContainer`: the `drag-out` signal (`connect_drag_out`), `reorder_step` (a
+  keyboard move of any child, for a layout's or app's own keys).
+- `AnimatedContainerItem`: `selectable` (like `GtkListBoxRow:selectable`: focused and
+  activated, never selected) and `is_hidden_by_layout`.
+- The `tabs` demo, with a scripted tour (`SMTH_TABS`) and drag and drop between windows.
 - `ListAnimatorModel`: the pass-through list, selection and section model `ListAnimator`
   puts between the list view and its model, so it hears of each change first.
 - The `long-list` demo: 5000 rows in a list or grid view with filter, sort, shuffle, live

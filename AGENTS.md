@@ -32,7 +32,8 @@ changes per version in `CHANGELOG.md`.
 - `cargo test --workspace` covers the springs, the timed curves and the animation clock,
   the layouts, the motion presets, the `AnimatedContainer` widget, springs and timed curves
   on a frame clock, reduced motion and slow first frames (`gtk-smth/tests/widget.rs`),
-  `ListAnimator` on real list and grid views (`gtk-smth/tests/list_animator.rs`), the
+  `ListAnimator` on real list and grid views (`gtk-smth/tests/list_animator.rs`),
+  `TabStripLayout` in a real container (`gtk-smth/tests/tab_strip.rs`), the
   demo's ring layout (`demos/tests/ring.rs`) and `ListAnimator` on relm4's
   `TypedListView` (`demos/tests/relm4_list.rs`). The widget tests need a display (they
   skip themselves without one) and fail on any GTK warning or critical.

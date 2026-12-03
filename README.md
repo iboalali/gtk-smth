@@ -15,7 +15,7 @@ A Cargo workspace:
 
 | Path | What |
 |---|---|
-| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
+| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, `TabStripLayout`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
 | [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
 | [shared-elements.md](shared-elements.md) | Research for shared element transitions |
@@ -647,6 +647,17 @@ for snapping, answer keyboard navigation and the accessible roles, and turn tile
 (selection, rubber band, reordering, spans, positions in a set) on or off. `PaneLayout` and
 the demo's ring are the proof that it isn't only for tiles. The interface, the built-in
 layouts and how to move existing code over are in the [prototype README](demos/README.md).
+
+**Tab strip** (2026-12-03): `TabStripLayout`, a row of tabs like libadwaita's `AdwTabBar`
+(its behaviour read from libadwaita 1.9's source, not its code), as a test of the layout
+interface: tabs share the width, shrink to a minimum and then scroll; a tab closed with the
+pointer leaves the others' widths until the pointer goes; pinned tabs; groups with a header,
+a colour line and collapse; a live drag on the row with the others gliding, dragging out into
+another window; libadwaita's shortcuts; smooth scrolling to the selected tab; `tab-list` /
+`tab` roles. It needed hooks the interface didn't have (the layout installing controllers on
+its container, hiding children, roles per child, how children enter and leave, where a
+dragged child goes and is drawn, decorations, smooth scrolling); what changed and why is in
+[TODO.md](TODO.md#findings-from-the-tab-strip). Demo: `tabs`.
 
 **List model** (added with selection): `tiles-model` is the same demo for apps without
 relm4: `TileObject`s in a `gio::ListStore`, shown through `bind_model`. Shuffle and sort are
