@@ -468,6 +468,40 @@ fn groups() {
     s.window.destroy();
 }
 
+/// Roles changed while no assistive technology has looked at the widgets: GTK leaves
+/// their accessible objects unrealized and then answers `accessible_role` from the widget's
+/// property. Run in a child process on GTK's `test` backend, so the session (a desktop
+/// with a screen reader's listeners, or a headless shell with none) doesn't matter.
+fn roles_without_a_screen_reader() {
+    let s = strip(4, 1200);
+    let group = TabGroup::new("Work", &gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+    // A header nobody has asked about.
+    let header = gtk::Label::builder().label("Work").height_request(30).build();
+    s.container.insert(&header, 1, ChildLayout::default());
+    s.settle();
+    let item = s.container.item_for(&header).unwrap();
+    assert_eq!(item.accessible_role(), gtk::AccessibleRole::Tab);
+    assert!(!item.at_context().property::<bool>("realized"), "nothing realized it");
+    s.tabs.set_group_header(&header, Some(&group));
+    assert_eq!(item.accessible_role(), gtk::AccessibleRole::Button, "unrealized: the property");
+    s.tabs.set_group_header(&header, None);
+    assert_eq!(item.accessible_role(), gtk::AccessibleRole::Tab, "and back");
+    // A tab whose own object GTK realized before its parent's (focus does that in an
+    // active window; here, naming the window its parent for a moment): its role can only
+    // change on a new object, which must be realized as well.
+    let tab = s.tab("2");
+    tab.set_accessible_parent(Some(&s.window), None::<&gtk::Accessible>);
+    tab.set_accessible_parent(None::<&gtk::Accessible>, None::<&gtk::Accessible>);
+    assert!(tab.at_context().property::<bool>("realized"), "realized");
+    assert!(!s.container.at_context().property::<bool>("realized"), "but not its parent");
+    s.tabs.set_group_header(&tab.child().unwrap(), Some(&group));
+    assert_eq!(tab.accessible_role(), gtk::AccessibleRole::Button, "realized: a new object");
+    s.tabs.set_group_header(&tab.child().unwrap(), None);
+    assert_eq!(tab.accessible_role(), gtk::AccessibleRole::Tab);
+    s.settle();
+    s.window.destroy();
+}
+
 fn selection_passes_on_and_scrolls() {
     let s = strip(12, 500);
     s.container.select_child(&s.tab("4"));
@@ -684,6 +718,11 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
+    if std::env::var_os("SMTH_A11Y_SUBRUN").is_some() {
+        let complaints = gtk_complaints(roles_without_a_screen_reader);
+        assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
+        return;
+    }
     let tests: [(&str, fn()); 13] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
@@ -704,4 +743,12 @@ fn main() {
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
     }
+    // The same binary again on GTK's test backend (read once, at the first accessible).
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .env("SMTH_A11Y_SUBRUN", "1")
+        .env("GTK_A11Y", "test")
+        .status()
+        .unwrap();
+    assert!(status.success(), "roles_without_a_screen_reader failed");
+    println!("test roles_without_a_screen_reader ... ok");
 }

@@ -22,6 +22,15 @@
 //!    realized, then cleared again so sibling order comes from the widget tree), and
 //!    marked shown, so clients hear that the new object arrived.
 //!
+//! A context is only realized once something may read it: the window's when it is shown,
+//! the others when an AT-SPI client asks for them or their parent's is realized and they
+//! are named a parent. Without a client (a headless session, no screen reader running) the
+//! widget's own context often stays unrealized, and then GTK takes the role from the
+//! widget's `accessible-role` property: `gtk_accessible_get_accessible_role` only trusts a
+//! realized context. So while GTK's own context is unrealized the property is set as well
+//! (GTK allows that then), and if no replacement exists yet none is made: the role simply
+//! changes, and the context is realized later with it.
+//!
 //! What can't be carried over: accessible properties an app set on the container (or
 //! an item) itself, such as a label, since GTK has no getter for them. Set them again
 //! after swapping to a layout with another role (`notify::accessible-role` is emitted).
@@ -43,6 +52,21 @@ fn take_override(widget: &gtk::Widget) -> Option<gtk::ATContext> {
     unsafe { widget.steal_data::<gtk::ATContext>(KEY) }
 }
 
+/// Whether the context `widget` hands out is realized: `None` on a GTK that can't tell
+/// (the `realized` property came with 4.22.4). No context at all (accessibility off)
+/// counts as unrealized.
+fn context_realized(widget: &gtk::Widget) -> Option<bool> {
+    use gtk::glib::translate::{from_glib_full, ToGlibPtr};
+    // SAFETY: a plain getter; it returns a new reference or NULL (accessibility off), which
+    // the binding's `at_context` doesn't allow for.
+    let context: Option<gtk::ATContext> =
+        unsafe { from_glib_full(gtk::ffi::gtk_accessible_get_at_context(widget.upcast_ref::<gtk::Accessible>().to_glib_none().0)) };
+    match context {
+        None => Some(false),
+        Some(c) => c.find_property("realized").map(|_| c.property::<bool>("realized")),
+    }
+}
+
 fn dispose(context: gtk::ATContext) {
     // Disposing unrealizes it: AT-SPI forgets the object.
     // SAFETY: the context belongs to this module; nothing else uses it afterwards (the
@@ -60,6 +84,20 @@ pub(crate) fn set_role(widget: &gtk::Widget, role: gtk::AccessibleRole, shown: b
         widget.set_property("accessible-role", role);
         return;
     }
+    let old = take_override(widget);
+    // With the replacement taken off, the widget hands out GTK's own context.
+    let own_realized = context_realized(widget);
+    if own_realized == Some(false) {
+        // GTK still takes the role, and reads it from here while a context is unrealized.
+        widget.set_property("accessible-role", role);
+        if old.is_none() {
+            return;
+        }
+    }
+    if let Some(old) = &old {
+        // SAFETY: see `context_override`; put back until the new one is made.
+        unsafe { widget.set_data(KEY, old.clone()) };
+    }
     let Some(context) = gtk::ATContext::create(role, widget, &widget.display()) else { return };
     // The old object leaves.
     widget.update_state(&[gtk::accessible::State::Hidden(true)]);
@@ -74,6 +112,17 @@ pub(crate) fn set_role(widget: &gtk::Widget, role: gtk::AccessibleRole, shown: b
     // answer parent and siblings again.
     if let Some(parent) = widget.parent() {
         widget.set_accessible_parent(Some(&parent), widget.next_sibling().as_ref());
+        widget.set_accessible_parent(None::<&gtk::Accessible>, None::<&gtk::Accessible>);
+    }
+    // GTK realizes a focused widget's own context before its parent's, so this one may
+    // still be unrealized where GTK's was, and GTK would read the role from the property
+    // it refused to change. Realize it the same way, through the window's (realized once
+    // shown); the object is only registered, its parent is asked for later.
+    if own_realized != Some(false)
+        && context_realized(widget) != Some(true)
+        && let Some(root) = widget.root()
+    {
+        widget.set_accessible_parent(Some(root.upcast_ref::<gtk::Accessible>()), None::<&gtk::Accessible>);
         widget.set_accessible_parent(None::<&gtk::Accessible>, None::<&gtk::Accessible>);
     }
     // The new object arrives.
