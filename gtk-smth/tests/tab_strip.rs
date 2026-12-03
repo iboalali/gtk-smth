@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
+use gtk_smth::prelude::AnimatedLayoutManagerExt;
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 

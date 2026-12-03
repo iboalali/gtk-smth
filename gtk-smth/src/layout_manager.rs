@@ -31,6 +31,13 @@
 //! - **Features.** Which tile features the layout wants: selection, the rubber band, drag
 //!   and keyboard reordering, spans, list semantics. A layout that leaves one out doesn't
 //!   get it.
+//! - **Dragging.** `reorder_target` (where a dragged or keyboard-moved child goes) and
+//!   `drag_position` (where a dragged child is drawn, or that it left the container). The
+//!   base class's `can-drag-out` property (off by default) lets every layout's default
+//!   `drag_position` end a drag that goes well past the container's visible part
+//!   (`ReorderContext::is_dragged_out`) in the container's `drag-out` signal, where the
+//!   app starts a drag and drop; a child dragged in from outside makes room through the
+//!   same `reorder_target` (`AnimatedContainer::begin_drop`).
 //!
 //! A layout sees only the children that take space (hidden and filtered-out children are
 //! left out), in order, through `LayoutChildren`, which measures them and hands out the
@@ -44,7 +51,7 @@
 //! uses nothing but this interface). Every built-in layout (`GridLayout`, `FlowLayout`,
 //! `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`) is written the same way.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
@@ -581,6 +588,24 @@ pub struct ReorderContext<'a> {
     pub scroll_area: Rect,
 }
 
+/// How far past the visible part of the container (in multiples of GTK's drag threshold)
+/// the pointer has to go before a drag counts as dragged out: 4 × 8 px by default, like
+/// the tab strip's (libadwaita has no fixed distance; it ends a tab's drag once the
+/// pointer leaves the bar's area by about that much).
+pub(crate) const DRAG_OUT_FACTOR: f64 = 4.0;
+
+impl ReorderContext<'_> {
+    /// Whether a drag's pointer is well outside the part of the container the view shows
+    /// (more than four times GTK's drag threshold past [`visible`](Self::visible) on any
+    /// side): the default rule for [`DragPosition::Out`]. False for a keyboard step.
+    pub fn is_dragged_out(&self) -> bool {
+        let ReorderKind::Drag { pointer, .. } = self.kind else { return false };
+        let threshold = gtk::Settings::default().map_or(8, |s| s.gtk_dnd_drag_threshold()) as f64 * DRAG_OUT_FACTOR;
+        let v = self.visible;
+        pointer.0 < v.x - threshold || pointer.0 > v.x + v.w + threshold || pointer.1 < v.y - threshold || pointer.1 > v.y + v.h + threshold
+    }
+}
+
 /// The default reorder rule: a drag takes the place of the child whose final box is under
 /// the pointer (and not again the one it just swapped with, until the pointer leaves it);
 /// a keyboard step goes where `navigate` says.
@@ -817,6 +842,7 @@ pub mod imp {
     #[derive(Default)]
     pub struct AnimatedLayoutManager {
         pub(crate) container: glib::WeakRef<AnimatedContainer>,
+        pub(crate) can_drag_out: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -831,7 +857,40 @@ pub mod imp {
         }
     }
 
-    impl ObjectImpl for AnimatedLayoutManager {}
+    impl ObjectImpl for AnimatedLayoutManager {
+        fn properties() -> &'static [glib::ParamSpec] {
+            static PROPERTIES: std::sync::OnceLock<Vec<glib::ParamSpec>> = std::sync::OnceLock::new();
+            PROPERTIES.get_or_init(|| {
+                vec![
+                    // A drag well past the container's visible part ends in the container's
+                    // `drag-out` signal (with the default `drag_position`; a layout's own
+                    // can read it too).
+                    glib::ParamSpecBoolean::builder("can-drag-out")
+                        .nick("Can drag out")
+                        .blurb("A drag well past the container ends in its drag-out signal")
+                        .default_value(false)
+                        .explicit_notify()
+                        .build(),
+                ]
+            })
+        }
+
+        fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+            if pspec.name() == "can-drag-out" {
+                let on = value.get().expect("a boolean");
+                if self.can_drag_out.replace(on) != on {
+                    self.obj().notify("can-drag-out");
+                }
+            }
+        }
+
+        fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+            match pspec.name() {
+                "can-drag-out" => self.can_drag_out.get().to_value(),
+                name => unreachable!("no property {name}"),
+            }
+        }
+    }
 
     impl AnimatedLayoutManager {
         pub(super) fn class_init_defaults(klass: &mut super::AnimatedLayoutManagerClass) {
@@ -1008,7 +1067,9 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
     /// Where a dragged child is drawn, from where the pointer puts it
     /// (`ReorderKind::Drag::drawn`): the layout can keep it on an axis or inside an area,
     /// say it was dragged out ([`DragPosition::Out`]), or refuse to drag this child (asked
-    /// when a drag would start). Default: where the pointer puts it.
+    /// when a drag would start). Default: where the pointer puts it, or `Out` when the
+    /// layout's `can-drag-out` is on and the pointer is well past the visible part
+    /// ([`ReorderContext::is_dragged_out`]).
     fn drag_position(&self, cx: &ReorderContext) -> DragPosition {
         self.parent_drag_position(cx)
     }
@@ -1291,8 +1352,9 @@ mod defaults {
         default_reorder_target(cx)
     }
 
-    pub(super) fn drag_position(_: &AnimatedLayoutManager, cx: &ReorderContext) -> DragPosition {
+    pub(super) fn drag_position(o: &AnimatedLayoutManager, cx: &ReorderContext) -> DragPosition {
         match cx.kind {
+            ReorderKind::Drag { .. } if o.can_drag_out() && cx.is_dragged_out() => DragPosition::Out,
             ReorderKind::Drag { drawn, .. } => DragPosition::At(drawn.x, drawn.y),
             ReorderKind::Step { .. } => DragPosition::Refuse,
         }
@@ -1446,6 +1508,19 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
     /// Where a child being reordered goes.
     fn reorder_target(&self, cx: &ReorderContext) -> Option<usize> {
         (class_of(self.upcast_ref()).reorder_target.expect("vfunc"))(self.upcast_ref(), cx).filter(|&n| n < cx.items.len())
+    }
+
+    /// Whether a drag well past the container's visible part ends in the container's
+    /// `drag-out` signal (the `can-drag-out` property, off by default): the default
+    /// [`drag_position`](AnimatedLayoutManagerImpl::drag_position) answers
+    /// [`DragPosition::Out`] then. For every layout, built-in or an app's own.
+    fn can_drag_out(&self) -> bool {
+        self.upcast_ref::<AnimatedLayoutManager>().imp().can_drag_out.get()
+    }
+
+    /// Sets `can-drag-out`.
+    fn set_can_drag_out(&self, on: bool) {
+        self.upcast_ref::<AnimatedLayoutManager>().set_property("can-drag-out", on);
     }
 
     /// Where a dragged child is drawn.

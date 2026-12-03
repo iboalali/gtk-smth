@@ -35,6 +35,7 @@ use adw::prelude::*;
 use gtk::{gdk, glib};
 use gtk_smth::timed::{Easing, TimedAnimation, TimedParams};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
+use gtk_smth::prelude::AnimatedLayoutManagerExt;
 
 const TITLES: [&str; 16] = [
     "Inbox", "Calendar", "Notes", "Recipes", "Weather", "Maps", "Music", "Photos", "Reading list", "Projects", "Travel", "Budget",

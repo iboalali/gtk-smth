@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk::{gio, glib, graphene, prelude::*, subclass::prelude::*};
+use gtk_smth::prelude::AnimatedLayoutManagerExt;
 use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ChildLayout, Departure, ListLayout, ScaleFit, SizeMode, TileLayout, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -445,6 +446,224 @@ fn accept_arrivals_opt_out() {
     board.window.destroy();
 }
 
+/// Drag `w` in `c` from its middle by `steps` of (dx, dy), letting the container see each
+/// motion (as a pointer would). Returns where the pointer ended (container coordinates).
+fn drag_by(c: &AnimatedContainer, w: &impl IsA<gtk::Widget>, steps: usize, d: (f64, f64)) -> (f64, f64) {
+    let r = c.drawn_placement(w).expect("a child").rect;
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    assert!(c.script_drag_begin((x, y)), "a drag can start on the child");
+    let mut p = (x, y);
+    for k in 1..=steps {
+        p = (x + d.0 * k as f64, y + d.1 * k as f64);
+        c.script_drag_to(p);
+        frames(c, 1);
+    }
+    p
+}
+
+/// Every built-in layout that reorders can drag a child out (the base class's
+/// `can-drag-out`, the default `drag_position`): only with the switch on, only well past
+/// the visible part, in both text directions; a child the handler takes away leaves no
+/// picture.
+fn drag_out_of_every_layout() {
+    if !animations() {
+        return;
+    }
+    type Make = fn() -> AnimatedLayoutManager;
+    let layouts: [(&str, Make); 6] = [
+        ("grid", || gtk_smth::GridLayout::new().upcast()),
+        ("flow", || gtk_smth::FlowLayout::new().upcast()),
+        ("list", || ListLayout::new().upcast()),
+        ("masonry", || gtk_smth::MasonryLayout::new().upcast()),
+        ("featured", || gtk_smth::FeaturedLayout::new().upcast()),
+        ("pane", || gtk_smth::PaneLayout::new().upcast()),
+    ];
+    for rtl in [false, true] {
+        for (name, make) in &layouts {
+            let c = AnimatedContainer::new();
+            c.set_layout(make());
+            c.set_reorderable(true);
+            if rtl {
+                c.set_direction(gtk::TextDirection::Rtl);
+            }
+            let cards: Vec<gtk::Widget> = (0..3).map(|k| card(&format!("{name}{k}"))).collect();
+            for w in &cards {
+                c.append(w, ChildLayout::default());
+            }
+            // Room around the container, so the pointer can leave it inside the window.
+            let frame = gtk::Box::builder().margin_start(200).margin_end(200).margin_top(100).margin_bottom(100).build();
+            c.set_hexpand(true);
+            frame.append(&c);
+            let window = gtk::Window::builder().child(&frame).default_width(1000).default_height(600).build();
+            window.present();
+            wait_for("settled", || c.is_mapped() && !c.is_animating());
+            frames(&c, 2);
+            let out: Rc<std::cell::RefCell<Vec<gtk::Widget>>> = Rc::default();
+            let o = out.clone();
+            c.connect_drag_out(move |c, item, _, _| {
+                let w = item.child().unwrap();
+                o.borrow_mut().push(w.clone());
+                c.remove(&w);
+            });
+            // Out towards the end side (right in left to right, left in right to left).
+            let side = if rtl { -1.0 } else { 1.0 };
+            let steps = (c.width() as f64 / 40.0) as usize + 4;
+            let step = (side * 40.0, 0.0);
+
+            // Off (the default): the drag stays a drag, however far it goes.
+            assert!(!c.layout().can_drag_out(), "{name}: off by default");
+            drag_by(&c, &cards[1], steps, step);
+            assert!(out.borrow().is_empty(), "{name}: no drag-out with can-drag-out off");
+            assert!(c.dragged_child().is_some(), "{name}: still dragging");
+            c.script_drag_end(false);
+            wait_for("back in place", || {
+                frames(&c, 1);
+                !c.is_animating() && c.drawn_placement(&cards[1]).map(|p| p.rect) == c.final_rects()[1]
+            });
+
+            // On: it leaves once the pointer is well past the visible part (4 × the drag
+            // threshold), not before.
+            c.layout().set_can_drag_out(true);
+            assert!(c.layout().property::<bool>("can-drag-out"), "{name}: the GObject property");
+            let r = c.drawn_placement(&cards[1]).unwrap().rect;
+            let (x0, y0) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            assert!(c.script_drag_begin((x0, y0)));
+            let w = c.width() as f64;
+            let past = |by: f64| if rtl { -by } else { w + by };
+            for x in [x0 + side * 10.0, x0 + side * 20.0, past(0.0), past(20.0)] {
+                c.script_drag_to((x, y0));
+                frames(&c, 1);
+            }
+            assert!(out.borrow().is_empty(), "{name}: 20 px past the edge it is still a drag");
+            assert!(c.dragged_child().is_some(), "{name}: still dragging near the edge");
+            c.script_drag_to((past(60.0), y0));
+            frames(&c, 1);
+            assert_eq!(out.borrow().as_slice(), &cards[1..2], "{name} (rtl {rtl}): dragged out");
+            assert!(c.dragged_child().is_none(), "{name}: the drag ended");
+            assert_eq!(c.layout_children().len(), 2, "{name}: the handler took it away");
+            assert_eq!(c.n_fading(), 0, "{name}: no picture left behind (the drag icon carries it)");
+            wait_for("settled", || !c.is_animating());
+
+            // Removed later (not in the handler), a child fades out as usual.
+            c.remove(&cards[0]);
+            assert_eq!(c.n_fading(), 1, "{name}: a plain removal still fades");
+            window.destroy();
+        }
+    }
+}
+
+/// A child dragged in from outside makes room (the others glide apart), follows the
+/// pointer and settles from where it is let go; with a bound model through
+/// `finish_drop_with`. Its position in the set is right for screen readers.
+fn drop_in_settles_from_the_pointer() {
+    if !animations() {
+        return;
+    }
+    let board = board(3, true);
+    let (a, b, window) = (&board.a, &board.b, &board.window);
+    // Two more in b.
+    for k in 1..3 {
+        b.append(&card(&format!("b{k}")), ChildLayout::default());
+    }
+    wait_for("settled", || !b.is_animating());
+    frames(b, 2);
+    let first_y = b.final_rects()[0].unwrap().y;
+    // Over the first card in b, held 20 px in from its corner.
+    let w = board.cards[0].clone();
+    a.remove(&w);
+    wait_for("settled", || !a.is_animating() && a.n_fading() == 0);
+    let r0 = b.final_rects()[0].unwrap();
+    let (x, y) = (r0.x + 30.0, r0.y + 20.0);
+    let item = b.begin_drop(&w, x, y, (20.0, 20.0)).expect("a place opens");
+    assert_eq!(b.drop_child().as_ref(), Some(&item));
+    assert_eq!(b.layout_children()[0], w, "it takes the place of the card under the pointer");
+    let moved_y = b.final_rects()[1].unwrap().y;
+    assert!(moved_y > first_y + 30.0, "the others make room ({first_y} -> {moved_y})");
+    frames(b, 3);
+    assert!(b.is_animating(), "they glide apart");
+    // It follows the pointer down past the second card.
+    let target = b.final_rects()[2].unwrap();
+    let (px, py) = (x, target.y + target.h / 2.0);
+    for k in 1..=8 {
+        b.drop_motion(x, y + (py - y) * k as f64 / 8.0);
+        frames(b, 1);
+    }
+    let at = b.layout_children().iter().position(|c| c == &w).unwrap();
+    assert!(at >= 1, "the gap follows the pointer (at {at})");
+    let dropped = b.finish_drop().expect("dropped");
+    assert_eq!(dropped, item);
+    frames(b, 1);
+    let drawn = b.drawn_placement(&w).unwrap().rect;
+    let held = (px - 20.0, py - 20.0);
+    assert!(dist((drawn.x, drawn.y), held) < 25.0, "settles from where it was let go: {drawn:?}, held at {held:?}");
+    let pos = b.accessible_position(&w).expect("in the set");
+    assert_eq!(pos, (at as i32 + 1, 4), "its position in the set");
+    wait_for("settled", || !b.is_animating());
+    let fin = final_in_window(b, &w, window);
+    assert!(dist(in_window(b, &w, window), fin) < 1.0, "landed");
+    assert_eq!(b.layout_children().len(), 4);
+
+    // A drag that only passes by leaves no trace.
+    let passer = card("passer");
+    b.begin_drop(&passer, x, y, (20.0, 20.0)).unwrap();
+    frames(b, 2);
+    b.cancel_drop();
+    assert!(passer.parent().is_none(), "the stand-in left");
+    wait_for("settled", || !b.is_animating());
+    assert_eq!(b.layout_children().len(), 4);
+    assert_eq!(b.n_fading(), 0, "no picture of it");
+    window.destroy();
+
+    // Bound models: the drag-out handler takes the item out of one store, the drop puts it
+    // into the other where the stand-in made room; the new widget settles from the pointer.
+    let strings = |names: &[&str]| {
+        let store = gio::ListStore::new::<gtk::StringObject>();
+        for n in names {
+            store.append(&gtk::StringObject::new(n));
+        }
+        store
+    };
+    let (ma, mb) = (strings(&["x", "y", "z"]), strings(&["p", "q"]));
+    let (a2, b2) = (column(), column());
+    let make = |o: &glib::Object| card(&o.downcast_ref::<gtk::StringObject>().unwrap().string());
+    a2.bind_model(Some(&ma), make);
+    b2.bind_model(Some(&mb), make);
+    a2.set_reorderable(true);
+    a2.layout().set_can_drag_out(true);
+    let row = gtk::Box::builder().spacing(200).homogeneous(true).build();
+    row.append(&a2);
+    row.append(&b2);
+    let window2 = gtk::Window::builder().child(&row).default_width(900).default_height(500).build();
+    window2.present();
+    wait_for("mapped", || a2.is_mapped() && b2.is_mapped() && !a2.is_animating() && !b2.is_animating());
+    frames(&a2, 2);
+    let taken: Rc<std::cell::RefCell<Option<glib::Object>>> = Rc::default();
+    let (t, store) = (taken.clone(), ma.clone());
+    a2.connect_drag_out(move |c, item, _, _| {
+        let n = c.layout_children_items().iter().position(|i| i == item).unwrap();
+        *t.borrow_mut() = store.item(n as u32);
+        store.remove(n as u32);
+    });
+    let y_widget = a2.layout_children()[1].clone();
+    let width = a2.width() as f64;
+    drag_by(&a2, &y_widget, (width / 40.0) as usize + 6, (40.0, 0.0));
+    let object = taken.borrow().clone().expect("dragged out");
+    assert_eq!(ma.n_items(), 2);
+    assert_eq!(a2.n_fading(), 0, "no picture left behind");
+    let r = b2.final_rects()[1].unwrap();
+    let (x, y) = (r.x + 30.0, r.y + 20.0);
+    b2.begin_drop(&make(&object), x, y, (30.0, 20.0)).expect("a place opens");
+    frames(&b2, 3);
+    let new = b2.finish_drop_with(|position| mb.insert(position, &object)).expect("the new child");
+    assert_eq!(mb.item(1).as_ref(), Some(&object), "inserted where the drop made room");
+    frames(&b2, 1);
+    let drawn = b2.drawn_placement(&new).unwrap().rect;
+    assert!(dist((drawn.x, drawn.y), (x - 30.0, y - 20.0)) < 25.0, "the new child settles from the pointer: {drawn:?}");
+    assert_eq!(b2.layout_children().len(), 3, "the stand-in left");
+    wait_for("settled", || !b2.is_animating() && !a2.is_animating());
+    window2.destroy();
+}
+
 fn retarget_mid_flight_keeps_speed() {
     if !animations() {
         return;
@@ -704,12 +923,14 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 9] = [
+    let tests: [(&str, fn()); 11] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
         ("moves_between_containers", moves_between_containers),
         ("accept_arrivals_opt_out", accept_arrivals_opt_out),
+        ("drag_out_of_every_layout", drag_out_of_every_layout),
+        ("drop_in_settles_from_the_pointer", drop_in_settles_from_the_pointer),
         ("retarget_mid_flight_keeps_speed", retarget_mid_flight_keeps_speed),
         ("from_a_plain_container_and_models", from_a_plain_container_and_models),
         ("scrolled_and_right_to_left", scrolled_and_right_to_left),

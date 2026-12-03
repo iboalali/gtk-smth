@@ -995,6 +995,9 @@ mod imp {
         pub(super) arrived: RefCell<Option<AnimatedContainerItem>>,
         /// The layer flying children were last handed to.
         pub(super) flight_layer: RefCell<Option<glib::WeakRef<TransitionLayer>>>,
+        /// The child whose `drag-out` is being emitted: taken away in the handler, it
+        /// leaves no picture (the drag icon carries it on).
+        pub(super) dragged_out: RefCell<Option<AnimatedContainerItem>>,
     }
 
     impl Default for AnimatedContainer {
@@ -1063,6 +1066,7 @@ mod imp {
                 arriving: RefCell::default(),
                 arrived: RefCell::default(),
                 flight_layer: RefCell::default(),
+                dragged_out: RefCell::default(),
             }
         }
     }
@@ -1943,7 +1947,12 @@ mod imp {
                 let key: glib::Object = slot.model_item.clone().unwrap_or_else(|| slot.widget.clone().upcast());
                 crate::departure::register(&key, departure);
             }
-            self.fade_out(&slot);
+            // Dragged out and taken away by the `drag-out` handler: the drag icon under the
+            // pointer is the child now (as when `AdwTabBox` detaches a dragged tab: it goes
+            // transparent and closes), so nothing is left behind.
+            if self.dragged_out.borrow().as_ref() != Some(&item) {
+                self.fade_out(&slot);
+            }
 
             // Focus was in the removed item: keyboard users stay where they were, on
             // the item that takes its place (or the one before it).
@@ -4404,7 +4413,9 @@ mod imp {
                     // press either.
                     self.rubberband_cancelled.set(true);
                     self.reorder_drag_end(true);
+                    let outer = self.dragged_out.replace(Some(item.clone()));
                     obj.emit_by_name::<()>("drag-out", &[&item, &x, &y]);
+                    self.dragged_out.replace(outer);
                     return true;
                 }
             };
@@ -5325,8 +5336,14 @@ impl AnimatedContainer {
     }
 
     /// `drag-out`: a dragged child was dragged out of the container (where the layout's
-    /// `drag_position` says [`DragPosition::Out`](crate::DragPosition::Out)); the drag has
-    /// ended. The handler gets the item and the pointer (container coordinates).
+    /// `drag_position` says [`DragPosition::Out`](crate::DragPosition::Out); with any
+    /// layout's default, once its `can-drag-out` is on and the pointer is well past the
+    /// visible part); the drag has ended. The handler gets the item and the pointer
+    /// (container coordinates). It typically starts a drag and drop (`gdk::Drag::begin`,
+    /// with a `GtkDragIcon` showing the child) and takes the child away (from the
+    /// container or from its model): a child taken away here leaves no fading picture,
+    /// since the drag icon carries it on. Wherever it is dropped, a container's
+    /// `GtkDropTarget` makes room for it with [`begin_drop`](Self::begin_drop).
     pub fn connect_drag_out<F: Fn(&Self, &AnimatedContainerItem, f64, f64) + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.connect_closure(
             "drag-out",

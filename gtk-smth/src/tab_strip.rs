@@ -39,7 +39,8 @@
 //!   tab in a group is dragged within it, a tab outside one passes a group as a whole.
 //! - **Drag to reorder** (the container's `reorderable`): the tab stays on the row, inside
 //!   the visible part of the strip, and takes another's place once it covers that one's
-//!   middle; with `can-drag-out` a drag well off the strip ends in the container's
+//!   middle; with `can-drag-out` (the base class's property, shared by every layout) a
+//!   drag well off the strip (four times the drag threshold) ends in the container's
 //!   `drag-out` signal, for the app to start a drag and drop or open a window. As in
 //!   `AdwTabBox`, the strip then scrolls back by half the tab and holds the widths, as for
 //!   a close under the pointer, when the app takes the tab away; put back (the drag was
@@ -76,10 +77,6 @@ use crate::layout_manager::{
 };
 use crate::motion::Curve;
 use crate::timed::{Easing, TimedAnimation, TimedParams};
-
-/// How far (pixels) past the strip a drag goes before it counts as dragged out: four
-/// times the drag threshold, as in `AdwTabBox`.
-const DRAG_OUT_FACTOR: f64 = 4.0;
 
 /// `AdwTabBox`'s timing: opening, closing, resizing and scrolling (ms).
 const CHANGE_MS: f64 = 200.0;
@@ -360,10 +357,6 @@ mod imp {
         /// `AdwTabView:shortcuts`.
         #[property(get, set = Self::set_shortcuts, default = true, explicit_notify)]
         pub(super) shortcuts: Cell<bool>,
-        /// A drag well off the strip ends in the container's `drag-out` signal (only for
-        /// tabs that aren't pinned, with a mouse).
-        #[property(get, set, default = false)]
-        pub(super) can_drag_out: Cell<bool>,
         /// Tab widths are held after a close until the pointer leaves the strip.
         #[property(get)]
         pub(super) resize_frozen: Cell<bool>,
@@ -411,7 +404,6 @@ mod imp {
                 expand_tabs: Cell::new(true),
                 homogeneous: Cell::new(true),
                 shortcuts: Cell::new(true),
-                can_drag_out: Cell::new(false),
                 resize_frozen: Cell::new(false),
                 infos: RefCell::default(),
                 groups: RefCell::default(),
@@ -1318,7 +1310,7 @@ mod imp {
         }
 
         fn drag_position(&self, cx: &ReorderContext) -> DragPosition {
-            let ReorderKind::Drag { drawn, pointer, .. } = cx.kind else { return DragPosition::Refuse };
+            let ReorderKind::Drag { drawn, .. } = cx.kind else { return DragPosition::Refuse };
             let item = &cx.items[cx.moving];
             let info = self.info(item);
             if info.header_of.is_some() {
@@ -1327,13 +1319,8 @@ mod imp {
             let Some(slot) = cx.rects[cx.moving] else { return DragPosition::Refuse };
             let sp = self.spacing.get() as f64;
             // Well off the strip: dragged out (a tab that isn't pinned).
-            if self.can_drag_out.get() && !info.pinned {
-                let threshold = item.settings().gtk_dnd_drag_threshold() as f64 * DRAG_OUT_FACTOR;
-                let v = cx.visible;
-                let out = pointer.0 < v.x - threshold || pointer.0 > v.x + v.w + threshold || pointer.1 < v.y - threshold || pointer.1 > v.y + v.h + threshold;
-                if out {
-                    return DragPosition::Out;
-                }
+            if self.obj().can_drag_out() && !info.pinned && cx.is_dragged_out() {
+                return DragPosition::Out;
             }
             // On the row, inside the visible part (out from under the pinned tabs, unless it
             // is one) and inside its section (or group).
