@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use adw::prelude::*;
 use gtk::{gdk, glib};
+use gtk_smth::timed::{Easing, TimedAnimation, TimedParams};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
 
 const TITLES: [&str; 16] = [
@@ -50,6 +51,7 @@ animatedcontainer.tab-strip > animatedcontaineritem:hover { background: alpha(cu
 animatedcontainer.tab-strip > animatedcontaineritem:selected { background: alpha(currentColor, 0.14); }
 animatedcontainer.tab-strip > animatedcontaineritem.dragging { background: @card_bg_color; box-shadow: 0 2px 6px alpha(black, 0.25); }
 .tab-close { min-width: 22px; min-height: 22px; padding: 0; }
+.drag-tab { background: @card_bg_color; border-radius: 8px; box-shadow: 0 2px 6px alpha(black, 0.25); min-height: 34px; margin: 8px; }
 .group-dot { min-width: 10px; min-height: 10px; border-radius: 5px; }
 ";
 
@@ -69,6 +71,39 @@ struct Window {
 
 thread_local! {
     static NEXT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// A tab's widget: icon, title, close button (the drag icon uses one too).
+fn tab_widget(title: &str, icon: &str) -> gtk::Box {
+    let tab = gtk::Box::builder().spacing(6).margin_start(8).margin_end(4).build();
+    tab.append(&gtk::Image::from_icon_name(icon));
+    let label = gtk::Label::builder().label(title).ellipsize(gtk::pango::EllipsizeMode::End).xalign(0.0).hexpand(true).css_classes(["tab-title"]).build();
+    // Natural widths: up to about 18 characters of title.
+    label.set_width_chars(4);
+    label.set_max_width_chars(18);
+    tab.append(&label);
+    let close = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Close tab").valign(gtk::Align::Center).css_classes(["flat", "circular", "tab-close"]).build();
+    tab.append(&close);
+    tab.set_tooltip_text(Some(title));
+    tab
+}
+
+/// The margin around the dragged tab's picture (room for its shadow).
+const DRAG_MARGIN: f64 = 8.0;
+
+/// A tab being dragged between strips (drag and drop): what it is, where the pointer holds
+/// it, and its picture under the pointer, which takes the width it would have in the strip
+/// it hovers over (as libadwaita's does).
+struct CurrentDrag {
+    title: String,
+    icon: String,
+    hotspot: (f64, f64),
+    width: TimedAnimation<f64>,
+    source_width: f64,
+}
+
+thread_local! {
+    static DRAG: RefCell<Option<CurrentDrag>> = const { RefCell::new(None) };
 }
 
 fn next_title() -> (String, &'static str) {
@@ -92,35 +127,34 @@ impl Window {
     }
 
     /// A tab: icon, title (ellipsized), close button. Pinned, only the icon shows.
-    fn open_tab(self: &Rc<Self>, title: &str, icon: &str, at: Option<usize>, select: bool) -> gtk::Widget {
-        let tab = gtk::Box::builder().spacing(6).margin_start(8).margin_end(4).build();
-        tab.append(&gtk::Image::from_icon_name(icon));
-        let label = gtk::Label::builder().label(title).ellipsize(gtk::pango::EllipsizeMode::End).xalign(0.0).hexpand(true).css_classes(["tab-title"]).build();
-        // Natural widths: up to about 18 characters of title.
-        label.set_width_chars(4);
-        label.set_max_width_chars(18);
-        tab.append(&label);
-        let close = gtk::Button::builder().icon_name("window-close-symbolic").tooltip_text("Close tab").valign(gtk::Align::Center).css_classes(["flat", "circular", "tab-close"]).build();
-        tab.append(&close);
-        tab.set_tooltip_text(Some(title));
-
-        let page = gtk::Label::builder().label(title).css_classes(["title-1"]).accessible_role(gtk::AccessibleRole::TabPanel).build();
-        page.update_property(&[gtk::accessible::Property::Label(title)]);
-        self.stack.add_child(&page);
-        self.pages.borrow_mut().push((tab.clone().upcast(), page.clone().upcast()));
-
-        let len = self.container.layout_children().len();
-        let item = self.container.insert(&tab, at.map_or(-1, |a| a.min(len) as i32), ChildLayout::default()).expect("a new tab");
-        // The tab's name for screen readers, and the page it shows.
-        item.update_property(&[gtk::accessible::Property::Label(title)]);
-        item.update_relation(&[gtk::accessible::Relation::Controls(&[page.upcast_ref()])]);
-
+    fn build_tab(self: &Rc<Self>, title: &str, icon: &str) -> gtk::Box {
+        let tab = tab_widget(title, icon);
+        let close = tab.last_child().and_downcast::<gtk::Button>().expect("the close button");
         let (me, t) = (Rc::downgrade(self), tab.clone());
         close.connect_clicked(move |_| {
             if let Some(me) = me.upgrade() {
                 me.close_tab(t.upcast_ref());
             }
         });
+        tab
+    }
+
+    /// The page a tab shows, and what screen readers hear about the tab.
+    fn add_page(&self, tab: &gtk::Box, item: &AnimatedContainerItem, title: &str) {
+        let page = gtk::Label::builder().label(title).css_classes(["title-1"]).accessible_role(gtk::AccessibleRole::TabPanel).build();
+        page.update_property(&[gtk::accessible::Property::Label(title)]);
+        self.stack.add_child(&page);
+        self.pages.borrow_mut().push((tab.clone().upcast(), page.clone().upcast()));
+        // The tab's name for screen readers, and the page it shows.
+        item.update_property(&[gtk::accessible::Property::Label(title)]);
+        item.update_relation(&[gtk::accessible::Relation::Controls(&[page.upcast_ref()])]);
+    }
+
+    fn open_tab(self: &Rc<Self>, title: &str, icon: &str, at: Option<usize>, select: bool) -> gtk::Widget {
+        let tab = self.build_tab(title, icon);
+        let len = self.container.layout_children().len();
+        let item = self.container.insert(&tab, at.map_or(-1, |a| a.min(len) as i32), ChildLayout::default()).expect("a new tab");
+        self.add_page(&tab, &item, title);
         if select {
             self.container.select_child(&item);
         }
@@ -192,16 +226,6 @@ impl Window {
         });
     }
 
-    /// The tab nearest the strip's x (container coordinates): where a drop goes.
-    fn index_at(&self, x: f64) -> usize {
-        let rects = self.container.final_rects();
-        let rtl = self.container.direction() == gtk::TextDirection::Rtl;
-        rects
-            .iter()
-            .position(|r| r.is_some_and(|r| if rtl { x > r.x + r.w / 2.0 } else { x < r.x + r.w / 2.0 }))
-            .unwrap_or(rects.len())
-    }
-
     fn update_state(&self) {
         let n = self.container.layout_children().len();
         let frozen = if self.tabs.resize_frozen() { " · widths held until the pointer leaves" } else { "" };
@@ -210,8 +234,9 @@ impl Window {
         self.state.set_label(&format!("{n} tabs{scrolls}{frozen}"));
     }
 
-    /// The tab was dragged off the strip: a real drag and drop from here. Dropped on a
-    /// strip, that window takes it; dropped elsewhere, it opens in a new window; cancelled
+    /// The tab was dragged off the strip: a real drag and drop from here. Over a strip
+    /// (this window's or another's) the others make room for it as it moves; dropped there,
+    /// that window takes it; dropped elsewhere, it opens in a new window; cancelled
     /// (Escape), it comes back where it was.
     fn drag_out(self: &Rc<Self>, item: &AnimatedContainerItem, x: f64, y: f64) {
         let Some(tab) = self.tab_widget(item) else { return };
@@ -224,15 +249,32 @@ impl Window {
         let Some(drag) = gdk::Drag::begin(&surface, &device, &content, gdk::DragAction::MOVE, p.x() as f64 + sx, p.y() as f64 + sy) else {
             return;
         };
-        let picture = gtk::WidgetPaintable::new(Some(item)).current_image();
+        // The picture under the pointer: a tab like this one, as wide.
         let rect = self.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
-        gtk::DragIcon::set_from_paintable(&drag, &picture, (x - rect.x) as i32, (y - rect.y) as i32);
+        let picture = gtk::Box::builder().css_classes(["drag-tab"]).build();
+        let inner = tab_widget(&title, &icon);
+        inner.set_hexpand(true);
+        picture.append(&inner);
+        picture.set_size_request(rect.w as i32, rect.h as i32);
+        let width = TimedAnimation::new(&picture, rect.w);
+        width.set_params(TimedParams::new(0.2, Easing::EASE));
+        let pic = picture.clone();
+        width.connect_value_changed(move |w| pic.set_size_request(w.round() as i32, -1));
+        let icon_widget = gtk::DragIcon::for_drag(&drag);
+        icon_widget.set_child(Some(&picture));
+        let hotspot = (x - rect.x, y - rect.y);
+        // The picture has a margin for its shadow.
+        drag.set_hotspot((hotspot.0 + DRAG_MARGIN) as i32, (hotspot.1 + DRAG_MARGIN) as i32);
+        DRAG.with_borrow_mut(|d| {
+            *d = Some(CurrentDrag { title: title.clone(), icon: icon.clone(), hotspot, width, source_width: rect.w })
+        });
         let index = self.container.layout_children().iter().position(|w| w == &tab).unwrap_or(0);
         let was_selected = item.is_selected();
         self.close_tab(&tab);
         let me = Rc::downgrade(self);
         let (t, i) = (title.clone(), icon.clone());
         drag.connect_cancel(move |_, reason| {
+            DRAG.with_borrow_mut(|d| d.take());
             let Some(me) = me.upgrade() else { return };
             match reason {
                 // Dropped nowhere: a window of its own.
@@ -247,6 +289,81 @@ impl Window {
                 }
             }
         });
+        drag.connect_drop_performed(|_| {
+            DRAG.with_borrow_mut(|d| d.take());
+        });
+    }
+
+    /// A tab dragged over this strip (from here or another window): make room for it.
+    fn drop_enter(self: &Rc<Self>, x: f64, y: f64) -> bool {
+        let Some((title, icon, hotspot)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.icon.clone(), d.hotspot))) else {
+            return false;
+        };
+        let (x, y) = self.to_strip(x, y);
+        let tab = self.build_tab(&title, &icon);
+        let Some(item) = self.tabs.begin_drop(&tab, x, y, hotspot) else { return false };
+        // The picture under the pointer takes the width the tab will have here.
+        let n = self.container.layout_children_items().iter().position(|i| i == &item);
+        let width = n.and_then(|n| self.container.final_rects()[n]).map(|r| r.w);
+        DRAG.with_borrow(|d| {
+            if let (Some(d), Some(w)) = (d.as_ref(), width) {
+                d.width.animate_to(w);
+            }
+        });
+        true
+    }
+
+    fn drop_motion(&self, x: f64, y: f64) {
+        let (x, y) = self.to_strip(x, y);
+        self.container.drop_motion(x, y);
+    }
+
+    fn drop_leave(&self) {
+        if self.container.drop_child().is_some() {
+            self.tabs.cancel_drop();
+            DRAG.with_borrow(|d| {
+                if let Some(d) = d.as_ref() {
+                    d.width.animate_to(d.source_width);
+                }
+            });
+        }
+    }
+
+    /// Dropped here: the tab stays where it made room, with its page.
+    fn drop_done(&self) -> bool {
+        let Some(title) = DRAG.with_borrow(|d| d.as_ref().map(|d| d.title.clone())) else { return false };
+        let Some(item) = self.tabs.finish_drop() else { return false };
+        let Some(tab) = item.child().and_downcast::<gtk::Box>() else { return false };
+        self.add_page(&tab, &item, &title);
+        self.container.select_child(&item);
+        self.update_state();
+        self.window.present();
+        true
+    }
+
+    /// The drop target's coordinates (the scrolled window's) in the strip's.
+    fn to_strip(&self, x: f64, y: f64) -> (f64, f64) {
+        self.scrolled.compute_point(&self.container, &gtk::graphene::Point::new(x as f32, y as f32)).map_or((x, y), |p| (p.x() as f64, p.y() as f64))
+    }
+
+    /// Mark the tab furthest out of sight as wanting attention (selecting it clears it).
+    fn ping(&self) {
+        let items = self.container.layout_children_items();
+        let area = self.container.visible_area();
+        let rects = self.container.final_rects();
+        let out = items
+            .iter()
+            .zip(&rects)
+            .filter(|(i, r)| !i.is_selected() && r.is_some_and(|r| r.x + r.w / 2.0 < area.x || r.x + r.w / 2.0 > area.x + area.w))
+            .max_by_key(|(_, r)| {
+                let r = r.unwrap();
+                ((r.x + r.w / 2.0 - (area.x + area.w / 2.0)).abs()) as i64
+            })
+            .map(|(i, _)| i.clone());
+        let target = out.or_else(|| items.iter().rev().find(|i| !i.is_selected() && self.tabs.group_header_of(*i).is_none()).cloned());
+        if let Some(item) = target {
+            item.set_needs_attention(true);
+        }
     }
 }
 
@@ -318,6 +435,13 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
             me.group_selected();
         }
     });
+    let attention = button("", Some("Ping"), "Mark the tab furthest out of sight as wanting attention");
+    let m = Rc::downgrade(&me);
+    attention.connect_clicked(move |_| {
+        if let Some(me) = m.upgrade() {
+            me.ping();
+        }
+    });
     let natural = gtk::ToggleButton::builder().label("Natural widths").tooltip_text("Size tabs by their titles").build();
     natural.bind_property("active", &tabs, "homogeneous").invert_boolean().sync_create().build();
     let another = button("window-new-symbolic", None, "New window (drag tabs between them)");
@@ -331,6 +455,7 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
     header.pack_start(&open);
     header.pack_start(&pin);
     header.pack_start(&group);
+    header.pack_start(&attention);
     header.pack_end(&another);
     header.pack_end(&natural);
 
@@ -340,6 +465,10 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
         let Some(me) = m.upgrade() else { return };
         if let Some(page) = c.selected_children().first().and_then(|i| i.child()).and_then(|t| me.page_of(&t)) {
             me.stack.set_visible_child(&page);
+        }
+        // Seen: it no longer needs attention.
+        if let Some(selected) = c.selected_children().first() {
+            selected.set_needs_attention(false);
         }
     });
     // A group header collapses or opens its group.
@@ -375,18 +504,31 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
         }
     });
 
-    // A tab dropped on this strip (from this or another window) opens where it lands.
+    // A tab dragged over this strip (from this or another window) makes room where it
+    // hovers and stays there when dropped.
     let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
     let m = Rc::downgrade(&me);
-    drop.connect_drop(move |_, value, x, y| {
-        let (Some(me), Ok(text)) = (m.upgrade(), value.get::<String>()) else { return false };
-        let Some((icon, title)) = text.split_once('\n') else { return false };
-        let p = me.scrolled.compute_point(&me.container, &gtk::graphene::Point::new(x as f32, y as f32)).map_or(x, |p| p.x() as f64);
-        let at = me.index_at(p);
-        me.open_tab(title, icon, Some(at), true);
-        me.window.present();
-        true
+    drop.connect_enter(move |_, x, y| match m.upgrade() {
+        Some(me) if me.drop_enter(x, y) => gdk::DragAction::MOVE,
+        _ => gdk::DragAction::empty(),
     });
+    let m = Rc::downgrade(&me);
+    drop.connect_motion(move |_, x, y| {
+        let Some(me) = m.upgrade() else { return gdk::DragAction::empty() };
+        if me.container.drop_child().is_none() {
+            return gdk::DragAction::empty();
+        }
+        me.drop_motion(x, y);
+        gdk::DragAction::MOVE
+    });
+    let m = Rc::downgrade(&me);
+    drop.connect_leave(move |_| {
+        if let Some(me) = m.upgrade() {
+            me.drop_leave();
+        }
+    });
+    let m = Rc::downgrade(&me);
+    drop.connect_drop(move |_, _, _, _| m.upgrade().is_some_and(|me| me.drop_done()));
     scrolled.add_controller(drop);
 
     // Ctrl+T and Ctrl+W, as in a browser.
@@ -462,6 +604,21 @@ fn main() -> glib::ExitCode {
         w.window.present();
     });
     app.run_with_args::<&str>(&[])
+}
+
+/// Where tab `n` is drawn, in the scrolled window's coordinates (on screen).
+fn on_screen(w: &Window, n: usize) -> f64 {
+    let Some(item) = w.container.child_at_index(n) else { return f64::NAN };
+    let r = w.container.drawn_placement(&item).map(|p| p.rect).unwrap_or_default();
+    w.container.compute_point(&w.scrolled, &gtk::graphene::Point::new(r.x as f32, 0.0)).map_or(f64::NAN, |p| p.x() as f64)
+}
+
+/// The drag state a real drag out of a strip sets up, for the scripted tour.
+fn pretend_drag(title: &str, icon: &str, window: &adw::ApplicationWindow) {
+    let width = TimedAnimation::new(window, 160.0);
+    DRAG.with_borrow_mut(|d| {
+        *d = Some(CurrentDrag { title: title.into(), icon: icon.into(), hotspot: (60.0, 15.0), width, source_width: 160.0 })
+    });
 }
 
 fn capture(window: &adw::ApplicationWindow, name: &str) {
@@ -620,7 +777,10 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     shot(7280, "08-collapsing.png");
     report(7900, "collapsed");
     check(7950, "two tabs hidden", Box::new(|w| w.container.layout_children_items().iter().filter(|i| i.is_hidden_by_layout()).count() == 2));
-    // Drag the first unpinned tab right past the group (a live drag, the others glide).
+    // Drag the first unpinned tab right past the group (a live drag, the others glide),
+    // scrolled to the start so it is in view.
+    let ww = w.clone();
+    at(8000, Box::new(move || ww.scrolled.hadjustment().set_value(0.0)));
     let ww = w.clone();
     at(8200, Box::new(move || {
         let c = &ww.container;
@@ -650,8 +810,91 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     }));
     shot(10400, "10-keyboard-move.png");
     report(11000, "moved with the keyboard");
-    let (r, window, app) = (recorder, w.window.clone(), app.clone());
+    // Scrolled to the start and then the end: the pinned tab stays where it is, the
+    // others scroll under it and fade at the edges.
+    let pinned_x: Rc<Cell<f64>> = Rc::default();
+    let (ww, px) = (w.clone(), pinned_x.clone());
+    at(11100, Box::new(move || {
+        ww.scrolled.hadjustment().set_value(0.0);
+        let (ww, px) = (ww.clone(), px.clone());
+        glib::timeout_add_local_once(Duration::from_millis(100), move || px.set(on_screen(&ww, 0)));
+    }));
+    let ww = w.clone();
     at(11400, Box::new(move || {
+        let h = ww.scrolled.hadjustment();
+        h.set_value(h.upper() - h.page_size());
+    }));
+    shot(11500, "11-pinned-stays.png");
+    let px = pinned_x.clone();
+    check(11600, "the pinned tab stays put while the others scroll", Box::new(move |w| (on_screen(w, 0) - px.get()).abs() < 0.5 && w.scrolled.hadjustment().value() > 50.0));
+    // A tab out of sight asks for attention: a mark at the view's edge.
+    let ww = w.clone();
+    at(11800, Box::new(move || ww.ping()));
+    shot(12200, "12-attention.png");
+    check(12300, "a tab out of sight needs attention", Box::new(|w| {
+        let area = w.container.visible_area();
+        let rects = w.container.final_rects();
+        w.container
+            .layout_children_items()
+            .iter()
+            .zip(rects)
+            .any(|(i, r)| i.needs_attention() && r.is_some_and(|r| r.x + r.w / 2.0 < area.x || r.x + r.w / 2.0 > area.x + area.w))
+    }));
+    // Another window, and a tab dragged over its strip (the drag and drop's enter, motion
+    // and drop, without a real pointer): the others glide apart for it, it follows the
+    // pointer, and it stays where it is dropped. A second one leaves again.
+    let other: Rc<RefCell<Option<Rc<Window>>>> = Rc::default();
+    let (o, a, ws) = (other.clone(), app.clone(), w.windows.clone());
+    at(12500, Box::new(move || {
+        let w2 = new_window(&a, &ws, false);
+        for _ in 0..4 {
+            let (t, i) = next_title();
+            w2.open_tab(&t, i, None, false);
+        }
+        w2.window.present();
+        *o.borrow_mut() = Some(w2);
+    }));
+    let o = other.clone();
+    at(13100, Box::new(move || {
+        let Some(w2) = o.borrow().clone() else { return };
+        pretend_drag("Dragged in", "mail-unread-symbolic", &w2.window);
+        let r = w2.container.final_rects()[1].unwrap();
+        let p = w2.container.compute_point(&w2.scrolled, &gtk::graphene::Point::new((r.x + 10.0) as f32, (r.y + 10.0) as f32)).unwrap();
+        let (x, y) = (p.x() as f64, p.y() as f64);
+        w2.drop_enter(x, y);
+        for step in 1..=16 {
+            let w2 = w2.clone();
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || w2.drop_motion(x + step as f64 * 15.0, y));
+        }
+        let w2c = w2.clone();
+        glib::timeout_add_local_once(Duration::from_millis(250), move || capture(&w2c.window, "13-drop-placeholder.png"));
+        glib::timeout_add_local_once(Duration::from_millis(600), move || {
+            w2.drop_done();
+            DRAG.with_borrow_mut(|d| d.take());
+        });
+    }));
+    let o = other.clone();
+    check(14100, "the tab dragged in stays", Box::new(move |_| {
+        o.borrow().as_ref().is_some_and(|w2| w2.container.layout_children().iter().any(|t| t.tooltip_text().as_deref() == Some("Dragged in")))
+    }));
+    let o = other.clone();
+    at(14200, Box::new(move || {
+        let Some(w2) = o.borrow().clone() else { return };
+        pretend_drag("Passing by", "folder-music-symbolic", &w2.window);
+        let r = w2.container.final_rects()[2].unwrap();
+        let p = w2.container.compute_point(&w2.scrolled, &gtk::graphene::Point::new((r.x + 10.0) as f32, (r.y + 10.0) as f32)).unwrap();
+        w2.drop_enter(p.x() as f64, p.y() as f64);
+        glib::timeout_add_local_once(Duration::from_millis(300), move || {
+            w2.drop_leave();
+            DRAG.with_borrow_mut(|d| d.take());
+        });
+    }));
+    let o = other.clone();
+    check(15000, "a tab that only passes by leaves no trace", Box::new(move |_| {
+        o.borrow().as_ref().is_some_and(|w2| w2.container.layout_children().len() == 5 && w2.container.n_fading() == 0)
+    }));
+    let (r, window, app) = (recorder, w.window.clone(), app.clone());
+    at(15200, Box::new(move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), window.frame_clock()) {
             rec.finish(clock.frame_time());
         }
