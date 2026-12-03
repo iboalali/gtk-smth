@@ -50,12 +50,19 @@ use crate::animated_container::AnimatedContainer;
 use crate::animated_container_item::AnimatedContainerItem;
 use crate::layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, Arrangement, DecorationContext, DragPosition,
-    LayoutChildren, LayoutFeatures, Navigation, NavigationContext, Rect, ReorderContext, ReorderKind,
+    LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, Rect, ReorderContext, ReorderKind,
 };
+use crate::motion::Curve;
+use crate::timed::{Easing, TimedParams};
 
 /// How far (pixels) past the strip a drag goes before it counts as dragged out: four
 /// times the drag threshold, as in `AdwTabBox`.
 const DRAG_OUT_FACTOR: f64 = 4.0;
+
+/// `AdwTabBox`'s timing: opening, closing, resizing and scrolling (ms).
+const CHANGE_MS: f64 = 200.0;
+/// `AdwTabBox`'s timing for reordering (ms).
+const REORDER_MS: f64 = 250.0;
 
 /// What a child is to the strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1022,6 +1029,13 @@ mod imp {
 
         fn scroll_animated(&self) -> bool {
             true
+        }
+
+        fn motion(&self) -> Option<LayoutMotion> {
+            // libadwaita's `AdwTabBox`: opening, closing, resizing and scrolling over 200 ms,
+            // reordering (the tabs making room, the drop) over 250 ms, all `ease`.
+            let ease = |ms: f64| Curve::Timed(TimedParams::new(ms / 1000.0, Easing::EASE));
+            Some(LayoutMotion { change: ease(CHANGE_MS), reorder: ease(REORDER_MS), scroll: ease(CHANGE_MS) })
         }
 
         fn attached(&self, container: &AnimatedContainer) {

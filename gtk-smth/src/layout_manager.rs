@@ -44,6 +44,7 @@ use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use crate::animated_container::AnimatedContainer;
 use crate::animated_container_item::AnimatedContainerItem;
+use crate::motion::Curve;
 
 /// A rectangle in the container's content box.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -497,6 +498,20 @@ pub fn default_accessible_positions(items: &[AnimatedContainerItem]) -> Vec<Opti
     (0..n).map(|k| Some((k + 1, n))).collect()
 }
 
+/// The timing a layout asks for by default, instead of the container's spring: a tab strip
+/// times its animations like libadwaita's (200 ms of `ease`, 250 ms for reordering). The
+/// container uses it while its `layout-motion` property is on, which setting the
+/// container's spring, reorder spring or timed curve turns off (the app chose).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayoutMotion {
+    /// Changes: children opening, closing, moving and resizing, the layout's settings.
+    pub change: Curve,
+    /// Children making room while one is dragged, and the drop.
+    pub reorder: Curve,
+    /// Scrolling a child into view, and the layout's own smooth scrolling.
+    pub scroll: Curve,
+}
+
 /// Where a dragged child goes, [`drag_position`](AnimatedLayoutManagerImpl::drag_position)'s answer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DragPosition {
@@ -733,6 +748,7 @@ pub struct AnimatedLayoutManagerClass {
     snapshot_below: Option<fn(&AnimatedLayoutManager, &DecorationContext, &gtk::Snapshot)>,
     scroll_animated: Option<fn(&AnimatedLayoutManager) -> bool>,
     accessible_positions: Option<PositionsFn>,
+    motion: Option<fn(&AnimatedLayoutManager) -> Option<LayoutMotion>>,
 }
 
 unsafe impl ClassStruct for AnimatedLayoutManagerClass {
@@ -894,6 +910,13 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
     fn accessible_positions(&self, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
         self.parent_accessible_positions(items)
     }
+
+    /// The timing the layout asks for by default ([`LayoutMotion`]), used while the
+    /// container's `layout-motion` is on. Default `None`: the container's own spring (or
+    /// timed curve). Call `features_changed` if the answer changes.
+    fn motion(&self) -> Option<LayoutMotion> {
+        self.parent_motion()
+    }
 }
 
 /// Chaining up to the parent class's implementation.
@@ -999,6 +1022,11 @@ pub trait AnimatedLayoutManagerImplExt: AnimatedLayoutManagerImpl {
         (parent_class_of::<Self>().scroll_animated.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `motion`.
+    fn parent_motion(&self) -> Option<LayoutMotion> {
+        (parent_class_of::<Self>().motion.expect("vfunc"))(&manager_of(self))
+    }
+
     /// The parent class's `accessible_positions`.
     fn parent_accessible_positions(&self, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
         (parent_class_of::<Self>().accessible_positions.expect("vfunc"))(&manager_of(self), items)
@@ -1048,6 +1076,7 @@ unsafe impl<T: AnimatedLayoutManagerImpl> IsSubclassable<T> for AnimatedLayoutMa
         klass.snapshot_below = Some(|o, cx, s| imp_of::<T>(o).snapshot_below(cx, s));
         klass.scroll_animated = Some(|o| imp_of::<T>(o).scroll_animated());
         klass.accessible_positions = Some(|o, items| imp_of::<T>(o).accessible_positions(items));
+        klass.motion = Some(|o| imp_of::<T>(o).motion());
     }
 }
 
@@ -1134,6 +1163,10 @@ mod defaults {
         false
     }
 
+    pub(super) fn motion(_: &AnimatedLayoutManager) -> Option<LayoutMotion> {
+        None
+    }
+
     pub(super) fn accessible_positions(_: &AnimatedLayoutManager, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
         default_accessible_positions(items)
     }
@@ -1162,6 +1195,7 @@ impl imp::AnimatedLayoutManager {
         klass.snapshot_below = Some(defaults::snapshot_below);
         klass.scroll_animated = Some(defaults::scroll_animated);
         klass.accessible_positions = Some(defaults::accessible_positions);
+        klass.motion = Some(defaults::motion);
     }
 }
 
@@ -1288,6 +1322,11 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
         let mut positions = (class_of(self.upcast_ref()).accessible_positions.expect("vfunc"))(self.upcast_ref(), items);
         positions.resize(items.len(), None);
         positions
+    }
+
+    /// The timing the layout asks for by default.
+    fn motion(&self) -> Option<LayoutMotion> {
+        (class_of(self.upcast_ref()).motion.expect("vfunc"))(self.upcast_ref())
     }
 
     /// The container this layout is set on, if any (a layout serves one container).

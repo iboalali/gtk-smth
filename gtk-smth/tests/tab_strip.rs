@@ -396,6 +396,40 @@ fn swapping_layouts_and_selectable() {
     s.window.destroy();
 }
 
+fn timing_like_libadwaita() {
+    use gtk_smth::motion::{Curve, Preset};
+    use gtk_smth::timed::{Easing, TimedParams};
+    let s = strip(3, 600);
+    let ease = |ms: f64| Curve::Timed(TimedParams::new(ms / 1000.0, Easing::EASE));
+    // By default the strip times its animations like `AdwTabBox`: 200 ms of `ease`.
+    assert!(s.container.layout_motion());
+    assert_eq!(s.container.curve(), ease(200.0));
+    let before = s.container.animation_time();
+    s.container.append(&gtk::Label::builder().label("3").height_request(30).build(), ChildLayout::default());
+    s.settle();
+    let took = s.container.animation_time() - before;
+    assert!((0.19..0.24).contains(&took), "opening took {took} s");
+    // A drag: the others make room over 250 ms.
+    let one = s.tab("1");
+    let (x, y) = centre(&s, &one);
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 40.0, y));
+    assert_eq!(s.container.curve(), ease(250.0));
+    s.container.script_drag_end(true);
+    s.settle();
+    // The app can still choose a spring: setting one turns the layout's timing off.
+    s.container.set_spring(Preset::Layout.params());
+    assert!(!s.container.layout_motion());
+    assert_eq!(s.container.curve(), Curve::Spring(Preset::Layout.params()));
+    let before = s.container.animation_time();
+    s.container.remove(&s.tab("3"));
+    s.settle();
+    assert!(s.container.animation_time() - before > 0.3, "a spring settles later than 200 ms");
+    s.container.set_layout_motion(true);
+    assert_eq!(s.container.curve(), ease(200.0));
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -415,7 +449,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 9] = [
+    let tests: [(&str, fn()); 10] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -425,6 +459,7 @@ fn main() {
         ("selection_passes_on_and_scrolls", selection_passes_on_and_scrolls),
         ("right_to_left", right_to_left),
         ("swapping_layouts_and_selectable", swapping_layouts_and_selectable),
+        ("timing_like_libadwaita", timing_like_libadwaita),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

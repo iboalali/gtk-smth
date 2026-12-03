@@ -136,7 +136,7 @@ pub use crate::animated_container_item::AnimatedContainerItem;
 pub use crate::layout_manager::Rect;
 use crate::layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerExt, Arrangement, ChildPlacement, ChildTransform, DecorationContext, DragPosition,
-    LayoutChildren, LayoutFeatures, Navigation, NavigationContext, ReorderContext, ReorderKind,
+    LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, ReorderContext, ReorderKind,
 };
 use crate::channel::Channel;
 use crate::motion::{AnimationClock, Curve, EasingPreset, MotionLevel};
@@ -508,12 +508,12 @@ struct Autoscroll {
     tick: Option<gtk::TickCallbackId>,
 }
 
-/// A smooth scroll: the adjustment, its value on the container's curve (time from
-/// `start`), the value last set, and the tick.
+/// A smooth scroll: the adjustment, its value on the container's curve (on its own
+/// frame-paced clock), the value last set, and the tick.
 pub(super) struct ScrollAnimation {
     adjustment: gtk::Adjustment,
     value: Channel,
-    start: std::time::Instant,
+    clock: AnimationClock,
     set: f64,
     tick: gtk::TickCallbackId,
 }
@@ -666,6 +666,12 @@ mod imp {
         /// curve).
         #[property(get = Self::timed_easing_preset, set = Self::set_timed_easing_preset, name = "timed-easing", type = EasingPreset, explicit_notify, builder(EasingPreset::Emphasized))]
         pub(super) timed_easing: Cell<Easing>,
+        /// Use the layout's own timing when it has one (`AnimatedLayoutManagerImpl::motion`;
+        /// `TabStripLayout` times its animations like libadwaita's tab bar). Setting the
+        /// spring, the reorder spring or a timed curve on the container turns it off: the
+        /// app's choice wins.
+        #[property(get, set = Self::set_layout_motion, default = true, explicit_notify)]
+        pub(super) layout_motion: Cell<bool>,
         /// How children can be selected, like `GtkFlowBox:selection-mode`.
         #[property(get, set = Self::set_selection_mode, explicit_notify, builder(gtk::SelectionMode::Single))]
         pub(super) selection_mode: Cell<gtk::SelectionMode>,
@@ -753,6 +759,7 @@ mod imp {
                 time_scale: Cell::new(1.0),
                 timed_duration: Cell::new(0),
                 timed_easing: Cell::new(Easing::EMPHASIZED),
+                layout_motion: Cell::new(true),
                 selection_mode: Cell::new(gtk::SelectionMode::Single),
                 activate_on_single_click: Cell::new(true),
                 anchor: RefCell::default(),
@@ -1290,18 +1297,21 @@ mod imp {
         }
 
         fn set_reorder_spring_damping_ratio(&self, value: f64) {
+            self.set_layout_motion(false);
             if self.reorder_spring_damping_ratio.replace(value) != value {
                 self.obj().notify_reorder_spring_damping_ratio();
             }
         }
 
         fn set_reorder_spring_mass(&self, value: f64) {
+            self.set_layout_motion(false);
             if self.reorder_spring_mass.replace(value) != value {
                 self.obj().notify_reorder_spring_mass();
             }
         }
 
         fn set_reorder_spring_stiffness(&self, value: f64) {
+            self.set_layout_motion(false);
             if self.reorder_spring_stiffness.replace(value) != value {
                 self.obj().notify_reorder_spring_stiffness();
             }
@@ -1315,18 +1325,21 @@ mod imp {
         }
 
         fn set_spring_damping_ratio(&self, value: f64) {
+            self.set_layout_motion(false);
             if self.spring_damping_ratio.replace(value) != value {
                 self.obj().notify_spring_damping_ratio();
             }
         }
 
         fn set_spring_mass(&self, value: f64) {
+            self.set_layout_motion(false);
             if self.spring_mass.replace(value) != value {
                 self.obj().notify_spring_mass();
             }
         }
 
         fn set_spring_stiffness(&self, value: f64) {
+            self.set_layout_motion(false);
             if self.spring_stiffness.replace(value) != value {
                 self.obj().notify_spring_stiffness();
             }
@@ -1340,6 +1353,7 @@ mod imp {
         }
 
         fn set_timed_duration(&self, ms: u32) {
+            self.set_layout_motion(false);
             if self.timed_duration.replace(ms) != ms {
                 self.obj().notify_timed_duration();
             }
@@ -1356,9 +1370,24 @@ mod imp {
         }
 
         pub(super) fn set_timed_easing(&self, easing: Easing) {
+            self.set_layout_motion(false);
             if self.timed_easing.replace(easing) != easing {
                 self.obj().notify_timed_easing();
             }
+        }
+
+        fn set_layout_motion(&self, on: bool) {
+            if self.layout_motion.replace(on) != on {
+                self.obj().notify_layout_motion();
+            }
+        }
+
+        /// The layout's own timing, while `layout-motion` is on and it has one.
+        pub(super) fn layout_curves(&self) -> Option<LayoutMotion> {
+            if !self.layout_motion.get() {
+                return None;
+            }
+            self.layout.borrow().motion()
         }
 
         /// The timed curve for changes, if one is set.
@@ -1417,8 +1446,12 @@ mod imp {
         /// The curve for changes made now: the reorder spring while a child is dragged
         /// (and for the drop), otherwise the timed curve if one is set, or the spring.
         pub(super) fn curve(&self) -> Curve {
+            let layout = self.layout_curves();
             if self.reorder_settle.get() || self.reorder_drag.borrow().as_ref().is_some_and(|d| d.active) {
-                return Curve::Spring(self.reorder_params());
+                return layout.map_or(Curve::Spring(self.reorder_params()), |m| m.reorder);
+            }
+            if let Some(m) = layout {
+                return m.change;
             }
             match self.timed() {
                 Some(timed) => Curve::Timed(timed),
@@ -2590,13 +2623,14 @@ mod imp {
                 adjustment.set_value(target);
                 return;
             }
-            // No overshoot: a view scrolled past its target and back looks wrong.
-            let curve = self.curve().for_fading();
+            // The layout's scrolling curve, or the container's without overshoot (a view
+            // scrolled past its target and back looks wrong).
+            let curve = self.layout_curves().map_or_else(|| self.curve().for_fading(), |m| m.scroll);
             let mut anim = self.scroll_anim.borrow_mut();
             match anim.as_mut().filter(|a| &a.adjustment == adjustment) {
                 Some(a) => {
-                    let now = a.start.elapsed().as_secs_f64() * self.time_scale.get();
-                    a.value.retarget(curve, now, target);
+                    a.value.retarget(curve, a.clock.now(), target);
+                    a.clock.started();
                 }
                 None => {
                     let mut value = Channel::at_rest(adjustment.value());
@@ -2604,13 +2638,17 @@ mod imp {
                     if let Some(old) = anim.take() {
                         old.tick.remove();
                     }
-                    let tick = self.obj().add_tick_callback(|obj, _| obj.imp().scroll_tick());
-                    *anim = Some(ScrollAnimation { adjustment: adjustment.clone(), value, start: std::time::Instant::now(), set: adjustment.value(), tick });
+                    // Time starts with the first frame that shows the scroll (frame pacing).
+                    let mut clock = AnimationClock::new();
+                    clock.set_time_scale(self.time_scale.get());
+                    clock.started();
+                    let tick = self.obj().add_tick_callback(|obj, frame_clock| obj.imp().scroll_tick(frame_clock));
+                    *anim = Some(ScrollAnimation { adjustment: adjustment.clone(), value, clock, set: adjustment.value(), tick });
                 }
             }
         }
 
-        fn scroll_tick(&self) -> glib::ControlFlow {
+        fn scroll_tick(&self, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
             let mut guard = self.scroll_anim.borrow_mut();
             let Some(anim) = guard.as_mut() else { return glib::ControlFlow::Break };
             // Someone else scrolled (the user): let them.
@@ -2618,7 +2656,7 @@ mod imp {
                 guard.take();
                 return glib::ControlFlow::Break;
             }
-            let now = anim.start.elapsed().as_secs_f64() * self.time_scale.get();
+            let now = anim.clock.tick(frame_clock);
             let done = anim.value.is_settled(now);
             let value = if done { anim.value.target() } else { anim.value.value(now) };
             let adjustment = anim.adjustment.clone();
