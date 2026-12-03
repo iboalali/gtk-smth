@@ -852,6 +852,54 @@ fn drop_into_a_model() {
     s.window.destroy();
 }
 
+/// The strip a tab is dragged out of, as `AdwTabBox` does it: the view scrolls back by
+/// half the tab and the widths are held as for a close under the pointer; put back
+/// (the drag was cancelled), the tab opens and is scrolled into view.
+fn drag_out_source_side() {
+    let s = strip(14, 500);
+    s.tabs.set_can_drag_out(true);
+    let adjustment = s.scrolled.hadjustment();
+    adjustment.set_value(300.0);
+    iterate(30);
+    let area = s.container.visible_area();
+    let tab = s.items().into_iter().find(|i| {
+        let r = s.rect(i);
+        r.x > area.x + 10.0 && r.x + r.w < area.x + area.w - 10.0
+    });
+    let tab = tab.expect("a tab in view");
+    let widget = tab.child().unwrap();
+    let index = s.items().iter().position(|i| i == &tab).unwrap();
+    let half = (tab.measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
+    let out = Rc::new(Cell::new(false));
+    let o = out.clone();
+    // The app takes the tab away (a drag and drop starts).
+    s.container.connect_drag_out(move |c, item, _, _| {
+        o.set(true);
+        c.remove(&item.child().unwrap());
+    });
+    let (x, y) = centre(&s, &tab);
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 10.0, y));
+    iterate(20);
+    s.container.script_drag_to((x + 10.0, y + 300.0));
+    assert!(out.get(), "dragged out");
+    wait_for("the view scrolls back by half the tab", || (adjustment.value() - (300.0 - half)).abs() < 1.0);
+    wait_for("the widths held", || s.tabs.resize_frozen());
+    s.settle();
+    // Cancelled: back where it was, from a view scrolled elsewhere. It opens there and
+    // the view follows it.
+    adjustment.set_value(adjustment.upper() - adjustment.page_size());
+    iterate(30);
+    let item = s.container.insert(&widget, index as i32, ChildLayout::default()).unwrap();
+    s.settle();
+    wait_for("the tab scrolled into view", || {
+        let (r, a) = (s.rect(&item), s.container.visible_area());
+        r.x >= a.x - 0.5 && r.x + r.w <= a.x + a.w + 0.5 && !s.container.is_animating()
+    });
+    assert!(!s.tabs.resize_frozen(), "a new tab lets the widths go");
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -876,7 +924,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 15] = [
+    let tests: [(&str, fn()); 16] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -892,6 +940,7 @@ fn main() {
         ("timing_like_libadwaita", timing_like_libadwaita),
         ("drop_from_outside", drop_from_outside),
         ("drop_into_a_model", drop_into_a_model),
+        ("drag_out_source_side", drag_out_source_side),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

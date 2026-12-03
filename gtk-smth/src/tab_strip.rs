@@ -371,6 +371,12 @@ mod imp {
         selected: RefCell<Option<(glib::WeakRef<AnimatedContainerItem>, usize)>>,
         /// Scroll the selected tab into view after the next allocation.
         pending_scroll: Cell<bool>,
+        /// A tab that opened: scrolled into view after the allocation, as `AdwTabBox` does
+        /// for every page attached (also one put back after a drag out was cancelled).
+        open_scroll: RefCell<Option<glib::WeakRef<AnimatedContainerItem>>>,
+        /// Tabs that came from a drop (`finish_drop_with`): they open where the pointer
+        /// put them, with no scroll.
+        pub(super) dropped: RefCell<Vec<glib::WeakRef<AnimatedContainerItem>>>,
         /// What `attached` installed.
         controllers: RefCell<Vec<gtk::EventController>>,
         handlers: RefCell<Vec<glib::SignalHandlerId>>,
@@ -406,6 +412,8 @@ mod imp {
                 hovered: RefCell::default(),
                 selected: RefCell::default(),
                 pending_scroll: Cell::new(false),
+                open_scroll: RefCell::default(),
+                dropped: RefCell::default(),
                 controllers: RefCell::default(),
                 handlers: RefCell::default(),
                 global_shortcuts: RefCell::default(),
@@ -587,6 +595,21 @@ mod imp {
             // Gone from its container (it may be gone altogether), not just hidden.
             let closed = last.iter().any(|(w, _)| w.upgrade().is_none_or(|i| i.parent().is_none()));
             let opened = present.iter().any(|i| self.kind(i) == Kind::Tab && !last.iter().any(|(w, _)| w.upgrade().as_ref() == Some(i)));
+            if !last.is_empty() {
+                let drop_child = children.container().drop_child();
+                let mut dropped = self.dropped.borrow_mut();
+                dropped.retain(|w| w.upgrade().is_some_and(|i| i.parent().is_some()));
+                let new = present.iter().rfind(|i| {
+                    self.kind(i) == Kind::Tab
+                        && !i.is_hidden_by_layout()
+                        && Some(*i) != drop_child.as_ref()
+                        && !dropped.iter().any(|w| w.upgrade().as_ref() == Some(*i))
+                        && !last.iter().any(|(w, _)| w.upgrade().as_ref() == Some(*i))
+                });
+                if let Some(new) = new {
+                    self.open_scroll.replace(Some(new.downgrade()));
+                }
+            }
             let frozen_now = self.frozen.borrow().is_some();
             if frozen_now && opened && !last.is_empty() {
                 drop(last);
@@ -900,7 +923,15 @@ mod imp {
                     layout.imp().selection_changed(container);
                 }
             }));
-            self.handlers.replace(vec![handler]);
+            // A tab dragged out leaves (the app takes it away): as `AdwTabBox` does when a
+            // drag and drop starts, the view scrolls back by half the tab, and the widths
+            // are held as for a close under the pointer (until the pointer next leaves).
+            let drag_out = container.connect_drag_out(glib::clone!(#[strong] weak, move |container, item, _, _| {
+                if let Some(layout) = weak.upgrade() {
+                    layout.imp().dragged_out(container, item);
+                }
+            }));
+            self.handlers.replace(vec![handler, drag_out]);
             self.remember_selected(container);
         }
 
@@ -920,6 +951,14 @@ mod imp {
                 container.remove_overlay(&i);
             }
             self.attention.take();
+        }
+
+        fn dragged_out(&self, container: &AnimatedContainer, item: &AnimatedContainerItem) {
+            self.pointer_inside.set(true);
+            let half = (item.measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
+            if let Some((_, adjustment)) = horizontal_view(container) {
+                container.animate_scroll_by(&adjustment, -half);
+            }
         }
 
         /// Follow the tabs' `needs-attention` after a layout pass (also as the view
@@ -1155,6 +1194,17 @@ mod imp {
             self.last.replace(last);
             if self.frozen.borrow().is_none() {
                 self.last_width.set(width);
+            }
+            if let Some(opened) = self.open_scroll.take().and_then(|w| w.upgrade()) {
+                // After this pass, at the strip's new width.
+                let weak = children.container().downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(c) = weak.upgrade()
+                        && opened.parent().as_ref() == Some(c.upcast_ref())
+                    {
+                        c.scroll_to(&opened);
+                    }
+                });
             }
             if self.pending_scroll.take()
                 && let Some(selected) = children.container().selected_children().into_iter().next()
@@ -1682,7 +1732,10 @@ impl TabStripLayout {
         container.drop_child()?;
         let item = container.finish_drop_with(insert);
         match &item {
-            Some(_) => self.imp().drop_scroll.set(0.0),
+            Some(item) => {
+                self.imp().drop_scroll.set(0.0);
+                self.imp().dropped.borrow_mut().push(item.downgrade());
+            }
             None => self.scroll_back_from_drop(&container),
         }
         item
