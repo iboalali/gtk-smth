@@ -271,7 +271,8 @@ fn alpha_at(container: &AnimatedContainer, x: f64, y: f64) -> f64 {
     let (w, h) = (paintable.intrinsic_width(), paintable.intrinsic_height());
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, w as f64, h as f64);
-    let node = snapshot.to_node().expect("something drawn");
+    // Nothing at all (between a change and the next frame): transparent everywhere.
+    let Some(node) = snapshot.to_node() else { return 0.0 };
     let renderer = container.native().and_then(|n| n.renderer()).expect("a renderer");
     let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)));
     let bounds = container.compute_bounds(container).unwrap();
@@ -343,6 +344,50 @@ fn attention_and_edge_fades() {
     s.tab("13").set_needs_attention(false);
     wait_for("gone", || edge_marks(&s) == (false, false));
     wait_for("the mark under the tab shrinks away", || alpha_at(&s.container, below.0, below.1) < 0.05);
+    gtk::style_context_remove_provider_for_display(&display, &provider);
+    s.window.destroy();
+}
+
+/// The mark under a tab is sized from the tab's content when the app says what that is
+/// (`set_tab_content`), as `AdwTab` measures its icon and title: 60 % of what the content
+/// needs, no more than the tab gives it.
+fn attention_mark_from_content() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string("animatedcontainer.solid > animatedcontaineritem { background: rgb(200, 0, 0); }");
+    let display = gdk::Display::default().unwrap();
+    gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let s = strip(3, 1200);
+    s.container.add_css_class("solid");
+    // A wide tab (220 px) whose middle needs 100 px: a mark of 60 px. The estimate without
+    // content (the tab's width less twice its height) would give 96 px.
+    let content = gtk::Label::builder().label("x").width_request(100).build();
+    let tab = gtk::Box::builder().height_request(30).build();
+    tab.append(&content);
+    let item = s.container.insert(&tab, 3, ChildLayout::default()).unwrap();
+    s.settle();
+    let r = s.rect(&item);
+    assert!(r.w > 200.0, "a wide tab: {}", r.w);
+    let (cx, below) = (r.x + r.w / 2.0, r.y + r.h + 3.0);
+    item.set_needs_attention(true);
+    wait_for("the estimated mark", || alpha_at(&s.container, cx + 40.0, below) > 0.3);
+    // Grown to its full width (250 ms).
+    iterate(300);
+    s.tabs.set_tab_content(&tab, Some(&content));
+    assert_eq!(s.tabs.tab_content(&tab).as_ref(), Some(content.upcast_ref()));
+    iterate(30);
+    assert!(alpha_at(&s.container, cx + 25.0, below) > 0.3, "60 % of the content");
+    assert!(alpha_at(&s.container, cx + 35.0, below) < 0.05, "and no wider");
+    assert!(alpha_at(&s.container, cx - 35.0, below) < 0.05, "centred");
+    // A small content: the 20 px minimum.
+    content.set_width_request(10);
+    iterate(30);
+    assert!(alpha_at(&s.container, cx + 8.0, below) > 0.3 && alpha_at(&s.container, cx + 13.0, below) < 0.05, "at least 20 px");
+    // Without: the estimate again.
+    s.tabs.set_tab_content(&tab, None::<&gtk::Widget>);
+    iterate(30);
+    assert!(alpha_at(&s.container, cx + 40.0, below) > 0.3);
+    item.set_needs_attention(false);
+    s.settle();
     gtk::style_context_remove_provider_for_display(&display, &provider);
     s.window.destroy();
 }
@@ -723,13 +768,14 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 13] = [
+    let tests: [(&str, fn()); 14] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
         ("pinned_tabs", pinned_tabs),
         ("pinned_tabs_stay_while_the_others_scroll", pinned_tabs_stay_while_the_others_scroll),
         ("attention_and_edge_fades", attention_and_edge_fades),
+        ("attention_mark_from_content", attention_mark_from_content),
         ("drag_on_the_row", drag_on_the_row),
         ("groups", groups),
         ("selection_passes_on_and_scrolls", selection_passes_on_and_scrolls),

@@ -298,6 +298,21 @@ struct TabInfo {
     pinned: bool,
     group: Option<TabGroup>,
     header_of: Option<TabGroup>,
+    /// What the tab shows in its middle (icon and title), for the attention mark's width.
+    content: Option<glib::WeakRef<gtk::Widget>>,
+}
+
+/// The width of a tab's middle as `AdwTab` measures it: what its content needs (natural
+/// width), but no more than the content has (allocated, less what the tab is drawn narrower
+/// than it is allocated mid-animation). `None` without a content widget inside the tab.
+fn content_width(item: &AnimatedContainerItem, content: Option<&glib::WeakRef<gtk::Widget>>, drawn_w: f64) -> Option<f64> {
+    let content = content?.upgrade()?;
+    if !content.is_visible() || !content.is_ancestor(item) {
+        return None;
+    }
+    let natural = content.measure(gtk::Orientation::Horizontal, -1).1 as f64;
+    let squeezed = (item.width() as f64 - drawn_w).max(0.0);
+    Some(natural.min(content.width() as f64 - squeezed).max(0.0))
 }
 
 /// Widths held while the pointer stays after a close.
@@ -1405,9 +1420,10 @@ mod imp {
                 snapshot.pop();
             }
             snapshot.pop();
-            // The attention marks under tabs, like `AdwTab`'s: a short line under its
-            // middle (the part between where an icon and a close button usually sit),
-            // growing from the middle.
+            // The attention marks under tabs, like `AdwTab`'s: a short line centred under
+            // the tab, a share of its middle (its content, `set_tab_content`; without one,
+            // the part between where an icon and a close button usually sit), growing from
+            // the middle.
             let attention = self.attention.borrow();
             if attention.is_empty() {
                 return;
@@ -1420,10 +1436,12 @@ mod imp {
                 };
                 let Some(p) = cx.drawn(k) else { continue };
                 let r = p.rect;
-                let base = if self.info(item).pinned {
+                let info = self.info(item);
+                let base = if info.pinned {
                     ATTENTION_PINNED_WIDTH
                 } else {
-                    ((r.w - 2.0 * r.h).max(0.0) * ATTENTION_SHARE).clamp(ATTENTION_MIN_WIDTH, ATTENTION_MAX_WIDTH)
+                    let middle = content_width(item, info.content.as_ref(), r.w).unwrap_or((r.w - 2.0 * r.h).max(0.0));
+                    (middle * ATTENTION_SHARE).clamp(ATTENTION_MIN_WIDTH, ATTENTION_MAX_WIDTH)
                 };
                 let w = base * value;
                 let bar = graphene::Rect::new((r.x + (r.w - w) / 2.0) as f32, (r.y + r.h + 2.0) as f32, w as f32, 2.0);
@@ -1541,6 +1559,26 @@ impl TabStripLayout {
     /// Whether a tab is pinned.
     pub fn is_tab_pinned(&self, widget: &impl IsA<gtk::Widget>) -> bool {
         self.container().and_then(|c| c.item_for(widget)).is_some_and(|i| self.imp().info(&i).pinned)
+    }
+
+    /// The widget inside a tab that shows its middle (its icon and title, say: in a tab
+    /// built as a box of icon, title and close button, a box around the icon and title).
+    /// The attention mark under the tab takes 60 % of that middle's width (20–180 px),
+    /// like `AdwTab`, which measures its icon and title: what they need (their natural
+    /// width), but no more than the tab gives them. Without one (`None`), the strip
+    /// estimates the middle as the tab's width less twice its height.
+    pub fn set_tab_content(&self, widget: &impl IsA<gtk::Widget>, content: Option<&impl IsA<gtk::Widget>>) {
+        let Some(item) = self.item(widget) else { return };
+        self.imp().update_info(&item, |info| info.content = content.map(|c| c.upcast_ref::<gtk::Widget>().downgrade()));
+        if let Some(container) = self.container() {
+            container.queue_draw();
+        }
+    }
+
+    /// The widget that shows a tab's middle (see [`set_tab_content`](Self::set_tab_content)).
+    pub fn tab_content(&self, widget: &impl IsA<gtk::Widget>) -> Option<gtk::Widget> {
+        let item = self.container().and_then(|c| c.item_for(widget))?;
+        self.imp().info(&item).content.and_then(|w| w.upgrade())
     }
 
     /// Put a tab in a group (`None`: in none). It moves after the group's last tab (or its
