@@ -539,6 +539,9 @@ pub(super) struct ScrollAnimation {
     tick: gtk::TickCallbackId,
 }
 
+/// An adjustment the container follows, with its signal handlers.
+type ScrollWatch = (gtk::Adjustment, Vec<glib::SignalHandlerId>);
+
 /// What the container does when the view scrolls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ScrollFollow {
@@ -773,7 +776,7 @@ mod imp {
         /// Widgets drawn above the children that stay in view (`add_overlay`).
         pub(super) overlays: RefCell<Vec<gtk::Widget>>,
         /// What scrolling the view does to us, and the adjustments watched for it.
-        pub(super) scroll_watch: RefCell<(ScrollFollow, Vec<(gtk::Adjustment, Vec<glib::SignalHandlerId>)>)>,
+        pub(super) scroll_watch: RefCell<(ScrollFollow, Vec<ScrollWatch>)>,
         /// Animation clock. Advances only while something moves.
         pub(super) clock: RefCell<AnimationClock>,
         pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
