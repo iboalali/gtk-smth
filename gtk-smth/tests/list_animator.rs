@@ -372,7 +372,7 @@ fn grid_view_moves_and_reflows() {
     f.window.destroy();
 }
 
-fn reduced_motion_fades_only() {
+fn reduced_motion_crossfades() {
     let settings = gtk::Settings::default().unwrap();
     let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") else {
         println!("  (no gtk-interface-reduced-motion before GTK 4.20: skipped)");
@@ -383,12 +383,24 @@ fn reduced_motion_fades_only() {
     let items = strings(100, "item ");
     let (f, store, _) = list_window(&items);
     settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+    // The settings change reloads the theme, which may resize the rows: let that pass.
+    iterate(100);
+    settle(&f);
+    // Rows drawn below the one that goes.
+    let rows = (3..100).filter(|&i| f.animator.row_rects(&items[i]).is_some()).count();
     store.remove(2);
     next_frame(&f.window);
     let (drawn, base) = f.animator.row_rects(&items[5]).unwrap();
     assert_eq!(drawn, base, "no movement at reduced motion");
-    assert_eq!(f.animator.n_ghosts(), 1, "the removed row fades");
+    // The removed row fades out; every row that moved up crossfades: a picture of it
+    // fades out where it was, the row fades in at its new place.
+    let ghosts = f.animator.n_ghosts();
+    assert_eq!(ghosts, 1 + rows, "the removed row and the {rows} below it");
+    let row = f.animator.row_widget(&items[5]).unwrap();
+    assert!(row.opacity() < 1.0, "the moved row fades in: {}", row.opacity());
     settle(&f);
+    assert_eq!(f.animator.n_ghosts(), 0);
+    assert_eq!(row.opacity(), 1.0);
     // Animations off: nothing.
     settings.set_property_from_value("gtk-interface-reduced-motion", &old);
     settings.set_gtk_enable_animations(false);
@@ -472,7 +484,7 @@ fn main() {
         ("sections_and_headers", sections_and_headers),
         ("grid_view_moves_and_reflows", grid_view_moves_and_reflows),
         ("focus_follows_a_moved_row", focus_follows_a_moved_row),
-        ("reduced_motion_fades_only", reduced_motion_fades_only),
+        ("reduced_motion_crossfades", reduced_motion_crossfades),
     ];
     let only = std::env::args().nth(1);
     for (name, test) in tests {

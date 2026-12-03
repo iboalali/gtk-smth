@@ -1442,7 +1442,7 @@ fn spring_animation_on_the_frame_clock() {
     window.destroy();
 }
 
-fn reduced_motion_jumps() {
+fn reduced_motion_crossfades() {
     use gtk_smth::motion::{self, MotionLevel};
     use gtk_smth::spring::SpringAnimation;
     let settings = gtk::Settings::default().unwrap();
@@ -1463,12 +1463,32 @@ fn reduced_motion_jumps() {
     settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
     assert_eq!(motion::level(&layout), MotionLevel::Reduced);
     assert_eq!(level.get(), MotionLevel::Reduced, "told about the change");
-    // The container moves children straight to their places.
+    // The settings change reloads the theme, which may resize the labels: let that pass.
+    iterate(100);
+    wait_for("the theme change", || !layout.is_animating() && layout.n_fading() == 0);
+    // The container crossfades: children are at their new places at once, pictures of
+    // where they were fade out, and they fade in.
     tiles(&layout).set_columns(1);
-    iterate(50);
-    assert!(!layout.is_animating());
+    wait_for("a layout pass", || layout.n_fading() > 0);
     let d = layout.layout_children()[3].clone();
     assert_eq!(layout.position_of(&d).map(|(x, y)| (x as i32, y as i32)), layout.final_rects()[3].map(|r| (r.x as i32, r.y as i32)));
+    assert!(layout.is_animating(), "fading");
+    assert_eq!(layout.n_fading(), 4, "every child changed place or size: a picture of each");
+    let a = layout.layout_children()[0].clone();
+    wait_for("fading in", || layout.shown_fraction(&d).is_some_and(|f| f > 0.0 && f < 1.0));
+    wait_for("settling", || !layout.is_animating() && layout.n_fading() == 0);
+    assert_eq!(layout.shown_fraction(&d), Some(1.0));
+    // A new child fades in where it goes, without growing.
+    let e = gtk::Label::builder().label("e").width_request(60).height_request(40).build();
+    layout.append(&e, span(1, 1));
+    wait_for("fading in", || layout.shown_fraction(&e).is_some_and(|f| f < 1.0));
+    let final_e = layout.final_rects()[4].unwrap();
+    assert_eq!(layout.drawn_placement(&e).map(|p| (p.rect.y as i32, p.rect.h as i32)), Some((final_e.y as i32, final_e.h as i32)));
+    wait_for("settling", || !layout.is_animating());
+    // A removed child fades out (and the ones after it crossfade up).
+    layout.remove(&a);
+    assert!(layout.n_fading() >= 1, "a fades");
+    wait_for("settling", || !layout.is_animating() && layout.n_fading() == 0);
     // A spring animation jumps.
     let anim = SpringAnimation::new(&layout, 0.0_f64);
     anim.animate_to(10.0);
@@ -1515,11 +1535,11 @@ fn main() {
         ("flow_layout_matches_gtk_flowbox", flow_layout_matches_gtk_flowbox),
         ("panes_become_a_snapping_row_when_narrow", panes_become_a_snapping_row_when_narrow),
         ("spring_animation_on_the_frame_clock", spring_animation_on_the_frame_clock),
-        ("reduced_motion_jumps", reduced_motion_jumps),
+        ("reduced_motion_crossfades", reduced_motion_crossfades),
     ];
     for (name, test) in tests {
         let mut complaints = gtk_complaints(test);
-        if name == "reduced_motion_jumps" {
+        if name == "reduced_motion_crossfades" {
             // Changing a GtkSettings property reloads the theme; a theme whose resources
             // aren't installed in a headless session (Yaru's) complains then. Not ours.
             complaints.retain(|c| !c.contains("Theme parser error"));
