@@ -389,6 +389,62 @@ fn moves_between_containers() {
     board.window.destroy();
 }
 
+/// The receiver's `accept-arrivals` off: a child moved in fades out where it was and grows
+/// in at its new place; an explicit departure still flies; `Departure::forget` opts one
+/// move out while it is on.
+fn accept_arrivals_opt_out() {
+    if !animations() {
+        return;
+    }
+    let board = board(4, true);
+    let (a, b, layer) = (&board.a, &board.b, board.layer.as_ref().unwrap());
+    assert!(b.accept_arrivals(), "on by default");
+    b.set_property("accept-arrivals", false);
+    assert!(!b.accept_arrivals());
+    let w = board.cards[0].clone();
+    let at = final_in_window(a, &w, &board.window);
+    a.move_child_to(&w, b, 0).expect("moved");
+    assert!(!b.is_flying(&w), "off: it doesn't fly");
+    assert_eq!(a.n_fading(), 1, "off: the old place fades out");
+    frames(b, 1);
+    assert_eq!(layer.n_flights(), 0, "off: nothing for the layer");
+    let now = in_window(b, &w, &board.window);
+    assert!(dist(now, at) > 100.0, "off: drawn at its new place, not where it was ({now:?}, was {at:?})");
+    let h = b.drawn_placement(&w).unwrap().rect.h;
+    assert!(h < 59.0, "off: grows in like a new child ({h})");
+    wait_for("settled", || !a.is_animating() && !b.is_animating() && a.n_fading() == 0);
+
+    // Remove and add in one turn: the same.
+    let w1 = board.cards[1].clone();
+    a.remove(&w1);
+    b.append(&w1, ChildLayout::default());
+    assert!(!b.is_flying(&w1));
+    assert_eq!(a.n_fading(), 1);
+    wait_for("settled", || !a.is_animating() && !b.is_animating() && a.n_fading() == 0);
+
+    // An explicit departure is this move's own opt-in.
+    let w2 = board.cards[2].clone();
+    let from = in_window(a, &w2, &board.window);
+    let departure = Departure::capture(&w2).unwrap();
+    a.remove(&w2);
+    b.insert_from(&w2, 0, ChildLayout::default(), departure);
+    assert!(b.is_flying(&w2), "insert_from flies even with accept-arrivals off");
+    starts_near(b, &w2, &board.window, from);
+    wait_for("settled", || !a.is_animating() && !b.is_animating() && a.n_fading() == 0);
+
+    // On again, `Departure::forget` opts one move out.
+    b.set_accept_arrivals(true);
+    let w3 = board.cards[3].clone();
+    a.remove(&w3);
+    assert!(Departure::forget(&w3), "the removal left a departure");
+    assert!(!Departure::forget(&w3), "only once");
+    b.append(&w3, ChildLayout::default());
+    assert!(!b.is_flying(&w3), "forgotten: it doesn't fly");
+    assert_eq!(a.n_fading(), 1, "forgotten: the old place fades out");
+    wait_for("settled", || !a.is_animating() && !b.is_animating() && a.n_fading() == 0);
+    board.window.destroy();
+}
+
 fn retarget_mid_flight_keeps_speed() {
     if !animations() {
         return;
@@ -648,11 +704,12 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 9] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
         ("moves_between_containers", moves_between_containers),
+        ("accept_arrivals_opt_out", accept_arrivals_opt_out),
         ("retarget_mid_flight_keeps_speed", retarget_mid_flight_keeps_speed),
         ("from_a_plain_container_and_models", from_a_plain_container_and_models),
         ("scrolled_and_right_to_left", scrolled_and_right_to_left),

@@ -14,7 +14,9 @@
 //! `Departure::remember`) puts the departure in a list keyed by the widget, or by the model
 //! item for a bound model; a container that gains a child with the same key in the same
 //! turn takes it. That is what makes `a.remove(&w); b.append(&w)`, and an item removed from
-//! one list model and inserted into another, fly without any extra call.
+//! one list model and inserted into another, fly without any extra call. The receiver can
+//! turn that off (`AnimatedContainer:accept-arrivals`), and one move can opt out
+//! (`Departure::forget`).
 
 use std::cell::{Cell, RefCell};
 
@@ -146,6 +148,23 @@ impl Departure {
     /// forgotten when the turn ends.
     pub fn expect(&self, key: &impl IsA<glib::Object>) {
         register(key.upcast_ref(), self.clone());
+    }
+
+    /// Drop the departure waiting for `key` (a widget, or the model item it shows in a
+    /// bound model) in this main loop turn, so the `AnimatedContainer` it joins next
+    /// doesn't fly it: the old container's picture of it fades out where it was and it
+    /// grows in at its new place. The opt-out for one move; a receiver that never wants
+    /// children flying in sets `accept-arrivals` off instead. True if one was waiting.
+    ///
+    /// ```no_run
+    /// # fn f(inbox: &gtk_smth::AnimatedContainer, archive: &gtk_smth::AnimatedContainer, card: &gtk::Widget) {
+    /// inbox.remove(card);
+    /// gtk_smth::Departure::forget(card);
+    /// archive.append(card, gtk_smth::ChildLayout::default()); // fades out, grows in
+    /// # }
+    /// ```
+    pub fn forget(key: &impl IsA<glib::Object>) -> bool {
+        claim(key.upcast_ref()).is_some()
     }
 
     /// The box it left from, in its window's coordinates (`GtkNative`).

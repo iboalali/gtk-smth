@@ -108,7 +108,11 @@
 //! reduced motion it fades in at its new place while the old place fades out; with
 //! animations off it is just there; where the old place can't be seen from here (another
 //! window, or this container shows only later) it fades in. Out of sight where it was
-//! (scrolled away), it grows in like a new child.
+//! (scrolled away), it grows in like a new child. Flying is on by default and the
+//! receiving container decides: with `accept-arrivals` off, children that come from
+//! another container in the same turn grow in like new ones while the old container's
+//! picture fades out there (explicit `insert_from` / `arrive_with` still fly); one move
+//! opts out with `Departure::forget` between the removal and the insertion.
 //!
 //! Accessibility and keyboard: the roles come from the layout (default `list` and
 //! `list-item`, with their position in the set). GTK fixes a widget's role once screen
@@ -871,6 +875,16 @@ mod imp {
         /// inside it while it moves shows when it settles.
         #[property(get, set = Self::set_move_as_picture, default = false, explicit_notify)]
         pub(super) move_as_picture: Cell<bool>,
+        /// A child that left another `AnimatedContainer` (or a `Departure::remember`) in
+        /// the same main loop turn flies in from where it was (on by default). Off: it
+        /// grows in like any new child while the old container's picture of it fades out
+        /// there, as if the two moves had nothing to do with each other. The receiving
+        /// side decides, because the arrival is drawn here (above this container, in its
+        /// `TransitionLayer`) and only here can it be told whether the old place is
+        /// visible. An explicit departure (`insert_from`, `arrive_with`) still flies: the
+        /// app asked for that move.
+        #[property(get, set = Self::set_accept_arrivals, default = true, explicit_notify)]
+        pub(super) accept_arrivals: Cell<bool>,
         /// Damping ratio of the spring for changes from now on (springs already running
         /// keep theirs), as in `AdwSpringParams`.
         #[property(get, set = Self::set_spring_damping_ratio, minimum = 0.0, maximum = 100.0, default = 0.75, explicit_notify)]
@@ -998,6 +1012,7 @@ mod imp {
                 scale_xalign: Cell::new(0.5),
                 scale_yalign: Cell::new(0.0),
                 move_as_picture: Cell::new(false),
+                accept_arrivals: Cell::new(true),
                 spring_damping_ratio: Cell::new(0.75),
                 spring_mass: Cell::new(1.0),
                 spring_stiffness: Cell::new(300.0),
@@ -1608,6 +1623,12 @@ mod imp {
             }
         }
 
+        fn set_accept_arrivals(&self, value: bool) {
+            if self.accept_arrivals.replace(value) != value {
+                self.obj().notify_accept_arrivals();
+            }
+        }
+
         fn set_spring_damping_ratio(&self, value: f64) {
             self.set_layout_motion(false);
             if self.spring_damping_ratio.replace(value) != value {
@@ -1838,10 +1859,13 @@ mod imp {
             // Coming from another container: start where it was (resolved in the first
             // layout pass). An explicit departure (`arrive_with`, `insert_from`) comes first,
             // then one left for the widget or its model item in this main loop turn.
+            // With `accept-arrivals` off it is taken all the same (the move into this
+            // container used it up) but not used: the child grows in.
             let by_key = [slot.model_item.clone(), Some(widget.clone().upcast::<glib::Object>())]
                 .into_iter()
                 .flatten()
-                .fold(None, |found, key| found.or(crate::departure::claim(&key)));
+                .fold(None, |found, key| found.or(crate::departure::claim(&key)))
+                .filter(|_| self.accept_arrivals.get());
             let explicit = self.arriving.take();
             let explicit_taken = explicit.is_some();
             if let Some(departure) = explicit.or(by_key) {
@@ -4684,7 +4708,8 @@ impl AnimatedContainer {
     /// leaves its old parent. At reduced motion it fades in instead (and a picture of the
     /// old place, if the departure has one, fades out); with animations off it is just
     /// added. Where the old place can't be seen from here (another window, or this
-    /// container shows up only later) it fades in.
+    /// container shows up only later) it fades in. It flies even with `accept-arrivals`
+    /// off: an explicit departure is this move's own opt-in.
     ///
     /// Moving between two `AnimatedContainer`s needs none of this: see
     /// [`move_child_to`](Self::move_child_to).
@@ -4703,7 +4728,8 @@ impl AnimatedContainer {
     /// factory, ...): the first child that joins this container meanwhile starts from
     /// `departure`, as with [`insert_from`](Self::insert_from). Returns that child's item.
     /// For a widget that a model or a factory makes anew in its new place, matched by
-    /// the app (a relm4 component moved from one factory to another).
+    /// the app (a relm4 component moved from one factory to another). Like `insert_from`,
+    /// it flies even with `accept-arrivals` off.
     pub fn arrive_with<F: FnOnce()>(&self, departure: Departure, insert: F) -> Option<AnimatedContainerItem> {
         self.imp().arriving.replace(Some(departure));
         self.imp().arrived.take();
@@ -4716,7 +4742,8 @@ impl AnimatedContainer {
     /// keeping its [`ChildLayout`]: it flies from where it is drawn now, mid-animation
     /// too, with its speed, to its place in `to`, drawn above both containers while it
     /// moves. Keyboard focus in it moves with it. The same as removing it here and adding
-    /// it there in one main loop turn, which also flies. Not for a container bound to a
+    /// it there in one main loop turn, which also flies. With `to`'s `accept-arrivals` off
+    /// it fades out here and grows in there instead. Not for a container bound to a
     /// model: move the item from one model to the other (same item object), which flies
     /// as well.
     pub fn move_child_to(&self, widget: &impl IsA<gtk::Widget>, to: &AnimatedContainer, position: i32) -> Option<AnimatedContainerItem> {
