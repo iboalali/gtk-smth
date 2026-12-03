@@ -134,8 +134,13 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
           Android's `ItemAnimator` animates a `RecyclerView`: **`ListAnimator`** (with the
           pass-through `ListAnimatorModel`), `long-list` demo, tests in
           `gtk-smth/tests/list_animator.rs` and `demos/tests/relm4_list.rs`. Findings below
-    - [ ] Decide with a real app whether a virtualized `AnimatedContainer` is still
-          needed (recommendation in the findings: not for list and grid views)
+    - [x] Decided 2026-12-03: no virtualized `AnimatedContainer` of our own for now.
+          Long lists and grids use a stock `GtkListView` / `GtkGridView` with
+          `ListAnimator`; relying on allocating GTK's row widgets from outside is
+          accepted. Revisit only if an app needs a virtualized custom layout, drag to
+          reorder in a long list, or builder-factory rows
+    - [ ] No release for this yet (decided 2026-12-03): more implementation first, then
+          `v0.2.0`
 
 - [x] **Springs on their own.** `gtk_smth::spring`: `Spring` (one number),
       `SpringValue<T>` stepped by time for canvases that drive many values from one
@@ -440,6 +445,12 @@ is acceptable (an upstream GTK API for item animations would make it safe)
       frame is usable from them). Publish the results in the "Numbers" section of the
       fork's README ([iboalali/pango](https://github.com/iboalali/pango), branch
       `shape-cache`) as well as in [shaping-cache.md](shaping-cache.md)
+- [ ] Let GTK know (a note, no merge request, written by hand like the Pango note): the
+      stock 4.22 bug where splicing thousands of items so the anchored row moves far away
+      leaves a `GtkListView` blank until it is scrolled 1 px (reproduces without
+      gtk-smth; reproduction kept locally), and a request for an official hook for item
+      animations in `GtkListView` / `GtkGridView`, so `ListAnimator` needn't allocate
+      GTK's private row widgets from outside
 - [ ] Let upstream know: once the open items are done, post a short note on GNOME/pango
       (an issue or a comment) that the fork exists, what it changes and the numbers,
       disclosing AI assistance. No merge request (decided 2026-12-01): GTK's rules expect
