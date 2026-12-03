@@ -111,6 +111,8 @@ mod imp {
         pub(super) selected: Cell<bool>,
         /// Filtered out by the container's filter function.
         pub(super) filtered: Cell<bool>,
+        /// Hidden by the container's layout (`AnimatedLayoutManagerImpl::hides_child`).
+        pub(super) layout_hidden: Cell<bool>,
         /// What the container's layout wants (selection, reordering).
         pub(super) features: Cell<crate::layout_manager::LayoutFeatures>,
         /// The role the container's layout gives it.
@@ -127,6 +129,7 @@ mod imp {
                 featured: Cell::new(false),
                 selected: Cell::new(false),
                 filtered: Cell::new(false),
+                layout_hidden: Cell::new(false),
                 features: Cell::new(crate::layout_manager::LayoutFeatures::all()),
                 role: Cell::new(gtk::AccessibleRole::ListItem),
                 visible_handler: RefCell::default(),
@@ -252,7 +255,7 @@ mod imp {
         /// Laid out when the child is visible and the filter keeps it.
         pub(super) fn update_child_visible(&self) {
             let child_visible = self.child.borrow().as_ref().is_none_or(|c| c.is_visible());
-            let shown = child_visible && !self.filtered.get();
+            let shown = child_visible && !self.filtered.get() && !self.layout_hidden.get();
             let obj = self.obj();
             obj.set_child_visible(shown);
             // `child-visible` alone keeps a widget in the accessibility tree
@@ -436,6 +439,21 @@ impl AnimatedContainerItem {
     /// Only the container calls this; true if it changed.
     pub(crate) fn set_filtered(&self, filtered: bool) -> bool {
         if self.imp().filtered.replace(filtered) == filtered {
+            return false;
+        }
+        self.imp().update_child_visible();
+        true
+    }
+
+    /// Hidden by the container's layout (a collapsed group, say; see
+    /// `AnimatedLayoutManagerImpl::hides_child`): it takes no space.
+    pub fn is_hidden_by_layout(&self) -> bool {
+        self.imp().layout_hidden.get()
+    }
+
+    /// Only the container calls this; true if it changed.
+    pub(crate) fn set_layout_hidden(&self, hidden: bool) -> bool {
+        if self.imp().layout_hidden.replace(hidden) == hidden {
             return false;
         }
         self.imp().update_child_visible();

@@ -151,7 +151,8 @@ pub use animated_container_item::AnimatedContainerItem;
 pub use fast_label::FastLabel;
 pub use layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerClass, Arrangement, ChildPlacement, ChildTransform, LayoutChildren,
-    LayoutFeatures, Navigation, NavigationContext, Rect, default_navigate,
+    DecorationContext, DragPosition, LayoutFeatures, Navigation, NavigationContext, Rect, ReorderContext, ReorderKind,
+    default_navigate, default_reorder_target,
 };
 pub use layouts::{ChildLayout, TileLayoutKind};
 pub use list_animator::ListAnimator;

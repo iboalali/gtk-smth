@@ -427,6 +427,98 @@ fn nearest_across(rects: &[Option<Rect>], shown: &[usize], from: usize, back: bo
         .map(|(n, _)| n)
 }
 
+/// What a reorder asks the layout: where the moving child goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReorderKind {
+    /// A drag: the child is drawn at `drawn` (after [`drag_position`](AnimatedLayoutManagerImpl::drag_position)),
+    /// the pointer is at `pointer` (container coordinates). `last_swap` is the child it
+    /// last took the place of, for the default rule's hysteresis.
+    Drag {
+        /// Where the dragged child is drawn (or would be, for `drag_position`).
+        drawn: Rect,
+        /// The pointer.
+        pointer: (f64, f64),
+        /// The child (an index into all children) it last swapped with, if the pointer
+        /// hasn't left it since.
+        last_swap: Option<usize>,
+    },
+    /// A keyboard step (Alt+Shift+arrows, or a layout's own keys). `navigated` is what
+    /// [`navigate`](AnimatedLayoutManagerImpl::navigate) answers for it, as an index into
+    /// all children: the default target.
+    Step {
+        /// The step.
+        step: Navigation,
+        /// The default target.
+        navigated: Option<usize>,
+    },
+}
+
+/// What [`reorder_target`](AnimatedLayoutManagerImpl::reorder_target) and
+/// [`drag_position`](AnimatedLayoutManagerImpl::drag_position) get. Unlike
+/// [`NavigationContext`], indices are into *all* the container's children, in child order
+/// (the `reorder` signal's positions), so a layout can move a child past children it
+/// hides (a collapsed group). Rectangles are final places in container coordinates,
+/// mirrored for right to left; `None` for children that take no space.
+pub struct ReorderContext<'a> {
+    /// Every child's item, in child order.
+    pub items: &'a [AnimatedContainerItem],
+    /// Every child's final box (`None`: takes no space).
+    pub rects: &'a [Option<Rect>],
+    /// The child being moved.
+    pub moving: usize,
+    /// A drag or a keyboard step.
+    pub kind: ReorderKind,
+    /// Right to left.
+    pub rtl: bool,
+    /// The part of the container the scrolling view shows (all of it outside one).
+    pub visible: Rect,
+}
+
+/// The default reorder rule: a drag takes the place of the child whose final box is under
+/// the pointer (and not again the one it just swapped with, until the pointer leaves it);
+/// a keyboard step goes where `navigate` says.
+pub fn default_reorder_target(cx: &ReorderContext) -> Option<usize> {
+    match cx.kind {
+        ReorderKind::Step { navigated, .. } => navigated,
+        ReorderKind::Drag { pointer, last_swap, .. } => {
+            let hovered = cx.rects.iter().position(|r| r.is_some_and(|r| r.contains(pointer.0, pointer.1)))?;
+            if hovered == cx.moving {
+                return None;
+            }
+            Some(if last_swap == Some(hovered) { cx.moving } else { hovered })
+        }
+    }
+}
+
+/// Where a dragged child goes, [`drag_position`](AnimatedLayoutManagerImpl::drag_position)'s answer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DragPosition {
+    /// Drawn with its top left corner here (container coordinates).
+    At(f64, f64),
+    /// Dragged out of the container: the container ends the drag (the child settles in
+    /// its place) and emits `drag-out`, where the app can start a drag and drop or move the
+    /// child elsewhere.
+    Out,
+    /// This child can't be dragged (asked when a drag would start).
+    Refuse,
+}
+
+/// What [`snapshot_below`](AnimatedLayoutManagerImpl::snapshot_below) gets: where the
+/// children are drawn *now* (mid-animation), in container coordinates (mirrored for right
+/// to left), for decorations that follow them, like `RecyclerView.ItemDecoration`.
+pub struct DecorationContext<'a> {
+    /// The children that take space, as `LayoutChildren` has them.
+    pub items: &'a [AnimatedContainerItem],
+    /// Where each is drawn now: box, transform, opacity.
+    pub drawn: &'a [ChildPlacement],
+    /// Right to left.
+    pub rtl: bool,
+    /// The container's size.
+    pub width: f64,
+    /// The container's height.
+    pub height: f64,
+}
+
 /// Minimum and natural size with no size given, per orientation (once measured).
 type PlainSizes = [Option<(i32, i32)>; 2];
 
@@ -592,6 +684,16 @@ pub struct AnimatedLayoutManagerClass {
     features: Option<fn(&AnimatedLayoutManager) -> LayoutFeatures>,
     mirrors_itself: Option<fn(&AnimatedLayoutManager) -> bool>,
     scroll_margins: Option<MarginsFn>,
+    attached: Option<fn(&AnimatedLayoutManager, &AnimatedContainer)>,
+    detached: Option<fn(&AnimatedLayoutManager, &AnimatedContainer)>,
+    hides_child: Option<fn(&AnimatedLayoutManager, &AnimatedContainerItem) -> bool>,
+    child_role_for: Option<fn(&AnimatedLayoutManager, &AnimatedContainerItem) -> gtk::AccessibleRole>,
+    enter_rect: Option<fn(&AnimatedLayoutManager, Rect) -> Rect>,
+    exit_rect: Option<fn(&AnimatedLayoutManager, Rect) -> Option<Rect>>,
+    reorder_target: Option<fn(&AnimatedLayoutManager, &ReorderContext) -> Option<usize>>,
+    drag_position: Option<fn(&AnimatedLayoutManager, &ReorderContext) -> DragPosition>,
+    snapshot_below: Option<fn(&AnimatedLayoutManager, &DecorationContext, &gtk::Snapshot)>,
+    scroll_animated: Option<fn(&AnimatedLayoutManager) -> bool>,
 }
 
 unsafe impl ClassStruct for AnimatedLayoutManagerClass {
@@ -669,6 +771,80 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
     fn scroll_margins(&self) -> (f64, f64) {
         self.parent_scroll_margins()
     }
+
+    /// The layout was set on `container` (it serves one container at a time): install
+    /// what it needs on it, such as event controllers (pointer tracking, keyboard
+    /// shortcuts) or signal handlers. Default nothing.
+    fn attached(&self, container: &AnimatedContainer) {
+        self.parent_attached(container)
+    }
+
+    /// The layout was taken off `container` (another layout was set, or the container
+    /// went away): remove what `attached` installed. Default nothing.
+    fn detached(&self, container: &AnimatedContainer) {
+        self.parent_detached(container)
+    }
+
+    /// Whether the layout hides this child (a collapsed group, say). A hidden child is
+    /// treated like one the filter function filtered out: it fades away, takes no space,
+    /// leaves keyboard navigation and the accessibility tree, and focus in it moves on;
+    /// shown again it grows back. Asked for every child whenever the layout says
+    /// `layout_changed` or `features_changed`, and when a child is added. Default false.
+    fn hides_child(&self, item: &AnimatedContainerItem) -> bool {
+        self.parent_hides_child(item)
+    }
+
+    /// The accessible role of this child; default
+    /// [`child_accessible_role`](Self::child_accessible_role). Asked when a child is added
+    /// and on `features_changed`.
+    fn child_accessible_role_for(&self, item: &AnimatedContainerItem) -> gtk::AccessibleRole {
+        self.parent_child_accessible_role_for(item)
+    }
+
+    /// Where a new child starts (at full motion), from its final box (layout coordinates,
+    /// before mirroring). Default: at its final place with no height, so it grows down.
+    /// A row of tabs grows them sideways (no width).
+    fn enter_rect(&self, rect: Rect) -> Rect {
+        self.parent_enter_rect(rect)
+    }
+
+    /// Where a removed (or hidden) child's picture goes while it fades (at full motion),
+    /// from where it is drawn (layout coordinates, before mirroring): the picture is
+    /// clipped to a box that animates there. `None` (default): it shrinks around its
+    /// centre while it fades.
+    fn exit_rect(&self, rect: Rect) -> Option<Rect> {
+        self.parent_exit_rect(rect)
+    }
+
+    /// Where a child being reordered goes (an index into all children, in child order;
+    /// `None` or its own index: it stays). Asked on every pointer motion of a drag and for
+    /// keyboard steps; the container asks for the move through the `reorder` signal.
+    /// Default [`default_reorder_target`].
+    fn reorder_target(&self, cx: &ReorderContext) -> Option<usize> {
+        self.parent_reorder_target(cx)
+    }
+
+    /// Where a dragged child is drawn, from where the pointer puts it
+    /// (`ReorderKind::Drag::drawn`): the layout can keep it on an axis or inside an area,
+    /// say it was dragged out ([`DragPosition::Out`]), or refuse to drag this child (asked
+    /// when a drag would start). Default: where the pointer puts it.
+    fn drag_position(&self, cx: &ReorderContext) -> DragPosition {
+        self.parent_drag_position(cx)
+    }
+
+    /// Draw decorations under the children (separators, a group's colour), where the
+    /// children are drawn now. Default nothing. Ask for a redraw with `queue_draw` on the
+    /// container when what they depend on changes outside a layout pass.
+    fn snapshot_below(&self, cx: &DecorationContext, snapshot: &gtk::Snapshot) {
+        self.parent_snapshot_below(cx, snapshot)
+    }
+
+    /// Whether scrolling a child into view (focus, `scroll_to`) animates (at full motion).
+    /// Default false: it jumps, like stock containers. With true, set the viewport's
+    /// `scroll-to-focus` off so GTK doesn't jump first; the container scrolls anyway.
+    fn scroll_animated(&self) -> bool {
+        self.parent_scroll_animated()
+    }
 }
 
 /// Chaining up to the parent class's implementation.
@@ -723,6 +899,56 @@ pub trait AnimatedLayoutManagerImplExt: AnimatedLayoutManagerImpl {
     fn parent_scroll_margins(&self) -> (f64, f64) {
         (parent_class_of::<Self>().scroll_margins.expect("vfunc"))(&manager_of(self))
     }
+
+    /// The parent class's `attached`.
+    fn parent_attached(&self, container: &AnimatedContainer) {
+        (parent_class_of::<Self>().attached.expect("vfunc"))(&manager_of(self), container)
+    }
+
+    /// The parent class's `detached`.
+    fn parent_detached(&self, container: &AnimatedContainer) {
+        (parent_class_of::<Self>().detached.expect("vfunc"))(&manager_of(self), container)
+    }
+
+    /// The parent class's `hides_child`.
+    fn parent_hides_child(&self, item: &AnimatedContainerItem) -> bool {
+        (parent_class_of::<Self>().hides_child.expect("vfunc"))(&manager_of(self), item)
+    }
+
+    /// The parent class's `child_accessible_role_for`.
+    fn parent_child_accessible_role_for(&self, item: &AnimatedContainerItem) -> gtk::AccessibleRole {
+        (parent_class_of::<Self>().child_role_for.expect("vfunc"))(&manager_of(self), item)
+    }
+
+    /// The parent class's `enter_rect`.
+    fn parent_enter_rect(&self, rect: Rect) -> Rect {
+        (parent_class_of::<Self>().enter_rect.expect("vfunc"))(&manager_of(self), rect)
+    }
+
+    /// The parent class's `exit_rect`.
+    fn parent_exit_rect(&self, rect: Rect) -> Option<Rect> {
+        (parent_class_of::<Self>().exit_rect.expect("vfunc"))(&manager_of(self), rect)
+    }
+
+    /// The parent class's `reorder_target`.
+    fn parent_reorder_target(&self, cx: &ReorderContext) -> Option<usize> {
+        (parent_class_of::<Self>().reorder_target.expect("vfunc"))(&manager_of(self), cx)
+    }
+
+    /// The parent class's `drag_position`.
+    fn parent_drag_position(&self, cx: &ReorderContext) -> DragPosition {
+        (parent_class_of::<Self>().drag_position.expect("vfunc"))(&manager_of(self), cx)
+    }
+
+    /// The parent class's `snapshot_below`.
+    fn parent_snapshot_below(&self, cx: &DecorationContext, snapshot: &gtk::Snapshot) {
+        (parent_class_of::<Self>().snapshot_below.expect("vfunc"))(&manager_of(self), cx, snapshot)
+    }
+
+    /// The parent class's `scroll_animated`.
+    fn parent_scroll_animated(&self) -> bool {
+        (parent_class_of::<Self>().scroll_animated.expect("vfunc"))(&manager_of(self))
+    }
 }
 
 /// The parent class of `T`'s class.
@@ -757,6 +983,16 @@ unsafe impl<T: AnimatedLayoutManagerImpl> IsSubclassable<T> for AnimatedLayoutMa
         klass.features = Some(|o| imp_of::<T>(o).features());
         klass.mirrors_itself = Some(|o| imp_of::<T>(o).mirrors_itself());
         klass.scroll_margins = Some(|o| imp_of::<T>(o).scroll_margins());
+        klass.attached = Some(|o, c| imp_of::<T>(o).attached(c));
+        klass.detached = Some(|o, c| imp_of::<T>(o).detached(c));
+        klass.hides_child = Some(|o, i| imp_of::<T>(o).hides_child(i));
+        klass.child_role_for = Some(|o, i| imp_of::<T>(o).child_accessible_role_for(i));
+        klass.enter_rect = Some(|o, r| imp_of::<T>(o).enter_rect(r));
+        klass.exit_rect = Some(|o, r| imp_of::<T>(o).exit_rect(r));
+        klass.reorder_target = Some(|o, cx| imp_of::<T>(o).reorder_target(cx));
+        klass.drag_position = Some(|o, cx| imp_of::<T>(o).drag_position(cx));
+        klass.snapshot_below = Some(|o, cx, s| imp_of::<T>(o).snapshot_below(cx, s));
+        klass.scroll_animated = Some(|o| imp_of::<T>(o).scroll_animated());
     }
 }
 
@@ -805,6 +1041,43 @@ mod defaults {
     pub(super) fn scroll_margins(_: &AnimatedLayoutManager) -> (f64, f64) {
         (0.0, 0.0)
     }
+
+    pub(super) fn attached(_: &AnimatedLayoutManager, _: &AnimatedContainer) {}
+
+    pub(super) fn detached(_: &AnimatedLayoutManager, _: &AnimatedContainer) {}
+
+    pub(super) fn hides_child(_: &AnimatedLayoutManager, _: &AnimatedContainerItem) -> bool {
+        false
+    }
+
+    pub(super) fn child_role_for(o: &AnimatedLayoutManager, _: &AnimatedContainerItem) -> gtk::AccessibleRole {
+        o.child_accessible_role()
+    }
+
+    pub(super) fn enter_rect(_: &AnimatedLayoutManager, r: Rect) -> Rect {
+        Rect { h: 0.0, ..r }
+    }
+
+    pub(super) fn exit_rect(_: &AnimatedLayoutManager, _: Rect) -> Option<Rect> {
+        None
+    }
+
+    pub(super) fn reorder_target(_: &AnimatedLayoutManager, cx: &ReorderContext) -> Option<usize> {
+        default_reorder_target(cx)
+    }
+
+    pub(super) fn drag_position(_: &AnimatedLayoutManager, cx: &ReorderContext) -> DragPosition {
+        match cx.kind {
+            ReorderKind::Drag { drawn, .. } => DragPosition::At(drawn.x, drawn.y),
+            ReorderKind::Step { .. } => DragPosition::Refuse,
+        }
+    }
+
+    pub(super) fn snapshot_below(_: &AnimatedLayoutManager, _: &DecorationContext, _: &gtk::Snapshot) {}
+
+    pub(super) fn scroll_animated(_: &AnimatedLayoutManager) -> bool {
+        false
+    }
 }
 
 impl imp::AnimatedLayoutManager {
@@ -819,6 +1092,16 @@ impl imp::AnimatedLayoutManager {
         klass.features = Some(defaults::features);
         klass.mirrors_itself = Some(defaults::mirrors_itself);
         klass.scroll_margins = Some(defaults::scroll_margins);
+        klass.attached = Some(defaults::attached);
+        klass.detached = Some(defaults::detached);
+        klass.hides_child = Some(defaults::hides_child);
+        klass.child_role_for = Some(defaults::child_role_for);
+        klass.enter_rect = Some(defaults::enter_rect);
+        klass.exit_rect = Some(defaults::exit_rect);
+        klass.reorder_target = Some(defaults::reorder_target);
+        klass.drag_position = Some(defaults::drag_position);
+        klass.snapshot_below = Some(defaults::snapshot_below);
+        klass.scroll_animated = Some(defaults::scroll_animated);
     }
 }
 
@@ -888,6 +1171,56 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
     /// Room kept around a child scrolled into view.
     fn scroll_margins(&self) -> (f64, f64) {
         (class_of(self.upcast_ref()).scroll_margins.expect("vfunc"))(self.upcast_ref())
+    }
+
+    /// Install what the layout needs on `container` (see [`AnimatedLayoutManagerImpl::attached`]).
+    fn attached(&self, container: &AnimatedContainer) {
+        (class_of(self.upcast_ref()).attached.expect("vfunc"))(self.upcast_ref(), container)
+    }
+
+    /// Remove what `attached` installed.
+    fn detached(&self, container: &AnimatedContainer) {
+        (class_of(self.upcast_ref()).detached.expect("vfunc"))(self.upcast_ref(), container)
+    }
+
+    /// Whether the layout hides this child.
+    fn hides_child(&self, item: &AnimatedContainerItem) -> bool {
+        (class_of(self.upcast_ref()).hides_child.expect("vfunc"))(self.upcast_ref(), item)
+    }
+
+    /// This child's accessible role.
+    fn child_accessible_role_for(&self, item: &AnimatedContainerItem) -> gtk::AccessibleRole {
+        (class_of(self.upcast_ref()).child_role_for.expect("vfunc"))(self.upcast_ref(), item)
+    }
+
+    /// Where a new child starts.
+    fn enter_rect(&self, rect: Rect) -> Rect {
+        (class_of(self.upcast_ref()).enter_rect.expect("vfunc"))(self.upcast_ref(), rect)
+    }
+
+    /// Where a removed child's picture goes, if it is clipped there.
+    fn exit_rect(&self, rect: Rect) -> Option<Rect> {
+        (class_of(self.upcast_ref()).exit_rect.expect("vfunc"))(self.upcast_ref(), rect)
+    }
+
+    /// Where a child being reordered goes.
+    fn reorder_target(&self, cx: &ReorderContext) -> Option<usize> {
+        (class_of(self.upcast_ref()).reorder_target.expect("vfunc"))(self.upcast_ref(), cx).filter(|&n| n < cx.items.len())
+    }
+
+    /// Where a dragged child is drawn.
+    fn drag_position(&self, cx: &ReorderContext) -> DragPosition {
+        (class_of(self.upcast_ref()).drag_position.expect("vfunc"))(self.upcast_ref(), cx)
+    }
+
+    /// Draw decorations under the children.
+    fn snapshot_below(&self, cx: &DecorationContext, snapshot: &gtk::Snapshot) {
+        (class_of(self.upcast_ref()).snapshot_below.expect("vfunc"))(self.upcast_ref(), cx, snapshot)
+    }
+
+    /// Whether scrolling a child into view animates.
+    fn scroll_animated(&self) -> bool {
+        (class_of(self.upcast_ref()).scroll_animated.expect("vfunc"))(self.upcast_ref())
     }
 
     /// The container this layout is set on, if any (a layout serves one container).

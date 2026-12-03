@@ -135,8 +135,8 @@ use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 pub use crate::animated_container_item::AnimatedContainerItem;
 pub use crate::layout_manager::Rect;
 use crate::layout_manager::{
-    AnimatedLayoutManager, AnimatedLayoutManagerExt, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures,
-    Navigation, NavigationContext,
+    AnimatedLayoutManager, AnimatedLayoutManagerExt, Arrangement, ChildPlacement, ChildTransform, DecorationContext, DragPosition,
+    LayoutChildren, LayoutFeatures, Navigation, NavigationContext, ReorderContext, ReorderKind,
 };
 use crate::channel::Channel;
 use crate::motion::{AnimationClock, Curve, EasingPreset, MotionLevel};
@@ -397,6 +397,20 @@ struct Ghost {
     z: i32,
     current: Rect,
     current_shown: f64,
+    /// The layout's `exit_rect`: the picture is clipped to a box (x, y, w, h) animating
+    /// there, and doesn't fade or shrink.
+    clip: Option<[Channel; 4]>,
+    current_clip: Option<Rect>,
+}
+
+impl Ghost {
+    fn clip_at(&self, now: f64) -> Option<Rect> {
+        self.clip.as_ref().map(|c| Rect::new(c[0].value(now), c[1].value(now), c[2].value(now).max(0.0), c[3].value(now).max(0.0)))
+    }
+
+    fn settled(&self, now: f64) -> bool {
+        self.shown.is_settled(now) && self.clip.as_ref().is_none_or(|c| c.iter().all(|c| c.is_settled(now)))
+    }
 }
 
 /// A child taken out by its model in this main loop turn. If the same model item comes
@@ -458,6 +472,8 @@ struct ReorderDrag {
     from: usize,
     /// The child it last took the place of; no swapping back until the pointer leaves it.
     last_swap: Option<AnimatedContainerItem>,
+    /// Its size when the drag started.
+    size: (f64, f64),
 }
 
 /// Autoscroll while a rubber band or a drag is past the view's edge: pixels per frame
@@ -467,6 +483,16 @@ struct Autoscroll {
     /// Horizontal and vertical.
     speed: (f64, f64),
     tick: Option<gtk::TickCallbackId>,
+}
+
+/// A smooth scroll: the adjustment, its value on the container's curve (time from
+/// `start`), the value last set, and the tick.
+pub(super) struct ScrollAnimation {
+    adjustment: gtk::Adjustment,
+    value: Channel,
+    start: std::time::Instant,
+    set: f64,
+    tick: gtk::TickCallbackId,
 }
 
 /// Snap scrolling: the adjustment watched, a pending check after scrolling stops, and a
@@ -669,6 +695,8 @@ mod imp {
         pub(super) extent_watch: RefCell<Vec<(gtk::Adjustment, glib::SignalHandlerId)>>,
         /// Snap scrolling (see `Arrangement::snap`).
         pub(super) snap: RefCell<SnapState>,
+        /// A smooth scroll to a child (the layout's `scroll_animated`).
+        pub(super) scroll_anim: RefCell<Option<ScrollAnimation>>,
         /// Animation clock. Advances only while something moves.
         pub(super) clock: RefCell<AnimationClock>,
         pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
@@ -728,6 +756,7 @@ mod imp {
                 measuring: Cell::new(false),
                 extent_watch: RefCell::default(),
                 snap: RefCell::default(),
+                scroll_anim: RefCell::default(),
                 clock: RefCell::new(AnimationClock::new()),
                 tick: RefCell::default(),
                 moving: Cell::new(false),
@@ -835,6 +864,15 @@ mod imp {
                         .build(),
                     // The set of selected children changed.
                     Signal::builder("selected-children-changed").run_first().build(),
+                    // A dragged child was dragged out of the container (the layout's
+                    // `drag_position` said so): the drag has ended and the child is back in
+                    // its place. The app can start a drag and drop from here, or move the
+                    // child elsewhere. Arguments: the item, the pointer (container
+                    // coordinates).
+                    Signal::builder("drag-out")
+                        .param_types([AnimatedContainerItem::static_type(), f64::static_type(), f64::static_type()])
+                        .run_last()
+                        .build(),
                     // Keybinding signals, like `GtkFlowBox`'s.
                     Signal::builder("move-cursor")
                         .param_types([gtk::MovementStep::static_type(), i32::static_type(), bool::static_type(), bool::static_type()])
@@ -1019,11 +1057,14 @@ mod imp {
             if let Some(id) = self.tick.take() {
                 id.remove();
             }
+            self.stop_scroll_animation();
             self.set_snap(None, Vec::new());
             for (adjustment, handler) in self.extent_watch.take() {
                 adjustment.disconnect(handler);
             }
-            self.layout.borrow().set_container(None);
+            let layout = self.layout.borrow().clone();
+            layout.detached(&self.obj());
+            layout.set_container(None);
             crate::a11y::forget(self.obj().upcast_ref());
             self.rubberband_end(false);
             self.reorder_drag_end(true);
@@ -1128,6 +1169,7 @@ mod imp {
             self.rubberband_end(false);
             self.reorder_drag_end(true);
             let old = self.layout.replace(layout.clone());
+            old.detached(&self.obj());
             old.set_container(None);
             self.measure_extent.set([None, None]);
             self.attach_layout(&layout);
@@ -1139,6 +1181,7 @@ mod imp {
         /// `layout` serves this container now: apply what it wants.
         pub(super) fn attach_layout(&self, layout: &AnimatedLayoutManager) {
             layout.set_container(Some(&self.obj()));
+            layout.attached(&self.obj());
             self.apply_layout_features();
         }
 
@@ -1186,14 +1229,12 @@ mod imp {
             if self.role.replace(role) != role {
                 crate::a11y::set_role(obj.upcast_ref(), role, obj.is_visible(), &|| self.reapply_accessible());
             }
-            let child_role = layout.child_accessible_role();
-            let child_role_changed = self.child_role.replace(child_role) != child_role;
+            self.child_role.set(layout.child_accessible_role());
             for item in self.items() {
                 item.set_layout_features(features);
-                if child_role_changed {
-                    item.apply_role(child_role);
-                }
+                item.apply_role(layout.child_accessible_role_for(&item));
             }
+            self.apply_layout_hidden();
             // Positions in the set are told again on the next layout pass.
             self.a11y_items.borrow_mut().clear();
             self.content_changed();
@@ -1387,6 +1428,12 @@ mod imp {
             Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
         }
 
+        /// Whether the container mirrors its layout's result (right to left, and the layout
+        /// doesn't mirror itself).
+        fn mirrored(&self) -> bool {
+            self.obj().direction() == gtk::TextDirection::Rtl && !self.layout.borrow().mirrors_itself()
+        }
+
         pub(super) fn index_of(&self, widget: &gtk::Widget) -> Option<usize> {
             self.slots.borrow().iter().position(|s| s.matches(widget))
         }
@@ -1423,8 +1470,10 @@ mod imp {
             let obj = self.obj();
             let (item, widget) = (slot.item.clone(), slot.widget.clone());
             // What the layout wants, before it joins (its role can still be set then).
+            let layout = self.layout.borrow().clone();
             item.set_layout_features(self.features.get());
-            item.apply_role(self.child_role.get());
+            item.apply_role(layout.child_accessible_role_for(&item));
+            item.set_layout_hidden(layout.hides_child(&item));
 
             // Added back while its ghost is still fading: carry on from there (unless the
             // filter hides it, then the ghost fades on).
@@ -1557,7 +1606,29 @@ mod imp {
             let image = crate::list_animator::to_texture(&picture, w, h, scale, item.upcast_ref()).unwrap_or(picture);
             let now = self.now();
             let mut shown = slot.shown.clone();
-            shown.retarget(self.fade_curve(), now, 0.0);
+            // The layout may say where the picture goes (clipped to a box animating there,
+            // like a closing tab narrowing to nothing); otherwise it fades.
+            let clip = (level == MotionLevel::Full)
+                .then(|| {
+                    let width = self.obj().width() as f64;
+                    let mirror = self.mirrored();
+                    let flip = |r: Rect| if mirror { Rect { x: width - r.x - r.w, ..r } } else { r };
+                    let layout = self.layout.borrow().clone();
+                    layout.exit_rect(flip(slot.current)).map(flip)
+                })
+                .flatten()
+                .map(|to| {
+                    let from = slot.current;
+                    let curve = self.curve();
+                    let mut c = [from.x, from.y, from.w, from.h].map(Channel::at_rest);
+                    for (channel, target) in c.iter_mut().zip([to.x, to.y, to.w, to.h]) {
+                        channel.retarget(curve, now, target);
+                    }
+                    c
+                });
+            if clip.is_none() {
+                shown.retarget(self.fade_curve(), now, 0.0);
+            }
             self.ghosts.borrow_mut().push(Ghost {
                 widget: slot.widget.downgrade(),
                 image,
@@ -1574,6 +1645,8 @@ mod imp {
                 z: slot.z,
                 current: slot.current,
                 current_shown: slot.current_shown,
+                current_clip: clip.as_ref().map(|_| slot.current),
+                clip,
             });
             self.clock.borrow_mut().started();
             self.moving.set(true);
@@ -1592,10 +1665,21 @@ mod imp {
         fn adopt_ghost(&self, slot: &mut Slot, ghost: Ghost) {
             let now = self.now();
             self.clock.borrow_mut().started();
-            slot.x = ghost.x;
-            slot.y = ghost.y;
-            slot.w = Channel::at_rest(ghost.w);
-            slot.h = Channel::at_rest(ghost.h);
+            match ghost.clip {
+                // It was narrowing to its exit box: carry on from the box as it is now.
+                Some([x, y, w, h]) => {
+                    slot.x = x;
+                    slot.y = y;
+                    slot.w = w;
+                    slot.h = h;
+                }
+                None => {
+                    slot.x = ghost.x;
+                    slot.y = ghost.y;
+                    slot.w = Channel::at_rest(ghost.w);
+                    slot.h = Channel::at_rest(ghost.h);
+                }
+            }
             slot.shrink = ghost.shrink;
             slot.tf = ghost.tf;
             slot.origin = ghost.origin;
@@ -1614,7 +1698,30 @@ mod imp {
 
         fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
-            // Ghosts are drawn first, under everything else.
+            // The layout's decorations, under everything else.
+            {
+                let slots = self.slots.borrow();
+                if !slots.is_empty() {
+                    let shown: Vec<&Slot> = slots.iter().filter(|s| s.placed && s.item.is_laid_out()).collect();
+                    let items: Vec<AnimatedContainerItem> = shown.iter().map(|s| s.item.clone()).collect();
+                    let drawn: Vec<ChildPlacement> = shown
+                        .iter()
+                        .map(|s| ChildPlacement { rect: s.current, transform: s.current_tf, opacity: s.current_opacity * fade(s.current_shown).0, z: s.z })
+                        .collect();
+                    drop(shown);
+                    drop(slots);
+                    let cx = DecorationContext {
+                        items: &items,
+                        drawn: &drawn,
+                        rtl: obj.direction() == gtk::TextDirection::Rtl,
+                        width: obj.width() as f64,
+                        height: obj.height() as f64,
+                    };
+                    let layout = self.layout.borrow().clone();
+                    layout.snapshot_below(&cx, snapshot);
+                }
+            }
+            // Then the pictures of removed children, under the children.
             for ghost in self.ghosts.borrow().iter() {
                 let (fade_opacity, scale) = fade(ghost.current_shown);
                 let scale = if ghost.shrink { scale } else { 1.0 };
@@ -1623,6 +1730,12 @@ mod imp {
                     continue;
                 }
                 let r = ghost.current;
+                if let Some(c) = ghost.current_clip {
+                    if c.w <= 0.0 || c.h <= 0.0 {
+                        continue;
+                    }
+                    snapshot.push_clip(&graphene::Rect::new(c.x as f32, c.y as f32, c.w as f32, c.h as f32));
+                }
                 snapshot.save();
                 snapshot.translate(&graphene::Point::new(r.x as f32, r.y as f32));
                 if !ghost.transform.is_identity() {
@@ -1635,6 +1748,9 @@ mod imp {
                 ghost.image.snapshot(snapshot, ghost.w, ghost.h);
                 snapshot.pop();
                 snapshot.restore();
+                if ghost.current_clip.is_some() {
+                    snapshot.pop();
+                }
             }
 
             // In the layout's drawing order; within one level, children at rest first, then
@@ -1767,6 +1883,8 @@ mod imp {
                 last.is_some() && (!external || rearranged || self.resize_animating.get() || (content && mode != gtk::SizeRequestMode::HeightForWidth));
             let level = self.level();
             let animate = level == MotionLevel::Full && changing;
+            let layout = self.layout.borrow().clone();
+            let mirror = self.mirrored();
             // Reduced motion: nothing moves; what changes place crossfades from a picture of
             // where it was to the child where it is now, new children fade in. Only for a
             // change of the content (children, order, spans, the layout or its settings):
@@ -1800,9 +1918,16 @@ mod imp {
                     slot.placed = true;
                     slot.snap_to(&placement);
                     if animate {
-                        // New child: grow from zero height at its final spot.
-                        slot.h = Channel::at_rest(0.0);
-                        slot.h.retarget(p, now, t.h);
+                        // New child: from where the layout says new children start (by
+                        // default its final spot with no height, so it grows down).
+                        let flip = |r: Rect| if mirror { Rect { x: width as f64 - r.x - r.w, ..r } } else { r };
+                        let from = flip(layout.enter_rect(flip(t)));
+                        for (channel, (a, b)) in
+                            [&mut slot.x, &mut slot.y, &mut slot.w, &mut slot.h].into_iter().zip([(from.x, t.x), (from.y, t.y), (from.w, t.w), (from.h, t.h)])
+                        {
+                            *channel = Channel::at_rest(a);
+                            channel.retarget(p, now, b);
+                        }
                         started = true;
                     } else if crossfade && t.intersects(&visible) {
                         // Reduced motion: fade in where it is.
@@ -1949,6 +2074,7 @@ mod imp {
             for ghost in ghosts.iter_mut() {
                 ghost.current = Rect { x: ghost.x.value(now), y: ghost.y.value(now), w: ghost.w, h: ghost.h };
                 ghost.current_shown = ghost.shown.value(now);
+                ghost.current_clip = ghost.clip_at(now);
                 any_moving = true;
             }
             drop(ghosts);
@@ -2268,7 +2394,7 @@ mod imp {
             // Ghosts are drawn by the container itself, so they need a redraw; done
             // ones go.
             let mut ghosts = self.ghosts.borrow_mut();
-            ghosts.retain(|g| !g.shown.is_settled(now));
+            ghosts.retain(|g| !g.settled(now));
             let any_ghosts = !ghosts.is_empty();
             drop(ghosts);
             if any_ghosts {
@@ -2311,22 +2437,32 @@ mod imp {
                 return;
             }
             let Some(item) = obj.focus_child().and_downcast::<AnimatedContainerItem>() else { return };
-            let Some(from) = self.index_of(item.upcast_ref()) else { return };
-            let Some(to) = self.navigate(from, direction, 1, &|_| false) else {
+            if !self.reorder_step(&item, direction) {
                 obj.error_bell();
-                return;
-            };
+            }
+        }
+
+        /// Move `item` one keyboard step (where the layout's `reorder_target` says), through
+        /// `reorder`; announced and scrolled to once it lands. False if it can't move.
+        pub(super) fn reorder_step(&self, item: &AnimatedContainerItem, direction: Navigation) -> bool {
+            let obj = self.obj();
+            let Some(from) = self.index_of(item.upcast_ref()) else { return false };
+            let navigated = self.navigate(from, direction, 1, &|_| false);
+            let parts = self.reorder_parts();
+            let target = self.ask_reorder(&parts, from, ReorderKind::Step { step: direction, navigated }, |layout, cx| layout.reorder_target(cx));
+            let Some(to) = target.filter(|&to| to != from) else { return false };
             // Announced and scrolled to once the move has landed (checked after the
             // next allocation): the container or a handler may do it right away, an app
             // through its model later (relm4 handles the message after this returns),
             // and by moving other children around it (`set_order`).
             self.pending_move.replace(Some((item.clone(), from)));
-            if !obj.emit_by_name::<bool>("reorder", &[&item, &(to as u32)]) {
+            if !obj.emit_by_name::<bool>("reorder", &[item, &(to as u32)]) {
                 // Nobody could move it (a sort function decides the order, or a model the
                 // container can't change and no handler did).
                 self.pending_move.take();
-                obj.error_bell();
+                return false;
             }
+            true
         }
 
         fn announce_position(&self, item: &AnimatedContainerItem) {
@@ -2361,11 +2497,15 @@ mod imp {
             let obj = self.obj();
             let Some(index) = self.index_of(item.upcast_ref()) else { return };
             let Some(rect) = self.final_rects()[index] else { return };
-            let (margin_x, margin_y) = self.layout.borrow().scroll_margins();
+            let layout = self.layout.borrow().clone();
+            let (margin_x, margin_y) = layout.scroll_margins();
+            // A layout that scrolls smoothly asks for `scroll-to-focus` off (so GTK doesn't
+            // jump first) and scrolls anyway.
+            let animated = layout.scroll_animated();
             let mut ancestor = obj.parent();
             while let Some(widget) = ancestor {
                 if let Some(scrollable) = widget.dynamic_cast_ref::<gtk::Scrollable>() {
-                    if widget.downcast_ref::<gtk::Viewport>().is_some_and(|v| !v.is_scroll_to_focus()) {
+                    if !animated && widget.downcast_ref::<gtk::Viewport>().is_some_and(|v| !v.is_scroll_to_focus()) {
                         return;
                     }
                     let Some(p) = obj.compute_point(&widget, &graphene::Point::new(rect.x as f32, rect.y as f32)) else {
@@ -2380,12 +2520,97 @@ mod imp {
                         let margin = spacing.min((adjustment.page_size() - size) / 2.0).max(0.0);
                         if size <= adjustment.page_size() {
                             let start = start + adjustment.value() - margin;
-                            adjustment.clamp_page(start, start + size + 2.0 * margin);
+                            if animated {
+                                self.scroll_smoothly(&adjustment, start, start + size + 2.0 * margin);
+                            } else {
+                                adjustment.clamp_page(start, start + size + 2.0 * margin);
+                            }
                         }
                     }
                     return;
                 }
                 ancestor = widget.parent();
+            }
+        }
+    }
+
+    /// Scrolling smoothly (a layout's `scroll_animated`).
+    impl AnimatedContainer {
+        /// Scroll `adjustment` so that `start..end` is in view, as `clamp_page` does, on the
+        /// container's curve at full motion (at once otherwise). A running scroll animation
+        /// of the same adjustment is retargeted, keeping its speed.
+        pub(super) fn scroll_smoothly(&self, adjustment: &gtk::Adjustment, start: f64, end: f64) {
+            let (value, page) = (adjustment.value(), adjustment.page_size());
+            // Where a running animation is heading counts as where the view is.
+            let heading = self.scroll_anim.borrow().as_ref().filter(|a| &a.adjustment == adjustment).map(|a| a.value.target());
+            let base = heading.unwrap_or(value);
+            let target = if start < base {
+                start
+            } else if end > base + page {
+                end - page
+            } else {
+                base
+            };
+            let target = target.clamp(adjustment.lower(), (adjustment.upper() - page).max(adjustment.lower()));
+            self.animate_scroll(adjustment, target);
+        }
+
+        /// Animate `adjustment` to `target` (at once below full motion).
+        pub(crate) fn animate_scroll(&self, adjustment: &gtk::Adjustment, target: f64) {
+            if !self.animations_enabled() || !self.obj().is_mapped() {
+                self.stop_scroll_animation();
+                adjustment.set_value(target);
+                return;
+            }
+            // No overshoot: a view scrolled past its target and back looks wrong.
+            let curve = self.curve().for_fading();
+            let mut anim = self.scroll_anim.borrow_mut();
+            match anim.as_mut().filter(|a| &a.adjustment == adjustment) {
+                Some(a) => {
+                    let now = a.start.elapsed().as_secs_f64() * self.time_scale.get();
+                    a.value.retarget(curve, now, target);
+                }
+                None => {
+                    let mut value = Channel::at_rest(adjustment.value());
+                    value.retarget(curve, 0.0, target);
+                    if let Some(old) = anim.take() {
+                        old.tick.remove();
+                    }
+                    let tick = self.obj().add_tick_callback(|obj, _| obj.imp().scroll_tick());
+                    *anim = Some(ScrollAnimation { adjustment: adjustment.clone(), value, start: std::time::Instant::now(), set: adjustment.value(), tick });
+                }
+            }
+        }
+
+        fn scroll_tick(&self) -> glib::ControlFlow {
+            let mut guard = self.scroll_anim.borrow_mut();
+            let Some(anim) = guard.as_mut() else { return glib::ControlFlow::Break };
+            // Someone else scrolled (the user): let them.
+            if (anim.adjustment.value() - anim.set).abs() > 0.5 {
+                guard.take();
+                return glib::ControlFlow::Break;
+            }
+            let now = anim.start.elapsed().as_secs_f64() * self.time_scale.get();
+            let done = anim.value.is_settled(now);
+            let value = if done { anim.value.target() } else { anim.value.value(now) };
+            let adjustment = anim.adjustment.clone();
+            if done {
+                guard.take();
+            } else {
+                anim.set = value;
+            }
+            drop(guard);
+            adjustment.set_value(value);
+            if let Some(anim) = self.scroll_anim.borrow_mut().as_mut() {
+                // The adjustment clamps: remember what it took.
+                anim.set = adjustment.value();
+            }
+            if done { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        }
+
+        fn stop_scroll_animation(&self) {
+            if let Some(anim) = self.scroll_anim.take() {
+                anim.tick.remove();
             }
         }
     }
@@ -2988,22 +3213,44 @@ mod imp {
             if item.is_filtered_out() == filtered {
                 return;
             }
+            self.set_item_hidden(item, filtered, &|item, hidden| item.set_filtered(hidden));
+        }
+
+        /// The layout hides or shows children again (`hides_child`): like the filter.
+        pub(super) fn apply_layout_hidden(&self) {
+            let layout = self.layout.borrow().clone();
+            let mut changed = false;
+            for item in self.items() {
+                let hidden = layout.hides_child(&item);
+                if item.is_hidden_by_layout() != hidden {
+                    self.set_item_hidden(&item, hidden, &|item, hidden| item.set_layout_hidden(hidden));
+                    changed = true;
+                }
+            }
+            if changed {
+                self.content_changed();
+            }
+        }
+
+        /// Hide an item (filtered out, or by the layout) or show it again; `set` sets the
+        /// flag. Hidden, it fades away where it is if it was shown; focus in it moves on.
+        fn set_item_hidden(&self, item: &AnimatedContainerItem, hidden: bool, set: &dyn Fn(&AnimatedContainerItem, bool) -> bool) {
             let obj = self.obj();
             let index = self.index_of(item.upcast_ref());
-            if filtered {
+            if hidden {
                 if let Some(index) = index {
                     self.fade_out(&self.slots.borrow()[index]);
                 }
                 let had_focus = obj.focus_child().as_ref() == Some(item.upcast_ref());
                 item.unset_state_flags(gtk::StateFlags::ACTIVE);
-                item.set_filtered(true);
+                set(item, true);
                 if let (true, Some(index)) = (had_focus, index) {
                     self.focus_near(index);
                 }
             } else {
-                item.set_filtered(false);
+                set(item, false);
                 // Back while its picture still fades out: turn around from there.
-                if let Some(index) = index {
+                if let (true, Some(index)) = (item.is_laid_out(), index) {
                     let widget = self.slots.borrow()[index].widget.clone();
                     if let Some(ghost) = self.take_ghost(&widget) {
                         self.adopt_ghost(&mut self.slots.borrow_mut()[index], ghost);
@@ -3057,6 +3304,32 @@ mod imp {
             self.obj().queue_allocate();
         }
 
+        /// What the layout gets to decide a reorder of child `moving` (see
+        /// `ReorderContext`): every item and final box, computed once for both questions of
+        /// a drag step.
+        fn reorder_parts(&self) -> (Vec<AnimatedContainerItem>, Vec<Option<Rect>>) {
+            (self.items(), self.final_rects())
+        }
+
+        fn ask_reorder<R>(
+            &self,
+            parts: &(Vec<AnimatedContainerItem>, Vec<Option<Rect>>),
+            moving: usize,
+            kind: ReorderKind,
+            f: impl FnOnce(&AnimatedLayoutManager, &ReorderContext) -> R,
+        ) -> R {
+            let layout = self.layout.borrow().clone();
+            let cx = ReorderContext {
+                items: &parts.0,
+                rects: &parts.1,
+                moving,
+                kind,
+                rtl: self.obj().direction() == gtk::TextDirection::Rtl,
+                visible: self.visible_rect(),
+            };
+            f(&layout, &cx)
+        }
+
         /// A press at (x, y): on a child of a `reorderable` container, it may become a drag
         /// to reorder. True if it may.
         pub(super) fn reorder_drag_begin(&self, x: f64, y: f64) -> bool {
@@ -3068,6 +3341,13 @@ mod imp {
             let Some(item) = obj.child_at_pos(x, y).filter(|i| i.is_sensitive()) else { return false };
             let Some(from) = self.index_of(item.upcast_ref()) else { return false };
             let item_start = obj.position_of(&item).unwrap_or_default();
+            let size = self.slots.borrow().get(from).map_or((0.0, 0.0), |s| (s.current.w, s.current.h));
+            let drawn = Rect::new(item_start.0, item_start.1, size.0, size.1);
+            let parts = self.reorder_parts();
+            let answer = self.ask_reorder(&parts, from, ReorderKind::Drag { drawn, pointer: (x, y), last_swap: None }, |layout, cx| layout.drag_position(cx));
+            if answer == DragPosition::Refuse {
+                return false;
+            }
             self.reorder_drag.replace(Some(ReorderDrag {
                 item,
                 item_start,
@@ -3076,16 +3356,19 @@ mod imp {
                 active: false,
                 from,
                 last_swap: None,
+                size,
             }));
             true
         }
 
-        /// The pointer is at (x, y). Past the drag threshold the child follows it, on top
-        /// of the others; over another child's place it asks (through `reorder`) to take
-        /// that place, and the others make room. True once it is a drag.
+        /// The pointer is at (x, y). Past the drag threshold the child follows it (where
+        /// the layout's `drag_position` lets it), on top of the others; where the layout's
+        /// `reorder_target` says it takes another place, it asks (through `reorder`) to
+        /// move there, and the others make room. Dragged out (the layout says so), the drag
+        /// ends and `drag-out` is emitted. True once it is a drag.
         pub(super) fn reorder_drag_update(&self, x: f64, y: f64) -> bool {
             let obj = self.obj();
-            let (item, position) = {
+            let (item, proposed, size) = {
                 let mut guard = self.reorder_drag.borrow_mut();
                 let Some(drag) = guard.as_mut() else { return false };
                 drag.pointer = (x, y);
@@ -3097,23 +3380,44 @@ mod imp {
                     drag.active = true;
                     drag.item.add_css_class("dragging");
                 }
-                (drag.item.clone(), (drag.item_start.0 + dx, drag.item_start.1 + dy))
+                (drag.item.clone(), (drag.item_start.0 + dx, drag.item_start.1 + dy), drag.size)
+            };
+            let Some(index) = self.index_of(item.upcast_ref()) else { return true };
+            let last_swap = self.reorder_drag.borrow().as_ref().and_then(|d| d.last_swap.clone()).and_then(|l| self.index_of(l.upcast_ref()));
+            let drawn = Rect::new(proposed.0, proposed.1, size.0, size.1);
+            let parts = self.reorder_parts();
+            let answer = self.ask_reorder(&parts, index, ReorderKind::Drag { drawn, pointer: (x, y), last_swap }, |layout, cx| layout.drag_position(cx));
+            let position = match answer {
+                DragPosition::At(px, py) => (px, py),
+                DragPosition::Refuse => self.slots.borrow()[index].pinned.unwrap_or(proposed),
+                DragPosition::Out => {
+                    // Out of the container: the drag ends here (the child settles in its
+                    // place), and the app can take it from there. No rubber band from this
+                    // press either.
+                    self.rubberband_cancelled.set(true);
+                    self.reorder_drag_end(true);
+                    obj.emit_by_name::<()>("drag-out", &[&item, &x, &y]);
+                    return true;
+                }
             };
             self.set_pinned(&item, Some(position));
             self.update_autoscroll();
 
-            let hovered = obj.child_at_slot(x, y).and_then(|w| obj.item_for(&w)).filter(|h| h != &item);
-            let mut guard = self.reorder_drag.borrow_mut();
-            let Some(drag) = guard.as_mut() else { return true };
-            match hovered {
-                None => drag.last_swap = None,
-                Some(h) if drag.last_swap.as_ref() == Some(&h) => {}
-                Some(h) => {
-                    drag.last_swap = Some(h.clone());
-                    drop(guard);
-                    if let Some(to) = self.index_of(h.upcast_ref()) {
-                        obj.emit_by_name::<bool>("reorder", &[&item, &(to as u32)]);
+            let drawn = Rect::new(position.0, position.1, size.0, size.1);
+            let target = self.ask_reorder(&parts, index, ReorderKind::Drag { drawn, pointer: (x, y), last_swap }, |layout, cx| layout.reorder_target(cx));
+            match target {
+                None => {
+                    if let Some(drag) = self.reorder_drag.borrow_mut().as_mut() {
+                        drag.last_swap = None;
                     }
+                }
+                Some(to) if to == index => {}
+                Some(to) => {
+                    let swapped = self.slots.borrow().get(to).map(|s| s.item.clone());
+                    if let Some(drag) = self.reorder_drag.borrow_mut().as_mut() {
+                        drag.last_swap = swapped;
+                    }
+                    obj.emit_by_name::<bool>("reorder", &[&item, &(to as u32)]);
                 }
             }
             true
@@ -3470,6 +3774,7 @@ impl AnimatedContainer {
 
     /// The layout says something it depends on changed (`layout_changed`).
     pub(crate) fn layout_changed(&self) {
+        self.imp().apply_layout_hidden();
         self.imp().content_changed();
     }
 
@@ -3651,6 +3956,33 @@ impl AnimatedContainer {
             false,
             glib::closure_local!(move |layout: &Self, item: &AnimatedContainerItem, position: u32| f(layout, item, position)),
         )
+    }
+
+    /// `drag-out`: a dragged child was dragged out of the container (where the layout's
+    /// `drag_position` says [`DragPosition::Out`](crate::DragPosition::Out)); the drag has
+    /// ended. The handler gets the item and the pointer (container coordinates).
+    pub fn connect_drag_out<F: Fn(&Self, &AnimatedContainerItem, f64, f64) + 'static>(&self, f: F) -> glib::SignalHandlerId {
+        self.connect_closure(
+            "drag-out",
+            false,
+            glib::closure_local!(move |container: &Self, item: &AnimatedContainerItem, x: f64, y: f64| f(container, item, x, y)),
+        )
+    }
+
+    /// Move a child one keyboard step, as Alt+Shift+arrows do for the focused child: to
+    /// where the layout's `reorder_target` says, through the `reorder` signal, announced
+    /// to screen readers once it lands. For a layout's or app's own keys (a tab strip
+    /// moves the selected tab with Ctrl+Shift+Page Up). True if it moved (or will, through
+    /// a handler).
+    pub fn reorder_step(&self, widget: &impl IsA<gtk::Widget>, step: Navigation) -> bool {
+        let imp = self.imp();
+        if !imp.features.get().contains(LayoutFeatures::REORDER) {
+            return false;
+        }
+        match self.item_for(widget) {
+            Some(item) => imp.reorder_step(&item, step),
+            None => false,
+        }
     }
 
     /// `child-activated`: a child was activated (click, double click, Enter, Space).
