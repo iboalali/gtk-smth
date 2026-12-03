@@ -589,9 +589,8 @@ pub struct ReorderContext<'a> {
 }
 
 /// How far past the visible part of the container (in multiples of GTK's drag threshold)
-/// the pointer has to go before a drag counts as dragged out: 4 × 8 px by default, like
-/// the tab strip's (libadwaita has no fixed distance; it ends a tab's drag once the
-/// pointer leaves the bar's area by about that much).
+/// the pointer has to go before a drag counts as dragged out: four times, as in
+/// `AdwTabBox`, so 32 px with GTK's default threshold.
 pub(crate) const DRAG_OUT_FACTOR: f64 = 4.0;
 
 impl ReorderContext<'_> {
