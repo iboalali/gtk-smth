@@ -53,7 +53,7 @@ use crate::layout_manager::{
     LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, Rect, ReorderContext, ReorderKind, Sticky,
 };
 use crate::motion::Curve;
-use crate::timed::{Easing, TimedParams};
+use crate::timed::{Easing, TimedAnimation, TimedParams};
 
 /// How far (pixels) past the strip a drag goes before it counts as dragged out: four
 /// times the drag threshold, as in `AdwTabBox`.
@@ -63,6 +63,65 @@ const DRAG_OUT_FACTOR: f64 = 4.0;
 const CHANGE_MS: f64 = 200.0;
 /// `AdwTabBox`'s timing for reordering (ms).
 const REORDER_MS: f64 = 250.0;
+
+/// `AdwTabBox`'s edge fades: where they start past the view's edge, and how wide they are.
+const FADE_OFFSET: f64 = 6.0;
+const FADE_WIDTH: f64 = 36.0;
+
+/// `AdwTab`'s attention mark under a tab: its width (a share of the tab's middle, between
+/// a minimum and a maximum; a fixed width for pinned tabs) and how long it takes to grow.
+const ATTENTION_PINNED_WIDTH: f64 = 14.0;
+const ATTENTION_SHARE: f64 = 0.6;
+const ATTENTION_MIN_WIDTH: f64 = 20.0;
+const ATTENTION_MAX_WIDTH: f64 = 180.0;
+const ATTENTION_MS: f64 = 250.0;
+
+/// The attention mark at the view's edge: a CSS node `indicator` (inside a `revealer` with
+/// the style class `attention`), styled like libadwaita's.
+pub(crate) mod indicator {
+    use super::*;
+
+    #[derive(Default)]
+    pub(crate) struct Indicator;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Indicator {
+        const NAME: &'static str = "SmthTabStripIndicator";
+        type Type = super::Indicator;
+        type ParentType = gtk::Widget;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_css_name("indicator");
+            klass.set_accessible_role(gtk::AccessibleRole::Presentation);
+        }
+    }
+
+    impl ObjectImpl for Indicator {}
+    impl WidgetImpl for Indicator {}
+}
+
+glib::wrapper! {
+    pub(crate) struct Indicator(ObjectSubclass<indicator::Indicator>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// A revealer at one edge of the view with an attention mark in it.
+fn edge_indicator(align: gtk::Align, side: &str) -> gtk::Revealer {
+    let indicator: Indicator = glib::Object::new();
+    indicator.add_css_class(side);
+    let revealer: gtk::Revealer = glib::Object::builder()
+        .property("accessible-role", gtk::AccessibleRole::Presentation)
+        .property("transition-type", gtk::RevealerTransitionType::Crossfade)
+        .property("halign", align)
+        .property("valign", gtk::Align::Fill)
+        .property("can-target", false)
+        .property("can-focus", false)
+        .property("css-classes", ["attention"].to_value())
+        .property("child", &indicator)
+        .build();
+    revealer
+}
 
 /// What a child is to the strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -289,6 +348,12 @@ mod imp {
         controllers: RefCell<Vec<gtk::EventController>>,
         handlers: RefCell<Vec<glib::SignalHandlerId>>,
         global_shortcuts: RefCell<Option<gtk::ShortcutController>>,
+        /// The attention marks at the view's left and right edges (overlays), and whether
+        /// each should show.
+        indicators: RefCell<Option<[gtk::Revealer; 2]>>,
+        indicators_wanted: Cell<(bool, bool)>,
+        /// Each tab's attention mark under it, growing and shrinking.
+        attention: RefCell<Vec<(glib::WeakRef<AnimatedContainerItem>, TimedAnimation<f64>)>>,
     }
 
     impl Default for TabStripLayout {
@@ -314,6 +379,9 @@ mod imp {
                 controllers: RefCell::default(),
                 handlers: RefCell::default(),
                 global_shortcuts: RefCell::default(),
+                indicators: RefCell::default(),
+                indicators_wanted: Cell::new((false, false)),
+                attention: RefCell::default(),
             }
         }
     }
@@ -787,6 +855,14 @@ mod imp {
             }
             self.controllers.replace(controllers);
 
+            // Attention marks at the view's edges, for tabs scrolled out of sight.
+            let indicators = [edge_indicator(gtk::Align::Start, "left"), edge_indicator(gtk::Align::End, "right")];
+            for i in &indicators {
+                container.add_overlay(i);
+            }
+            self.indicators.replace(Some(indicators));
+            self.indicators_wanted.set((false, false));
+
             // The selection: pass it on when the selected tab goes, scroll to it.
             let handler = container.connect_selected_children_changed(glib::clone!(#[strong] weak, move |container| {
                 if let Some(layout) = weak.upgrade() {
@@ -809,6 +885,75 @@ mod imp {
             self.pointer_inside.set(false);
             self.hovered.take();
             self.selected.take();
+            for i in self.indicators.take().into_iter().flatten() {
+                container.remove_overlay(&i);
+            }
+            self.attention.take();
+        }
+
+        /// Follow the tabs' `needs-attention` after a layout pass (also as the view
+        /// scrolls): the marks under the tabs grow or shrink, and the marks at the view's
+        /// edges show for tabs scrolled out of sight on that side, like `AdwTabBox`. `rects`
+        /// are the final boxes in layout coordinates.
+        fn update_attention(&self, children: &LayoutChildren, rects: &[Rect], width: i32) {
+            let container = children.container();
+            let mut attention = self.attention.borrow_mut();
+            attention.retain(|(w, _)| w.upgrade().is_some_and(|i| i.parent().as_ref() == Some(container.upcast_ref())));
+            let rtl = container.direction() == gtk::TextDirection::Rtl;
+            let area = container.visible_area();
+            let (mut left, mut right) = (false, false);
+            for (k, r) in rects.iter().enumerate() {
+                let item = children.item(k);
+                let kind = self.kind(item);
+                let wants = item.needs_attention() && kind != Kind::Header;
+                let found = attention.iter().find(|(w, _)| w.upgrade().as_ref() == Some(item)).map(|(_, a)| a.clone());
+                match found {
+                    Some(a) => {
+                        if a.target() != if wants { 1.0 } else { 0.0 } {
+                            a.animate_to(if wants { 1.0 } else { 0.0 });
+                        }
+                    }
+                    None if wants => {
+                        let a = TimedAnimation::new(container, 0.0);
+                        a.set_params(TimedParams::new(ATTENTION_MS / 1000.0, Easing::EASE_IN_OUT));
+                        let weak = container.downgrade();
+                        a.connect_value_changed(move |_| {
+                            if let Some(c) = weak.upgrade() {
+                                c.queue_draw();
+                            }
+                        });
+                        a.animate_to(1.0);
+                        attention.push((item.downgrade(), a));
+                    }
+                    None => {}
+                }
+                // Pinned tabs never scroll out of sight.
+                if !wants || kind == Kind::Pinned {
+                    continue;
+                }
+                let centre = if rtl { width as f64 - r.x - r.w / 2.0 } else { r.x + r.w / 2.0 };
+                left |= centre <= area.x;
+                right |= centre >= area.x + area.w;
+            }
+            drop(attention);
+            if self.indicators_wanted.replace((left, right)) != (left, right) {
+                // Not from inside a layout pass.
+                let weak = self.obj().downgrade();
+                glib::idle_add_local_once(move || {
+                    let Some(layout) = weak.upgrade() else { return };
+                    let (left, right) = layout.imp().indicators_wanted.get();
+                    if let Some([l, r]) = layout.imp().indicators.borrow().as_ref() {
+                        l.set_reveal_child(left);
+                        r.set_reveal_child(right);
+                    }
+                });
+            }
+        }
+
+        /// The colour of the attention marks (the theme's, from the edge marks' CSS).
+        fn attention_color(&self) -> Option<gdk::RGBA> {
+            let indicators = self.indicators.borrow();
+            indicators.as_ref()?[0].child().map(|i| i.color())
         }
 
         fn hover_at(&self, x: f64, y: f64) {
@@ -973,6 +1118,7 @@ mod imp {
                     }
                 })
                 .collect();
+            self.update_attention(children, &rects, width);
             // What a close would hold.
             let last = (0..children.len()).filter(|&k| sizings[k].kind == Kind::Tab).map(|k| (children.item(k).downgrade(), ws[k])).collect();
             self.last.replace(last);
@@ -1143,6 +1289,48 @@ mod imp {
             }
         }
 
+        fn children_mask(&self, cx: &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)> {
+            // `AdwTabBox`'s fades: where the tabs go on past the view, they fade out towards
+            // its edge (out from under the pinned tabs), fully once scrolled a few pixels.
+            let (before, after) = cx.scrolled_out(gtk::Orientation::Horizontal);
+            if before <= 0.0 && after <= 0.0 {
+                return None;
+            }
+            let area = cx.scroll_area();
+            let (y, h) = (-cx.height, cx.height * 3.0);
+            let snapshot = gtk::Snapshot::new();
+            let fade = |from: f64, to: f64, opacity: f64| {
+                let (x0, x1) = (from.min(to), from.max(to));
+                let rect = graphene::Rect::new(x0 as f32, y as f32, (x1 - x0) as f32, h as f32);
+                snapshot.append_linear_gradient(
+                    &rect,
+                    &graphene::Point::new(from as f32, 0.0),
+                    &graphene::Point::new(to as f32, 0.0),
+                    &[
+                        gsk::ColorStop::new(0.0, gdk::RGBA::new(0.0, 0.0, 0.0, opacity as f32)),
+                        gsk::ColorStop::new(1.0, gdk::RGBA::new(0.0, 0.0, 0.0, 0.0)),
+                    ],
+                );
+            };
+            let solid = |x: f64, w: f64, opacity: f64| {
+                snapshot.append_color(&gdk::RGBA::new(0.0, 0.0, 0.0, opacity as f32), &graphene::Rect::new(x as f32, y as f32, w as f32, h as f32));
+            };
+            // At the edge (and past it) the mask is full, up to FADE_OFFSET in; then it
+            // fades over FADE_WIDTH. Its strength grows over the first FADE_OFFSET pixels
+            // scrolled.
+            if before > 0.0 {
+                let (edge, opacity) = (area.x, (before / FADE_OFFSET).clamp(0.0, 1.0));
+                solid(edge - 1e4, 1e4 + FADE_OFFSET, opacity);
+                fade(edge + FADE_OFFSET, edge + FADE_OFFSET + FADE_WIDTH, opacity);
+            }
+            if after > 0.0 {
+                let (edge, opacity) = (area.x + area.w, (after / FADE_OFFSET).clamp(0.0, 1.0));
+                solid(edge - FADE_OFFSET, 1e4 + FADE_OFFSET, opacity);
+                fade(edge - FADE_OFFSET, edge - FADE_OFFSET - FADE_WIDTH, opacity);
+            }
+            snapshot.to_node().map(|node| (node, gsk::MaskMode::InvertedAlpha))
+        }
+
         fn snapshot_below(&self, cx: &DecorationContext, snapshot: &gtk::Snapshot) {
             let Some(container) = self.obj().container() else { return };
             let color = container.color();
@@ -1201,6 +1389,39 @@ mod imp {
                 snapshot.pop();
             }
             snapshot.pop();
+            // The attention marks under tabs, like `AdwTab`'s: a short line under its
+            // middle (the part between where an icon and a close button usually sit),
+            // growing from the middle.
+            let attention = self.attention.borrow();
+            if attention.is_empty() {
+                return;
+            }
+            let Some(color) = self.attention_color() else { return };
+            for k in 0..cx.len() {
+                let item = cx.item(k);
+                let Some(value) = attention.iter().find(|(w, _)| w.upgrade().as_ref() == Some(item)).map(|(_, a)| a.value()).filter(|v| *v > 0.0) else {
+                    continue;
+                };
+                let Some(p) = cx.drawn(k) else { continue };
+                let r = p.rect;
+                let base = if self.info(item).pinned {
+                    ATTENTION_PINNED_WIDTH
+                } else {
+                    ((r.w - 2.0 * r.h).max(0.0) * ATTENTION_SHARE).clamp(ATTENTION_MIN_WIDTH, ATTENTION_MAX_WIDTH)
+                };
+                let w = base * value;
+                let bar = graphene::Rect::new((r.x + (r.w - w) / 2.0) as f32, (r.y + r.h + 2.0) as f32, w as f32, 2.0);
+                let scrolls = p.sticky.is_none();
+                if scrolls {
+                    snapshot.push_clip(&graphene::Rect::new(lo.max(-1e7) as f32, -1e7, (hi.min(1e7) - lo.max(-1e7)).max(0.0) as f32, 2e7));
+                }
+                snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bar, 1.0));
+                snapshot.append_color(&color, &bar);
+                snapshot.pop();
+                if scrolls {
+                    snapshot.pop();
+                }
+            }
         }
     }
 }

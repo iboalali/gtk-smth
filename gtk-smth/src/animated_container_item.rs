@@ -67,6 +67,23 @@ animatedcontaineritem.dragging {
 animatedcontaineritem.dragging:selected {
   box-shadow: 0 0 0 3px @accent_bg_color, 0 10px 28px rgba(0, 0, 0, 0.28);
 }
+animatedcontainer > revealer.attention > indicator {
+  min-width: 2px;
+  border-radius: 2px;
+  margin: 3px 6px;
+  background: alpha(@accent_color, 0.5);
+  color: alpha(@accent_color, 0.5);
+}
+";
+
+/// High contrast (GTK 4.20 knows the media query): full accent colour, like libadwaita.
+const CSS_CONTRAST: &str = "
+@media (prefers-contrast: more) {
+  animatedcontainer > revealer.attention > indicator {
+    background: @accent_color;
+    color: @accent_color;
+  }
+}
 ";
 
 thread_local! {
@@ -79,7 +96,11 @@ pub(crate) fn ensure_css(display: &gdk::Display) {
             return;
         }
         let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
+        if gtk::minor_version() >= 20 {
+            provider.load_from_string(&format!("{CSS}{CSS_CONTRAST}"));
+        } else {
+            provider.load_from_string(CSS);
+        }
         gtk::style_context_add_provider_for_display(display, &provider, gtk::STYLE_PROVIDER_PRIORITY_FALLBACK);
         displays.push(display.clone());
     });
@@ -111,6 +132,11 @@ mod imp {
         /// selection (clicks and the keyboard still focus and activate it).
         #[property(get, set = Self::set_selectable, default = true, explicit_notify)]
         pub(super) selectable: Cell<bool>,
+        /// Wants the user's attention, like `AdwTabPage:needs-attention`: the style class
+        /// `needs-attention`, and layouts may mark it (`TabStripLayout` does, also at the
+        /// view's edge while it is scrolled out of sight).
+        #[property(get, set = Self::set_needs_attention, explicit_notify)]
+        pub(super) needs_attention: Cell<bool>,
         /// Selected in its container (see `AnimatedContainer`'s selection).
         pub(super) selected: Cell<bool>,
         /// Filtered out by the container's filter function.
@@ -132,6 +158,7 @@ mod imp {
                 row_span: Cell::new(1),
                 featured: Cell::new(false),
                 selectable: Cell::new(true),
+                needs_attention: Cell::new(false),
                 selected: Cell::new(false),
                 filtered: Cell::new(false),
                 layout_hidden: Cell::new(false),
@@ -298,6 +325,24 @@ mod imp {
             }
             self.reapply_accessible();
             obj.notify_selectable();
+        }
+
+        fn set_needs_attention(&self, value: bool) {
+            if self.needs_attention.replace(value) == value {
+                return;
+            }
+            let obj = self.obj();
+            if value {
+                obj.add_css_class("needs-attention");
+            } else {
+                obj.remove_css_class("needs-attention");
+            }
+            // The layout may show it (nothing moves, so no new measure).
+            if let Some(parent) = obj.parent() {
+                parent.queue_allocate();
+                parent.queue_draw();
+            }
+            obj.notify_needs_attention();
         }
 
         fn set_column_span(&self, span: u32) {

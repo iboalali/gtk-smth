@@ -235,12 +235,17 @@ fn pinned_tabs_stay_while_the_others_scroll() {
     assert!(s.items().iter().all(|i| i.can_target()), "reachable again");
     assert!((on_screen(&s, &zero) - x0).abs() < 0.5);
     // Pinning a tab while scrolled: it glides from where it is to the pinned ones, without
-    // a jump.
+    // a jump. (Not at the end of the strip: the pinned tab is narrower, so the strip gets
+    // shorter and a view scrolled to its end would move, as in libadwaita.)
     adjustment.set_value(400.0);
     iterate(30);
-    let last = s.tab("13");
-    s.container.scroll_to(&last);
-    s.settle();
+    let area = s.container.visible_area();
+    let last = s
+        .items()
+        .into_iter()
+        .rev()
+        .find(|i| s.container.drawn_placement(i).is_some_and(|p| p.rect.x > area.x && p.rect.x + p.rect.w < area.x + area.w))
+        .expect("a tab in view");
     let before = on_screen(&s, &last);
     s.container.set_time_scale(0.2);
     s.tabs.set_tab_pinned(&last, true);
@@ -256,6 +261,89 @@ fn pinned_tabs_stay_while_the_others_scroll() {
     adjustment.set_value(scroll - 50.0);
     iterate(30);
     assert!((on_screen(&s, &last) - after).abs() < 0.5, "and stays there");
+    s.window.destroy();
+}
+
+/// How opaque the container is drawn at a point (container coordinates), from a picture of
+/// it.
+fn alpha_at(container: &AnimatedContainer, x: f64, y: f64) -> f64 {
+    let paintable = gtk::WidgetPaintable::new(Some(container));
+    let (w, h) = (paintable.intrinsic_width(), paintable.intrinsic_height());
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, w as f64, h as f64);
+    let node = snapshot.to_node().expect("something drawn");
+    let renderer = container.native().and_then(|n| n.renderer()).expect("a renderer");
+    let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)));
+    let bounds = container.compute_bounds(container).unwrap();
+    let (px, py) = ((x - bounds.x() as f64) as usize, (y - bounds.y() as f64) as usize);
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = downloader.download_bytes();
+    bytes[py * stride + px * 4 + 3] as f64 / 255.0
+}
+
+/// The attention marks at the view's edges (left, right): shown or not.
+fn edge_marks(s: &Strip) -> (bool, bool) {
+    let mut marks = Vec::new();
+    let mut child = s.container.first_child();
+    while let Some(c) = child {
+        if let Some(r) = c.downcast_ref::<gtk::Revealer>().filter(|r| r.has_css_class("attention")) {
+            marks.push((r.halign(), r.reveals_child()));
+        }
+        child = c.next_sibling();
+    }
+    assert_eq!(marks.len(), 2, "two marks");
+    let shown = |a: gtk::Align| marks.iter().any(|&(h, r)| h == a && r);
+    (shown(gtk::Align::Start), shown(gtk::Align::End))
+}
+
+fn attention_and_edge_fades() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string("animatedcontainer.solid > animatedcontaineritem { background: rgb(200, 0, 0); }");
+    let display = gdk::Display::default().unwrap();
+    gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let s = strip(14, 500);
+    s.container.add_css_class("solid");
+    s.settle();
+    let tab0 = s.rect(&s.tab("0"));
+    let y = tab0.y + tab0.h / 2.0;
+    let area = s.container.visible_area();
+    let middle = area.x + area.w / 2.0;
+    let in_tab = s.container.final_rects().into_iter().flatten().find(|r| r.x <= middle && r.x + r.w >= middle).unwrap();
+    // At the start: the tabs fade out towards the right edge, where more follow; not at
+    // the left.
+    assert!(alpha_at(&s.container, in_tab.x + in_tab.w / 2.0, y) > 0.95, "solid in the middle");
+    assert!(alpha_at(&s.container, area.x + area.w - 2.0, y) < 0.1, "faded at the right edge");
+    assert!(alpha_at(&s.container, tab0.x + 2.0, y) > 0.95, "not at the left");
+    // Scrolled to the end: the other way round.
+    let adjustment = s.scrolled.hadjustment();
+    adjustment.set_value(adjustment.upper() - adjustment.page_size());
+    iterate(30);
+    let area = s.container.visible_area();
+    assert!(alpha_at(&s.container, area.x + 2.0, y) < 0.1, "faded at the left edge");
+    let last = s.rect(&s.tab("13"));
+    assert!(alpha_at(&s.container, last.x + last.w - 2.0, y) > 0.95, "not at the right");
+
+    // A tab out of sight on the left asks for attention: the mark at the left edge shows.
+    assert_eq!(edge_marks(&s), (false, false));
+    let zero = s.tab("0");
+    zero.set_needs_attention(true);
+    assert!(zero.has_css_class("needs-attention"));
+    wait_for("the left mark", || edge_marks(&s) == (true, false));
+    // In sight, no mark at the edge; under the tab, its own mark grows.
+    adjustment.set_value(0.0);
+    wait_for("no mark", || edge_marks(&s) == (false, false));
+    let below = (tab0.x + tab0.w / 2.0, tab0.y + tab0.h + 3.0);
+    wait_for("the mark under the tab", || alpha_at(&s.container, below.0, below.1) > 0.3);
+    assert!(alpha_at(&s.container, below.0 - tab0.w * 0.45, below.1) < 0.05, "short, in the middle");
+    // The last tab out of sight on the right.
+    s.tab("13").set_needs_attention(true);
+    wait_for("the right mark", || edge_marks(&s) == (false, true));
+    zero.set_needs_attention(false);
+    s.tab("13").set_needs_attention(false);
+    wait_for("gone", || edge_marks(&s) == (false, false));
+    wait_for("the mark under the tab shrinks away", || alpha_at(&s.container, below.0, below.1) < 0.05);
+    gtk::style_context_remove_provider_for_display(&display, &provider);
     s.window.destroy();
 }
 
@@ -533,12 +621,13 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 12] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
         ("pinned_tabs", pinned_tabs),
         ("pinned_tabs_stay_while_the_others_scroll", pinned_tabs_stay_while_the_others_scroll),
+        ("attention_and_edge_fades", attention_and_edge_fades),
         ("drag_on_the_row", drag_on_the_row),
         ("groups", groups),
         ("selection_passes_on_and_scrolls", selection_passes_on_and_scrolls),
