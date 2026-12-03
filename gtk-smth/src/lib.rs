@@ -143,6 +143,7 @@ mod pane_layout;
 #[cfg(feature = "relm4")]
 mod relm4_support;
 pub mod spring;
+mod tab_strip;
 mod tile_layouts;
 pub mod timed;
 
@@ -158,6 +159,7 @@ pub use layouts::{ChildLayout, TileLayoutKind};
 pub use list_animator::ListAnimator;
 pub use list_animator_model::ListAnimatorModel;
 pub use pane_layout::PaneLayout;
+pub use tab_strip::{TabGroup, TabStripLayout};
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
 
 /// Registers every GObject type of this crate, so a `GtkBuilder` (a `.ui` file, a
@@ -174,6 +176,8 @@ pub fn init() {
     FeaturedLayout::static_type();
     FlowLayout::static_type();
     PaneLayout::static_type();
+    TabStripLayout::static_type();
+    TabGroup::static_type();
     FastLabel::static_type();
     ListAnimator::static_type();
     ListAnimatorModel::static_type();

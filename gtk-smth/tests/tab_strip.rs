@@ -1,0 +1,429 @@
+//! `TabStripLayout` in a real container: widths and scrolling, closing with the pointer,
+//! opening and closing sideways, pinned tabs, drag to reorder (on the row, past groups,
+//! dragged out), groups that collapse, the selection passing on, keyboard moves, smooth
+//! scrolling to the selected tab, accessible roles, right to left. GTK runs on the main
+//! thread, so this test has its own `main` (`harness = false`). Without a display it is
+//! skipped; any GTK warning or critical fails it.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use gtk::{gdk, glib, prelude::*};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for {what}");
+    }
+}
+
+fn iterate(ms: u64) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(ms) {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+struct Strip {
+    window: gtk::Window,
+    container: AnimatedContainer,
+    tabs: TabStripLayout,
+    scrolled: gtk::ScrolledWindow,
+}
+
+impl Strip {
+    fn settle(&self) {
+        // A change queues a layout pass; let it run first.
+        iterate(40);
+        wait_for("settling", || !self.container.is_animating() && self.container.n_fading() == 0);
+    }
+
+    fn items(&self) -> Vec<AnimatedContainerItem> {
+        self.container.layout_children_items()
+    }
+
+    fn titles(&self) -> Vec<String> {
+        self.items().iter().map(|i| i.child().and_downcast::<gtk::Label>().unwrap().label().to_string()).collect()
+    }
+
+    fn rect(&self, item: &AnimatedContainerItem) -> gtk_smth::Rect {
+        let n = self.items().iter().position(|i| i == item).unwrap();
+        self.container.final_rects()[n].unwrap()
+    }
+
+    fn tab(&self, title: &str) -> AnimatedContainerItem {
+        let n = self.titles().iter().position(|t| t == title).unwrap();
+        self.items()[n].clone()
+    }
+}
+
+/// A strip of `n` tabs titled "0", "1", ... in a scrolled window `width` wide; settled.
+fn strip(n: usize, width: i32) -> Strip {
+    let container = AnimatedContainer::new();
+    let tabs = TabStripLayout::new();
+    container.set_layout(tabs.upcast_ref::<AnimatedLayoutManager>());
+    container.set_selection_mode(gtk::SelectionMode::Browse);
+    container.set_reorderable(true);
+    for k in 0..n {
+        container.append(&gtk::Label::builder().label(k.to_string()).height_request(30).build(), ChildLayout::default());
+    }
+    let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&container)
+        .build();
+    scrolled.child().and_downcast::<gtk::Viewport>().unwrap().set_scroll_to_focus(false);
+    let window = gtk::Window::builder().child(&scrolled).default_width(width).default_height(60).build();
+    window.present();
+    wait_for("allocation", || container.width() > 0);
+    let s = Strip { window, container, tabs, scrolled };
+    s.settle();
+    s
+}
+
+fn widths_and_scrolling() {
+    let s = strip(3, 900);
+    let page = s.scrolled.hadjustment().page_size();
+    // Expanding: three tabs fill the strip.
+    let rects: Vec<_> = s.container.final_rects().into_iter().map(Option::unwrap).collect();
+    let used = rects[2].x + rects[2].w;
+    assert!((used - s.container.width() as f64).abs() <= 1.0, "{rects:?} in {}", s.container.width());
+    assert!(rects.iter().all(|r| (r.w - rects[0].w).abs() <= 1.0), "alike: {rects:?}");
+    // Not expanding: at most the maximum, room left at the end.
+    s.tabs.set_expand_tabs(false);
+    s.settle();
+    assert!(s.container.final_rects().iter().all(|r| r.unwrap().w == 220.0));
+    // Many tabs: each at the minimum, and the view scrolls.
+    for k in 3..12 {
+        s.container.append(&gtk::Label::new(Some(&k.to_string())), ChildLayout::default());
+    }
+    s.settle();
+    assert!(s.container.final_rects().iter().all(|r| r.unwrap().w == 120.0));
+    assert!(s.scrolled.hadjustment().upper() > page + 100.0, "scrolls: {} for a page of {page}", s.scrolled.hadjustment().upper());
+    s.window.destroy();
+}
+
+fn open_and_close_sideways() {
+    let s = strip(3, 600);
+    s.container.set_time_scale(0.2);
+    let label = gtk::Label::builder().label("new").height_request(30).build();
+    s.container.append(&label, ChildLayout::default());
+    let item = s.container.item_for(&label).unwrap();
+    wait_for("the first frames", || s.container.drawn_placement(&label).is_some_and(|p| p.rect.w > 0.0));
+    let final_rect = s.rect(&item);
+    let drawn = s.container.drawn_placement(&label).unwrap().rect;
+    assert!(drawn.w < final_rect.w, "opens from no width: {drawn:?} → {final_rect:?}");
+    assert_eq!((drawn.x, drawn.h), (final_rect.x, final_rect.h), "at its place, full height");
+    s.container.set_time_scale(1.0);
+    s.settle();
+    // Closing: a picture narrows away while the others take the room.
+    s.container.remove(&label);
+    assert_eq!(s.container.n_fading(), 1);
+    s.settle();
+    s.window.destroy();
+}
+
+fn close_with_pointer_keeps_widths() {
+    let s = strip(4, 900);
+    let strip_width = s.container.width();
+    let width_of = |t: &str| s.rect(&s.tab(t)).w;
+    let before = width_of("2");
+    let place_of_3 = s.rect(&s.tab("3")).x;
+    let frozen = Rc::new(Cell::new(0));
+    let f = frozen.clone();
+    s.tabs.connect_resize_frozen_notify(move |_| f.set(f.get() + 1));
+    // The pointer is over the strip: closing tab 1 leaves the others' widths.
+    s.tabs.set_pointer_inside(true);
+    s.container.remove(&s.tab("1"));
+    s.settle();
+    assert!(s.tabs.resize_frozen());
+    assert_eq!(width_of("2"), before, "widths held");
+    assert!(s.rect(&s.tab("3")).x < place_of_3, "the next tab slides under the pointer");
+    assert_eq!(s.container.width(), strip_width, "the strip keeps its width");
+    // Another close while held: still held.
+    s.container.remove(&s.tab("2"));
+    s.settle();
+    assert_eq!(width_of("3"), before);
+    // The pointer leaves: the tabs take the room.
+    s.tabs.set_pointer_inside(false);
+    assert!(!s.tabs.resize_frozen());
+    s.settle();
+    assert!(width_of("3") > before, "{} after leaving, {before} before", width_of("3"));
+    wait_for("notify", || frozen.get() == 2);
+    // Without the pointer nothing is held.
+    s.container.remove(&s.tab("3"));
+    s.settle();
+    assert!(!s.tabs.resize_frozen());
+    s.window.destroy();
+}
+
+fn pinned_tabs() {
+    let s = strip(4, 900);
+    let three = s.tab("3");
+    s.tabs.set_tab_pinned(&three, true);
+    s.settle();
+    assert_eq!(s.titles(), ["3", "0", "1", "2"], "to the start");
+    assert!(s.tabs.is_tab_pinned(&three));
+    assert!(three.has_css_class("pinned"));
+    let natural = three.measure(gtk::Orientation::Horizontal, -1).1 as f64;
+    assert_eq!(s.rect(&three).w, natural, "its natural width");
+    // A second pinned tab goes after the first.
+    s.tabs.set_tab_pinned(&s.tab("1"), true);
+    s.settle();
+    assert_eq!(s.titles(), ["3", "1", "0", "2"]);
+    // Keyboard moves stay in the section.
+    assert!(!s.container.reorder_step(&s.tab("0"), Navigation::Left), "an unpinned tab doesn't enter the pinned ones");
+    assert!(!s.container.reorder_step(&s.tab("1"), Navigation::Right), "a pinned tab doesn't leave them");
+    assert!(s.container.reorder_step(&s.tab("1"), Navigation::Start));
+    assert_eq!(s.titles(), ["1", "3", "0", "2"]);
+    assert!(s.container.reorder_step(&s.tab("0"), Navigation::End));
+    assert_eq!(s.titles(), ["1", "3", "2", "0"]);
+    // Unpinned: the start of the others.
+    s.tabs.set_tab_pinned(&s.tab("1"), false);
+    s.settle();
+    assert_eq!(s.titles(), ["3", "1", "2", "0"]);
+    s.window.destroy();
+}
+
+fn centre(s: &Strip, item: &AnimatedContainerItem) -> (f64, f64) {
+    let r = s.rect(item);
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn drag_on_the_row() {
+    let s = strip(4, 900);
+    let zero = s.tab("0");
+    let (x, y) = centre(&s, &zero);
+    let w = s.rect(&zero).w;
+    assert!(s.container.script_drag_begin((x, y)));
+    // Down and right: it stays on the row; over tab 1's middle it takes its place.
+    s.container.script_drag_to((x + 20.0, y + 15.0));
+    iterate(20);
+    assert_eq!(s.container.position_of(&zero).unwrap().1, s.rect(&zero).y, "on the row");
+    s.container.script_drag_to((x + w * 0.7, y));
+    iterate(20);
+    assert_eq!(s.titles(), ["1", "0", "2", "3"], "covers tab 1's middle");
+    // Back left past it: swaps back (no hysteresis needed).
+    s.container.script_drag_to((x, y));
+    iterate(20);
+    assert_eq!(s.titles(), ["0", "1", "2", "3"]);
+    // Past the end of the strip: kept inside.
+    s.container.script_drag_to((x + 5000.0, y));
+    iterate(20);
+    let drawn = s.container.position_of(&zero).unwrap().0;
+    assert!(drawn + w <= s.container.width() as f64, "kept in the strip: {drawn}");
+    assert_eq!(s.titles(), ["1", "2", "3", "0"]);
+    s.container.script_drag_end(true);
+    s.settle();
+    // Escape puts it back.
+    let (x, y) = centre(&s, &s.tab("1"));
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 2.0 * w, y));
+    iterate(20);
+    assert_ne!(s.titles()[0], "1");
+    s.container.script_drag_end(false);
+    assert_eq!(s.titles(), ["1", "2", "3", "0"]);
+    s.settle();
+
+    // Dragged out: well below the strip it ends, and `drag-out` says which tab.
+    s.tabs.set_can_drag_out(true);
+    let out: Rc<RefCell<Option<AnimatedContainerItem>>> = Rc::default();
+    let o = out.clone();
+    s.container.connect_drag_out(move |_, item, _, _| {
+        o.replace(Some(item.clone()));
+    });
+    let two = s.tab("2");
+    let (x, y) = centre(&s, &two);
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x, y + 15.0));
+    assert!(out.borrow().is_none(), "not yet");
+    s.container.script_drag_to((x, y + 200.0));
+    assert_eq!(out.borrow().as_ref(), Some(&two));
+    assert!(s.container.dragged_child().is_none(), "the drag ended");
+    s.settle();
+    s.window.destroy();
+}
+
+fn groups() {
+    let s = strip(5, 1200);
+    let group = TabGroup::new("Work", &gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+    // A header before tabs 1 and 2.
+    let header = gtk::Label::builder().label("Work").height_request(30).build();
+    s.container.insert(&header, 1, ChildLayout::default());
+    s.tabs.set_group_header(&header, Some(&group));
+    let header_item = s.container.item_for(&header).unwrap();
+    s.tabs.set_tab_group(&s.tab("2"), Some(&group));
+    s.tabs.set_tab_group(&s.tab("1"), Some(&group));
+    s.settle();
+    assert_eq!(s.titles(), ["0", "Work", "2", "1", "3", "4"], "members follow the header");
+    assert!(!header_item.selectable());
+    assert_eq!(header_item.accessible_role(), gtk::AccessibleRole::Button);
+    assert_eq!(s.tab("2").accessible_role(), gtk::AccessibleRole::Tab);
+    assert_eq!(s.container.accessible_role(), gtk::AccessibleRole::TabList);
+    // The header can't be dragged, and can't be selected.
+    let (hx, hy) = centre(&s, &header_item);
+    assert!(!s.container.script_drag_begin((hx, hy)));
+    s.container.select_child(&header_item);
+    assert!(!header_item.is_selected());
+    // Tab 0 dragged right passes the group as a whole.
+    let zero = s.tab("0");
+    let (x, y) = centre(&s, &zero);
+    let group_end = s.rect(&s.tab("1"));
+    assert!(s.container.script_drag_begin((x, y)));
+    let w = s.rect(&zero).w;
+    // Far enough that the dragged box covers the group's middle.
+    let group_mid = (s.rect(&header_item).x + group_end.x + group_end.w) / 2.0;
+    s.container.script_drag_to((group_mid - w / 2.0 + 10.0 + (x - s.rect(&zero).x), y));
+    iterate(20);
+    s.container.script_drag_end(true);
+    s.settle();
+    assert_eq!(s.titles(), ["Work", "2", "1", "0", "3", "4"], "after the group's last tab");
+    // A tab in the group moves within it only.
+    assert!(s.container.reorder_step(&s.tab("2"), Navigation::Right));
+    assert_eq!(s.titles(), ["Work", "1", "2", "0", "3", "4"]);
+    assert!(!s.container.reorder_step(&s.tab("2"), Navigation::Right), "the group's end");
+    // Collapsing hides the tabs (they narrow away) and passes the selection on.
+    s.container.select_child(&s.tab("1"));
+    group.set_collapsed(true);
+    assert!(s.tab("1").is_hidden_by_layout() && s.tab("2").is_hidden_by_layout());
+    assert_eq!(s.container.selected_children(), [s.tab("0")], "the next shown tab");
+    assert!(s.container.n_fading() >= 2, "both narrow away as pictures");
+    s.settle();
+    assert!(s.container.final_rects()[1].is_none(), "no space");
+    // Tab 3 moved left past the collapsed group lands before its header.
+    assert!(s.container.reorder_step(&s.tab("0"), Navigation::Left));
+    assert_eq!(s.titles(), ["0", "Work", "1", "2", "3", "4"]);
+    // Open again.
+    group.set_collapsed(false);
+    s.settle();
+    assert!(!s.tab("1").is_hidden_by_layout());
+    assert!(s.container.final_rects()[2].is_some());
+    s.window.destroy();
+}
+
+fn selection_passes_on_and_scrolls() {
+    let s = strip(12, 500);
+    s.container.select_child(&s.tab("4"));
+    s.settle();
+    // Closing the selected tab selects the one that takes its place.
+    s.container.remove(&s.tab("4"));
+    assert_eq!(s.container.selected_children(), [s.tab("5")]);
+    // The last one: the one before.
+    s.container.select_child(&s.tab("11"));
+    s.container.remove(&s.tab("11"));
+    assert_eq!(s.container.selected_children(), [s.tab("10")]);
+    s.settle();
+    // Wrapping next and previous (Ctrl+Page Down / Up).
+    assert!(s.tabs.select_next());
+    assert_eq!(s.container.selected_children(), [s.tab("0")], "wraps to the first");
+    assert!(s.tabs.select_previous());
+    assert_eq!(s.container.selected_children(), [s.tab("10")]);
+    // Selecting a tab out of view scrolls there smoothly.
+    let adjustment = s.scrolled.hadjustment();
+    adjustment.set_value(0.0);
+    iterate(30);
+    s.container.select_child(&s.tab("10"));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let v = seen.clone();
+    adjustment.connect_value_changed(move |a| v.borrow_mut().push(a.value()));
+    wait_for("scrolled to the end", || adjustment.value() >= adjustment.upper() - adjustment.page_size() - 1.0);
+    let in_between = seen.borrow().iter().filter(|&&v| v > 1.0 && v < adjustment.upper() - adjustment.page_size() - 1.0).count();
+    let animations = s.container.settings().is_gtk_enable_animations();
+    assert!(in_between >= 2 || !animations, "smooth: {:?}", seen.borrow());
+    s.window.destroy();
+}
+
+fn right_to_left() {
+    let s = strip(3, 600);
+    s.container.set_direction(gtk::TextDirection::Rtl);
+    s.settle();
+    let rects: Vec<_> = s.container.final_rects().into_iter().map(Option::unwrap).collect();
+    assert!(rects[0].x > rects[1].x && rects[1].x > rects[2].x, "first at the right: {rects:?}");
+    // Right goes back in the order.
+    assert!(s.container.reorder_step(&s.tab("1"), Navigation::Right));
+    assert_eq!(s.titles(), ["1", "0", "2"]);
+    s.settle();
+    // A drag to the left moves it on.
+    let one = s.tab("1");
+    let (x, y) = centre(&s, &one);
+    let w = s.rect(&one).w;
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x - w * 0.7, y));
+    iterate(20);
+    s.container.script_drag_end(true);
+    s.settle();
+    assert_eq!(s.titles(), ["0", "1", "2"]);
+    s.window.destroy();
+}
+
+fn swapping_layouts_and_selectable() {
+    let s = strip(4, 900);
+    let controllers = |c: &AnimatedContainer| c.observe_controllers().n_items();
+    let with_tabs = controllers(&s.container);
+    // Swapped away: what `attached` installed goes (`detached`), the roles change.
+    s.container.set_layout(gtk_smth::GridLayout::new().upcast_ref::<AnimatedLayoutManager>());
+    s.settle();
+    assert!(controllers(&s.container) < with_tabs, "controllers removed");
+    assert_eq!(s.container.accessible_role(), gtk::AccessibleRole::List);
+    assert_eq!(s.tab("0").accessible_role(), gtk::AccessibleRole::ListItem);
+    s.container.set_layout(s.tabs.upcast_ref::<AnimatedLayoutManager>());
+    s.settle();
+    assert_eq!(controllers(&s.container), with_tabs, "and come back");
+    assert_eq!(s.tab("0").accessible_role(), gtk::AccessibleRole::Tab);
+    // An item that isn't selectable leaves the selection and can't be selected again;
+    // clicking it keeps the selection where it was.
+    let (one, two) = (s.tab("1"), s.tab("2"));
+    s.container.select_child(&one);
+    one.set_selectable(false);
+    assert!(s.container.selected_children().is_empty());
+    s.container.select_child(&two);
+    let (x, y) = centre(&s, &one);
+    s.container.script_click(x, y, 1, gdk::ModifierType::empty());
+    assert_eq!(s.container.selected_children(), [two]);
+    s.window.destroy();
+}
+
+fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
+    let before = LOGGED.lock().unwrap().len();
+    f();
+    iterate(20);
+    LOGGED.lock().unwrap()[before..].to_vec()
+}
+
+fn main() {
+    if gtk::init().is_err() {
+        println!("no display: skipping the tab strip tests");
+        return;
+    }
+    glib::log_set_writer_func(|level, fields| {
+        if matches!(level, glib::LogLevel::Warning | glib::LogLevel::Critical) {
+            let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default().to_string();
+            LOGGED.lock().unwrap().push(format!("{}: {}", field("GLIB_DOMAIN"), field("MESSAGE")));
+        }
+        glib::log_writer_default(level, fields)
+    });
+    let tests: [(&str, fn()); 9] = [
+        ("widths_and_scrolling", widths_and_scrolling),
+        ("open_and_close_sideways", open_and_close_sideways),
+        ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
+        ("pinned_tabs", pinned_tabs),
+        ("drag_on_the_row", drag_on_the_row),
+        ("groups", groups),
+        ("selection_passes_on_and_scrolls", selection_passes_on_and_scrolls),
+        ("right_to_left", right_to_left),
+        ("swapping_layouts_and_selectable", swapping_layouts_and_selectable),
+    ];
+    for (name, test) in tests {
+        let complaints = gtk_complaints(test);
+        assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
+        println!("test {name} ... ok");
+    }
+}

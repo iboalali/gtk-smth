@@ -107,6 +107,10 @@ mod imp {
         /// Shown large across the top in the Featured layout.
         #[property(get, set = Self::set_featured, explicit_notify)]
         pub(super) featured: Cell<bool>,
+        /// Can be selected, like `GtkListBoxRow:selectable`: false keeps it out of the
+        /// selection (clicks and the keyboard still focus and activate it).
+        #[property(get, set = Self::set_selectable, default = true, explicit_notify)]
+        pub(super) selectable: Cell<bool>,
         /// Selected in its container (see `AnimatedContainer`'s selection).
         pub(super) selected: Cell<bool>,
         /// Filtered out by the container's filter function.
@@ -127,6 +131,7 @@ mod imp {
                 column_span: Cell::new(1),
                 row_span: Cell::new(1),
                 featured: Cell::new(false),
+                selectable: Cell::new(true),
                 selected: Cell::new(false),
                 filtered: Cell::new(false),
                 layout_hidden: Cell::new(false),
@@ -267,7 +272,7 @@ mod imp {
         pub(super) fn reapply_accessible(&self) {
             let obj = self.obj();
             let features = self.features.get();
-            let selectable = features.contains(crate::layout_manager::LayoutFeatures::SELECTION);
+            let selectable = features.contains(crate::layout_manager::LayoutFeatures::SELECTION) && self.selectable.get();
             obj.update_state(&[
                 gtk::accessible::State::Selected(selectable.then_some(self.selected.get())),
                 gtk::accessible::State::Disabled(!obj.is_sensitive()),
@@ -275,6 +280,24 @@ mod imp {
             if features.contains(crate::layout_manager::LayoutFeatures::REORDER) {
                 obj.update_property(&[gtk::accessible::Property::KeyShortcuts(crate::animated_container::REORDER_SHORTCUTS)]);
             }
+        }
+
+        fn set_selectable(&self, selectable: bool) {
+            if self.selectable.replace(selectable) == selectable {
+                return;
+            }
+            let obj = self.obj();
+            if !selectable && self.selected.get() {
+                // Leaves the selection, as when it is removed.
+                match obj.parent().and_downcast::<crate::animated_container::AnimatedContainer>() {
+                    Some(container) => container.unselect_child(&*obj),
+                    None => {
+                        obj.set_selected(false);
+                    }
+                }
+            }
+            self.reapply_accessible();
+            obj.notify_selectable();
         }
 
         fn set_column_span(&self, span: u32) {
@@ -314,8 +337,8 @@ glib::wrapper! {
     ///
     /// It holds the per-child layout data as properties (`column-span`, `row-span`,
     /// `featured`; see [`ChildLayout`](crate::ChildLayout)), which the tile layouts read
-    /// and others ignore; it is focusable (Enter or Space activates it), carries the
-    /// selection ([`is_selected`](Self::is_selected), `:selected`, the accessible
+    /// and others ignore; it is focusable (Enter or Space activates it), can be kept out
+    /// of the selection (`selectable`, like `GtkListBoxRow`), carries the selection ([`is_selected`](Self::is_selected), `:selected`, the accessible
     /// `selected` state) and the accessible role and position in the set its container's
     /// layout gives children. Call [`changed`](Self::changed) when something the
     /// container's filter or sort function looks at changed. CSS node:
@@ -373,6 +396,10 @@ impl AnimatedContainerItem {
     /// Set the selected flag, `:selected` and the accessible state; true if it changed.
     /// Only the container calls this, so its selection bookkeeping stays right.
     pub(crate) fn set_selected(&self, selected: bool) -> bool {
+        // An item that isn't selectable stays out of the selection.
+        if selected && !self.imp().selectable.get() {
+            return false;
+        }
         if self.imp().selected.replace(selected) == selected {
             return false;
         }
@@ -381,7 +408,7 @@ impl AnimatedContainerItem {
         } else {
             self.unset_state_flags(gtk::StateFlags::SELECTED);
         }
-        let selectable = self.imp().features.get().contains(crate::layout_manager::LayoutFeatures::SELECTION);
+        let selectable = self.imp().features.get().contains(crate::layout_manager::LayoutFeatures::SELECTION) && self.imp().selectable.get();
         self.update_state(&[gtk::accessible::State::Selected(selectable.then_some(selected))]);
         true
     }
@@ -395,7 +422,7 @@ impl AnimatedContainerItem {
             return;
         }
         if old.contains(LayoutFeatures::SELECTION) != features.contains(LayoutFeatures::SELECTION) {
-            let selectable = features.contains(LayoutFeatures::SELECTION);
+            let selectable = features.contains(LayoutFeatures::SELECTION) && self.imp().selectable.get();
             self.update_state(&[gtk::accessible::State::Selected(selectable.then_some(self.is_selected()))]);
         }
         if old.contains(LayoutFeatures::REORDER) != features.contains(LayoutFeatures::REORDER) {

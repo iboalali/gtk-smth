@@ -2638,7 +2638,7 @@ mod imp {
 
         pub(super) fn select_child_internal(&self, item: &AnimatedContainerItem) {
             let mode = self.effective_selection_mode();
-            if item.is_selected() || mode == gtk::SelectionMode::None {
+            if item.is_selected() || mode == gtk::SelectionMode::None || !item.selectable() {
                 return;
             }
             if mode != gtk::SelectionMode::Multiple {
@@ -2690,6 +2690,10 @@ mod imp {
         /// A click or a cursor move on `item`: `gtk_flow_box_update_selection`.
         pub(super) fn update_selection(&self, item: &AnimatedContainerItem, modify: bool, extend: bool) {
             self.update_cursor(item);
+            // An item that isn't selectable gets the cursor, and the selection stays.
+            if !item.selectable() {
+                return;
+            }
             match self.effective_selection_mode() {
                 gtk::SelectionMode::None => return,
                 gtk::SelectionMode::Browse => {
@@ -3770,6 +3774,16 @@ impl AnimatedContainer {
         if let Some(item) = self.item_for(widget) {
             self.imp().set_pinned(&item, position);
         }
+    }
+
+    /// Scroll `adjustment` by `delta` from where it is heading, on the container's curve
+    /// (a tab strip's mouse wheel).
+    pub(crate) fn animate_scroll_by(&self, adjustment: &gtk::Adjustment, delta: f64) {
+        let imp = self.imp();
+        let heading = imp.scroll_anim.borrow().as_ref().filter(|a| &a.adjustment == adjustment).map(|a| a.value.target());
+        let base = heading.unwrap_or(adjustment.value());
+        let target = (base + delta).clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower()));
+        imp.animate_scroll(adjustment, target);
     }
 
     /// The layout says something it depends on changed (`layout_changed`).

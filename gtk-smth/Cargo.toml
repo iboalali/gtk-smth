@@ -26,3 +26,7 @@ harness = false
 [[test]]
 name = "list_animator"
 harness = false
+
+[[test]]
+name = "tab_strip"
+harness = false
