@@ -255,8 +255,10 @@ pub enum EasingPreset {
     EaseOut,
     /// [`Easing::EASE_IN_OUT`].
     EaseInOut,
-    /// Read only: a curve set from code that isn't one of these. Setting it changes
-    /// nothing.
+    /// Read only: what `timed-easing` reports for a curve set from code
+    /// (`set_timed` with an [`Easing`] that is none of these presets). Setting it changes
+    /// nothing; the curve stays. An arbitrary curve has no GObject form (a `.ui` file names
+    /// a preset), so it is set from code only, and this value says so.
     Custom,
 }
 

@@ -429,8 +429,20 @@ is acceptable (an upstream GTK API for item animations would make it safe)
   Pango) 5.86 (5.75–6.03) before, 5.99 (5.90–6.27) after; `long-list` list
   (`PROTO_BENCH=8`) 4.97 (4.81–5.16) → 4.90 (4.77–5.03); grid 8.51 (7.81–8.96) → 8.47
   (7.84–8.82). The lists show no change; the tiles may be ~0.1 ms (2 %) slower (after was
-  higher in 4 of 6 pairs, the ranges overlap; the machine shares its CPU with a VM). Not
-  chased further yet.
+  higher in 4 of 6 pairs, the ranges overlap; the machine shares its CPU with a VM). To be
+  re-checked on an idle machine (Deferred).
+- **Decided by the owner (2026-12-03)** on this round's open questions:
+  - Drag to reorder keeps the reorder spring when a timed curve is set (the children
+    making room and the drop follow the pointer). Kept; documented on `set_timed`, the
+    `timed-duration` property and in the README.
+  - At reduced motion a re-layout caused only by a resize switches at once; model
+    changes still crossfade (see "Reduced motion crossfades" above). Done, tested in the
+    container and `ListAnimator`.
+  - The possible ~2 % tiles cost: not chased now; re-checked on an idle machine together
+    with the deferred Pango benchmark (see Deferred).
+  - `timed-easing` keeps its read-only `custom` value for a curve set from code.
+    Documented on `EasingPreset::Custom`, the property and in the README.
+  - The demos' environment variables are `SMTH_*` (were `PROTO_*`).
 - **Tests and theme reloads.** Setting `gtk-interface-reduced-motion` reloads the theme,
   which may resize rows and labels; at reduced motion that resize is itself a crossfade,
   so the tests wait for it to pass before changing anything.
@@ -521,6 +533,10 @@ is acceptable (an upstream GTK API for item animations would make it safe)
 - [x] Pango shaping cache, local patch (see above)
 
 ## Deferred
+
+- [ ] Re-check the possible ~2 % (~0.1 ms) `tiles-prototype` cost of the curve enum
+      (b0763f0 against the timed-curves commit; see "Findings from timed curves") on an
+      idle machine, in the same session as the Pango benchmark below
 
 - [ ] Benchmark the patched Pango on an idle machine (fps on the low-end setup; the
       2026-12-01 runs had other builds and an emulator competing, so only CPU time per

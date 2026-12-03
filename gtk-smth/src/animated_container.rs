@@ -613,7 +613,8 @@ mod imp {
         #[property(get, set = Self::set_timed_duration, maximum = 60_000, default = 0, explicit_notify)]
         pub(super) timed_duration: Cell<u32>,
         /// The easing of the timed curve (`timed-duration` above 0). Reads `custom` for a
-        /// curve set from code that isn't a preset.
+        /// curve set from code that isn't a preset (read only: setting `custom` keeps the
+        /// curve).
         #[property(get = Self::timed_easing_preset, set = Self::set_timed_easing_preset, name = "timed-easing", type = EasingPreset, explicit_notify, builder(EasingPreset::Emphasized))]
         pub(super) timed_easing: Cell<Easing>,
         /// How children can be selected, like `GtkFlowBox:selection-mode`.
@@ -3423,8 +3424,10 @@ impl AnimatedContainer {
     }
 
     /// A timed curve for changes from now on instead of the spring (moves, resizes,
-    /// fades, layout swaps; drag to reorder keeps the reorder spring), or `None` for the
-    /// spring again. Running animations keep their curve until they are retargeted; a
+    /// fades, layout swaps), or `None` for the spring again. Drag to reorder keeps the
+    /// reorder spring even then: the children making room and the drop follow the
+    /// pointer's speed, which a fixed duration can't (set
+    /// [`set_reorder_spring`](Self::set_reorder_spring) to change it). Running animations keep their curve until they are retargeted; a
     /// retarget from a spring onto a timed curve, or back, keeps the position and speed.
     /// Sets `timed-duration` (whole milliseconds) and the easing behind `timed-easing`.
     ///

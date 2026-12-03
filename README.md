@@ -75,6 +75,11 @@ offset.animate_to(240.0); // a new target mid-flight adds a curve on top: no jum
 container.set_timed(Some(emphasized)); // or `timed-duration` / `timed-easing` in a .ui file
 ```
 
+Drag to reorder keeps the container's reorder spring even with a timed curve set: the
+children making room and the drop follow the pointer, which a fixed duration can't.
+`timed-easing` names a preset; a curve set from code that is none of them reads `custom`
+(read only).
+
 Everything follows the desktop's motion settings: with reduced motion the container and
 `ListAnimator` crossfade instead of moving (a re-layout caused by a resize alone, such
 as a grid getting another column count, changes at once), with animations off they change
