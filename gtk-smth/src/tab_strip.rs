@@ -1100,33 +1100,35 @@ mod imp {
             let hovered = self.hovered.borrow().as_ref().and_then(|w| w.upgrade());
             let quiet = |item: &AnimatedContainerItem| item.is_selected() || hovered.as_ref() == Some(item) || item.has_css_class("dragging");
             // Children along the row as drawn (right to left too), skipping faded ones.
-            let mut order: Vec<usize> = (0..cx.items.len()).filter(|&k| cx.drawn[k].opacity > 0.5 && cx.drawn[k].rect.w > 1.0).collect();
-            order.sort_by(|&a, &b| cx.drawn[a].rect.x.total_cmp(&cx.drawn[b].rect.x));
+            let drawn: Vec<Option<Rect>> = (0..cx.len()).map(|k| cx.drawn(k).filter(|p| p.opacity > 0.5 && p.rect.w > 1.0).map(|p| p.rect)).collect();
+            let mut order: Vec<usize> = (0..cx.len()).filter(|&k| drawn[k].is_some()).collect();
+            order.sort_by(|&a, &b| drawn[a].map(|r| r.x).unwrap_or_default().total_cmp(&drawn[b].map(|r| r.x).unwrap_or_default()));
             for pair in order.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
-                if quiet(&cx.items[a]) || quiet(&cx.items[b]) {
+                if quiet(cx.item(a)) || quiet(cx.item(b)) {
                     continue;
                 }
-                let (ra, rb) = (cx.drawn[a].rect, cx.drawn[b].rect);
+                let (Some(ra), Some(rb)) = (drawn[a], drawn[b]) else { continue };
                 let x = ((ra.x + ra.w + rb.x) / 2.0).round() - 0.5;
                 let h = ra.h.min(rb.h) * 0.5;
                 let y = ra.y + (ra.h - h) / 2.0;
                 snapshot.append_color(&separator, &graphene::Rect::new(x as f32, y as f32, 1.0, h as f32));
             }
             // Each group's line, under its header and shown tabs.
-            for (k, item) in cx.items.iter().enumerate() {
-                let Some(group) = self.info(item).header_of else { continue };
-                let Some(rgba) = group.color() else { continue };
-                let header = cx.drawn[k].rect;
+            for k in 0..cx.len() {
+                let Some(group) = self.info(cx.item(k)).header_of else { continue };
+                let (Some(rgba), Some(header)) = (group.color(), cx.drawn(k).map(|p| p.rect)) else { continue };
                 let mut lo = header.x;
                 let mut hi = header.x + header.w;
-                for (j, other) in cx.items.iter().enumerate().skip(k + 1) {
-                    if self.info(other).group.as_ref() != Some(&group) || self.info(other).header_of.is_some() {
+                for j in k + 1..cx.len() {
+                    let info = self.info(cx.item(j));
+                    if info.group.as_ref() != Some(&group) || info.header_of.is_some() {
                         break;
                     }
-                    let r = cx.drawn[j].rect;
-                    lo = lo.min(r.x);
-                    hi = hi.max(r.x + r.w);
+                    if let Some(r) = cx.drawn(j).map(|p| p.rect).filter(|r| r.w > 0.0) {
+                        lo = lo.min(r.x);
+                        hi = hi.max(r.x + r.w);
+                    }
                 }
                 let thickness = 3.0_f32;
                 let bounds = graphene::Rect::new(lo as f32, (header.y + header.h) as f32 - thickness, (hi - lo).max(0.0) as f32, thickness);

@@ -376,6 +376,29 @@ impl Slot {
     }
 }
 
+/// The children as drawn now, for the layout's decorations.
+struct SlotsDrawn<'a>(&'a [Slot]);
+
+impl crate::layout_manager::DrawnChildren for SlotsDrawn<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn item(&self, k: usize) -> &AnimatedContainerItem {
+        &self.0[k].item
+    }
+
+    fn drawn(&self, k: usize) -> Option<ChildPlacement> {
+        let s = &self.0[k];
+        (s.placed && s.item.is_laid_out()).then(|| ChildPlacement {
+            rect: s.current,
+            transform: s.current_tf,
+            opacity: s.current_opacity * fade(s.current_shown).0,
+            z: s.z,
+        })
+    }
+}
+
 /// A removed child, still drawn while it shrinks and fades away.
 struct Ghost {
     /// The widget the app removed, to pick up the motion if it is added back.
@@ -1701,25 +1724,15 @@ mod imp {
             // The layout's decorations, under everything else.
             {
                 let slots = self.slots.borrow();
-                if !slots.is_empty() {
-                    let shown: Vec<&Slot> = slots.iter().filter(|s| s.placed && s.item.is_laid_out()).collect();
-                    let items: Vec<AnimatedContainerItem> = shown.iter().map(|s| s.item.clone()).collect();
-                    let drawn: Vec<ChildPlacement> = shown
-                        .iter()
-                        .map(|s| ChildPlacement { rect: s.current, transform: s.current_tf, opacity: s.current_opacity * fade(s.current_shown).0, z: s.z })
-                        .collect();
-                    drop(shown);
-                    drop(slots);
-                    let cx = DecorationContext {
-                        items: &items,
-                        drawn: &drawn,
-                        rtl: obj.direction() == gtk::TextDirection::Rtl,
-                        width: obj.width() as f64,
-                        height: obj.height() as f64,
-                    };
-                    let layout = self.layout.borrow().clone();
-                    layout.snapshot_below(&cx, snapshot);
-                }
+                let drawn = SlotsDrawn(&slots);
+                let cx = DecorationContext {
+                    children: &drawn,
+                    rtl: obj.direction() == gtk::TextDirection::Rtl,
+                    width: obj.width() as f64,
+                    height: obj.height() as f64,
+                };
+                let layout = self.layout.borrow().clone();
+                layout.snapshot_below(&cx, snapshot);
             }
             // Then the pictures of removed children, under the children.
             for ghost in self.ghosts.borrow().iter() {

@@ -8,10 +8,13 @@
 //!   functions, accessibility), with any arrangement.
 //! - The arrangement is a pluggable layout object, an [`AnimatedLayoutManager`]: the
 //!   built-in [`GridLayout`] (the default), [`FlowLayout`] (`GtkFlowBox`'s lines),
-//!   [`ListLayout`], [`MasonryLayout`], [`FeaturedLayout`] and [`PaneLayout`], or an
-//!   app's own subclass ([`subclass::prelude::AnimatedLayoutManagerImpl`]). A layout
-//!   answers sizes, places every child with a box, a transform, an opacity and a drawing
-//!   order, and the container animates all of it.
+//!   [`ListLayout`], [`MasonryLayout`], [`FeaturedLayout`], [`PaneLayout`] and
+//!   [`TabStripLayout`] (a row of tabs like `AdwTabBar`, with pinned tabs and
+//!   [`TabGroup`]s), or an app's own subclass
+//!   ([`subclass::prelude::AnimatedLayoutManagerImpl`]). A layout answers sizes, places
+//!   every child with a box, a transform, an opacity and a drawing order, and the container
+//!   animates all of it; it can also install controllers on its container, hide children,
+//!   say how children enter and leave, where a dragged child goes, and draw decorations.
 //! - [`ListAnimator`] animates a stock `GtkListView` or `GtkGridView` from outside, for
 //!   long lists: GTK keeps virtualizing, recycling, scrolling, selecting and the
 //!   accessibility tree; rows glide to their new places after a model change, new ones
@@ -109,7 +112,8 @@
 //! Every GObject type is prefixed `Smth`, in `.ui` files and introspection:
 //! `SmthAnimatedContainer`, `SmthAnimatedContainerItem`, `SmthAnimatedLayoutManager`,
 //! `SmthTileLayout`, `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`,
-//! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel`,
+//! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthTabStripLayout`,
+//! `SmthTabGroup`, `SmthFastLabel`,
 //! `SmthListAnimator`, `SmthListAnimatorModel`, and the
 //! enums and flags `SmthAnimatedContainerSizeMode`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building

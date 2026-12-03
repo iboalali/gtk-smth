@@ -503,20 +503,50 @@ pub enum DragPosition {
     Refuse,
 }
 
+/// Where the container's children are drawn now, for [`DecorationContext`] (the container
+/// answers from its own bookkeeping, so nothing is collected for layouts without
+/// decorations).
+pub(crate) trait DrawnChildren {
+    fn len(&self) -> usize;
+    fn item(&self, k: usize) -> &AnimatedContainerItem;
+    fn drawn(&self, k: usize) -> Option<ChildPlacement>;
+}
+
 /// What [`snapshot_below`](AnimatedLayoutManagerImpl::snapshot_below) gets: where the
 /// children are drawn *now* (mid-animation), in container coordinates (mirrored for right
 /// to left), for decorations that follow them, like `RecyclerView.ItemDecoration`.
+/// Indices are into all children, in child order, as in [`ReorderContext`].
 pub struct DecorationContext<'a> {
-    /// The children that take space, as `LayoutChildren` has them.
-    pub items: &'a [AnimatedContainerItem],
-    /// Where each is drawn now: box, transform, opacity.
-    pub drawn: &'a [ChildPlacement],
+    pub(crate) children: &'a dyn DrawnChildren,
     /// Right to left.
     pub rtl: bool,
-    /// The container's size.
+    /// The container's width.
     pub width: f64,
     /// The container's height.
     pub height: f64,
+}
+
+impl DecorationContext<'_> {
+    /// How many children the container has (shown or not).
+    pub fn len(&self) -> usize {
+        self.children.len()
+    }
+
+    /// Whether it has none.
+    pub fn is_empty(&self) -> bool {
+        self.children.len() == 0
+    }
+
+    /// Child `k`'s item.
+    pub fn item(&self, k: usize) -> &AnimatedContainerItem {
+        self.children.item(k)
+    }
+
+    /// Where child `k` is drawn now (box, transform, opacity including a fade), or `None`
+    /// if it takes no space.
+    pub fn drawn(&self, k: usize) -> Option<ChildPlacement> {
+        self.children.drawn(k)
+    }
 }
 
 /// Minimum and natural size with no size given, per orientation (once measured).
