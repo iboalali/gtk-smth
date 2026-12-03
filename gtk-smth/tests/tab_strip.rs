@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, gio, glib, prelude::*};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -744,6 +744,114 @@ fn drop_from_outside() {
     s.window.destroy();
 }
 
+/// A strip bound to a list of titles.
+fn bound_strip(store: &gio::ListStore, width: i32) -> Strip {
+    let container = AnimatedContainer::new();
+    let tabs = TabStripLayout::new();
+    container.set_layout(tabs.upcast_ref::<AnimatedLayoutManager>());
+    container.set_selection_mode(gtk::SelectionMode::Browse);
+    container.set_reorderable(true);
+    container.bind_model(Some(store), |o| {
+        let title = o.downcast_ref::<gtk::StringObject>().unwrap().string();
+        gtk::Label::builder().label(title.as_str()).height_request(30).build().upcast()
+    });
+    let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&container)
+        .build();
+    scrolled.child().and_downcast::<gtk::Viewport>().unwrap().set_scroll_to_focus(false);
+    let window = gtk::Window::builder().child(&scrolled).default_width(width).default_height(60).build();
+    window.present();
+    wait_for("allocation", || container.width() > 0);
+    let s = Strip { window, container, tabs, scrolled };
+    s.settle();
+    s
+}
+
+fn store_titles(store: &gio::ListStore) -> Vec<String> {
+    (0..store.n_items()).map(|k| store.item(k).and_downcast::<gtk::StringObject>().unwrap().string().to_string()).collect()
+}
+
+/// A tab dragged into a strip bound to a model: a stand-in makes room (the model doesn't
+/// count it, and may change meanwhile); dropped, the app inserts the item into the model at
+/// the position the drop made, and the new tab takes over the stand-in's place and motion.
+fn drop_into_a_model() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string("animatedcontainer.solid > animatedcontaineritem { background: rgb(200, 0, 0); }");
+    let display = gdk::Display::default().unwrap();
+    gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for k in 0..4 {
+        store.append(&gtk::StringObject::new(&k.to_string()));
+    }
+    let s = bound_strip(&store, 900);
+    s.container.add_css_class("solid");
+    let (r1, r2) = (s.rect(&s.tab("1")), s.rect(&s.tab("2")));
+    let y = r1.y + r1.h / 2.0;
+    let hold = (60.0, 15.0);
+    let stand_in = gtk::Label::builder().label("in").height_request(30).build();
+    let placeholder = s.tabs.begin_drop(&stand_in, r2.x - 3.0, y, hold).expect("allowed with a model");
+    assert_eq!(s.titles(), ["0", "1", "in", "2", "3"]);
+    assert_eq!(store.n_items(), 4, "not in the model");
+    // The model changes during the drop: the stand-in keeps its neighbours, and the
+    // children follow the model's positions around it.
+    store.insert(0, &gtk::StringObject::new("a"));
+    store.remove(4);
+    assert_eq!(s.titles(), ["a", "0", "1", "in", "2"]);
+    assert_eq!(store_titles(&store), ["a", "0", "1", "2"]);
+    // Moving it is the container's business only.
+    s.settle();
+    s.container.drop_motion(s.rect(&s.tab("2")).x + 80.0, y);
+    iterate(20);
+    assert_eq!(s.titles(), ["a", "0", "1", "2", "in"]);
+    assert_eq!(store_titles(&store), ["a", "0", "1", "2"], "the model didn't move");
+    let r0 = s.rect(&s.tab("0"));
+    s.container.drop_motion(r0.x + r0.w + 10.0, y);
+    iterate(20);
+    assert_eq!(s.titles(), ["a", "0", "in", "1", "2"]);
+    s.settle();
+    // Held 15 px right of its place: drawn there, not in its slot.
+    let slot = s.rect(&placeholder);
+    s.container.drop_motion(slot.x + hold.0 + 15.0, y);
+    iterate(20);
+    let before = s.container.drawn_placement(&placeholder).unwrap().rect;
+    assert!((before.x - (slot.x + 15.0)).abs() < 1.0, "drawn where the pointer holds it");
+    // Dropped: the app inserts into its model where the drop says.
+    let dropped = gtk::StringObject::new("in");
+    let asked = Cell::new(None);
+    let new = s.tabs.finish_drop_with(|position| {
+        asked.set(Some(position));
+        store.insert(position, &dropped);
+    });
+    assert_eq!(asked.get(), Some(2), "the model position");
+    let new = new.expect("the new tab took over");
+    assert_ne!(new, placeholder);
+    assert!(stand_in.parent().is_none() && placeholder.parent().is_none(), "the stand-in left");
+    assert_eq!(s.titles(), ["a", "0", "in", "1", "2"]);
+    assert_eq!(store_titles(&store), ["a", "0", "in", "1", "2"]);
+    assert_eq!(s.container.n_fading(), 0, "no picture of the stand-in");
+    assert!(s.container.drop_child().is_none() && s.container.dragged_child().is_none());
+    // No jump: it starts where the stand-in was drawn and glides into its slot.
+    assert_eq!(s.container.drawn_placement(&new).unwrap().rect.x, before.x);
+    iterate(16);
+    let x = s.container.drawn_placement(&new).unwrap().rect.x;
+    assert!(x <= before.x && x > slot.x + 7.0, "on its way from the drop: {x} (from {} to {})", before.x, slot.x);
+    s.settle();
+    let r = s.rect(&new);
+    assert_eq!(s.container.drawn_placement(&new).unwrap().rect, r, "in its place");
+    assert!(alpha_at(&s.container, r.x + r.w / 2.0, y) > 0.95, "and drawn");
+    // Dropped but the app adds nothing: the place closes.
+    let stand_in = gtk::Label::builder().label("in").height_request(30).build();
+    s.tabs.begin_drop(&stand_in, r1.x + 10.0, y, hold).unwrap();
+    assert!(s.tabs.finish_drop_with(|_| {}).is_none());
+    assert!(stand_in.parent().is_none());
+    assert_eq!(s.titles(), store_titles(&store));
+    s.settle();
+    gtk::style_context_remove_provider_for_display(&display, &provider);
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -768,7 +876,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 14] = [
+    let tests: [(&str, fn()); 15] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -783,6 +891,7 @@ fn main() {
         ("swapping_layouts_and_selectable", swapping_layouts_and_selectable),
         ("timing_like_libadwaita", timing_like_libadwaita),
         ("drop_from_outside", drop_from_outside),
+        ("drop_into_a_model", drop_into_a_model),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

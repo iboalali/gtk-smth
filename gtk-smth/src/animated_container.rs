@@ -754,6 +754,9 @@ mod imp {
         pub(super) batch: Cell<Option<bool>>,
         pub(super) binding: RefCell<Option<Binding>>,
         pub(super) recent: RefCell<Vec<Recent>>,
+        /// `finish_drop_with` is waiting for the app to add the dropped child: `Some(None)`
+        /// until the first child joins, then that child.
+        pub(super) handover: RefCell<Option<Option<AnimatedContainerItem>>>,
         /// What the layout wants (cached when it is set or says it changed).
         pub(super) features: Cell<LayoutFeatures>,
         /// The roles applied to the container and the items.
@@ -835,6 +838,7 @@ mod imp {
                 batch: Cell::new(None),
                 binding: RefCell::default(),
                 recent: RefCell::default(),
+                handover: RefCell::default(),
                 features: Cell::new(LayoutFeatures::all()),
                 role: Cell::new(gtk::AccessibleRole::List),
                 child_role: Cell::new(gtk::AccessibleRole::ListItem),
@@ -1613,6 +1617,12 @@ mod imp {
             slots.insert(at, slot);
             drop(slots);
             item.insert_after(&*obj, sibling.as_ref());
+            {
+                let mut handover = self.handover.borrow_mut();
+                if matches!(*handover, Some(None)) {
+                    *handover = Some(Some(item.clone()));
+                }
+            }
             self.content_changed();
         }
 
@@ -3442,12 +3452,24 @@ mod imp {
         fn default_reorder(&self, item: &AnimatedContainerItem, position: usize) -> bool {
             let model = self.binding.borrow().as_ref().map(|b| b.model.clone());
             let Some(from) = self.index_of(item.upcast_ref()) else { return false };
-            let Some(model) = model else {
-                if self.sort.borrow().is_some() {
+            let placeholder = self.slots.borrow().iter().position(|s| s.placeholder);
+            if model.is_none() || placeholder == Some(from) {
+                // The child making room for a drop isn't in the model: it only moves here.
+                if model.is_none() && self.sort.borrow().is_some() {
                     return false;
                 }
                 self.move_index(from, position);
                 return true;
+            }
+            let Some(model) = model else { return false };
+            // Model positions don't count the child making room for a drop.
+            let (from, position) = match placeholder {
+                Some(p) => {
+                    // `position` is an index once the moved child is out.
+                    let p_out = p - usize::from(from < p);
+                    (from - usize::from(p < from), position - usize::from(p_out < position))
+                }
+                None => (from, position),
             };
             let to = position.min((model.n_items() as usize).saturating_sub(1));
             let (Some(moved), Some(target)) = (model.item(from as u32), model.item(to as u32)) else { return false };
@@ -3468,6 +3490,7 @@ mod imp {
         }
 
         pub(super) fn bind_model(&self, model: Option<gio::ListModel>, create: Option<CreateWidget>) {
+            self.end_drop(false);
             if let Some(binding) = self.binding.take() {
                 binding.model.disconnect(binding.handler);
             }
@@ -3492,8 +3515,36 @@ mod imp {
         }
 
         /// Follow `items-changed`. Removed items that come back in the same change move
-        /// (their widget stays); the rest fade out, new ones grow in.
+        /// (their widget stays); the rest fade out, new ones grow in. A child making room
+        /// for a drop (`begin_drop`) isn't in the model: it steps out while the model's
+        /// positions are followed, and comes back between the same neighbours.
         fn model_changed(&self, model: &gio::ListModel, position: u32, removed: u32, added: u32) {
+            let placeholder = {
+                let mut slots = self.slots.borrow_mut();
+                slots.iter().position(|s| s.placeholder).map(|p| {
+                    let before = p.checked_sub(1).map(|n| slots[n].item.clone());
+                    let after = slots.get(p + 1).map(|s| s.item.clone());
+                    (slots.remove(p), p, before, after)
+                })
+            };
+            self.follow_model(model, position, removed, added);
+            if let Some((slot, p, before, after)) = placeholder {
+                let at = match (after.and_then(|a| self.index_of(a.upcast_ref())), before.and_then(|b| self.index_of(b.upcast_ref()))) {
+                    (Some(n), _) => n,
+                    (None, Some(n)) => n + 1,
+                    (None, None) => p.min(self.slots.borrow().len()),
+                };
+                let item = slot.item.clone();
+                let mut slots = self.slots.borrow_mut();
+                slots.insert(at, slot);
+                let sibling = at.checked_sub(1).map(|n| slots[n].item.clone());
+                drop(slots);
+                item.insert_after(&*self.obj(), sibling.as_ref());
+                self.content_changed();
+            }
+        }
+
+        fn follow_model(&self, model: &gio::ListModel, position: u32, removed: u32, added: u32) {
             let Some(create) = self.binding.borrow().as_ref().map(|b| b.create.clone()) else { return };
             let position = position as usize;
             let new: Vec<glib::Object> = (0..added).filter_map(|k| model.item(position as u32 + k)).collect();
@@ -3880,10 +3931,6 @@ mod imp {
         /// `begin_drop`: add `widget` as an invisible child at the end, then drag it from
         /// the pointer like one of ours, so the layout's reorder rule puts it in place.
         pub(super) fn begin_drop(&self, widget: &gtk::Widget, x: f64, y: f64, hotspot: (f64, f64)) -> Option<AnimatedContainerItem> {
-            if self.bound() {
-                glib::g_critical!("AnimatedContainer", "begin_drop doesn't work with a bound model: add the item to the model on drop");
-                return None;
-            }
             self.end_drop(false);
             self.rubberband_end(false);
             self.reorder_drag_end(true);
@@ -3933,6 +3980,71 @@ mod imp {
                 self.reorder_drag_end(false);
                 None
             }
+        }
+
+        /// `finish_drop_with`: the app adds the dropped child itself (to its model, its
+        /// relm4 factory, ...) at the place the drop made; the first child that joins takes
+        /// over the place's motion, so it settles from where the pointer let it go.
+        pub(super) fn finish_drop_with(&self, insert: Box<dyn FnOnce(u32) + '_>) -> Option<AnimatedContainerItem> {
+            let placeholder = self.reorder_drag.borrow().as_ref().filter(|d| d.external).map(|d| d.item.clone())?;
+            let position = self.index_of(placeholder.upcast_ref())?;
+            self.handover.replace(Some(None));
+            insert(position as u32);
+            let new = self.handover.take().flatten();
+            // The drop may have ended meanwhile (the app swapped the layout, say).
+            let still = self.reorder_drag.borrow().as_ref().is_some_and(|d| d.external && d.item == placeholder);
+            match new {
+                Some(new) if still && new != placeholder && self.index_of(new.upcast_ref()).is_some() => {
+                    self.hand_over(&placeholder, &new);
+                    if let Some(drag) = self.reorder_drag.borrow_mut().as_mut() {
+                        drag.item = new.clone();
+                        drag.external = false;
+                    }
+                    self.reorder_drag_end(true);
+                    self.obj().queue_draw();
+                    Some(new)
+                }
+                Some(new) if still && new == placeholder => self.end_drop(true),
+                new => {
+                    // Nothing joined: the place closes, as if the drag had left.
+                    self.end_drop(false);
+                    new
+                }
+            }
+        }
+
+        /// The child making room for a drop hands its place, motion and drag over to `new`
+        /// and leaves without a picture.
+        fn hand_over(&self, placeholder: &AnimatedContainerItem, new: &AnimatedContainerItem) {
+            let (old_item, old_wrapped) = {
+                let mut slots = self.slots.borrow_mut();
+                let Some(p) = slots.iter().position(|s| &s.item == placeholder) else { return };
+                let mut merged = slots.remove(p);
+                let Some(k) = slots.iter().position(|s| &s.item == new) else {
+                    slots.insert(p, merged);
+                    return;
+                };
+                let target = &mut slots[k];
+                let old_item = std::mem::replace(&mut merged.item, target.item.clone());
+                merged.widget = target.widget.clone();
+                let old_wrapped = std::mem::replace(&mut merged.wrapped, target.wrapped);
+                merged.model_item = target.model_item.take();
+                merged.placeholder = false;
+                merged.covered = target.covered.take();
+                *target = merged;
+                (old_item, old_wrapped)
+            };
+            for r in [&self.anchor, &self.cursor, &self.pressed] {
+                if r.borrow().as_ref() == Some(&old_item) {
+                    r.take();
+                }
+            }
+            old_item.remove_css_class("dragging");
+            old_item.unparent();
+            if old_wrapped {
+                old_item.set_child(None::<&gtk::Widget>);
+            }
+            self.content_changed();
         }
     }
 }
@@ -4424,9 +4536,12 @@ impl AnimatedContainer {
     /// corner). Its place opens like a new child's, the others make room, and it follows
     /// [`drop_motion`](Self::drop_motion) like a dragged child (autoscrolling at the view's
     /// edges). End it with [`finish_drop`](Self::finish_drop) (dropped) or
-    /// [`cancel_drop`](Self::cancel_drop) (the drag left). Moves go through `reorder` as
-    /// usual. Not with a bound model (add the item to the model on drop instead). Returns
-    /// the new item.
+    /// [`cancel_drop`](Self::cancel_drop) (the drag left), or with
+    /// [`finish_drop_with`](Self::finish_drop_with) when the app adds the dropped child
+    /// itself (always with a bound model, and with a relm4 factory). Moves go through
+    /// `reorder` as usual. With a bound model `widget` is only a stand-in (one made by the
+    /// same function, so it has the right size): it isn't in the model, and the model's
+    /// positions don't count it. Returns the new item.
     pub fn begin_drop(&self, widget: &impl IsA<gtk::Widget>, x: f64, y: f64, hotspot: (f64, f64)) -> Option<AnimatedContainerItem> {
         self.imp().begin_drop(widget.as_ref(), x, y, hotspot)
     }
@@ -4440,9 +4555,36 @@ impl AnimatedContainer {
     }
 
     /// The drag from outside was dropped here: the child shows and settles into its place
-    /// from where the pointer let it go. Returns its item.
+    /// from where the pointer let it go. Returns its item. Not with a bound model (the
+    /// child would not be in it): use [`finish_drop_with`](Self::finish_drop_with).
     pub fn finish_drop(&self) -> Option<AnimatedContainerItem> {
+        if self.imp().binding.borrow().is_some() && self.drop_child().is_some() {
+            glib::g_critical!("AnimatedContainer", "The container is bound to a model; end the drop with finish_drop_with and add the item to the model");
+            self.cancel_drop();
+            return None;
+        }
         self.imp().end_drop(true)
+    }
+
+    /// The drag from outside was dropped here, and the app adds the dropped child itself:
+    /// `insert` gets the position the drop made (the index among the children, not
+    /// counting the stand-in; with a bound model, the position in that model) and adds
+    /// the item there, to the bound model (a `GListStore` insert, say) or through a relm4
+    /// `FactoryVecDeque`. The first child that joins while `insert` runs takes over the
+    /// stand-in's place and motion, so it settles from where the pointer let it go,
+    /// without a jump (also if a sorted model puts it elsewhere); the stand-in leaves
+    /// without a picture. If no child joins, the place closes as in
+    /// [`cancel_drop`](Self::cancel_drop). Returns the child that took over.
+    ///
+    /// ```no_run
+    /// # use gtk::{gio, prelude::*};
+    /// # fn f(container: &gtk_smth::AnimatedContainer, store: &gio::ListStore, dragged: &gtk::glib::Object) {
+    /// // In the drop target's `drop` handler, with the dragged item's data at hand:
+    /// container.finish_drop_with(|position| store.insert(position, dragged));
+    /// # }
+    /// ```
+    pub fn finish_drop_with<F: FnOnce(u32)>(&self, insert: F) -> Option<AnimatedContainerItem> {
+        self.imp().finish_drop_with(Box::new(insert))
     }
 
     /// The drag from outside left (or was cancelled): its place closes and the widget
@@ -4453,7 +4595,9 @@ impl AnimatedContainer {
 
     /// The child a drag from outside is making room for, if one is.
     pub fn drop_child(&self) -> Option<AnimatedContainerItem> {
-        self.imp().reorder_drag.borrow().as_ref().filter(|d| d.external).map(|d| d.item.clone())
+        // The slot's flag, not the drag: a layout asked about the new child from inside
+        // `begin_drop` (its first size) knows it already.
+        self.imp().slots.borrow().iter().find(|s| s.placeholder).map(|s| s.item.clone())
     }
 
     /// Add a widget drawn above the children that stays in view while they scroll (an

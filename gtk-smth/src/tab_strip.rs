@@ -1672,10 +1672,30 @@ impl TabStripLayout {
         self.container()?.finish_drop()
     }
 
+    /// The tab dragged in was dropped here and the app adds it itself, to the model the
+    /// container is bound to or through a relm4 factory: `insert` gets the position (see
+    /// [`AnimatedContainer::finish_drop_with`]). The new tab takes over the placeholder's
+    /// place and motion, so it settles from where the pointer let it go. If `insert` adds
+    /// nothing, the place closes as in [`cancel_drop`](Self::cancel_drop).
+    pub fn finish_drop_with<F: FnOnce(u32)>(&self, insert: F) -> Option<AnimatedContainerItem> {
+        let container = self.container()?;
+        container.drop_child()?;
+        let item = container.finish_drop_with(insert);
+        match &item {
+            Some(_) => self.imp().drop_scroll.set(0.0),
+            None => self.scroll_back_from_drop(&container),
+        }
+        item
+    }
+
     /// The tab dragged in left: its place closes, and the view scrolls back.
     pub fn cancel_drop(&self) {
         let Some(container) = self.container() else { return };
         container.cancel_drop();
+        self.scroll_back_from_drop(&container);
+    }
+
+    fn scroll_back_from_drop(&self, container: &AnimatedContainer) {
         let half = self.imp().drop_scroll.replace(0.0);
         if half != 0.0 {
             // Once the strip is shorter again.
