@@ -151,29 +151,29 @@ To compare the two parts of the Pango change separately, switch one off with
 
 | Variable | Effect |
 |---|---|
-| `PROTO_BENCH=<seconds>` | Adds 20 cards (34 in total), then every 120 ms shuffles, resizes a card, or changes the column count or layout, so most changes land mid-animation. Prints the frame stats and quits. `tiles-prototype` also prints the time spent snapshotting the cards per frame. |
-| `PROTO_DRAG=1` | Drags the first card along a path across the grid for 2.4 s, drops it, prints the stats and quits. |
-| `PROTO_SHOWCASE=<file.mp4>` | Records a scripted ~13 s run (shuffle, resize, column changes, List, Masonry, Featured, back to Grid, drag and drop) into a video and quits; needs `ffmpeg`. Every painted frame is rendered inside the app onto a 60 fps timeline, so the video plays at real speed. Recording costs frame time: judge motion from the video and speed from `PROTO_BENCH`. |
-| `PROTO_CAPTURE=<dir>` | With a bench or drag run, saves a few mid-animation frames as PNGs. |
-| `PROTO_FEATURES=<file.mp4>` | `tiles-prototype`: records the container features (removal and Undo mid-fade, hiding and showing mid-animation, keyboard reordering, scrolling a focused card into view, right to left), then switches to the unscrolled window and prints the measured sizes. With `PROTO_CAPTURE`, saves PNGs of each step. The relm4 showcase also removes two cards and moves one with the keyboard at the end, then selects with a rubber band and Ctrl+click, shuffles and removes the selected. |
-| `PROTO_SELECTION=<file.mp4>` | `tiles-prototype`: records selection (Ctrl and Shift clicks, rubber bands with and without Shift, the selection riding along through a shuffle, a drag and keyboard reordering, keyboard selection, Ctrl+A, removing a selected card and Undo, right to left, a rubber band that autoscrolls). With `PROTO_CAPTURE`, saves PNGs of each step. |
-| `PROTO_FLOWBOX=<file.mp4>` | `tiles-prototype`: records what came from `GtkFlowBox`: filtering (and turning around mid-fade), sorting by number and size and back, homogeneous Masonry, spacing, children per line, a drag to reorder that autoscrolls and is cancelled with Escape. With `PROTO_CAPTURE`, saves PNGs of each step. The `tiles-model` and `tiles-relm4` scripted runs also filter, sort, and change homogeneous and spacing. |
-| `PROTO_LAYOUTS=<file.mp4>` | `tiles-prototype`: swaps the container through every layout in the drop-down (Flow and the ring included), selecting three cards in turn on the ring so it turns (once mid-turn), and prints each layout's roles and features. With `PROTO_CAPTURE`, saves each swap mid-animation and settled. |
-| `PROTO_PANES=<file.mp4>` | `panes`: opens and closes panes, reorders one, squeezes the view into the row, scrolls to a focused pane, lets go between two (it snaps), swaps to Grid and back and widens again, printing the boxes and the scroll position after each step. With `PROTO_CAPTURE`, saves PNGs of each step. |
-| `PROTO_SPRINGS=<file.mp4>` | `springs`: clicks (the second one mid-flight), zooms in and back out mid-flight, sends the boxes while zoomed out, printing box 1's position and velocity around each retarget, and quits. With `PROTO_CAPTURE`, saves PNGs. `PROTO_SPRINGS=-` runs it without a video: the recorder writes an idle stretch's frames in one go when drawing resumes, which stalls the frame clock for a moment, so take PNGs from a run without it. |
-| `PROTO_CURVES=<file.mp4>` | `springs`: the curves page; plays every curve, sends the emphasized one back at about 40 % of its time, prints the linear curve's progress after the first frames (the time that counted) and value and speed around the retarget, and quits. `-` for no video; `PROTO_CAPTURE` saves PNGs. |
-| `PROTO_REDUCED_MOTION=1` | Asks GTK for reduced motion first (GTK ≥ 4.20): in `springs` everything jumps; in the tile demos and `long-list` the container and the list animator crossfade instead of moving. |
-| `PROTO_TIMED=<ms>[,<easing>]` | The tile demos (`AnimatedContainer`) and `long-list` (`ListAnimator`) run on a timed curve instead of their springs; the easing is a preset's label in lower case with dashes (`emphasized`, the default, `standard`, `standard-decelerate`, `ease-in-out`, ...). |
-| `PROTO_SLOW_FIRST_FRAME=<ms>` | The first frame of each animation sleeps that long after painting (`springs`, the tile demos, `long-list`), like a frame that builds many widgets; `PROTO_PACING_GUARD=0` turns the frame-pacing guard off to see the jump it prevents. Not for benchmarks. |
-| `PROTO_A11Y_CYCLE=<seconds>` | `panes`: the next layout every few seconds (Panes, Grid, List, ...), for watching the roles change in an AT-SPI client. |
-| `PROTO_SELECTION_MODE=none\|single\|browse\|multiple` | `tiles-prototype`: start in that selection mode (default multiple). |
-| `PROTO_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step prints whether the container matches the store. |
-| `PROTO_BENCH=<seconds>` (`long-list`) | Scrolls up and down continuously (10 px per frame over 6000 px) while inserting, removing, filtering, sorting and shuffling every 150 ms; prints the frame stats and quits. `PROTO_ANIMATE=0` runs it on the stock list view (no animator in the widget tree), `PROTO_GRID=1` on a grid view, `PROTO_ITEMS=<n>` with another size. |
-| `PROTO_DEMO=<file.mp4>` (`long-list`) | Records a tour (insert, remove, move, filter, sort, shuffle, sections, live changes while scrolling, grid view, removal and reflow in the grid) and prints, a few frames after each step, whether rows move and how many pictures of gone rows fade. `-` for no video; `PROTO_CAPTURE=<dir>` saves PNGs mid-animation. |
-| `PROTO_RTL=1` | Starts right to left (`gtk::Widget::set_default_direction`); `PROTO_DRAG` mirrors its path. |
-| `PROTO_SEED=<n>` | Fixes the random cards and choices, so different binaries and Pango builds run the same sequence. |
-| `PROTO_SIZE_MODE=text` or `clip` | Starts `tiles-prototype` in that size mode (default: exact). |
-| `PROTO_TEXT=fast` | Starts with `FastLabel` instead of `GtkLabel`. |
+| `SMTH_BENCH=<seconds>` | Adds 20 cards (34 in total), then every 120 ms shuffles, resizes a card, or changes the column count or layout, so most changes land mid-animation. Prints the frame stats and quits. `tiles-prototype` also prints the time spent snapshotting the cards per frame. |
+| `SMTH_DRAG=1` | Drags the first card along a path across the grid for 2.4 s, drops it, prints the stats and quits. |
+| `SMTH_SHOWCASE=<file.mp4>` | Records a scripted ~13 s run (shuffle, resize, column changes, List, Masonry, Featured, back to Grid, drag and drop) into a video and quits; needs `ffmpeg`. Every painted frame is rendered inside the app onto a 60 fps timeline, so the video plays at real speed. Recording costs frame time: judge motion from the video and speed from `SMTH_BENCH`. |
+| `SMTH_CAPTURE=<dir>` | With a bench or drag run, saves a few mid-animation frames as PNGs. |
+| `SMTH_FEATURES=<file.mp4>` | `tiles-prototype`: records the container features (removal and Undo mid-fade, hiding and showing mid-animation, keyboard reordering, scrolling a focused card into view, right to left), then switches to the unscrolled window and prints the measured sizes. With `SMTH_CAPTURE`, saves PNGs of each step. The relm4 showcase also removes two cards and moves one with the keyboard at the end, then selects with a rubber band and Ctrl+click, shuffles and removes the selected. |
+| `SMTH_SELECTION=<file.mp4>` | `tiles-prototype`: records selection (Ctrl and Shift clicks, rubber bands with and without Shift, the selection riding along through a shuffle, a drag and keyboard reordering, keyboard selection, Ctrl+A, removing a selected card and Undo, right to left, a rubber band that autoscrolls). With `SMTH_CAPTURE`, saves PNGs of each step. |
+| `SMTH_FLOWBOX=<file.mp4>` | `tiles-prototype`: records what came from `GtkFlowBox`: filtering (and turning around mid-fade), sorting by number and size and back, homogeneous Masonry, spacing, children per line, a drag to reorder that autoscrolls and is cancelled with Escape. With `SMTH_CAPTURE`, saves PNGs of each step. The `tiles-model` and `tiles-relm4` scripted runs also filter, sort, and change homogeneous and spacing. |
+| `SMTH_LAYOUTS=<file.mp4>` | `tiles-prototype`: swaps the container through every layout in the drop-down (Flow and the ring included), selecting three cards in turn on the ring so it turns (once mid-turn), and prints each layout's roles and features. With `SMTH_CAPTURE`, saves each swap mid-animation and settled. |
+| `SMTH_PANES=<file.mp4>` | `panes`: opens and closes panes, reorders one, squeezes the view into the row, scrolls to a focused pane, lets go between two (it snaps), swaps to Grid and back and widens again, printing the boxes and the scroll position after each step. With `SMTH_CAPTURE`, saves PNGs of each step. |
+| `SMTH_SPRINGS=<file.mp4>` | `springs`: clicks (the second one mid-flight), zooms in and back out mid-flight, sends the boxes while zoomed out, printing box 1's position and velocity around each retarget, and quits. With `SMTH_CAPTURE`, saves PNGs. `SMTH_SPRINGS=-` runs it without a video: the recorder writes an idle stretch's frames in one go when drawing resumes, which stalls the frame clock for a moment, so take PNGs from a run without it. |
+| `SMTH_CURVES=<file.mp4>` | `springs`: the curves page; plays every curve, sends the emphasized one back at about 40 % of its time, prints the linear curve's progress after the first frames (the time that counted) and value and speed around the retarget, and quits. `-` for no video; `SMTH_CAPTURE` saves PNGs. |
+| `SMTH_REDUCED_MOTION=1` | Asks GTK for reduced motion first (GTK ≥ 4.20): in `springs` everything jumps; in the tile demos and `long-list` the container and the list animator crossfade instead of moving. |
+| `SMTH_TIMED=<ms>[,<easing>]` | The tile demos (`AnimatedContainer`) and `long-list` (`ListAnimator`) run on a timed curve instead of their springs; the easing is a preset's label in lower case with dashes (`emphasized`, the default, `standard`, `standard-decelerate`, `ease-in-out`, ...). |
+| `SMTH_SLOW_FIRST_FRAME=<ms>` | The first frame of each animation sleeps that long after painting (`springs`, the tile demos, `long-list`), like a frame that builds many widgets; `SMTH_PACING_GUARD=0` turns the frame-pacing guard off to see the jump it prevents. Not for benchmarks. |
+| `SMTH_A11Y_CYCLE=<seconds>` | `panes`: the next layout every few seconds (Panes, Grid, List, ...), for watching the roles change in an AT-SPI client. |
+| `SMTH_SELECTION_MODE=none\|single\|browse\|multiple` | `tiles-prototype`: start in that selection mode (default multiple). |
+| `SMTH_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step prints whether the container matches the store. |
+| `SMTH_BENCH=<seconds>` (`long-list`) | Scrolls up and down continuously (10 px per frame over 6000 px) while inserting, removing, filtering, sorting and shuffling every 150 ms; prints the frame stats and quits. `SMTH_ANIMATE=0` runs it on the stock list view (no animator in the widget tree), `SMTH_GRID=1` on a grid view, `SMTH_ITEMS=<n>` with another size. |
+| `SMTH_DEMO=<file.mp4>` (`long-list`) | Records a tour (insert, remove, move, filter, sort, shuffle, sections, live changes while scrolling, grid view, removal and reflow in the grid) and prints, a few frames after each step, whether rows move and how many pictures of gone rows fade. `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs mid-animation. |
+| `SMTH_RTL=1` | Starts right to left (`gtk::Widget::set_default_direction`); `SMTH_DRAG` mirrors its path. |
+| `SMTH_SEED=<n>` | Fixes the random cards and choices, so different binaries and Pango builds run the same sequence. |
+| `SMTH_SIZE_MODE=text` or `clip` | Starts `tiles-prototype` in that size mode (default: exact). |
+| `SMTH_TEXT=fast` | Starts with `FastLabel` instead of `GtkLabel`. |
 
 A locked screen stops frame callbacks, so benchmarks run best in a headless GNOME Shell:
 
@@ -181,7 +181,7 @@ A locked screen stops frame callbacks, so benchmarks run best in a headless GNOM
 dbus-run-session sh -c '
   gnome-shell --headless --wayland --no-x11 --virtual-monitor 1280x800 --wayland-display demo-wl &
   sleep 3
-  WAYLAND_DISPLAY=demo-wl PROTO_SEED=7 PROTO_BENCH=6 LD_LIBRARY_PATH=$PANGO target/release/tiles-prototype
+  WAYLAND_DISPLAY=demo-wl SMTH_SEED=7 SMTH_BENCH=6 LD_LIBRARY_PATH=$PANGO target/release/tiles-prototype
   kill %1'
 ```
 
@@ -432,7 +432,7 @@ the middle, smaller, fainter and further back the further they are from the fron
 selected card turns to the front, so clicking or the arrow keys turn the ring, and turning
 again mid-turn retargets. It uses `measure`, `allocate` (box, transform with perspective,
 opacity, drawing order), `features` (selection and reordering, no rubber band or spans)
-and the default navigation and roles. `PROTO_LAYOUTS=<file.mp4>` (with `PROTO_CAPTURE`)
+and the default navigation and roles. `SMTH_LAYOUTS=<file.mp4>` (with `SMTH_CAPTURE`)
 records the container going through every layout, the ring turning included.
 
 ### Accessibility when the layout changes

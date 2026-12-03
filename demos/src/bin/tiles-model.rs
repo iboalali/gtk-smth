@@ -17,7 +17,7 @@
 //! new sort order moves them. Reordering works through the filter (the item moves in the
 //! store) and is refused while a sorter decides the order.
 //!
-//! `PROTO_FEATURES=<file.mp4>` records a scripted run (`PROTO_CAPTURE=<dir>`: PNGs too) and
+//! `SMTH_FEATURES=<file.mp4>` records a scripted run (`SMTH_CAPTURE=<dir>`: PNGs too) and
 //! checks that the container's order matches the store after every step.
 
 use std::cell::{Cell, RefCell};
@@ -83,12 +83,12 @@ impl TileObject {
     }
 }
 
-/// Small xorshift generator; `PROTO_SEED` makes runs repeatable.
+/// Small xorshift generator; `SMTH_SEED` makes runs repeatable.
 struct Rng(Cell<u64>);
 
 impl Rng {
     fn new() -> Self {
-        let seed = std::env::var("PROTO_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        let seed = std::env::var("SMTH_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         });
         Self(Cell::new(seed | 1))
@@ -444,13 +444,13 @@ fn build_ui(app: &adw::Application) {
         .default_height(820)
         .content(&view)
         .build();
-    if let Some(path) = std::env::var_os("PROTO_FEATURES") {
+    if let Some(path) = std::env::var_os("SMTH_FEATURES") {
         run_features(app, &window, &demo, path.into());
     }
     window.present();
 }
 
-/// `PROTO_FEATURES=<file.mp4>`: model-driven changes with a selection, checked against
+/// `SMTH_FEATURES=<file.mp4>`: model-driven changes with a selection, checked against
 /// the store after each step.
 fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, path: std::path::PathBuf) {
     use gtk_smth_demos::record::Recorder;
@@ -458,7 +458,7 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
     let shot = |ms: u64, name: &'static str| {
-        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+        if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
             let w = window.clone();
             at(ms, Box::new(move || gtk_smth_demos::demo::capture(&w, &std::path::Path::new(&dir).join(name))));
         }
@@ -624,7 +624,7 @@ fn drag(d: &Rc<Demo>, index: usize, step: (f64, f64), frames: u32) {
 }
 
 fn main() -> glib::ExitCode {
-    let scripted = std::env::var_os("PROTO_FEATURES").is_some();
+    let scripted = std::env::var_os("SMTH_FEATURES").is_some();
     let flags = if scripted { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.TilesModel").flags(flags).build();
     app.connect_startup(|_| {
@@ -633,7 +633,7 @@ fn main() -> glib::ExitCode {
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
-        if std::env::var_os("PROTO_RTL").is_some() {
+        if std::env::var_os("SMTH_RTL").is_some() {
             gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
         }
     });

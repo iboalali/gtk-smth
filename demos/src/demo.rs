@@ -84,10 +84,10 @@ pub const CSS: &str = "
 struct Rng(Cell<u64>);
 
 impl Rng {
-    /// Seeded from `PROTO_SEED` if set (same tiles and choices in both variants),
+    /// Seeded from `SMTH_SEED` if set (same tiles and choices in both variants),
     /// otherwise from the clock.
     fn new() -> Self {
-        let seed = std::env::var("PROTO_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        let seed = std::env::var("SMTH_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         });
         Self(Cell::new(seed | 1))
@@ -376,8 +376,8 @@ impl Demo {
             drag: RefCell::default(),
             drag_origin: Cell::new(None),
             // Stock GtkLabel by default: FastLabel lacks GtkLabel features (RTL, selection,
-            // markup, full line breaking) and is only a measuring stick. PROTO_TEXT=fast.
-            fast_text: Cell::new(std::env::var("PROTO_TEXT").as_deref() == Ok("fast")),
+            // markup, full line breaking) and is only a measuring stick. SMTH_TEXT=fast.
+            fast_text: Cell::new(std::env::var("SMTH_TEXT").as_deref() == Ok("fast")),
             layout_kind: Cell::new(TileLayoutKind::default()),
             layouts,
             layout_index: Cell::new(0),
@@ -882,7 +882,7 @@ pub fn run_with_layouts(variant: Variant, extra: Vec<(String, AnimatedLayoutMana
     };
     // Scripted runs must not hand off to an already open instance of the same app.
     let scripted =
-        ["PROTO_BENCH", "PROTO_DRAG", "PROTO_SHOWCASE", "PROTO_FEATURES", "PROTO_SELECTION", "PROTO_FLOWBOX", "PROTO_LAYOUTS"].iter().any(|v| std::env::var_os(v).is_some());
+        ["SMTH_BENCH", "SMTH_DRAG", "SMTH_SHOWCASE", "SMTH_FEATURES", "SMTH_SELECTION", "SMTH_FLOWBOX", "SMTH_LAYOUTS"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id(id).flags(flags).build();
     app.connect_startup(|_| {
@@ -897,11 +897,11 @@ pub fn run_with_layouts(variant: Variant, extra: Vec<(String, AnimatedLayoutMana
 }
 
 fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, AnimatedLayoutManager)>) {
-    if std::env::var_os("PROTO_RTL").is_some() {
+    if std::env::var_os("SMTH_RTL").is_some() {
         gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
     }
     let demo = Demo::new(variant, extra);
-    // PROTO_TIMED: a timed curve instead of the springs; PROTO_SLOW_FIRST_FRAME: the first
+    // SMTH_TIMED: a timed curve instead of the springs; SMTH_SLOW_FIRST_FRAME: the first
     // frame of each animation is slow (see `toggles`).
     let slow_start = crate::toggles::SlowStart::from_env();
     crate::toggles::reduced_motion_from_env();
@@ -1142,8 +1142,8 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         selection.connect_selected_notify(glib::clone!(#[weak] grid, move |d| {
             grid.set_selection_mode(SELECTION[(d.selected() as usize).min(3)]);
         }));
-        // PROTO_SELECTION_MODE=none|single|browse|multiple (default multiple).
-        let start_mode = match std::env::var("PROTO_SELECTION_MODE").as_deref() {
+        // SMTH_SELECTION_MODE=none|single|browse|multiple (default multiple).
+        let start_mode = match std::env::var("SMTH_SELECTION_MODE").as_deref() {
             Ok("none") => 0,
             Ok("single") => 1,
             Ok("browse") => 2,
@@ -1207,7 +1207,7 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
             grid.set_size_mode(MODES[(d.selected() as usize).min(2)]);
         }));
         header.pack_end(&size_mode);
-        match std::env::var("PROTO_SIZE_MODE").as_deref() {
+        match std::env::var("SMTH_SIZE_MODE").as_deref() {
             Ok("text") => size_mode.set_selected(1),
             Ok("clip") => size_mode.set_selected(2),
             _ => {}
@@ -1286,26 +1286,26 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         .content(&view)
         .build();
 
-    if let Some(seconds) = std::env::var("PROTO_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
+    if let Some(seconds) = std::env::var("SMTH_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
         run_bench(app, &window, &demo, &stats, &columns, &layout, seconds);
-    } else if std::env::var_os("PROTO_DRAG").is_some() {
+    } else if std::env::var_os("SMTH_DRAG").is_some() {
         run_drag_test(app, &window, &demo, &stats);
-    } else if let Some(path) = std::env::var_os("PROTO_SHOWCASE") {
+    } else if let Some(path) = std::env::var_os("SMTH_SHOWCASE") {
         run_showcase(app, &window, &demo, &columns, &layout, path.into());
-    } else if let (Some(path), Some(menu)) = (std::env::var_os("PROTO_FEATURES"), view_menu.clone()) {
+    } else if let (Some(path), Some(menu)) = (std::env::var_os("SMTH_FEATURES"), view_menu.clone()) {
         run_features(app, &window, &demo, menu, path.into());
-    } else if let (Some(path), Some((rtl, _, _))) = (std::env::var_os("PROTO_SELECTION"), view_menu) {
+    } else if let (Some(path), Some((rtl, _, _))) = (std::env::var_os("SMTH_SELECTION"), view_menu) {
         run_selection(app, &window, &demo, rtl, path.into());
-    } else if let Some(path) = std::env::var_os("PROTO_FLOWBOX") {
+    } else if let Some(path) = std::env::var_os("SMTH_FLOWBOX") {
         run_flowbox(app, &window, &demo, &columns, &layout, path.into());
-    } else if let Some(path) = std::env::var_os("PROTO_LAYOUTS") {
+    } else if let Some(path) = std::env::var_os("SMTH_LAYOUTS") {
         run_layouts(app, &window, &demo, &layout, path.into());
     }
     window.present();
 }
 
-/// `PROTO_DRAG=1`: drag the first tile along a path across the grid for 2.4 s, drop it,
-/// print the stats and quit. `PROTO_CAPTURE=<dir>` saves frames during and after the drag.
+/// `SMTH_DRAG=1`: drag the first tile along a path across the grid for 2.4 s, drop it,
+/// print the stats and quit. `SMTH_CAPTURE=<dir>` saves frames during and after the drag.
 fn run_drag_test(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, stats: &Rc<FrameStats>) {
     const STEP_MS: u64 = 16;
     const STEPS: u32 = 150;
@@ -1324,7 +1324,7 @@ fn run_drag_test(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
         glib::timeout_add_local(Duration::from_millis(STEP_MS), move || {
             let n = step.get();
             step.set(n + 1);
-            let capture_dir = std::env::var_os("PROTO_CAPTURE");
+            let capture_dir = std::env::var_os("SMTH_CAPTURE");
             if let Some(dir) = capture_dir.as_ref().filter(|_| n % 30 == 15) {
                 capture(&window, &std::path::Path::new(dir).join(format!("drag-{n:03}.png")));
             }
@@ -1351,7 +1351,7 @@ fn run_drag_test(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
     }));
 }
 
-/// `PROTO_SHOWCASE=<file.mp4>`: record a scripted ~16 s run into a video and quit:
+/// `SMTH_SHOWCASE=<file.mp4>`: record a scripted ~16 s run into a video and quit:
 /// shuffle, widen a tile, make one taller, two shuffles 150 ms apart (retarget
 /// mid-flight), 3 then 4 columns, List, Masonry, star a tile and switch to Featured, back
 /// to Grid, then drag the first tile across the grid and drop it.
@@ -1443,8 +1443,8 @@ fn run_showcase(
     }));
 }
 
-/// `PROTO_FEATURES=<file.mp4>` (`tiles-prototype`): record the container features that
-/// aren't about layout changes, then quit. `PROTO_CAPTURE=<dir>` also saves PNGs.
+/// `SMTH_FEATURES=<file.mp4>` (`tiles-prototype`): record the container features that
+/// aren't about layout changes, then quit. `SMTH_CAPTURE=<dir>` also saves PNGs.
 /// Removal (one tile fades out, another is put back mid-fade with Undo), hiding and
 /// showing tiles mid-animation, keyboard reordering of a focused tile, scrolling a focused
 /// tile into view, right to left, and the container outside a scrolled window.
@@ -1461,7 +1461,7 @@ fn run_features(
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
     let shot = |ms: u64, name: &'static str| {
-        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+        if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
             let w = window.clone();
             at(ms, Box::new(move || capture(&w, &std::path::Path::new(&dir).join(name))));
         }
@@ -1573,8 +1573,8 @@ fn run_features(
     at(16000, Box::new(move || app.quit()));
 }
 
-/// `PROTO_SELECTION=<file.mp4>` (`tiles-prototype`): record selection, then quit.
-/// `PROTO_CAPTURE=<dir>` also saves PNGs. Clicks with Ctrl and Shift, a rubber band from the
+/// `SMTH_SELECTION=<file.mp4>` (`tiles-prototype`): record selection, then quit.
+/// `SMTH_CAPTURE=<dir>` also saves PNGs. Clicks with Ctrl and Shift, a rubber band from the
 /// gaps (plain, then adding with Shift), the selection riding along while tiles shuffle,
 /// are dragged and moved with the keyboard, keyboard selection (arrows, Shift+arrows,
 /// Ctrl+Space, Ctrl+A), removing a selected tile and Undo, right to left, and a rubber band
@@ -1587,7 +1587,7 @@ fn run_selection(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
     let shot = |ms: u64, name: &'static str| {
-        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+        if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
             let w = window.clone();
             at(ms, Box::new(move || capture(&w, &std::path::Path::new(&dir).join(name))));
         }
@@ -1758,8 +1758,8 @@ fn run_selection(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
     }));
 }
 
-/// `PROTO_LAYOUTS=<file.mp4>` (`tiles-prototype`): swap the one container through every
-/// layout in the drop-down, the app's own ones too, then quit. `PROTO_CAPTURE=<dir>` also
+/// `SMTH_LAYOUTS=<file.mp4>` (`tiles-prototype`): swap the one container through every
+/// layout in the drop-down, the app's own ones too, then quit. `SMTH_CAPTURE=<dir>` also
 /// saves PNGs: each swap mid-animation and settled. On a layout that follows the
 /// selection (the Ring), select a few tiles in turn so it turns, once mid-turn.
 fn run_layouts(
@@ -1775,7 +1775,7 @@ fn run_layouts(
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
     let shot = |ms: u64, name: String| {
-        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+        if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
             let w = window.clone();
             at(ms, Box::new(move || capture(&w, &std::path::Path::new(&dir).join(&name))));
         }
@@ -1839,8 +1839,8 @@ fn d_is_ring(demo: &Demo, i: usize) -> bool {
     demo.layouts.get(i).is_some_and(|(_, l)| l.find_property("turn").is_some())
 }
 
-/// `PROTO_FLOWBOX=<file.mp4>` (`tiles-prototype`): record what came from `GtkFlowBox`, then
-/// quit. `PROTO_CAPTURE=<dir>` also saves PNGs. Filtering by text (tiles fade out, the rest
+/// `SMTH_FLOWBOX=<file.mp4>` (`tiles-prototype`): record what came from `GtkFlowBox`, then
+/// quit. `SMTH_CAPTURE=<dir>` also saves PNGs. Filtering by text (tiles fade out, the rest
 /// close the gap; cleared mid-fade they turn around), sorting by number and by size and
 /// back to the demo's order, homogeneous Masonry, spacing, children per line (columns
 /// that fit), and dragging a tile with the container's own drag to reorder, past the
@@ -1859,7 +1859,7 @@ fn run_flowbox(
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
     let shot = |ms: u64, name: &'static str| {
-        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+        if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
             let w = window.clone();
             at(ms, Box::new(move || capture(&w, &std::path::Path::new(&dir).join(name))));
         }
@@ -2017,9 +2017,9 @@ fn capture_now(window: &gtk::Window, path: &std::path::Path) {
     }
 }
 
-/// `PROTO_BENCH=<seconds>`: add 20 tiles, then every 120 ms shuffle, change the column
+/// `SMTH_BENCH=<seconds>`: add 20 tiles, then every 120 ms shuffle, change the column
 /// count or resize a random tile (so most changes land mid-animation), print the stats
-/// and quit. `PROTO_CAPTURE=<dir>` also saves a few mid-animation frames as PNGs.
+/// and quit. `SMTH_CAPTURE=<dir>` also saves a few mid-animation frames as PNGs.
 fn run_bench(
     app: &adw::Application,
     window: &adw::ApplicationWindow,
@@ -2045,7 +2045,7 @@ fn run_bench(
                 _ if (n / 4).is_multiple_of(2) => columns.set_value(2.0 + ((n / 8) % 3) as f64),
                 _ => layout.set_selected(((n / 8) % TileLayoutKind::ALL.len() as u32 + 1) % TileLayoutKind::ALL.len() as u32),
             }
-            if let Some(dir) = std::env::var_os("PROTO_CAPTURE").filter(|_| n < 4) {
+            if let Some(dir) = std::env::var_os("SMTH_CAPTURE").filter(|_| n < 4) {
                 let path = std::path::Path::new(&dir).join(format!("frame-{n}.png"));
                 glib::timeout_add_local_once(Duration::from_millis(60), glib::clone!(#[weak] window, move || capture(&window, &path)));
             }

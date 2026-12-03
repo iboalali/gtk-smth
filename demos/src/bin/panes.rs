@@ -6,7 +6,7 @@
 //! scrolls it into view sideways. The drop-down swaps the same container to a tile layout
 //! and back (that animates too, and changes the accessible roles from groups to a list).
 //!
-//! `PROTO_PANES=<file.mp4>` records a scripted run (`PROTO_CAPTURE=<dir>` saves PNGs of
+//! `SMTH_PANES=<file.mp4>` records a scripted run (`SMTH_CAPTURE=<dir>` saves PNGs of
 //! each step) and prints what it checks.
 
 use std::cell::{Cell, RefCell};
@@ -89,7 +89,7 @@ impl Panes {
 }
 
 fn main() -> glib::ExitCode {
-    let scripted = std::env::var_os("PROTO_PANES").is_some();
+    let scripted = std::env::var_os("SMTH_PANES").is_some();
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Panes").flags(flags).build();
     app.connect_activate(build_ui);
@@ -151,9 +151,9 @@ fn build_ui(app: &adw::Application) {
     view.set_content(Some(&clamp));
     view.add_bottom_bar(&state);
     let window = adw::ApplicationWindow::builder().application(app).title("Panes").default_width(1100).default_height(640).content(&view).build();
-    if let Some(path) = std::env::var_os("PROTO_PANES") {
+    if let Some(path) = std::env::var_os("SMTH_PANES") {
         script(app, &window, &panes, &kind, &narrow, path.into());
-    } else if let Some(seconds) = std::env::var("PROTO_A11Y_CYCLE").ok().and_then(|s| s.parse::<u64>().ok()) {
+    } else if let Some(seconds) = std::env::var("SMTH_A11Y_CYCLE").ok().and_then(|s| s.parse::<u64>().ok()) {
         // For checking with an AT-SPI client: the next layout every few seconds (Panes,
         // Grid, List, Panes, ...), saying which on standard output.
         let k = kind.clone();
@@ -172,7 +172,7 @@ fn names_len(dd: &gtk::DropDown) -> u32 {
 }
 
 fn capture(window: &adw::ApplicationWindow, name: &str) {
-    let Some(dir) = std::env::var_os("PROTO_CAPTURE") else { return };
+    let Some(dir) = std::env::var_os("SMTH_CAPTURE") else { return };
     let path = std::path::Path::new(&dir).join(name);
     // After the next painted frame.
     let w = window.clone();

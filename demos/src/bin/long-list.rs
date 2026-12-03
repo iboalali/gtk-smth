@@ -17,17 +17,17 @@
 //! - **Animate** off shows the stock list view without the animator, to compare;
 //! - **Slow** runs the animations at 20%.
 //!
-//! Scripted runs (`PROTO_SEED` fixes the random choices, `PROTO_ITEMS=<n>` the size):
+//! Scripted runs (`SMTH_SEED` fixes the random choices, `SMTH_ITEMS=<n>` the size):
 //!
-//! - `PROTO_BENCH=<seconds>`: scrolls up and down continuously while inserting, removing,
+//! - `SMTH_BENCH=<seconds>`: scrolls up and down continuously while inserting, removing,
 //!   filtering, sorting and shuffling every 150 ms, then prints the frame stats and quits.
-//!   `PROTO_ANIMATE=0` runs the same on the stock list view (no animator in the widget
-//!   tree), `PROTO_GRID=1` on a grid view.
-//! - `PROTO_DEMO=<file.mp4>` records a tour (`-` for none; `PROTO_CAPTURE=<dir>` saves PNGs
+//!   `SMTH_ANIMATE=0` runs the same on the stock list view (no animator in the widget
+//!   tree), `SMTH_GRID=1` on a grid view.
+//! - `SMTH_DEMO=<file.mp4>` records a tour (`-` for none; `SMTH_CAPTURE=<dir>` saves PNGs
 //!   mid-animation) and prints checks after each step.
-//! - `PROTO_TIMED=<ms>[,<easing>]` runs the animator on a timed curve, and
-//!   `PROTO_SLOW_FIRST_FRAME=<ms>` makes the first frame of each animation slow
-//!   (`PROTO_PACING_GUARD=0` turns the frame-pacing guard off): see
+//! - `SMTH_TIMED=<ms>[,<easing>]` runs the animator on a timed curve, and
+//!   `SMTH_SLOW_FIRST_FRAME=<ms>` makes the first frame of each animation slow
+//!   (`SMTH_PACING_GUARD=0` turns the frame-pacing guard off): see
 //!   `gtk_smth_demos::toggles`.
 
 use std::cell::{Cell, RefCell};
@@ -81,12 +81,12 @@ impl RowObject {
     }
 }
 
-/// Small xorshift generator; `PROTO_SEED` makes runs repeatable.
+/// Small xorshift generator; `SMTH_SEED` makes runs repeatable.
 struct Rng(Cell<u64>);
 
 impl Rng {
     fn new() -> Self {
-        let seed = std::env::var("PROTO_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        let seed = std::env::var("SMTH_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         });
         Self(Cell::new(seed | 1))
@@ -360,8 +360,8 @@ fn header_factory() -> gtk::SignalListItemFactory {
 }
 
 fn build_ui(app: &adw::Application) {
-    let animate = std::env::var("PROTO_ANIMATE").map_or(true, |v| v != "0");
-    let n: u32 = std::env::var("PROTO_ITEMS").ok().and_then(|s| s.parse().ok()).unwrap_or(5000);
+    let animate = std::env::var("SMTH_ANIMATE").map_or(true, |v| v != "0");
+    let n: u32 = std::env::var("SMTH_ITEMS").ok().and_then(|s| s.parse().ok()).unwrap_or(5000);
     let store = gio::ListStore::new::<RowObject>();
     let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
     let filter = gtk::CustomFilter::new(|_| true);
@@ -388,7 +388,7 @@ fn build_ui(app: &adw::Application) {
     });
     let rows: Vec<RowObject> = (0..n).map(|_| demo.random_row()).collect();
     store.extend_from_slice(&rows);
-    // PROTO_TIMED: a timed curve instead of the spring; PROTO_SLOW_FIRST_FRAME: the first
+    // SMTH_TIMED: a timed curve instead of the spring; SMTH_SLOW_FIRST_FRAME: the first
     // frame of each animation is slow (see `gtk_smth_demos::toggles`).
     let slow_start = gtk_smth_demos::toggles::SlowStart::from_env();
     gtk_smth_demos::toggles::reduced_motion_from_env();
@@ -410,7 +410,7 @@ fn build_ui(app: &adw::Application) {
         row.text().contains(q.as_str()) || row.number().to_string().starts_with(q.as_str())
     });
 
-    let grid = std::env::var("PROTO_GRID").is_ok_and(|v| v == "1");
+    let grid = std::env::var("SMTH_GRID").is_ok_and(|v| v == "1");
     let list = demo.make_list(grid);
     scrolled.set_child(Some(&list));
     demo.list.replace(list.clone());
@@ -490,7 +490,7 @@ fn build_ui(app: &adw::Application) {
         .build();
     unsafe { window.set_data("store", store.clone()) };
 
-    let bench = std::env::var("PROTO_BENCH").ok().and_then(|s| s.parse::<f64>().ok());
+    let bench = std::env::var("SMTH_BENCH").ok().and_then(|s| s.parse::<f64>().ok());
     let running = Rc::new(Cell::new(bench.is_none()));
     let r = running.clone();
     let stats = FrameStats::attach(&window, move || r.get());
@@ -504,13 +504,13 @@ fn build_ui(app: &adw::Application) {
 
     if let Some(seconds) = bench {
         run_bench(app, &window, &demo, seconds, running, stats);
-    } else if let Some(path) = std::env::var_os("PROTO_DEMO") {
+    } else if let Some(path) = std::env::var_os("SMTH_DEMO") {
         run_tour(app, &window, &demo, path.into());
     }
     window.present();
 }
 
-/// `PROTO_BENCH`: scroll continuously while changing the model every 150 ms.
+/// `SMTH_BENCH`: scroll continuously while changing the model every 150 ms.
 fn run_bench(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, seconds: f64, running: Rc<Cell<bool>>, stats: Rc<FrameStats>) {
     let (d, app, w) = (demo.clone(), app.clone(), window.clone());
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
@@ -563,14 +563,14 @@ fn run_bench(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
 /// One step of the tour.
 type Step = Box<dyn Fn(&Rc<Demo>)>;
 
-/// `PROTO_DEMO`: a tour of the changes, with checks.
+/// `SMTH_DEMO`: a tour of the changes, with checks.
 fn run_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, path: std::path::PathBuf) {
     use gtk_smth_demos::record::Recorder;
     let at = |ms: u64, f: Box<dyn Fn()>| {
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
     let shot = |ms: u64, name: &'static str| {
-        if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+        if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
             let w = window.clone();
             at(ms, Box::new(move || gtk_smth_demos::demo::capture(&w, &std::path::Path::new(&dir).join(name))));
         }
@@ -665,7 +665,7 @@ fn run_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<D
 }
 
 fn main() -> glib::ExitCode {
-    let scripted = std::env::var_os("PROTO_BENCH").is_some() || std::env::var_os("PROTO_DEMO").is_some();
+    let scripted = std::env::var_os("SMTH_BENCH").is_some() || std::env::var_os("SMTH_DEMO").is_some();
     let flags = if scripted { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.LongList").flags(flags).build();
     app.connect_startup(|_| {
@@ -674,7 +674,7 @@ fn main() -> glib::ExitCode {
         if let Some(display) = gdk::Display::default() {
             gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         }
-        if std::env::var_os("PROTO_RTL").is_some() {
+        if std::env::var_os("SMTH_RTL").is_some() {
             gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
         }
     });

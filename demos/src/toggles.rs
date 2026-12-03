@@ -1,8 +1,8 @@
 //! Motion toggles for the demos' scripted runs: a timed curve instead of the springs, and
 //! slow first frames on purpose, to see what gtk-smth's frame-pacing guard prevents.
 //!
-//! `PROTO_REDUCED_MOTION=1` asks GTK for reduced motion ([`reduced_motion_from_env`]).
-//! `PROTO_TIMED=<ms>[,<easing>]` runs the container or list animator on a timed curve
+//! `SMTH_REDUCED_MOTION=1` asks GTK for reduced motion ([`reduced_motion_from_env`]).
+//! `SMTH_TIMED=<ms>[,<easing>]` runs the container or list animator on a timed curve
 //! ([`timed_from_env`]); the easing is a preset's label in lower case with dashes, such as
 //! `emphasized` (the default), `standard-decelerate` or `ease-in-out`.
 //!
@@ -13,8 +13,8 @@
 //! from its start after the pause; with it off
 //! (`gtk_smth::__private::set_frame_pacing_guard(false)`), it skips ahead by the pause.
 //!
-//! `PROTO_SLOW_FIRST_FRAME=<ms>` turns it on in the demos that use it;
-//! `PROTO_PACING_GUARD=0` turns the guard off.
+//! `SMTH_SLOW_FIRST_FRAME=<ms>` turns it on in the demos that use it;
+//! `SMTH_PACING_GUARD=0` turns the guard off.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -24,10 +24,10 @@ use gtk::prelude::*;
 use gtk_smth::motion::EasingPreset;
 use gtk_smth::timed::TimedParams;
 
-/// `PROTO_REDUCED_MOTION=1`: ask GTK for reduced motion (GTK ≥ 4.20), so the container
+/// `SMTH_REDUCED_MOTION=1`: ask GTK for reduced motion (GTK ≥ 4.20), so the container
 /// and the list animator crossfade instead of moving.
 pub fn reduced_motion_from_env() {
-    if std::env::var_os("PROTO_REDUCED_MOTION").is_some()
+    if std::env::var_os("SMTH_REDUCED_MOTION").is_some()
         && let Some(settings) = gtk::Settings::default()
         && let Some(pspec) = settings.find_property("gtk-interface-reduced-motion")
         && let Some(class) = gtk::glib::EnumClass::with_type(pspec.value_type())
@@ -37,9 +37,9 @@ pub fn reduced_motion_from_env() {
     }
 }
 
-/// `PROTO_TIMED=<ms>[,<easing>]`, if set (see the module docs).
+/// `SMTH_TIMED=<ms>[,<easing>]`, if set (see the module docs).
 pub fn timed_from_env() -> Option<TimedParams> {
-    let value = std::env::var("PROTO_TIMED").ok()?;
+    let value = std::env::var("SMTH_TIMED").ok()?;
     let mut parts = value.split(',');
     let ms: f64 = parts.next()?.trim().parse().ok()?;
     let easing = match parts.next() {
@@ -50,7 +50,7 @@ pub fn timed_from_env() -> Option<TimedParams> {
             match found {
                 Some(p) => p,
                 None => {
-                    eprintln!("PROTO_TIMED: no easing called {name:?}; using emphasized");
+                    eprintln!("SMTH_TIMED: no easing called {name:?}; using emphasized");
                     EasingPreset::Emphasized
                 }
             }
@@ -66,12 +66,12 @@ pub struct SlowStart {
 }
 
 impl SlowStart {
-    /// From `PROTO_SLOW_FIRST_FRAME` (and `PROTO_PACING_GUARD=0` turns the guard off).
+    /// From `SMTH_SLOW_FIRST_FRAME` (and `SMTH_PACING_GUARD=0` turns the guard off).
     pub fn from_env() -> Rc<Self> {
-        if std::env::var("PROTO_PACING_GUARD").is_ok_and(|v| v == "0") {
+        if std::env::var("SMTH_PACING_GUARD").is_ok_and(|v| v == "0") {
             gtk_smth::__private::set_frame_pacing_guard(false);
         }
-        let ms = std::env::var("PROTO_SLOW_FIRST_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let ms = std::env::var("SMTH_SLOW_FIRST_FRAME").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         Rc::new(Self { ms: Cell::new(ms) })
     }
 

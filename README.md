@@ -513,7 +513,7 @@ Details for the last round (2026-12-02):
   app can reuse it right away. The container keeps drawing a still image of it
   (`GtkWidgetPaintable`) that fades and shrinks to 80 % where it was, with a non-bouncy
   version of the container's spring, while the others close the gap.
-- **Cost.** `PROTO_SEED=7 PROTO_BENCH=6`, 5 interleaved runs each, CPU per frame: system
+- **Cost.** `SMTH_SEED=7 SMTH_BENCH=6`, 5 interleaved runs each, CPU per frame: system
   Pango 4.72 → 4.85 ms (about +3 %, the extra item widget per tile), the Pango fork 3.35 →
   3.33 ms (no change).
 
@@ -564,7 +564,7 @@ Details for the rest of `GtkFlowBox` and drag to reorder (2026-12-02):
   drag from a gap is still the rubber band. On a touchscreen a swipe scrolls and a long
   press starts it. Drags between containers would need `GtkDragSource` /
   `GtkDropTarget`; that is a separate item.
-- **Cost.** `PROTO_SEED=7 PROTO_BENCH=6`, 6 interleaved runs each against the previous
+- **Cost.** `SMTH_SEED=7 SMTH_BENCH=6`, 6 interleaved runs each against the previous
   commit, CPU per frame (median): system Pango 4.15 → 4.21 ms, the Pango fork 2.95 →
   2.87 ms; the spread between runs was ±0.2 ms, so no change. Nothing runs per frame for
   filter, sort or drag unless they change something.
@@ -617,7 +617,7 @@ Details for selection and list models (2026-12-02):
   selection stays on the items; an app that needs it in its model mirrors it from
   `selected-children-changed` (each item's `index()` is its model position).
 - **Cost.** Nothing runs per frame for selection unless a rubber band is being dragged.
-  `PROTO_SEED=7 PROTO_BENCH=6`, 5 interleaved runs each against the previous commit, CPU
+  `SMTH_SEED=7 SMTH_BENCH=6`, 5 interleaved runs each against the previous commit, CPU
   per frame: system Pango 4.58 → 4.55 ms (medians 4.52 → 4.54), the Pango fork 3.12 →
   3.11 ms: no change. (Fixing `tiles-relm4`'s startup warnings needed each child's minimum
   width in the layout pass; it reuses the one the frame measured anyway, so it costs

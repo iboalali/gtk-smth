@@ -19,7 +19,7 @@
 //! selected items' positions are factory indices (here for "Remove selected"). Ask when
 //! needed: a move changes the indices without changing the selection.
 //!
-//! `PROTO_SHOWCASE=<file.mp4>` records a scripted run, driven by sending the app messages.
+//! `SMTH_SHOWCASE=<file.mp4>` records a scripted run, driven by sending the app messages.
 
 use std::cell::Cell;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -54,12 +54,12 @@ fn kind_index(kind: TileLayoutKind) -> u32 {
     Iterator::position(&mut TileLayoutKind::ALL.iter(), |k| *k == kind).unwrap_or(0) as u32
 }
 
-/// Small xorshift generator; `PROTO_SEED` makes runs repeatable.
+/// Small xorshift generator; `SMTH_SEED` makes runs repeatable.
 struct Rng(Cell<u64>);
 
 impl Rng {
     fn new() -> Self {
-        let seed = std::env::var("PROTO_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
+        let seed = std::env::var("SMTH_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| {
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
         });
         Self(Cell::new(seed | 1))
@@ -495,7 +495,7 @@ impl SimpleComponent for App {
             }
         });
 
-        if let Some(path) = std::env::var_os("PROTO_SHOWCASE") {
+        if let Some(path) = std::env::var_os("SMTH_SHOWCASE") {
             run_showcase(&root, &sender, path.into());
         }
         ComponentParts { model, widgets }
@@ -585,7 +585,7 @@ impl SimpleComponent for App {
     }
 }
 
-/// Scripted run for `PROTO_SHOWCASE`: everything is sent as app messages.
+/// Scripted run for `SMTH_SHOWCASE`: everything is sent as app messages.
 fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, path: std::path::PathBuf) {
     use gtk_smth_demos::record::Recorder;
     use std::cell::RefCell;
@@ -727,9 +727,9 @@ fn run_showcase(window: &adw::ApplicationWindow, sender: &ComponentSender<App>, 
     }));
 }
 
-/// `PROTO_CAPTURE=<dir>`: save a PNG of the window at `ms`.
+/// `SMTH_CAPTURE=<dir>`: save a PNG of the window at `ms`.
 fn shot(window: &adw::ApplicationWindow, ms: u64, name: &'static str) {
-    if let Some(dir) = std::env::var_os("PROTO_CAPTURE") {
+    if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
         let w = window.clone();
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), move || {
             gtk_smth_demos::demo::capture(&w, &std::path::Path::new(&dir).join(name));
@@ -765,13 +765,13 @@ fn find_layout(widget: &gtk::Widget) -> Option<AnimatedContainer> {
 }
 
 fn main() {
-    let scripted = std::env::var_os("PROTO_SHOWCASE").is_some();
+    let scripted = std::env::var_os("SMTH_SHOWCASE").is_some();
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.TilesRelm4").flags(flags).build();
     // The display exists only once the application has started.
     app.connect_startup(|_| {
         relm4::set_global_css(gtk_smth_demos::demo::CSS);
-        if std::env::var_os("PROTO_RTL").is_some() {
+        if std::env::var_os("SMTH_RTL").is_some() {
             gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
         }
     });

@@ -28,17 +28,17 @@
 //! the first 300 ms. With reduced motion or animations off (`motion::level`) everything
 //! jumps.
 //!
-//! Scripted run: `PROTO_SPRINGS=<file.mp4>` records clicks (one mid-flight), zooms in and
+//! Scripted run: `SMTH_SPRINGS=<file.mp4>` records clicks (one mid-flight), zooms in and
 //! out mid-flight and quits, printing positions and velocities around each retarget;
-//! with `PROTO_CAPTURE=<dir>` it saves PNGs. `PROTO_SPRINGS=-` runs it without the video:
+//! with `SMTH_CAPTURE=<dir>` it saves PNGs. `SMTH_SPRINGS=-` runs it without the video:
 //! the recorder writes the frames of an idle stretch in one go when drawing resumes, which
-//! stalls the frame clock, so take the PNGs from a run without it. `PROTO_REDUCED_MOTION=1` asks GTK for
+//! stalls the frame clock, so take the PNGs from a run without it. `SMTH_REDUCED_MOTION=1` asks GTK for
 //! reduced motion (GTK ≥ 4.20) first.
 //!
-//! `PROTO_CURVES=<file.mp4>` (or `-`) switches to the curves page, plays every curve,
+//! `SMTH_CURVES=<file.mp4>` (or `-`) switches to the curves page, plays every curve,
 //! sends the emphasized one back at 40%, prints the progress of each curve after the first
-//! frame and around the retarget, and quits. `PROTO_SLOW_FIRST_FRAME=<ms>` turns on the
-//! slow start (on either run), `PROTO_PACING_GUARD=0` turns the guard off.
+//! frame and around the retarget, and quits. `SMTH_SLOW_FIRST_FRAME=<ms>` turns on the
+//! slow start (on either run), `SMTH_PACING_GUARD=0` turns the guard off.
 
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
@@ -474,7 +474,7 @@ fn main() -> glib::ExitCode {
 }
 
 fn build(app: &adw::Application) {
-    if std::env::var_os("PROTO_REDUCED_MOTION").is_some()
+    if std::env::var_os("SMTH_REDUCED_MOTION").is_some()
         && let Some(settings) = gtk::Settings::default()
         && let Some(pspec) = settings.find_property("gtk-interface-reduced-motion")
         && let Some(class) = glib::EnumClass::with_type(pspec.value_type())
@@ -604,7 +604,7 @@ fn build(app: &adw::Application) {
     let guard = gtk::ToggleButton::builder()
         .label("Guard")
         .tooltip_text("Frame-pacing guard: time starts with the first frame that shows a change, so a slow one doesn't skip the start")
-        .active(std::env::var("PROTO_PACING_GUARD").map_or(true, |v| v != "0"))
+        .active(std::env::var("SMTH_PACING_GUARD").map_or(true, |v| v != "0"))
         .build();
     guard.connect_toggled(|b| gtk_smth::__private::set_frame_pacing_guard(b.is_active()));
 
@@ -650,12 +650,12 @@ fn build(app: &adw::Application) {
     curves.update_status();
     status.set_tooltip_text(Some("Click to send the boxes · Ctrl+scroll or pinch to zoom"));
 
-    if let Some(path) = std::env::var_os("PROTO_CURVES") {
+    if let Some(path) = std::env::var_os("SMTH_CURVES") {
         stack.set_visible_child_name("curves");
         script_curves(app, &window, &curves, std::path::PathBuf::from(path));
         return;
     }
-    if let Some(path) = std::env::var_os("PROTO_SPRINGS") {
+    if let Some(path) = std::env::var_os("SMTH_SPRINGS") {
         script(app, &window, &canvas, std::path::PathBuf::from(path));
     }
 }
@@ -673,7 +673,7 @@ fn script(app: &adw::Application, window: &adw::ApplicationWindow, canvas: &Rc<C
     let at = |ms: u64, f: Box<dyn Fn()>| {
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
-    let dir = std::env::var_os("PROTO_CAPTURE").map(std::path::PathBuf::from);
+    let dir = std::env::var_os("SMTH_CAPTURE").map(std::path::PathBuf::from);
     let shot = |ms: u64, name: &'static str| {
         if let Some(dir) = dir.clone() {
             let w = window.clone();
@@ -739,14 +739,14 @@ fn script(app: &adw::Application, window: &adw::ApplicationWindow, canvas: &Rc<C
     }));
 }
 
-/// `PROTO_CURVES`: play every curve, send the emphasized one back at 40 %, print progress.
+/// `SMTH_CURVES`: play every curve, send the emphasized one back at 40 %, print progress.
 fn script_curves(app: &adw::Application, window: &adw::ApplicationWindow, curves: &Rc<Curves>, path: std::path::PathBuf) {
     use gtk_smth::timed::Easing;
     use gtk_smth_demos::record::Recorder;
     let at = |ms: u64, f: Box<dyn Fn()>| {
         glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
     };
-    let dir = std::env::var_os("PROTO_CAPTURE").map(std::path::PathBuf::from);
+    let dir = std::env::var_os("SMTH_CAPTURE").map(std::path::PathBuf::from);
     let shot = |ms: u64, name: &'static str| {
         if let Some(dir) = dir.clone() {
             let w = window.clone();
@@ -783,7 +783,7 @@ fn script_curves(app: &adw::Application, window: &adw::ApplicationWindow, curves
                 p * c2.duration.get().seconds() * 1000.0,
                 c2.duration.get().millis(),
                 c2.slow.ms(),
-                if std::env::var("PROTO_PACING_GUARD").is_ok_and(|v| v == "0") { "off" } else { "on" }
+                if std::env::var("SMTH_PACING_GUARD").is_ok_and(|v| v == "0") { "off" } else { "on" }
             );
             glib::ControlFlow::Break
         });

@@ -48,10 +48,15 @@ bumps the patch version.
   `Timed::moving`.
 - The `springs` demo has a Curves page (every easing preset plotted and played, sent back
   mid-flight with a click) and, on both pages, a slow first frame on purpose and a switch
-  for the frame-pacing guard. The tile demos and `long-list` take `PROTO_TIMED`,
-  `PROTO_SLOW_FIRST_FRAME` and `PROTO_REDUCED_MOTION`.
+  for the frame-pacing guard. The tile demos and `long-list` take `SMTH_TIMED`,
+  `SMTH_SLOW_FIRST_FRAME` and `SMTH_REDUCED_MOTION`.
 
 ### Changed
+
+- The demos' environment variables (scripted runs, benchmarks, captures) are named
+  `SMTH_*` instead of `PROTO_*` (`SMTH_BENCH`, `SMTH_SEED`, `SMTH_CAPTURE`, `SMTH_TIMED`,
+  `SMTH_REDUCED_MOTION`, ...); the old names are no longer read. The library reads no
+  environment variables.
 
 - At reduced motion `AnimatedContainer` crossfades instead of jumping: a child that changes
   place or size leaves a picture of where it was that fades out while it fades in at the

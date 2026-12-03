@@ -179,14 +179,14 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       values by hand) counts the two frame intervals after a start as at most one refresh
       interval each. Tests simulate a 300 ms first frame (and check that the test would see
       the jump with the guard off); the `springs` demo has a "Slow start" and a "Guard"
-      switch, the tile demos and `long-list` take `PROTO_SLOW_FIRST_FRAME`
+      switch, the tile demos and `long-list` take `SMTH_SLOW_FIRST_FRAME`
 - [ ] **A test layout like a tab strip:** variable-width items in groups, a live drag
       where the others glide into their slots, open/close/pin animated, scrolling when
       too many
 
 ## Findings from the library split
 
-- **No performance change from the split.** `PROTO_SEED=7 PROTO_BENCH=6`, the
+- **No performance change from the split.** `SMTH_SEED=7 SMTH_BENCH=6`, the
   pre-split `tiles-prototype` against the 0.1.0 one, interleaved, headless shell, no
   build running, CPU ms per frame (medians; the machine shared the CPU with a VM, so the
   level moved between batches and only pairs within a batch compare):
@@ -247,7 +247,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
   adjustment, and not while a button or finger is down on the scrolled window (a
   non-claiming `GtkEventControllerLegacy` in the capture phase counts presses, scrollbars
   included); the release starts the wait
-- No cost from the layout objects: `PROTO_SEED=7 PROTO_BENCH=6`, before (3e89921) and after
+- No cost from the layout objects: `SMTH_SEED=7 SMTH_BENCH=6`, before (3e89921) and after
   interleaved, 8 rounds each, headless gnome-shell, no compiler running in any round (other
   load on the machine, so the spread is wide). CPU per frame, median (min–max): system
   Pango 7.68 (6.62–10.79) ms before, 7.45 (6.39–12.20) after; Pango fork 5.55
@@ -331,7 +331,7 @@ Where it breaks, or can't be fixed from outside:
   the animator, with or without sort and filter models; 200 items don't trigger it.
   Reproduction: `captures/` (not committed); worth reporting upstream.
 
-Cost, `long-list` benchmark (`PROTO_BENCH=8 PROTO_SEED=7`: scrolling 600 px/s the whole
+Cost, `long-list` benchmark (`SMTH_BENCH=8 SMTH_SEED=7`: scrolling 600 px/s the whole
 time while inserting, removing, filtering, sorting or shuffling every 150 ms, so rows are
 nearly always moving; 5000 items; headless GNOME Shell; CPU time of the GTK thread per
 frame, median of 5 interleaved rounds, min–max; the machine shares its CPU with a VM):
@@ -425,9 +425,9 @@ is acceptable (an upstream GTK API for item animations would make it safe)
   frame.
 - **Cost.** The container and `ListAnimator` evaluate each number through a spring or timed
   enum now. Before (b0763f0) and after, interleaved, 6 rounds, headless GNOME Shell, CPU ms
-  per frame, median (min–max): `tiles-prototype` (`PROTO_SEED=7 PROTO_BENCH=6`, system
+  per frame, median (min–max): `tiles-prototype` (`SMTH_SEED=7 SMTH_BENCH=6`, system
   Pango) 5.86 (5.75–6.03) before, 5.99 (5.90–6.27) after; `long-list` list
-  (`PROTO_BENCH=8`) 4.97 (4.81–5.16) → 4.90 (4.77–5.03); grid 8.51 (7.81–8.96) → 8.47
+  (`SMTH_BENCH=8`) 4.97 (4.81–5.16) → 4.90 (4.77–5.03); grid 8.51 (7.81–8.96) → 8.47
   (7.84–8.82). The lists show no change; the tiles may be ~0.1 ms (2 %) slower (after was
   higher in 4 of 6 pairs, the ranges overlap; the machine shares its CPU with a VM). To be
   re-checked on an idle machine (Deferred).
