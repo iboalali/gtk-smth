@@ -23,3 +23,7 @@ harness = false
 [[test]]
 name = "relm4_tabs"
 harness = false
+
+[[test]]
+name = "relm4_moves"
+harness = false

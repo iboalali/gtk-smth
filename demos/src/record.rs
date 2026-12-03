@@ -118,3 +118,28 @@ impl Recorder {
         }
     }
 }
+
+/// Save the next painted frame of `window` as a PNG at `path` (a capture for the docs or a
+/// check; waits for the frame, so a pending allocation is drawn first).
+pub fn save_png(window: &impl IsA<gtk::Widget>, path: &std::path::Path) {
+    let w = window.as_ref().clone();
+    let path = path.to_path_buf();
+    let id: Rc<std::cell::RefCell<Option<gtk::glib::SignalHandlerId>>> = Rc::default();
+    let i = id.clone();
+    let Some(clock) = w.frame_clock() else { return };
+    let w2 = w.clone();
+    *id.borrow_mut() = Some(clock.connect_after_paint(move |clock| {
+        if let Some(id) = i.borrow_mut().take() {
+            clock.disconnect(id);
+        }
+        let paintable = gtk::WidgetPaintable::new(Some(&w2));
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, w2.width() as f64, w2.height() as f64);
+        if let (Some(node), Some(renderer)) = (snapshot.to_node(), w2.native().and_then(|n| n.renderer()))
+            && let Err(err) = renderer.render_texture(&node, None).save_to_png(&path)
+        {
+            eprintln!("capture failed: {err}");
+        }
+    }));
+    w.queue_draw();
+}

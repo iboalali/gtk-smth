@@ -822,8 +822,9 @@ mod imp {
         #[property(get, set = Self::set_scale_xalign, minimum = 0.0, maximum = 1.0, default = 0.5, explicit_notify)]
         pub(super) scale_xalign: Cell<f64>,
         /// Where a scaled child sits in its box down (0 = top, 1 = bottom), in the `scale`
-        /// size mode.
-        #[property(get, set = Self::set_scale_yalign, minimum = 0.0, maximum = 1.0, default = 0.5, explicit_notify)]
+        /// size mode. The top by default (Compose centres): text reads from the top, and a
+        /// card whose height doesn't fit its box while it moves keeps its title in view.
+        #[property(get, set = Self::set_scale_yalign, minimum = 0.0, maximum = 1.0, default = 0.0, explicit_notify)]
         pub(super) scale_yalign: Cell<f64>,
         /// A moving child (in the `scale` or `clip` size mode) is drawn as a texture,
         /// rendered once when it starts to move, instead of its live drawing: for children
@@ -957,7 +958,7 @@ mod imp {
                 size_mode: Cell::new(SizeMode::default()),
                 scale_fit: Cell::new(ScaleFit::default()),
                 scale_xalign: Cell::new(0.5),
-                scale_yalign: Cell::new(0.5),
+                scale_yalign: Cell::new(0.0),
                 move_as_picture: Cell::new(false),
                 spring_damping_ratio: Cell::new(0.75),
                 spring_mass: Cell::new(1.0),
