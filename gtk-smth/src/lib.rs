@@ -15,6 +15,12 @@
 //!   every child with a box, a transform, an opacity and a drawing order, and the container
 //!   animates all of it; it can also install controllers on its container, hide children,
 //!   say how children enter and leave, where a dragged child goes, and draw decorations.
+//! - A child moves between containers: removed from one [`AnimatedContainer`] and added
+//!   to another (or a model item moved from one bound model to another), it flies from
+//!   where it was, keeping its speed, drawn above both through a [`TransitionLayer`]; a
+//!   [`Departure`] carries where a widget was from any other parent. Children with
+//!   expensive layout can move laid out once and scaled ([`SizeMode::Scale`], Compose's
+//!   `ScaleToBounds`), or as a picture (`move-as-picture`).
 //! - [`ListAnimator`] animates a stock `GtkListView` or `GtkGridView` from outside, for
 //!   long lists: GTK keeps virtualizing, recycling, scrolling, selecting and the
 //!   accessibility tree; rows glide to their new places after a model change, new ones
@@ -113,12 +119,12 @@
 //! `SmthAnimatedContainer`, `SmthAnimatedContainerItem`, `SmthAnimatedLayoutManager`,
 //! `SmthTileLayout`, `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`,
 //! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthTabStripLayout`,
-//! `SmthTabGroup`, `SmthFastLabel`,
+//! `SmthTabGroup`, `SmthFastLabel`, `SmthTransitionLayer`,
 //! `SmthListAnimator`, `SmthListAnimatorModel`, and the
-//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthTileLayoutKind`,
+//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
 //! a `.ui` file that names them. The CSS nodes are `animatedcontainer`,
-//! `animatedcontaineritem` and `listanimator`.
+//! `animatedcontaineritem`, `listanimator` and `transitionlayer`.
 //!
 //! # Versions
 //!

@@ -68,11 +68,47 @@
 //!   while shrinking), so right- and bottom-aligned content sits under the clip and snaps
 //!   into place on the settle frame.
 //!
+//! - `Scale`: laid out once at its final size and scaled into the box it is drawn in now
+//!   (Compose's `sharedBounds` resize mode `ScaleToBounds`): `scale-fit` (fill width, the
+//!   default, fill height, contain, cover, or stretch) and `scale-xalign` / `scale-yalign`
+//!   (the top by default) say how; what sticks out of the box is clipped to it. The scale
+//!   is part of the child's allocation transform, so the child stays live: input, focus
+//!   and accessibility see where it is drawn, and GTK neither measures nor lays it out
+//!   again while it moves (the text never re-wraps mid-flight). For children whose layout
+//!   is expensive: a long document, markdown rendered into many labels, a big grid. A
+//!   child can have its own mode (the item's `size-mode`, `scale-fit`).
+//!
+//! `move-as-picture` (container or item): a child moving in the `Scale` or `Clip` mode is
+//! drawn as a texture, rendered once from its drawing in the frame its move starts (not
+//! `GtkWidgetPaintable`'s, which lags a frame and is empty at opacity 0), only the part that
+//! can be seen on the way, sharp at the largest scale it is drawn at. Scaling a live child
+//! with much text costs rendering every frame (glyphs are drawn again at each new scale);
+//! a texture is one image. The child stays in the tree for input and accessibility, but
+//! what changes inside it while it moves shows only when it settles.
+//!
 //! Only a child allocated bigger than it is drawn goes through the clip. A clip also cuts
 //! off what the child draws outside its bounds, like the `.card` shadow, which would then
 //! pop in on the settle frame. In `ReflowAll` a child is allocated at its drawn size, so it
 //! is drawn unclipped, shadow included (except while a new child is still smaller than its
 //! minimum size).
+//!
+//! Moving between containers: a child removed from one `AnimatedContainer` and added to
+//! another in the same main loop turn (`move_child_to`, or `remove` then `append`), or a
+//! model item removed from one bound model and inserted into another (the same object),
+//! flies from where it was drawn to its new place instead of fading out there and growing
+//! in here. Where it was is taken before it leaves (a `Departure`: its box in the window,
+//! its speed, the layout's transform and opacity), and resolved here in the first layout
+//! pass while mapped, the first moment this container's own place in the window is known.
+//! It keeps its speed, so a child sent on mid-flight turns smoothly. It is drawn above
+//! everything while it flies, through the `TransitionLayer` above the container (outside
+//! the clips of scrolled windows and pages on the way; without a layer, on top of this
+//! container's children), and the picture the old container would leave goes. From a
+//! plain GTK container: `Departure::remember` before removing it; from anything else (a
+//! relm4 factory making a new widget): `insert_from` or `arrive_with` with a departure. At
+//! reduced motion it fades in at its new place while the old place fades out; with
+//! animations off it is just there; where the old place can't be seen from here (another
+//! window, or this container shows only later) it fades in. Out of sight where it was
+//! (scrolled away), it grows in like a new child.
 //!
 //! Accessibility and keyboard: the roles come from the layout (default `list` and
 //! `list-item`, with their position in the set). GTK fixes a widget's role once screen
@@ -196,7 +232,9 @@ pub enum SizeMode {
     /// doesn't re-wrap mid-flight, and GTK reuses its drawing (only the transform
     /// changes). For children whose layout is expensive (long rich text, many labels).
     /// What sticks out of the box (`FillWidth` with another aspect ratio, `Cover`) is
-    /// clipped to it. With `move-as-picture` the child is drawn as a texture taken once.
+    /// clipped to it. Scaling much text live costs rendering instead (the glyphs are drawn
+    /// again at every scale); with `move-as-picture` the child is drawn as a texture
+    /// taken once.
     Scale,
 }
 
@@ -2287,7 +2325,10 @@ mod imp {
         /// A texture of a child as it is laid out now (its drawing at its allocation, from
         /// this frame: not `GtkWidgetPaintable`'s, which is a frame behind), sharp at the
         /// largest scale it is drawn at from here on (it only shrinks towards 1 as it
-        /// settles). `None` when it can't be rendered (no renderer yet, nothing drawn).
+        /// settles). Only the part that can be seen on the way: what the visible part of the
+        /// container shows of it where it is now and where it lands (a long document
+        /// scrolled partly out of view isn't rendered whole). `None` when it can't be
+        /// rendered (no renderer yet, nothing drawn, nothing in view).
         fn take_picture(&self, slot: &Slot, transform: &gsk::Transform) -> Option<Picture> {
             let obj = self.obj();
             let native = obj.native()?;
@@ -2303,7 +2344,18 @@ mod imp {
             tmp.transform(Some(&inverse));
             obj.snapshot_child(&slot.item, &tmp);
             let node = tmp.to_node()?;
-            let b = node.bounds();
+            // What can be seen of it (child coordinates, then scaled like the node).
+            let seen = {
+                let v = self.visible_rect();
+                let v = graphene::Rect::new(v.x as f32, v.y as f32, v.w as f32, v.h as f32);
+                let now = inverse.transform_bounds(&v);
+                let t = slot.target();
+                let end = graphene::Rect::new(v.x() - (t.x + slot.offset.0) as f32, v.y() - (t.y + slot.offset.1) as f32, v.width(), v.height());
+                let margin = 32.0;
+                let u = now.union(&end);
+                graphene::Rect::new((u.x() - margin) * zoom, (u.y() - margin) * zoom, (u.width() + 2.0 * margin) * zoom, (u.height() + 2.0 * margin) * zoom)
+            };
+            let b = node.bounds().intersection(&seen)?;
             if b.width() < 1.0 || b.height() < 1.0 {
                 return None;
             }
