@@ -118,6 +118,35 @@ bumps the patch version.
   between windows go through the models); tabs name their content; the tour drags a tab
   out and cancels. A test of a drop into a strip driven by a relm4 `FactoryVecDeque`
   (`demos/tests/relm4_tabs.rs`).
+- `SizeMode::Scale`: a moving child is laid out once at its final size and scaled into
+  its animated box (Compose's `sharedBounds` resize mode `ScaleToBounds`), so it is never
+  measured or laid out again mid-flight and its text doesn't re-wrap; `ScaleFit` (`fill`,
+  `fill-width` (default), `fill-height`, `contain`, `cover`) and `scale-xalign` /
+  `scale-yalign` (start, top by default) say how, and what sticks out is clipped. The
+  scale is in the allocation transform: the child stays live for input, focus and
+  accessibility.
+- `move-as-picture` (`AnimatedContainer` and `AnimatedContainerItem`): a child moving in
+  the `scale` or `clip` mode is drawn as a texture rendered once, from this frame's
+  drawing and only the part that can be seen on the way.
+- Per-child motion: `AnimatedContainerItem:size-mode`, `:scale-fit` and
+  `:move-as-picture` (each with a `*-set` flag) override the container's for one child.
+- Children that move between containers: `Departure` (where a widget was drawn, in its
+  window, with its speed and the layout's transform; `capture`, `from_bounds` for a
+  rectangle drawn by a custom widget, `remember` for a widget leaving a plain GTK
+  container, `expect` to key it by a widget or a model item), `AnimatedContainer::
+  move_child_to`, `insert_from` and `arrive_with` (the first child the app or a relm4
+  factory adds meanwhile takes it). A child removed from one `AnimatedContainer` and added
+  to another in the same main loop turn, or a model item moved from one bound model to
+  another, flies there by itself, keeping its speed. Reduced motion crossfades, animations
+  off jump, another window or a receiver that shows only later fades in.
+- `TransitionLayer`: a wrapper (CSS node `transitionlayer`) that draws children in flight
+  above everything inside it, outside the clips of scrolled windows and pages; the
+  container hands it the flying child's drawing, the child stays in the tree.
+- `Rect::union`.
+- Demos: `board` (cards flying between three columns by button, keyboard and drag and
+  drop, with and without list models, and a scripted tour) and `expensive` (long
+  documents of hundreds of labels with a mode drop-down and a benchmark); tests
+  `gtk-smth/tests/moves.rs` and `demos/tests/relm4_moves.rs`.
 
 ### Changed
 
@@ -130,6 +159,12 @@ bumps the patch version.
   timed curve set by the app, drags keep the reorder spring as before.
 - The container's smooth scroll runs on the frame-paced `AnimationClock`, so a slow first
   frame doesn't make it jump.
+- **Breaking:** `SizeMode` has a new variant, `Scale` (an exhaustive `match` needs an
+  arm for it).
+- A child removed from one `AnimatedContainer` and added to another in the same main loop
+  turn flies from its old place (the old container's fading picture of it goes) instead
+  of fading out there and growing in here; a child scrolled out of sight where it was
+  still grows in.
 - `AnimatedContainer::drop_child` is the child making room for a drop from the moment it
   joins (a layout asked from inside `begin_drop` already sees it); `finish_drop` on a
   bound container is refused with a critical (use `finish_drop_with`).

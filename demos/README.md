@@ -36,6 +36,8 @@ cards come from.
 | `panes` | `PaneLayout` in an `AnimatedContainer` ([src/bin/panes.rs](src/bin/panes.rs)), a layout far from tiles: two to four panes side by side that become a horizontal, snap-scrolling row, one view wide, when the view is too narrow (**Narrow** squeezes it). **+** opens a pane, ✕ closes one, the arrows (or Alt+Shift+←/→) move the focused pane; the drop-down swaps the same container to Grid or List and back. All of it animates. |
 | `tiles-model` | `AnimatedContainer` driven by a `gio::ListStore` of `TileObject`s through `bind_model`, for apps without relm4 ([src/bin/tiles-model.rs](src/bin/tiles-model.rs)). Every button changes the store: shuffle and sort (one `splice`), move the first card to the end (remove + insert), insert, remove the selected. Spans are object properties bound to the items. Keyboard reordering and dragging (the container's, `reorderable`) move the item in the store, through `reorder`. The search field and sort drop-down use a `GtkFilterListModel` over a `GtkSortListModel` over the store, as `GtkFlowBox` wants it with a model. |
 | `tabs` | `TabStripLayout` in an `AnimatedContainer` ([src/bin/tabs.rs](src/bin/tabs.rs)): a browser-like tab strip over a stack of pages, on the public layout interface only. **+** (Ctrl+T) opens a tab (it grows in sideways), ✕, a middle click or Ctrl+W closes one; closed with the pointer over the strip, the other tabs keep their widths until the pointer leaves, so the next tab slides under it. Many tabs shrink to their minimum, then the strip scrolls (a vertical mouse wheel scrolls sideways) and the selected tab is scrolled into view smoothly. **Pin** pins the selected tab (narrow, at the start), **Group** puts it in a new coloured group with a header; click the header to collapse or open the group. Pinned tabs stay at the start while the others scroll; the scrolled edges fade. **Ping** marks a tab out of view as needing attention: a mark under it (sized from the tab's icon and title, `set_tab_content`) and an indicator at the edge it is scrolled past (selecting it clears it). Drag a tab and the others glide out of its way; drag it well off the strip and it becomes a drag and drop: over another window's strip (**New window**) the tabs there glide apart to make room and the gap follows the pointer; drop it there to move it, anywhere else for a new window, Escape puts it back; the strip it left scrolls back by half a tab meanwhile and holds the widths, and a tab put back is scrolled into view. `SMTH_TABS_MODEL=1` binds every window's strip to a `GListStore`: all of this goes through the models (a tab dropped in is inserted with `finish_drop_with`), except **Group**, which is off. Keyboard as in libadwaita: Ctrl+Page Up/Down, Ctrl+Tab, Alt+1…9 select, Ctrl+Shift+Page Up/Down move the selected tab; arrows and Shift+arrows in the strip. **Natural widths** sizes tabs by their titles. |
+| `board` | Cards moving between containers ([src/bin/board.rs](src/bin/board.rs)): three columns (To do, Doing, a narrower Done), each an `AnimatedContainer` in its own scrolled window, under one `TransitionLayer`. A card's ← → buttons, Ctrl+← / Ctrl+→ on a focused card (focus goes with it) or a drag move it to another column: it flies from where it was to its new place, drawn above both columns (not cut off by their scrolled windows), and keeps its speed when sent on mid-flight. Dragged, the column under the pointer makes room where it would land (`begin_drop`) and it settles from where it is let go. **Scale** moves cards laid out once and scaled (`SizeMode::Scale`), so a card going into the narrow column keeps its line breaks in flight. `SMTH_BOARD_MODEL=1` binds each column to a `GListStore`: a move removes the item from one store and inserts the same item into the other, and the containers match it by identity. |
+| `expensive` | Children with expensive layout ([src/bin/expensive.rs](src/bin/expensive.rs)): four long documents of 150 wrapped labels each (a stand-in for markdown rendered into labels) and a small card in a grid; **Columns** switches between two and three columns. The drop-down picks how they move: Exact, Reflow width, Clip, Scale (laid out once, scaled; fit from the second drop-down), Scale as picture (`move-as-picture`), or Scale for the documents only (the item's own `size-mode`). The line at the bottom shows the CPU time per frame and the document layouts per frame of the last animation. |
 | `long-list` | A long list (5000 rows) in a stock `GtkListView` or `GtkGridView`, animated from outside by `ListAnimator` ([src/bin/long-list.rs](src/bin/long-list.rs)). GTK does the virtualization, recycling, scrolling, selection (multiple, rubber band), sections and accessibility. The model chain is an app's: `gio::ListStore` → `GtkSortListModel` (drop-down; **Sections** by hundreds) → `GtkFilterListModel` (search field) → `GtkMultiSelection`. **+** inserts near the top of the view, the bin removes the selected rows, ✕ on a row removes it, **Shuffle** is one `splice`, **Live** inserts and removes near the view every 300 ms (also while scrolling), **List / Grid** swaps the view, a narrower window changes the grid's column count (animated), **Animate** off shows the stock list view, **Slow** runs at 20%. |
 | `springs` | Springs without a container ([src/bin/springs.rs](src/bin/springs.rs)), on a cairo `DrawingArea`: click and six boxes spring to a ring around the point, each a little softer than the one before; click again while they move and they turn towards the new point keeping their speed (`SpringValue<graphene::Point>`s stepped from one tick callback). Ctrl+scroll, a pinch, or Ctrl+plus/minus/0 spring the zoom (`SpringAnimation<f64>` on the area's frame clock). The drop-down picks the spring from `motion::Preset` (Material 3's included). The **Curves** page plots every easing preset (`motion::EasingPreset`: Material 3's standard and emphasized curves, the emphasized one as Android's two-piece path, legacy and CSS) with a dot running along the curve and a box along a track; **Play** sends them all across, a click sends one back, also mid-flight (the retarget adds a curve on top: no jump), and the drop-down picks the duration (`motion::DurationToken`). On both pages **Slow** runs at 20%, **Slow start** makes the first frame of each animation take 300 ms (like a frame that builds many widgets) and **Guard** switches the frame-pacing guard: on, the animation still starts from its beginning; off, it skips the first 300 ms. With reduced motion or animations off everything jumps. |
 
@@ -140,6 +142,8 @@ LD_LIBRARY_PATH=$PANGO target/release/tiles-model
 target/release/panes
 target/release/springs
 target/release/long-list
+target/release/board
+target/release/expensive
 
 LD_LIBRARY_PATH=$PANGO target/release/examples/pango_breakdown
 LD_LIBRARY_PATH=$PANGO target/release/examples/pango_cache_check
@@ -166,6 +170,9 @@ To compare the two parts of the Pango change separately, switch one off with
 | `SMTH_REDUCED_MOTION=1` | Asks GTK for reduced motion first (GTK ≥ 4.20): in `springs` everything jumps; in the tile demos and `long-list` the container and the list animator crossfade instead of moving. |
 | `SMTH_TIMED=<ms>[,<easing>]` | The tile demos (`AnimatedContainer`) and `long-list` (`ListAnimator`) run on a timed curve instead of their springs; the easing is a preset's label in lower case with dashes (`emphasized`, the default, `standard`, `standard-decelerate`, `ease-in-out`, ...). |
 | `SMTH_SLOW_FIRST_FRAME=<ms>` | The first frame of each animation sleeps that long after painting (`springs`, the tile demos, `long-list`), like a frame that builds many widgets; `SMTH_PACING_GUARD=0` turns the frame-pacing guard off to see the jump it prevents. Not for benchmarks. |
+| `SMTH_BOARD=<file.mp4>` | `board`: moves a card on by its button (checks that it flies, starts where it was, is drawn by the layer and lands), one with Ctrl+→ (focus follows), one on mid-flight into the next column (no jump), one out of a scrolled column, drags one from Doing into To do (`begin_drop`, `drop_motion`, `finish_drop`, as the drop target does), and with Scale on moves one into the narrow column (laid out at its final width while it flies), printing `check ...: ok` lines. `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs; works with `SMTH_BOARD_MODEL`, `SMTH_RTL`, `SMTH_REDUCED_MOTION` and `SMTH_TIMED`. The video costs frame time: a check that waits a fixed time can fail while recording. |
+| `SMTH_BOARD_MODEL=1` | `board`: each column bound to a `GListStore`. |
+| `SMTH_BENCH=<seconds>` (`expensive`) | Switches the columns every 700 ms for that long, prints the frame stats, the document layouts and measures per frame, and quits. `SMTH_SIZE_MODE=exact\|text\|clip\|scale\|picture\|documents` picks the mode (default exact), `SMTH_LABELS=<n>` the labels per document (default 150). |
 | `SMTH_TABS_MODEL=1` | `tabs`: every window's strip is bound to a `GListStore`; with `SMTH_TABS` the tour runs on it (the group steps are skipped). |
 | `SMTH_TABS=<file.mp4>` | `tabs`: opens tabs until the strip scrolls, selects the last (it scrolls there), closes two with the pointer held over the strip (widths held) and lets go, pins one, groups two and collapses the group, drags a tab past the group and moves one with the keyboard, scrolls with the pinned tab staying put, marks a tab out of view as needing attention, opens a second window and drags a tab into it (live placeholder) and another one past it, drags a tab out of the first window (the strip scrolls back by half a tab and holds the widths) and cancels (it comes back in view), printing the order, the widths and the scroll position after each step and `check ...: ok` lines. `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs of each step. |
 | `SMTH_A11Y_CYCLE=<seconds>` | `panes`: the next layout every few seconds (Panes, Grid, List, ...), for watching the roles change in an AT-SPI client. |
@@ -227,8 +234,10 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   object, [below](#layouts); a `GridLayout` by default), `reorderable`, `size-mode`,
   `spring-damping-ratio`, `spring-mass`, `spring-stiffness`,
   `reorder-spring-damping-ratio`, `reorder-spring-mass`, `reorder-spring-stiffness`,
-  `time-scale`, `selection-mode`, `activate-on-single-click`; on each item
-  `column-span`, `row-span`, `featured`. The layout's own settings (`columns`, spacing,
+  `time-scale`, `selection-mode`, `activate-on-single-click`, `scale-fit`,
+  `scale-xalign`, `scale-yalign`, `move-as-picture`; on each item
+  `column-span`, `row-span`, `featured`, and `size-mode`, `scale-fit`, `move-as-picture`
+  (each with a `*-set` flag) to move differently from its siblings. The layout's own settings (`columns`, spacing,
   ...) are properties of the layout object. In a `.ui` file a plain `<child>` is wrapped;
   a `SmthAnimatedContainerItem` child keeps its span:
 
@@ -320,8 +329,20 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   it. Past the view's edge it scrolls; it mirrors for right to left; Escape puts the
   child back; the drop settles with the reorder spring. A drag from a gap still draws the
   rubber band. Touch: a swipe scrolls, a long press then drag reorders (the scrolled
-  window gives the drag up after a long press). Drags between containers
-  (`GtkDragSource` / `GtkDropTarget`) are not part of it (see TODO).
+  window gives the drag up after a long press). Drags between containers use GTK's drag
+  and drop (`GtkDragSource` / `GtkDropTarget`) with `begin_drop` on the receiving
+  container (`board`, `tabs`).
+- **Moving between containers.** A child removed from one `AnimatedContainer` and added to
+  another in the same main loop turn (`move_child_to`, or `remove` and `append`), or a model
+  item moved from one bound model to another (the same object), flies from where it was
+  drawn, keeping its speed, above both containers through the `TransitionLayer` above them.
+  From a plain GTK container: `Departure::remember(&widget)` before removing it; for a
+  widget the app or a relm4 factory makes anew: `insert_from` / `arrive_with` with a
+  `Departure::capture`d one. Reduced motion crossfades, animations off jump, another window
+  or a container shown only later fades in.
+- **Expensive children.** `size-mode` `scale` lays a moving child out once at its final size
+  and scales it into its box (`scale-fit`, `scale-xalign`, `scale-yalign`), per container or
+  per item; `move-as-picture` draws it as a texture while it moves.
 
 ## Layouts
 

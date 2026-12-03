@@ -738,6 +738,148 @@ again for the behaviour.
   scan for the stand-in per `items-changed`, the tab strip's look for an opened tab only
   when one opened), so no benchmark this round.
 
+## Findings from moving children
+
+Two features, groundwork for shared element transitions: children with expensive layout
+move without being laid out again, and a child that moves to another container flies there
+from where it was.
+
+**Scale to bounds** (`SizeMode::Scale`). Compose's `sharedBounds` has two resize modes:
+`RemeasureToBounds` (our `ReflowAll`) and `ScaleToBounds(contentScale, alignment)`, which
+measures the content once with the lookahead (final) constraints and scales it graphically
+into the animated bounds. Here the child is allocated at its target size (once; GTK skips
+`size_allocate` when only the allocation transform changes) and the scale and offset from
+the fit go into its allocation transform: `translate(box) · layout transform · translate(
+offset) · scale(sx, sy)`. The `hit` transform (for the container's own hit testing) stays the
+box's, so clicks in the box reach the child and the clip is the box. Fits as in Compose's
+`ContentScale`: `FillWidth` (the default, as in Compose), `FillHeight`, `Contain` (`Fit`),
+`Cover` (`Crop`), `Fill` (`FillBounds`); `Inside` and `None` were left out (a moving box that
+is bigger than the content would leave it small; not wanted for layout motion).
+What sticks out of the box is clipped (a rounded clip, like the `Clip` mode), only then, so a
+card's shadow isn't cut otherwise. **Alignment defaults to the top**, not Compose's centre:
+in the `board` demo a wide, short card moving into a narrow column is laid out taller there,
+`FillWidth` scales it up into the old wide box, and a centred one had its title cut off at
+the top for the first half of the flight. Text reads from the top, and the enter animation
+also grows downwards. `scale-xalign` counts from the start edge (mirrored in right to
+left).
+
+**Live or texture.** Live is the default: the child is drawn through its normal
+`gtk_widget_snapshot_child` under the transform, so input, focus, accessibility and its own
+animations keep working, and GTK reuses its render node (only the transform changed).
+`move-as-picture` (container or item) draws a texture instead, taken in the container's
+snapshot in the first frame of the move: the child is snapshotted into a separate
+`GtkSnapshot` under the inverse of its allocation transform (so it is this frame's drawing,
+at its final size; `GtkWidgetPaintable` would be a frame late, and empty at opacity 0) and
+rendered with the window's renderer, scaled by the surface scale and the largest content
+scale on the way (it only shrinks towards 1, so it stays sharp). Only the part that can be
+seen is rendered: the container's visible area mapped into the child where it is now and
+where it lands, plus 32 px. The first version rendered a whole 150-label document, 654 ×
+10493 px: 15–45 ms with the GL renderer and **2–3 s** with Cairo per picture. Applies to the
+`Scale` and `Clip` modes (in the reflow modes the allocation changes every frame).
+
+**Benchmark** (`expensive`, four documents × 150 labels + a small card, columns 2 ↔ 3 every
+700 ms, 6 s per run, three interleaved rounds of all five modes per renderer, in a headless
+GNOME Shell on this 8-thread laptop with a VM running beside it; CPU time of the GTK thread
+per animated frame, and document layouts per frame):
+
+| Mode | GL: CPU ms/frame | GL: fps | Cairo: CPU ms/frame | Cairo: fps | Document layouts/frame |
+|---|---|---|---|---|---|
+| Exact (`ReflowAll`) | 35–43 | 24–25 | 42–45 | 22–23 | 2.8–3.1 |
+| Reflow width | 15–17 | 37–40 | 18–20 | 38–39 | 0.9–1.0 |
+| Clip | 3.1–5.2 | 58–59 | 6.1–7.6 | 60 | 0.01 |
+| Scale (live) | 15–18 | 35–38 | 21–23 | 37–40 | 0.14–0.16 |
+| Scale as picture | 2.3–3.3 | 52–56 | 19–20 | 34–35 | 0.11–0.18 |
+
+Ranges over two sessions (the picture numbers from the second only, after limiting the
+picture to the visible part); a few runs' lines were lost in the session's log noise. The
+spread within a mode is the machine, not the code: the VM beside it. Layouts per frame
+count `size_allocate` calls on the documents (each lays out 150 labels); in Exact nearly
+every document is laid out in every frame. The picture runs drop more frames at the start
+of each change than live Scale (the first frame renders four textures).
+
+What it says: `Scale` takes the layout out of the frame (0.12–0.15 document layouts per
+frame, which is the one layout at the final size per change), but **scaling text live costs
+rendering**: every frame draws the glyphs at a new scale (the GL renderer's glyph cache is
+keyed by scale; Cairo rasterises the scaled paths), so live `Scale` is about as expensive as
+`ReflowWidth` here and much dearer than `Clip` (which reuses the cached drawing at scale 1).
+`Scale` as a picture is as cheap as `Clip` with GL (one textured quad per document) and
+needs no layout, and with Cairo it is between (scaling big textures in software).
+Recommendation in the docs: `Scale` for correctness (no re-wrap, no relayout), and
+`move-as-picture` with it for children with much text.
+
+**Moving to another container.** `Departure` is captured before the widget leaves: from an
+`AnimatedContainer`, the box it is drawn in now (`slot.current`, mid-animation too), mapped
+into its `GtkNative`'s coordinates with `compute_transform`, the four box channels'
+velocities, the layout's transform and opacity channels (value and velocity) and the
+fade-in state; from any other parent, `compute_bounds(native)` (transforms included) and,
+at reduced motion, a texture for the crossfade. The receiver keeps it on the new slot and
+resolves it in its first layout pass **while mapped**: a parent allocates its children top
+down, so in our `size_allocate` our own transform to the window is current (unlike
+`compute_bounds` before the first allocation, which is silently 0 × 0 or stale). The slot's
+channels start at the departure box with its velocity (`Channel::moving`) and head for the
+layout's target; the transform channels likewise (a tilted card from a ring layout
+straightens out on the way). Velocities are carried as they are (a scale between the two
+containers isn't applied to them).
+
+How a departure reaches the receiver: every `remove_index` in a mapped container (a
+visible, placed child; animations on) registers one in a thread-local list keyed by the
+widget, or by the model item with a bound model, cleared at the end of the main loop turn
+(an idle at `HIGH_IDLE`, like the container's own "moved within the model" bookkeeping); an
+insert in another container with the same key in that turn takes it. That makes
+`a.remove(&w); b.append(&w)`, `move_child_to` and an item moved from one `GListStore` to
+another fly without any extra call. A departure from the same container is ignored (the
+existing ghost adoption or model put-back handles it). For a widget the app or a relm4
+factory makes anew, `arrive_with(departure, || …)` gives it to the first child that joins
+during the closure (the pattern of `finish_drop_with`). When the receiver can fly it (full
+motion, same native, mapped), the old container's fading picture of the widget is taken
+away at once; otherwise it stays as the outgoing half of a crossfade.
+
+Fallbacks: reduced motion fades the child in at its new place (the source's picture fades
+out; from a plain container, a picture taken at capture fades out in the receiver);
+animations off place it at once; another window, a receiver that maps more than 1 s after
+the capture (a page shown later), or a source scrolled out of sight: a fade-in or the usual
+grow-in.
+
+**Drawing above both** (`TransitionLayer`). GTK only lets a widget snapshot its own
+children, so the layer can't draw the flying child itself. The receiving container draws
+its flying children into a separate `GtkSnapshot` in its own snapshot and hands the render
+node to the nearest `TransitionLayer` above it; the layer's snapshot draws its content
+first (which runs the container's snapshot in the same frame) and then each handed-over
+node through `compute_transform(container → layer)`, so scrolling during the flight is
+followed. When the flight lands the container queues a draw and hands over nothing. The
+node is clipped to the union of where the child left from and the container's visible area,
+so a card flying to a place below the fold disappears under the column's edge instead of
+over the window. Without a layer, the container draws flying children last, on top of its
+own, clipped by its ancestors. As in `AdwTabOverview` and Compose's overlay, the element is
+drawn above everything, ignoring the opacity of the pages it is in.
+
+**Gotcha in the tests:** a widget subclass with a layout manager never gets its
+`size_allocate` / `measure` vfuncs called (`gtk_widget_allocate` goes to the layout
+manager), so a counting test widget must lay out its child itself.
+
+**Tests that fail if a fix is undone** (`gtk-smth/tests/moves.rs`, checked by mutating the
+code): no departure velocity (`retarget_mid_flight_keeps_speed`: the departure's speed, and
+the card keeps moving its old way after the turn), the receiver ignoring the velocity
+(same), no arrival (`is_flying`), no layer hand-over (`n_flights`), the old container's
+picture kept (`n_fading`), `Scale` laid out like `ReflowAll` (`scale_lays_out_once`), no
+picture (`move_as_picture_draws_a_texture`), no fade-in fallback
+(`without_a_layer_and_in_another_window`). Also covered: per-item modes, `Contain`, focus
+following `move_child_to`, plain-container and bound-model sources, `arrive_with`, scrolled
+sources and right to left, reduced motion and animations off. `demos/tests/relm4_moves.rs`
+moves a card between two relm4 factories. The `board` tour (`SMTH_BOARD`) checks the same
+in the demo, also with `SMTH_BOARD_MODEL`, `SMTH_RTL`, `SMTH_REDUCED_MOTION` and
+`SMTH_TIMED`.
+
+**Open:**
+- [ ] Hand the flight over to a shared-element transition component once it exists (the
+      layer and the departure are written to be shared; the slot's arrival logic would move
+      with "the closed-form springs with retargeting" into a shared module).
+- [ ] A flight into a `GtkListView` / `GtkGridView` (`ListAnimator`), and out of one (the
+      row widget is recycled, so the departure would have to come from the animator).
+- [ ] Velocities across a scale between the two containers (now carried unscaled).
+- [ ] The picture is static: content that changes while a child moves as a picture shows
+      when it settles; a live child scaled with much text costs rendering (see above).
+
 ## Animation features
 
 - [x] Animate removal: a picture of the removed child fades and shrinks away, the
@@ -745,11 +887,15 @@ again for the behaviour.
 - [ ] Animate hiding a child (GTK unmaps it at once, so there is nothing to draw; would need
       a picture taken before it hides)
 - [ ] Per-tile size mode, and a crossfade option for content that changes
-- [ ] **Move expensive children as a picture.** A mode where a child with costly layout
+- [x] **Move expensive children as a picture.** A mode where a child with costly layout
       (long markdown, rich text, many labels) is laid out once at its final size and only
       moved, scaled, clipped or faded while it animates, never re-laid out per frame
-- [ ] **Animate a widget that moves to another container:** it starts from its old
+      (`SizeMode::Scale` with `ScaleFit`, `move-as-picture`; see
+      [the findings](#findings-from-moving-children))
+- [x] **Animate a widget that moves to another container:** it starts from its old
       on-screen place instead of jumping (the receiving side measures where it was)
+      (`Departure`, `move_child_to`, `TransitionLayer`; see
+      [the findings](#findings-from-moving-children))
 - [ ] **Shared element transitions**, like Android: an element (a card, an image, a
       title) moves and morphs from one screen or container into another, e.g. a tile
       opening into a detail page and back, instead of the old view cutting to the new one
@@ -774,6 +920,15 @@ again for the behaviour.
     transition needs its own component: a layer drawn above both views, elements paired
     by key, bounds in window coordinates, and hooks into page navigation (including
     holding the transition until the new page is ready, like `postponeEnterTransition`)
+  - What moving children between containers already built for this (see
+    [the findings](#findings-from-moving-children)): `Departure` (window-space bounds,
+    speed and transform captured before the source changes, resolved by the receiver in
+    its first mapped layout pass, with a staleness limit and a fade-in fallback),
+    `TransitionLayer` (the overlay outside the clips: the owner records the element's
+    drawing in its own snapshot and hands the node over, so the element stays live in its
+    tree), the per-turn registry that matches by widget or model item (the "key"), the
+    `Scale` size mode with Compose's fits (sharedBounds' `ScaleToBounds`) and the
+    texture taken from this frame's drawing (`move-as-picture`)
   - [ ] First move the pieces both need out of `AnimatedContainer` into shared modules:
         the closed-form springs with retargeting, the lookahead for the end position,
         positioning through the allocation transform, the snapshot used by removal (a

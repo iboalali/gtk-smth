@@ -15,8 +15,8 @@ A Cargo workspace:
 
 | Path | What |
 |---|---|
-| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, `TabStripLayout`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
-| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
+| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, `TabStripLayout`); children that fly from one container to another (`Departure`, `move_child_to`, `TransitionLayer` to draw them above every clip) and children with expensive layout moved laid out once and scaled (`SizeMode::Scale`, `move-as-picture`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
+| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, a board whose cards fly between columns, a page of expensive children (long documents) with a mode switch, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
 | [shared-elements.md](shared-elements.md) | Research for shared element transitions |
 
@@ -90,6 +90,35 @@ as a grid getting another column count, changes at once), with animations off th
 at once. Time
 starts with the first frame that shows a change, so a slow first frame (building many
 widgets, decoding a picture) doesn't make an animation skip its start.
+
+A child that moves to another container flies there from where it was, drawn above both
+(put a `TransitionLayer` around the window's content, so scrolled windows and pages on
+the way don't cut it off), and keeps its speed if it is sent on mid-flight. Between two
+`AnimatedContainer`s it needs nothing more than the move; with bound models, moving the
+same item object from one model to the other does it:
+
+```rust
+let layer = gtk_smth::TransitionLayer::new();
+layer.set_child(Some(&content)); // the columns, in their scrolled windows
+window.set_content(Some(&layer));
+
+todo.move_child_to(&card, &done, 0); // or todo.remove(&card); done.append(&card, ...)
+gtk_smth::Departure::remember(&widget); // leaving a plain GtkBox: remember where it was
+sidebar.remove(&widget);
+done.append(&widget, ChildLayout::default()); // flies from the sidebar
+```
+
+A child whose layout is expensive (a long document, markdown rendered into many labels)
+can move laid out once at its final size and scaled into its moving box, like Compose's
+`ScaleToBounds`, instead of being laid out at every in-between size;
+`move-as-picture` draws it as a texture while it moves:
+
+```rust
+let item = container.append(&document, ChildLayout::default()).unwrap();
+item.set_size_mode(gtk_smth::SizeMode::Scale); // just this child; or the container's size-mode
+item.set_scale_fit(gtk_smth::ScaleFit::FillWidth);
+item.set_move_as_picture(true);
+```
 
 A long list stays a stock `GtkListView` (or `GtkGridView`), so GTK keeps creating widgets
 only for the visible rows, scrolling, selecting and reporting it to screen readers;
@@ -683,6 +712,18 @@ holds the widths, and a tab that opens is scrolled into view, both as in `AdwTab
 role changed by the layout now reads back right without a screen reader running (the
 group header test failed in a headless session). Details:
 [TODO.md](TODO.md#findings-from-the-tab-strip-round-three).
+
+**Moving children** (2026-12-03): a child that moves to another container flies there
+from where it was drawn, keeping its speed (sent on mid-flight, it turns without a jump),
+drawn above both containers by a `TransitionLayer` (outside the clips of their scrolled
+windows); between two `AnimatedContainer`s, and for an item moved between two bound models,
+nothing but the move is needed. Where it was is captured before it leaves (`Departure`) and
+resolved by the receiver in its first mapped layout pass. Children with expensive layout can
+move laid out once and scaled (`SizeMode::Scale`, Compose's `ScaleToBounds` with its fits),
+or as a texture (`move-as-picture`): with four documents of 150 labels, layout drops from
+about three document layouts per frame to none; live scaling of that much text still costs
+rendering, the picture doesn't. Numbers, design and what shared elements can reuse:
+[TODO.md](TODO.md#findings-from-moving-children). Demos: `board`, `expensive`.
 
 **List model** (added with selection): `tiles-model` is the same demo for apps without
 relm4: `TileObject`s in a `gio::ListStore`, shown through `bind_model`. Shuffle and sort are
