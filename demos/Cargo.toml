@@ -19,3 +19,7 @@ harness = false
 [[test]]
 name = "relm4_list"
 harness = false
+
+[[test]]
+name = "relm4_tabs"
+harness = false
