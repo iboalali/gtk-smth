@@ -2085,6 +2085,12 @@ mod imp {
         /// shown, not placed, out of sight, animations off, or a stand-in for a drop.
         pub(super) fn departure_of_slot(&self, slot: &Slot) -> Option<Departure> {
             let obj = self.obj();
+            // Still on its way in (moved on before a layout pass here resolved where it
+            // came from, as on a busy machine): it was never drawn here, so it is still
+            // where it left from; that departure goes on.
+            if let Some(arrival) = &slot.arrival {
+                return Some(arrival.clone());
+            }
             if slot.placeholder || !slot.placed || !slot.item.is_laid_out() || !obj.is_mapped() || self.level() == MotionLevel::Off {
                 return None;
             }

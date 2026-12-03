@@ -719,9 +719,10 @@ fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBu
     let m = moved.clone();
     check(3150, "it is on its way", Box::new(move |b| {
         let Some((card, from)) = m.borrow().clone() else { return false };
-        // Some way into the flight (at reduced motion nothing flies).
+        // Laid out in Doing and some way into the flight (at reduced motion nothing flies).
+        let placed = b.place_of(&card).and_then(|(k, _)| b.columns[k].container.drawn_placement(&card)).is_some_and(|p| p.rect.w > 0.0);
         let now = on_screen(b, &card).unwrap_or(from);
-        !full() || (now.0 - from.0).abs() + (now.1 - from.1).abs() > 40.0
+        !full() || (placed && (now.0 - from.0).abs() + (now.1 - from.1).abs() > 40.0)
     }));
     let (b, m, t) = (board.clone(), moved.clone(), tour.clone());
     tour.at(3300, move || {

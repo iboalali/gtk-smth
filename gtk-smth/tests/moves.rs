@@ -373,6 +373,26 @@ fn moves_between_containers() {
     starts_near(b, &w2, &board.window, from);
     wait_for("landing", || !b.is_animating());
 
+    // Moved on before the receiver laid it out once (a busy machine: no frame between
+    // the two moves): it flies from where it really was, not from the middle receiver.
+    let c = column();
+    let row = board.layer.as_ref().unwrap().child().unwrap().downcast::<gtk::Box>().unwrap();
+    let sc = gtk::ScrolledWindow::builder().child(&c).hexpand(true).build();
+    row.append(&sc);
+    wait_for("mapped", || c.is_mapped() && !a.is_animating() && !b.is_animating());
+    frames(&c, 2);
+    let w4 = board.cards[3].clone();
+    let from = in_window(a, &w4, &board.window);
+    a.move_child_to(&w4, b, 0).unwrap();
+    assert!(b.drawn_placement(&w4).is_some_and(|p| p.rect.w == 0.0), "not laid out in b yet");
+    b.move_child_to(&w4, &c, 0).unwrap();
+    assert!(c.is_flying(&w4), "the departure goes on");
+    starts_near(&c, &w4, &board.window, from);
+    wait_for("landing", || !c.is_animating() && !b.is_animating());
+    c.move_child_to(&w4, a, -1).unwrap();
+    wait_for("back", || !a.is_animating() && !c.is_animating());
+    frames(a, 2);
+
     // In different turns: no flight (it just grows in).
     let w3 = board.cards[3].clone();
     a.remove(&w3);
