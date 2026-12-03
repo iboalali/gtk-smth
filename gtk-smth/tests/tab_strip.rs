@@ -268,6 +268,11 @@ fn groups() {
     assert_eq!(header_item.accessible_role(), gtk::AccessibleRole::Button);
     assert_eq!(s.tab("2").accessible_role(), gtk::AccessibleRole::Tab);
     assert_eq!(s.container.accessible_role(), gtk::AccessibleRole::TabList);
+    // Positions in the set count tabs only: "tab 2 of 5", the header has none.
+    assert_eq!(s.container.accessible_position(&header_item), None, "the header isn't in the set");
+    assert_eq!(s.container.accessible_position(&s.tab("0")), Some((1, 5)));
+    assert_eq!(s.container.accessible_position(&s.tab("2")), Some((2, 5)));
+    assert_eq!(s.container.accessible_position(&s.tab("4")), Some((5, 5)));
     // The header can't be dragged, and can't be selected.
     let (hx, hy) = centre(&s, &header_item);
     assert!(!s.container.script_drag_begin((hx, hy)));

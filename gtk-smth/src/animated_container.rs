@@ -726,8 +726,10 @@ mod imp {
         pub(super) moving: Cell<bool>,
         /// The content box size at the last layout pass.
         pub(super) last_size: Cell<Option<(i32, i32)>>,
-        /// Items as last told to accessibility (position in set, set size).
+        /// Items as last told to accessibility, and their position in the set and set
+        /// size.
         pub(super) a11y_items: RefCell<Vec<AnimatedContainerItem>>,
+        pub(super) a11y_positions: RefCell<Vec<Option<(i32, i32)>>>,
         /// Item moved with the keyboard, to announce once it is in its new place.
         pub(super) pending_move: RefCell<Option<(AnimatedContainerItem, usize)>>,
         /// Time spent building child render nodes (snapshot) while animating, and frames.
@@ -785,6 +787,7 @@ mod imp {
                 moving: Cell::new(false),
                 last_size: Cell::new(None),
                 a11y_items: RefCell::default(),
+                a11y_positions: RefCell::default(),
                 pending_move: RefCell::default(),
                 snapshot_us: Cell::new((0, 0)),
             }
@@ -2046,20 +2049,27 @@ mod imp {
                 slots.iter().filter(|s| s.placed).map(|s| s.item.clone()).collect();
             drop(slots);
             if *self.a11y_items.borrow() != laid_out {
-                let n = laid_out.len() as i32;
-                let positions = self.features.get().contains(LayoutFeatures::LIST_SEMANTICS);
-                for (k, item) in laid_out.iter().enumerate() {
-                    if positions {
-                        item.update_relation(&[
-                            gtk::accessible::Relation::PosInSet(k as i32 + 1),
-                            gtk::accessible::Relation::SetSize(n),
-                        ]);
-                    } else {
-                        item.reset_relation(gtk::AccessibleRelation::PosInSet);
-                        item.reset_relation(gtk::AccessibleRelation::SetSize);
+                // The layout says which children count and how (a group header among
+                // tabs doesn't: "tab 4 of 12").
+                let positions = if self.features.get().contains(LayoutFeatures::LIST_SEMANTICS) {
+                    layout.accessible_positions(&laid_out)
+                } else {
+                    vec![None; laid_out.len()]
+                };
+                for (item, &position) in laid_out.iter().zip(&positions) {
+                    match position {
+                        Some((pos, size)) => item.update_relation(&[
+                            gtk::accessible::Relation::PosInSet(pos),
+                            gtk::accessible::Relation::SetSize(size),
+                        ]),
+                        None => {
+                            item.reset_relation(gtk::AccessibleRelation::PosInSet);
+                            item.reset_relation(gtk::AccessibleRelation::SetSize);
+                        }
                     }
                 }
                 self.a11y_items.replace(laid_out);
+                self.a11y_positions.replace(positions);
             }
 
             // The rubber band, over everything.
@@ -2479,12 +2489,17 @@ mod imp {
         }
 
         fn announce_position(&self, item: &AnimatedContainerItem) {
-            let slots = self.slots.borrow();
-            let shown: Vec<&Slot> = slots.iter().filter(|s| s.item.is_laid_out()).collect();
-            if let Some(k) = shown.iter().position(|s| &s.item == item) {
-                let message = format!("Moved to position {} of {}", k + 1, shown.len());
-                drop(slots);
-                self.obj().announce(&message, gtk::AccessibleAnnouncementPriority::Medium);
+            let shown: Vec<AnimatedContainerItem> = self.slots.borrow().iter().filter(|s| s.item.is_laid_out()).map(|s| s.item.clone()).collect();
+            let Some(k) = shown.iter().position(|i| i == item) else { return };
+            // In the layout's numbers (a group header among tabs doesn't count).
+            let layout = self.layout.borrow().clone();
+            let position = if self.features.get().contains(LayoutFeatures::LIST_SEMANTICS) {
+                layout.accessible_positions(&shown)[k]
+            } else {
+                crate::layout_manager::default_accessible_positions(&shown)[k]
+            };
+            if let Some((pos, size)) = position {
+                self.obj().announce(&format!("Moved to position {pos} of {size}"), gtk::AccessibleAnnouncementPriority::Medium);
             }
         }
 
@@ -3954,6 +3969,16 @@ impl AnimatedContainer {
     /// Whether any child (or a removed child's picture) is still moving.
     pub fn is_animating(&self) -> bool {
         self.imp().moving.get()
+    }
+
+    /// For tests: the position in the set and set size last told to screen readers for a
+    /// child (`None`: none).
+    #[doc(hidden)]
+    pub fn accessible_position(&self, widget: &impl IsA<gtk::Widget>) -> Option<(i32, i32)> {
+        let imp = self.imp();
+        let item = self.item_for(widget)?;
+        let k = imp.a11y_items.borrow().iter().position(|i| i == &item)?;
+        imp.a11y_positions.borrow().get(k).copied().flatten()
     }
 
     /// For tests: the animation clock's time (seconds).

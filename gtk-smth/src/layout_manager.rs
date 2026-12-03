@@ -490,6 +490,13 @@ pub fn default_reorder_target(cx: &ReorderContext) -> Option<usize> {
     }
 }
 
+/// The default positions in the set: every child the layout places counts, in order
+/// (`1 of n` … `n of n`).
+pub fn default_accessible_positions(items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
+    let n = items.len() as i32;
+    (0..n).map(|k| Some((k + 1, n))).collect()
+}
+
 /// Where a dragged child goes, [`drag_position`](AnimatedLayoutManagerImpl::drag_position)'s answer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DragPosition {
@@ -698,6 +705,7 @@ type MeasureFn = fn(&AnimatedLayoutManager, &LayoutChildren, gtk::Orientation, i
 type AllocateFn = fn(&AnimatedLayoutManager, &LayoutChildren, i32, i32) -> Arrangement;
 type NavigateFn = fn(&AnimatedLayoutManager, &NavigationContext, usize, Navigation) -> Option<usize>;
 type MarginsFn = fn(&AnimatedLayoutManager) -> (f64, f64);
+type PositionsFn = fn(&AnimatedLayoutManager, &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>>;
 
 /// The class structure of [`AnimatedLayoutManager`]: the virtual methods, filled in
 /// for each subclass. Only needed by the subclassing machinery.
@@ -724,6 +732,7 @@ pub struct AnimatedLayoutManagerClass {
     drag_position: Option<fn(&AnimatedLayoutManager, &ReorderContext) -> DragPosition>,
     snapshot_below: Option<fn(&AnimatedLayoutManager, &DecorationContext, &gtk::Snapshot)>,
     scroll_animated: Option<fn(&AnimatedLayoutManager) -> bool>,
+    accessible_positions: Option<PositionsFn>,
 }
 
 unsafe impl ClassStruct for AnimatedLayoutManagerClass {
@@ -875,6 +884,16 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
     fn scroll_animated(&self) -> bool {
         self.parent_scroll_animated()
     }
+
+    /// Each child's position in the set and the set's size, for screen readers ("tab 4 of
+    /// 12"), with [`LIST_SEMANTICS`](LayoutFeatures::LIST_SEMANTICS): `items` are the
+    /// children the layout places, in order; one answer each, `None` for a child that isn't
+    /// part of the set (a group header among tabs). Asked when the order or the shown
+    /// children change, and on `features_changed`. Default
+    /// [`default_accessible_positions`]: every child counts.
+    fn accessible_positions(&self, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
+        self.parent_accessible_positions(items)
+    }
 }
 
 /// Chaining up to the parent class's implementation.
@@ -979,6 +998,11 @@ pub trait AnimatedLayoutManagerImplExt: AnimatedLayoutManagerImpl {
     fn parent_scroll_animated(&self) -> bool {
         (parent_class_of::<Self>().scroll_animated.expect("vfunc"))(&manager_of(self))
     }
+
+    /// The parent class's `accessible_positions`.
+    fn parent_accessible_positions(&self, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
+        (parent_class_of::<Self>().accessible_positions.expect("vfunc"))(&manager_of(self), items)
+    }
 }
 
 /// The parent class of `T`'s class.
@@ -1023,6 +1047,7 @@ unsafe impl<T: AnimatedLayoutManagerImpl> IsSubclassable<T> for AnimatedLayoutMa
         klass.drag_position = Some(|o, cx| imp_of::<T>(o).drag_position(cx));
         klass.snapshot_below = Some(|o, cx, s| imp_of::<T>(o).snapshot_below(cx, s));
         klass.scroll_animated = Some(|o| imp_of::<T>(o).scroll_animated());
+        klass.accessible_positions = Some(|o, items| imp_of::<T>(o).accessible_positions(items));
     }
 }
 
@@ -1108,6 +1133,10 @@ mod defaults {
     pub(super) fn scroll_animated(_: &AnimatedLayoutManager) -> bool {
         false
     }
+
+    pub(super) fn accessible_positions(_: &AnimatedLayoutManager, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
+        default_accessible_positions(items)
+    }
 }
 
 impl imp::AnimatedLayoutManager {
@@ -1132,6 +1161,7 @@ impl imp::AnimatedLayoutManager {
         klass.drag_position = Some(defaults::drag_position);
         klass.snapshot_below = Some(defaults::snapshot_below);
         klass.scroll_animated = Some(defaults::scroll_animated);
+        klass.accessible_positions = Some(defaults::accessible_positions);
     }
 }
 
@@ -1251,6 +1281,13 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
     /// Whether scrolling a child into view animates.
     fn scroll_animated(&self) -> bool {
         (class_of(self.upcast_ref()).scroll_animated.expect("vfunc"))(self.upcast_ref())
+    }
+
+    /// Each child's position in the set and the set size (one answer per item, always).
+    fn accessible_positions(&self, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
+        let mut positions = (class_of(self.upcast_ref()).accessible_positions.expect("vfunc"))(self.upcast_ref(), items);
+        positions.resize(items.len(), None);
+        positions
     }
 
     /// The container this layout is set on, if any (a layout serves one container).

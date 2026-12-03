@@ -1000,6 +1000,21 @@ mod imp {
             LayoutFeatures::SELECTION | LayoutFeatures::REORDER | LayoutFeatures::LIST_SEMANTICS
         }
 
+        fn accessible_positions(&self, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
+            // Only tabs count: "tab 4 of 12", not "of 13" with a group header among them.
+            let tabs = items.iter().filter(|i| self.info(i).header_of.is_none()).count() as i32;
+            let mut k = 0;
+            items
+                .iter()
+                .map(|i| {
+                    (self.info(i).header_of.is_none()).then(|| {
+                        k += 1;
+                        (k, tabs)
+                    })
+                })
+                .collect()
+        }
+
         fn scroll_margins(&self) -> (f64, f64) {
             // About half a tab of context stays in view next to a tab scrolled to.
             ((self.min_tab_width.get() / 2) as f64, 0.0)
