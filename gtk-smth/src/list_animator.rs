@@ -39,8 +39,10 @@ use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use crate::layout_manager::Rect;
 use crate::list_animator_model::{Change, ListAnimatorModel};
-use crate::motion::{self, MotionLevel, Preset};
-use crate::spring::{Spring, SpringParams};
+use crate::channel::Channel;
+use crate::motion::{self, AnimationClock, Curve, EasingPreset, MotionLevel, Preset};
+use crate::spring::SpringParams;
+use crate::timed::{Easing, TimedParams};
 
 /// `shown` runs from 0 (gone) to this (fully there); percent, so the springs' settle
 /// threshold (0.1) is fine-grained enough.
@@ -129,16 +131,16 @@ impl Bound {
 }
 
 /// A running animation of one item's row, as an offset from where the list view puts it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Anim {
-    dx: Spring,
-    dy: Spring,
-    shown: Spring,
+    dx: Channel,
+    dy: Channel,
+    shown: Channel,
 }
 
 impl Anim {
     fn still() -> Self {
-        Self { dx: Spring::at_rest(0.0), dy: Spring::at_rest(0.0), shown: Spring::at_rest(SHOWN) }
+        Self { dx: Channel::at_rest(0.0), dy: Channel::at_rest(0.0), shown: Channel::at_rest(SHOWN) }
     }
 
     fn offset(&self, now: f64) -> (f64, f64) {
@@ -158,9 +160,9 @@ struct Ghost {
     /// Where it was, in list coordinates, at scroll position `scroll`.
     rect: Rect,
     scroll: (f64, f64),
-    dx: Spring,
-    dy: Spring,
-    shown: Spring,
+    dx: Channel,
+    dy: Channel,
+    shown: Channel,
 }
 
 impl Ghost {
@@ -319,6 +321,9 @@ mod imp {
         /// Animation speed: 1 is normal, 0.2 a fifth (to watch), 0 stops them.
         pub(super) time_scale: Cell<f64>,
         pub(super) spring: Cell<SpringParams>,
+        /// A timed curve instead of the spring: duration (ms, 0 for the spring) and easing.
+        pub(super) timed_duration: Cell<u32>,
+        pub(super) timed_easing: Cell<Easing>,
         pub(super) model: RefCell<Option<ListAnimatorModel>>,
         /// Handlers on the list view, and on its factories (with the factory).
         pub(super) list_handlers: RefCell<Vec<glib::SignalHandlerId>>,
@@ -329,9 +334,8 @@ mod imp {
         pub(super) capture: RefCell<Option<Capture>>,
         pub(super) record: RefCell<Option<Record>>,
         pub(super) generation: Cell<u64>,
-        /// Animation time in seconds (frame time scaled by `time_scale`).
-        pub(super) now: Cell<f64>,
-        pub(super) last_frame_time: Cell<Option<i64>>,
+        /// Animation time (frame time scaled by `time_scale`).
+        pub(super) clock: RefCell<AnimationClock>,
         pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
         pub(super) last_size: Cell<(i32, i32)>,
         pub(super) drawn_size: Cell<(i32, i32)>,
@@ -348,6 +352,8 @@ mod imp {
                 list: RefCell::default(),
                 time_scale: Cell::new(1.0),
                 spring: Cell::new(Preset::Layout.params()),
+                timed_duration: Cell::new(0),
+                timed_easing: Cell::new(Easing::EMPHASIZED),
                 model: RefCell::default(),
                 list_handlers: RefCell::default(),
                 factory_handlers: RefCell::default(),
@@ -357,8 +363,7 @@ mod imp {
                 capture: RefCell::default(),
                 record: RefCell::default(),
                 generation: Cell::new(0),
-                now: Cell::new(0.0),
-                last_frame_time: Cell::new(None),
+                clock: RefCell::new(AnimationClock::new()),
                 tick: RefCell::default(),
                 last_size: Cell::new((0, 0)),
                 drawn_size: Cell::new((-1, -1)),
@@ -389,6 +394,8 @@ mod imp {
                     glib::ParamSpecObject::builder::<gtk::Widget>("child").explicit_notify().build(),
                     glib::ParamSpecObject::builder::<gtk::Widget>("list").explicit_notify().build(),
                     glib::ParamSpecDouble::builder("time-scale").minimum(0.0).maximum(100.0).default_value(1.0).explicit_notify().build(),
+                    glib::ParamSpecUInt::builder("timed-duration").maximum(60_000).default_value(0).explicit_notify().build(),
+                    glib::ParamSpecEnum::builder_with_default("timed-easing", EasingPreset::Emphasized).explicit_notify().build(),
                 ]
             })
         }
@@ -398,6 +405,12 @@ mod imp {
                 "child" => self.set_child(value.get().unwrap()),
                 "list" => self.set_list(value.get().unwrap()),
                 "time-scale" => self.set_time_scale(value.get().unwrap()),
+                "timed-duration" => self.set_timed_duration(value.get().unwrap()),
+                "timed-easing" => {
+                    if let Some(easing) = value.get::<EasingPreset>().unwrap().easing() {
+                        self.set_timed_easing(easing);
+                    }
+                }
                 _ => unreachable!(),
             }
         }
@@ -407,6 +420,8 @@ mod imp {
                 "child" => self.child.borrow().to_value(),
                 "list" => self.list.borrow().to_value(),
                 "time-scale" => self.time_scale.get().to_value(),
+                "timed-duration" => self.timed_duration.get().to_value(),
+                "timed-easing" => EasingPreset::for_easing(self.timed_easing.get()).to_value(),
                 _ => unreachable!(),
             }
         }
@@ -466,7 +481,7 @@ mod imp {
             let (Some(list), false) = (list, ghosts.is_empty()) else { return };
             let Some(bounds) = list.compute_bounds(&*obj) else { return };
             let Some(origin) = list.compute_point(&*obj, &graphene::Point::new(0.0, 0.0)) else { return };
-            let now = self.now.get();
+            let now = self.now();
             let scroll = scroll_of(&list);
             // Above the scrolled window, but only over the list view, as its rows are.
             snapshot.push_clip(&bounds);
@@ -510,8 +525,38 @@ mod imp {
 
         pub(super) fn set_time_scale(&self, value: f64) {
             if self.time_scale.replace(value) != value {
+                self.clock.borrow_mut().set_time_scale(value);
                 self.obj().notify("time-scale");
             }
+        }
+
+        pub(super) fn set_timed_duration(&self, ms: u32) {
+            if self.timed_duration.replace(ms) != ms {
+                self.obj().notify("timed-duration");
+            }
+        }
+
+        pub(super) fn set_timed_easing(&self, easing: Easing) {
+            if self.timed_easing.replace(easing) != easing {
+                self.obj().notify("timed-easing");
+            }
+        }
+
+        pub(super) fn timed(&self) -> Option<TimedParams> {
+            let ms = self.timed_duration.get();
+            (ms > 0).then(|| TimedParams::new(ms as f64 / 1000.0, self.timed_easing.get()))
+        }
+
+        /// The curve for moves: the timed curve if one is set, otherwise the spring.
+        pub(super) fn curve(&self) -> Curve {
+            match self.timed() {
+                Some(t) => Curve::Timed(t),
+                None => Curve::Spring(self.spring.get()),
+            }
+        }
+
+        pub(super) fn now(&self) -> f64 {
+            self.clock.borrow().now()
         }
 
         pub(super) fn set_list(&self, list: Option<gtk::Widget>) {
@@ -736,7 +781,7 @@ mod imp {
         /// The outer box of `b`'s widget as drawn now, in list coordinates.
         fn drawn_rect(&self, b: &Bound, widget: &gtk::Widget, list: &gtk::Widget) -> Option<Rect> {
             let base = self.current_base(b, widget, list)?;
-            let (dx, dy) = b.key().and_then(|k| self.anims.borrow().get(&k).map(|a| a.offset(self.now.get()))).unwrap_or((0.0, 0.0));
+            let (dx, dy) = b.key().and_then(|k| self.anims.borrow().get(&k).map(|a| a.offset(self.now()))).unwrap_or((0.0, 0.0));
             Some(Rect::new(base.x + dx, base.y + dy, base.w, base.h))
         }
 
@@ -816,51 +861,57 @@ mod imp {
         /// coordinates), starting at `start`, keeping a running move's speed.
         fn start_move(&self, key: Key, from: (f64, f64), base: Rect, start: f64) {
             let (ox, oy) = (from.0 - base.x, from.1 - base.y);
-            let now = self.now.get();
-            let params = self.spring.get();
+            let now = self.now();
+            let curve = self.curve();
             let mut anims = self.anims.borrow_mut();
             let anim = anims.entry(key).or_insert_with(Anim::still);
             let (vx, vy) = (anim.dx.velocity(now), anim.dy.velocity(now));
             if ox.abs() < MIN_MOVE && oy.abs() < MIN_MOVE && vx == 0.0 && vy == 0.0 {
-                anim.dx = Spring::at_rest(0.0);
-                anim.dy = Spring::at_rest(0.0);
+                anim.dx = Channel::at_rest(0.0);
+                anim.dy = Channel::at_rest(0.0);
                 return;
             }
-            anim.dx = Spring::moving(params, start, 0.0, ox, vx);
-            anim.dy = Spring::moving(params, start, 0.0, oy, vy);
+            anim.dx = Channel::moving(curve, start, 0.0, ox, vx);
+            anim.dy = Channel::moving(curve, start, 0.0, oy, vy);
+            drop(anims);
+            self.clock.borrow_mut().started();
         }
 
         fn start_fade_in(&self, key: Key, start: f64) {
             let mut anims = self.anims.borrow_mut();
             let anim = anims.entry(key).or_insert_with(Anim::still);
-            anim.shown = Spring::moving(self.fade_params(), start, SHOWN, 0.0, 0.0);
+            anim.shown = Channel::moving(self.fade_curve(), start, SHOWN, 0.0, 0.0);
+            drop(anims);
+            self.clock.borrow_mut().started();
         }
 
-        fn fade_params(&self) -> SpringParams {
-            let (damping, mass, stiffness) = self.spring.get().parts();
-            SpringParams::new(damping.max(1.0), mass, stiffness)
+        /// The curve for fades: the move curve without overshoot.
+        fn fade_curve(&self) -> Curve {
+            self.curve().for_fading()
         }
 
         /// Carry on from a ghost: its row is back. Returns where the ghost is drawn.
-        fn take_ghost(&self, key: Key) -> Option<(Rect, Spring)> {
+        fn take_ghost(&self, key: Key) -> Option<(Rect, Channel)> {
             let mut ghosts = self.ghosts.borrow_mut();
             let n = ghosts.iter().position(|g| g.key == key)?;
             let ghost = ghosts.remove(n);
             let scroll = self.list.borrow().as_ref().map(scroll_of).unwrap_or_default();
-            Some((ghost.drawn(self.now.get(), scroll), ghost.shown))
+            Some((ghost.drawn(self.now(), scroll), ghost.shown))
         }
 
         /// Pick up a row from its ghost: from where the ghost is, growing back in.
-        fn adopt(&self, key: Key, ghost: (Rect, Spring), base: Rect) {
-            let now = self.now.get();
+        fn adopt(&self, key: Key, ghost: (Rect, Channel), base: Rect) {
+            let now = self.now();
             if self.moves() {
                 self.start_move(key, (ghost.0.x, ghost.0.y), base, now);
             }
             let mut anims = self.anims.borrow_mut();
             let anim = anims.entry(key).or_insert_with(Anim::still);
             let mut shown = ghost.1;
-            shown.retarget(self.fade_params(), now, SHOWN);
+            shown.retarget(self.fade_curve(), now, SHOWN);
             anim.shown = shown;
+            drop(anims);
+            self.clock.borrow_mut().started();
         }
 
         /// After the list view laid out its rows: start animations for a change, start
@@ -881,7 +932,7 @@ mod imp {
                 return;
             }
             let moves = level == MotionLevel::Full;
-            let now = self.now.get();
+            let now = self.now();
             let vertical = self.vertical(&list);
             let rtl = list.direction() == gtk::TextDirection::Rtl;
             let scroll = scroll_of(&list);
@@ -915,7 +966,7 @@ mod imp {
         ) {
             let generation = self.generation.get() + 1;
             self.generation.set(generation);
-            let now = self.now.get();
+            let now = self.now();
             let before = Rc::new(before);
             let lattice_before = {
                 let points: Vec<(u32, Rect)> =
@@ -934,6 +985,7 @@ mod imp {
 
             // Rows there now.
             let mut present: HashSet<Key> = HashSet::new();
+            let mut crossfaded: Vec<(Key, Rect, gdk::Paintable)> = Vec::new();
             let mut after_points = Vec::new();
             let now_rows: Vec<(Key, Rect, u32)> = {
                 let mut bound = self.bound.borrow_mut();
@@ -952,9 +1004,16 @@ mod imp {
                 if matches!(key, Key::Row(_)) {
                     after_points.push((*position, *base));
                 }
-                if let Some((from, _, _)) = rows.get(key) {
+                if let Some((from, _, image)) = rows.get(key) {
                     if moves {
                         self.start_move(*key, (from.x, from.y), *base, now);
+                    } else if (from.x - base.x).abs() >= MIN_MOVE || (from.y - base.y).abs() >= MIN_MOVE {
+                        // Reduced motion: no movement; a picture of the row fades out where
+                        // it was while the row fades in at its new place.
+                        if let Some(image) = image {
+                            crossfaded.push((*key, *from, image.clone()));
+                        }
+                        self.start_fade_in(*key, now);
                     }
                     continue;
                 }
@@ -980,18 +1039,37 @@ mod imp {
                 }
             }
 
+            if !crossfaded.is_empty() {
+                let fade = self.fade_curve();
+                let mut ghosts = self.ghosts.borrow_mut();
+                for (key, rect, image) in crossfaded {
+                    let image = to_texture(&image, rect.w, rect.h, 1.0, list).unwrap_or(image);
+                    ghosts.retain(|g| g.key != key);
+                    ghosts.push(Ghost {
+                        key,
+                        image,
+                        rect,
+                        scroll,
+                        dx: Channel::at_rest(0.0),
+                        dy: Channel::at_rest(0.0),
+                        shown: Channel::moving(fade, now, 0.0, SHOWN, 0.0),
+                    });
+                }
+            }
+
             // Rows gone: removed, or moved out of view.
             let gone: Vec<_> = rows.into_iter().filter(|(k, _)| !present.contains(k)).collect();
             if !gone.is_empty() {
+                self.clock.borrow_mut().started();
                 let model = self.model.borrow().clone();
                 let new_index = model.map(|m| index_map(&m.items())).unwrap_or_default();
                 let lattice_after = Lattice::new(&after_points, vertical, rtl);
-                let fade = self.fade_params();
-                let params = self.spring.get();
+                let fade = self.fade_curve();
+                let params = self.curve();
                 let mut ghosts = self.ghosts.borrow_mut();
                 for (key, (rect, _, image)) in gone {
                     let Some(image) = image else { continue };
-                    let image = to_texture(&image, rect.w, rect.h, list).unwrap_or(image);
+                    let image = to_texture(&image, rect.w, rect.h, 1.0, list).unwrap_or(image);
                     self.anims.borrow_mut().remove(&key);
                     ghosts.retain(|g| g.key != key);
                     let mut ghost = Ghost {
@@ -999,9 +1077,9 @@ mod imp {
                         image,
                         rect,
                         scroll,
-                        dx: Spring::at_rest(0.0),
-                        dy: Spring::at_rest(0.0),
-                        shown: Spring::moving(fade, now, 0.0, SHOWN, 0.0),
+                        dx: Channel::at_rest(0.0),
+                        dy: Channel::at_rest(0.0),
+                        shown: Channel::moving(fade, now, 0.0, SHOWN, 0.0),
                     };
                     if let (Key::Row(item), true, Some(lattice)) = (key, moves, &lattice_after)
                         && let Some(&index) = new_index.get(&item)
@@ -1009,9 +1087,9 @@ mod imp {
                         // Still there, out of view: slide out towards it.
                         let mut to = lattice.estimate(index);
                         if clamp_outside(&mut to, (rect.w, rect.h), view, vertical) {
-                            ghost.dx = Spring::moving(params, now, to.0 - rect.x, 0.0, 0.0);
-                            ghost.dy = Spring::moving(params, now, to.1 - rect.y, 0.0, 0.0);
-                            ghost.shown = Spring::at_rest(SHOWN);
+                            ghost.dx = Channel::moving(params, now, to.0 - rect.x, 0.0, 0.0);
+                            ghost.dy = Channel::moving(params, now, to.1 - rect.y, 0.0, 0.0);
+                            ghost.shown = Channel::at_rest(SHOWN);
                         }
                     }
                     ghosts.push(ghost);
@@ -1032,7 +1110,7 @@ mod imp {
             if !list.is::<gtk::GridView>() || cols(&before) == cols(&after) {
                 return;
             }
-            let now = self.now.get();
+            let now = self.now();
             for (key, base, _) in now_rows {
                 if let Some((from, _, _)) = rows.get(&key) {
                     self.start_move(key, (from.x, from.y), base, now);
@@ -1045,7 +1123,7 @@ mod imp {
         fn start_newcomers(&self, list: &gtk::Widget, vertical: bool, scroll: (f64, f64), moves: bool) {
             let record = self.record.borrow();
             let Some(record) = record.as_ref() else { return };
-            let now = self.now.get();
+            let now = self.now();
             let fresh: Vec<(Key, Rect, u32)> = {
                 let mut bound = self.bound.borrow_mut();
                 bound
@@ -1071,7 +1149,7 @@ mod imp {
                 match record.old_index(item) {
                     None => {
                         // New in that change: growing in.
-                        if !Spring::moving(self.fade_params(), record.start, SHOWN, 0.0, 0.0).is_settled(now) {
+                        if !Channel::moving(self.fade_curve(), record.start, SHOWN, 0.0, 0.0).is_settled(now) {
                             self.start_fade_in(key, record.start);
                         }
                     }
@@ -1083,7 +1161,7 @@ mod imp {
                         // From far away: no further than a view's length.
                         let len = if vertical { record.view.h } else { record.view.w };
                         let (ox, oy) = ((from.0 - base.x).clamp(-len, len), (from.1 - base.y).clamp(-len, len));
-                        let probe = Spring::moving(self.spring.get(), record.start, 0.0, if vertical { oy } else { ox }, 0.0);
+                        let probe = Channel::moving(self.curve(), record.start, 0.0, if vertical { oy } else { ox }, 0.0);
                         if !probe.is_settled(now) {
                             self.start_move(key, (base.x + ox, base.y + oy), base, record.start);
                         }
@@ -1096,7 +1174,7 @@ mod imp {
 
         /// Move every animating row to where it is drawn now; put finished ones back.
         fn apply(&self, list: &gtk::Widget) {
-            let now = self.now.get();
+            let now = self.now();
             let anims = self.anims.borrow();
             for b in self.bound.borrow_mut().values_mut() {
                 let Some(widget) = b.widget() else { continue };
@@ -1112,7 +1190,7 @@ mod imp {
                     }
                     continue;
                 };
-                let anim = b.key().and_then(|k| anims.get(&k).copied());
+                let anim = b.key().and_then(|k| anims.get(&k));
                 match anim {
                     Some(anim) => {
                         let (dx, dy) = anim.offset(now);
@@ -1140,19 +1218,13 @@ mod imp {
             if self.tick.borrow().is_some() {
                 return;
             }
-            self.last_frame_time.set(None);
+            self.clock.borrow_mut().stopped();
             let id = self.obj().add_tick_callback(|obj, clock| obj.imp().on_tick(clock));
             self.tick.replace(Some(id));
         }
 
         fn on_tick(&self, clock: &gdk::FrameClock) -> glib::ControlFlow {
-            let frame_time = clock.frame_time();
-            if let Some(last) = self.last_frame_time.get() {
-                let dt_us = (frame_time - last).max(0);
-                self.now.set(self.now.get() + dt_us as f64 / 1e6 * self.time_scale.get());
-            }
-            self.last_frame_time.set(Some(frame_time));
-            let now = self.now.get();
+            let now = self.clock.borrow_mut().tick(clock);
             self.anims.borrow_mut().retain(|_, a| !a.settled(now));
             let had_ghosts = !self.ghosts.borrow().is_empty();
             self.ghosts.borrow_mut().retain(|g| !g.settled(now));
@@ -1169,7 +1241,7 @@ mod imp {
                 }
                 self.record.take();
                 self.tick.take();
-                self.last_frame_time.set(None);
+                self.clock.borrow_mut().stopped();
                 return glib::ControlFlow::Break;
             }
             obj.queue_allocate();
@@ -1203,7 +1275,7 @@ mod imp {
             if let Some(id) = self.tick.take() {
                 id.remove();
             }
-            self.last_frame_time.set(None);
+            self.clock.borrow_mut().stopped();
             self.obj().queue_draw();
         }
     }
@@ -1225,10 +1297,14 @@ fn points(widget: &gtk::Widget, list: &gtk::Widget) -> Option<[f32; 4]> {
 
 /// A picture of a row as a texture, rendered once at the screen's scale: drawing a
 /// fading render-node picture every frame replays the row's drawing each time.
-fn to_texture(image: &gdk::Paintable, w: f64, h: f64, list: &gtk::Widget) -> Option<gdk::Paintable> {
-    let native = list.native()?;
+/// `zoom` renders it larger, for a picture that is drawn scaled up.
+pub(crate) fn to_texture(image: &gdk::Paintable, w: f64, h: f64, zoom: f64, widget: &gtk::Widget) -> Option<gdk::Paintable> {
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    let native = widget.native()?;
     let renderer = native.renderer()?;
-    let scale = native.surface().map_or(1.0, |s| s.scale()) as f32;
+    let scale = (native.surface().map_or(1.0, |s| s.scale()) * zoom) as f32;
     let snapshot = gtk::Snapshot::new();
     snapshot.scale(scale, scale);
     image.snapshot(&snapshot, w, h);
@@ -1345,6 +1421,25 @@ impl ListAnimator {
         self.imp().spring.get()
     }
 
+    /// A timed curve for moves and fades instead of the spring, or `None` for the spring
+    /// again (see [`AnimatedContainer::set_timed`](crate::AnimatedContainer::set_timed)).
+    /// Sets the `timed-duration` (milliseconds) and `timed-easing` properties.
+    pub fn set_timed(&self, timed: Option<TimedParams>) {
+        let _guard = self.freeze_notify();
+        match timed {
+            Some(t) => {
+                self.imp().set_timed_easing(t.easing());
+                self.imp().set_timed_duration(((t.duration() * 1000.0).round() as u32).max(1));
+            }
+            None => self.imp().set_timed_duration(0),
+        }
+    }
+
+    /// The timed curve, if one is set.
+    pub fn timed(&self) -> Option<TimedParams> {
+        self.imp().timed()
+    }
+
     /// Whether rows are moving or fading in (pictures of removed rows aside).
     pub fn is_animating(&self) -> bool {
         self.imp().is_animating()
@@ -1383,8 +1478,7 @@ impl ListAnimator {
         let bound = imp.bound.borrow();
         let list = imp.list.borrow().clone()?;
         let base = bound.values().filter(|b| b.key() == Some(key)).find_map(|b| imp.current_base(b, &b.widget()?, &list))?;
-        let anim = imp.anims.borrow().get(&key).copied();
-        let (dx, dy) = anim.map_or((0.0, 0.0), |a| a.offset(imp.now.get()));
+        let (dx, dy) = imp.anims.borrow().get(&key).map_or((0.0, 0.0), |a| a.offset(imp.now()));
         Some((Rect::new(base.x + dx, base.y + dy, base.w, base.h), base))
     }
 }

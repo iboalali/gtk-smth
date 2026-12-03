@@ -46,14 +46,12 @@
 //!
 //! [`motion::level`]: crate::motion::level
 
-use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
-use std::rc::{Rc, Weak};
 
-use gtk::{gdk, glib, graphene, prelude::*};
+use gtk::{gdk, graphene, prelude::*};
 
+use crate::driver::Stepper;
 use crate::layout_manager::{ChildTransform, Rect};
-use crate::motion::{self, MotionLevel};
 
 /// A spring's physical parameters: damping ratio, mass and stiffness.
 ///
@@ -147,7 +145,7 @@ impl Spring {
     }
 
     /// A spring at `value` with `velocity` at time `start`, heading for `target`.
-    pub(crate) fn moving(params: SpringParams, start: f64, target: f64, value: f64, velocity: f64) -> Self {
+    pub fn moving(params: SpringParams, start: f64, target: f64, value: f64, velocity: f64) -> Self {
         Self { target, d0: value - target, v0: velocity, start, params }
     }
 
@@ -513,251 +511,79 @@ impl<T: Animatable> SpringValue<T> {
     }
 }
 
-/// Identifies a callback connected to a [`SpringAnimation`], to disconnect it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HandlerId(u64);
+pub use crate::driver::HandlerId;
 
-type Callback<T> = Rc<dyn Fn(&T)>;
-type Handlers<T> = RefCell<Vec<(u64, Callback<T>)>>;
-
-struct Inner<T: Animatable> {
-    widget: glib::WeakRef<gtk::Widget>,
-    spring: RefCell<SpringValue<T>>,
-    /// The animation clock (seconds), advanced by frame time on each tick.
-    now: Cell<f64>,
-    last_frame: Cell<Option<i64>>,
-    tick: RefCell<Option<gtk::TickCallbackId>>,
-    time_scale: Cell<f64>,
-    follow_motion: Cell<bool>,
-    current: RefCell<T>,
-    next_id: Cell<u64>,
-    changed: Handlers<T>,
-    settled: Handlers<T>,
-}
-
-impl<T: Animatable> Drop for Inner<T> {
-    fn drop(&mut self) {
-        if let Some(tick) = self.tick.take()
-            && self.widget.upgrade().is_some()
-        {
-            tick.remove();
-        }
+impl<T: Animatable> Stepper<T> for SpringValue<T> {
+    fn value(&self, now: f64) -> T {
+        self.value(now)
+    }
+    fn velocity(&self, now: f64) -> T {
+        self.velocity(now)
+    }
+    fn target(&self) -> T {
+        self.target()
+    }
+    fn animate_to(&mut self, now: f64, target: T) -> bool {
+        self.animate_to(now, target)
+    }
+    fn jump_to(&mut self, value: T) {
+        self.jump_to(value)
+    }
+    fn finish(&mut self) {
+        self.finish()
+    }
+    fn is_settled(&self, now: f64) -> bool {
+        self.is_settled(now)
     }
 }
 
-/// A value on springs, driven by a widget's frame clock.
-///
-/// [`animate_to`](Self::animate_to) starts or retargets the animation; on every frame
-/// the value moves and the [`connect_value_changed`](Self::connect_value_changed)
-/// callbacks run (queue a redraw there), and when it arrives the
-/// [`connect_settled`](Self::connect_settled) ones. A retarget mid-flight keeps the
-/// current position and velocity.
-///
-/// It follows [`motion::level`]: unless the level is [`MotionLevel::Full`] (and while
-/// the widget isn't mapped, so its frame clock doesn't run), `animate_to` jumps straight
-/// to the target, still calling both callbacks. [`set_follow_motion`](Self::set_follow_motion)
-/// turns that off for animations that are not motion, such as a progress value.
-///
-/// It is a cheap handle (`Clone` shares the animation); the animation stops when the
-/// last handle is dropped. Callbacks get the new value and must not hold a handle to the
-/// same animation strongly if that would keep it alive forever (use a weak reference or
-/// [`glib::clone!`] with `#[weak]` for widgets).
-pub struct SpringAnimation<T: Animatable>(Rc<Inner<T>>);
-
-impl<T: Animatable> Clone for SpringAnimation<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl<T: Animatable + std::fmt::Debug> std::fmt::Debug for SpringAnimation<T> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SpringAnimation")
-            .field("value", &*self.0.current.borrow())
-            .field("target", &self.target())
-            .field("animating", &self.is_animating())
-            .finish()
-    }
+crate::driver::animation_type! {
+    /// A value on springs, driven by a widget's frame clock.
+    ///
+    /// [`animate_to`](Self::animate_to) starts or retargets the animation; on every frame
+    /// the value moves and the [`connect_value_changed`](Self::connect_value_changed)
+    /// callbacks run (queue a redraw there), and when it arrives the
+    /// [`connect_settled`](Self::connect_settled) ones. A retarget mid-flight keeps the
+    /// current position and velocity.
+    ///
+    /// It follows [`motion::level`](crate::motion::level): a [`MotionKind::Movement`](crate::motion::MotionKind::Movement)
+    /// (the default) jumps straight to the target unless the level is
+    /// [`MotionLevel::Full`](crate::motion::MotionLevel::Full), a
+    /// [`MotionKind::Effect`](crate::motion::MotionKind::Effect) (a fade, a colour) still
+    /// runs at reduced motion; both jump with animations off and while the widget isn't
+    /// mapped (its frame clock doesn't run), still calling both callbacks.
+    /// [`set_follow_motion`](Self::set_follow_motion) turns that off for animations that
+    /// are not motion, such as a progress value. Time starts with the first frame that
+    /// shows the change: a slow first frame (building widgets, decoding a picture) doesn't
+    /// make it jump (see [`AnimationClock`](crate::motion::AnimationClock)).
+    ///
+    /// It is a cheap handle (`Clone` shares the animation); the animation stops when the
+    /// last handle is dropped. Callbacks get the new value and must not hold a handle to the
+    /// same animation strongly if that would keep it alive forever (use a weak reference or
+    /// [`glib::clone!`](gtk::glib::clone!) with `#[weak]` for widgets).
+    SpringAnimation, SpringValue, "SpringAnimation"
 }
 
 impl<T: Animatable> SpringAnimation<T> {
-    /// An animation on `widget`'s frame clock, resting at `value`, with the default spring
-    /// and the type's precision.
-    pub fn new(widget: &impl IsA<gtk::Widget>, value: T) -> Self {
-        Self(Rc::new(Inner {
-            widget: widget.as_ref().downgrade(),
-            spring: RefCell::new(SpringValue::new(value.clone())),
-            now: Cell::new(0.0),
-            last_frame: Cell::new(None),
-            tick: RefCell::new(None),
-            time_scale: Cell::new(1.0),
-            follow_motion: Cell::new(true),
-            current: RefCell::new(value),
-            next_id: Cell::new(0),
-            changed: RefCell::new(Vec::new()),
-            settled: RefCell::new(Vec::new()),
-        }))
-    }
-
-    /// The widget whose frame clock drives it, while it exists.
-    pub fn widget(&self) -> Option<gtk::Widget> {
-        self.0.widget.upgrade()
-    }
-
     /// The spring for the next retargets.
     pub fn set_params(&self, params: impl Into<SpringParams>) {
-        self.0.spring.borrow_mut().set_params(params);
+        let params = params.into();
+        self.0.with_stepper(|s| s.set_params(params));
     }
 
     /// The spring for the next retargets.
     pub fn params(&self) -> SpringParams {
-        self.0.spring.borrow().params()
+        self.0.with_stepper(|s| s.params())
     }
 
     /// See [`SpringValue::set_precision`].
     pub fn set_precision(&self, precision: f64) {
-        self.0.spring.borrow_mut().set_precision(precision);
+        self.0.with_stepper(|s| s.set_precision(precision));
     }
 
     /// See [`SpringValue::set_precision`].
     pub fn precision(&self) -> f64 {
-        self.0.spring.borrow().precision()
-    }
-
-    /// Speed of the clock: 1 is real time, 0.2 slow motion.
-    pub fn set_time_scale(&self, scale: f64) {
-        self.0.time_scale.set(scale.max(0.0));
-    }
-
-    /// See [`set_time_scale`](Self::set_time_scale).
-    pub fn time_scale(&self) -> f64 {
-        self.0.time_scale.get()
-    }
-
-    /// Whether [`animate_to`](Self::animate_to) jumps when [`motion::level`] isn't
-    /// [`MotionLevel::Full`] (default true).
-    pub fn set_follow_motion(&self, follow: bool) {
-        self.0.follow_motion.set(follow);
-    }
-
-    /// See [`set_follow_motion`](Self::set_follow_motion).
-    pub fn follows_motion(&self) -> bool {
-        self.0.follow_motion.get()
-    }
-
-    /// The value as of the last frame.
-    pub fn value(&self) -> T {
-        self.0.current.borrow().clone()
-    }
-
-    /// The velocity of each channel as of the last frame (channel units per second).
-    pub fn velocity(&self) -> T {
-        self.0.spring.borrow().velocity(self.0.now.get())
-    }
-
-    /// Where it is heading.
-    pub fn target(&self) -> T {
-        self.0.spring.borrow().target()
-    }
-
-    /// Whether it is moving.
-    pub fn is_animating(&self) -> bool {
-        self.0.tick.borrow().is_some()
-    }
-
-    /// Head for `target`, from where the value is now and keeping its speed.
-    pub fn animate_to(&self, target: T) {
-        let inner = &self.0;
-        let widget = inner.widget.upgrade();
-        let animate = widget
-            .as_ref()
-            .is_some_and(|w| w.is_mapped() && (!inner.follow_motion.get() || motion::level(w) == MotionLevel::Full));
-        if !animate {
-            self.jump_to(target);
-            return;
-        }
-        let changed = inner.spring.borrow_mut().animate_to(inner.now.get(), target);
-        if changed && inner.tick.borrow().is_none() {
-            inner.last_frame.set(None);
-            let weak: Weak<Inner<T>> = Rc::downgrade(inner);
-            let id = widget.expect("checked above").add_tick_callback(move |_, clock| match weak.upgrade() {
-                Some(inner) => Self(inner).on_tick(clock),
-                None => glib::ControlFlow::Break,
-            });
-            inner.tick.replace(Some(id));
-        }
-    }
-
-    /// Rest at `value` at once (stopping any animation), calling the value-changed and
-    /// settled callbacks.
-    pub fn jump_to(&self, value: T) {
-        if let Some(tick) = self.0.tick.take() {
-            tick.remove();
-        }
-        self.0.spring.borrow_mut().jump_to(value.clone());
-        self.0.current.replace(value.clone());
-        self.emit(&self.0.changed, &value);
-        self.emit(&self.0.settled, &value);
-    }
-
-    /// Calls `f` with the new value on every frame while it moves, and on a jump.
-    pub fn connect_value_changed<F: Fn(&T) + 'static>(&self, f: F) -> HandlerId {
-        self.connect(&self.0.changed, Rc::new(f))
-    }
-
-    /// Calls `f` with the target when the value arrives there (or jumps).
-    pub fn connect_settled<F: Fn(&T) + 'static>(&self, f: F) -> HandlerId {
-        self.connect(&self.0.settled, Rc::new(f))
-    }
-
-    /// Disconnects a callback.
-    pub fn disconnect(&self, id: HandlerId) {
-        self.0.changed.borrow_mut().retain(|(n, _)| *n != id.0);
-        self.0.settled.borrow_mut().retain(|(n, _)| *n != id.0);
-    }
-
-    fn connect(&self, list: &Handlers<T>, f: Callback<T>) -> HandlerId {
-        let id = self.0.next_id.get();
-        self.0.next_id.set(id + 1);
-        list.borrow_mut().push((id, f));
-        HandlerId(id)
-    }
-
-    fn emit(&self, list: &Handlers<T>, value: &T) {
-        // A copy, so a callback can connect, disconnect or retarget.
-        let handlers: Vec<Callback<T>> = list.borrow().iter().map(|(_, f)| f.clone()).collect();
-        for f in handlers {
-            f(value);
-        }
-    }
-
-    fn on_tick(&self, clock: &gdk::FrameClock) -> glib::ControlFlow {
-        let inner = &self.0;
-        // Time starts with the first frame, as in the container: a slow frame before
-        // it doesn't make the value jump.
-        let frame_time = clock.frame_time();
-        if let Some(last) = inner.last_frame.get() {
-            let dt = (frame_time - last).max(0) as f64 / 1e6;
-            inner.now.set(inner.now.get() + dt * inner.time_scale.get());
-        }
-        inner.last_frame.set(Some(frame_time));
-        let now = inner.now.get();
-        let settled = inner.spring.borrow().is_settled(now);
-        if settled {
-            inner.spring.borrow_mut().finish();
-        }
-        let value = inner.spring.borrow().value(now);
-        inner.current.replace(value.clone());
-        if settled {
-            inner.tick.take();
-            inner.last_frame.set(None);
-        }
-        self.emit(&inner.changed, &value);
-        if settled {
-            self.emit(&inner.settled, &value);
-            return glib::ControlFlow::Break;
-        }
-        glib::ControlFlow::Continue
+        self.0.with_stepper(|s| s.precision())
     }
 }
 

@@ -130,8 +130,11 @@ use crate::layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerExt, Arrangement, ChildPlacement, ChildTransform, LayoutChildren, LayoutFeatures,
     Navigation, NavigationContext,
 };
+use crate::channel::Channel;
+use crate::motion::{AnimationClock, Curve, EasingPreset, MotionLevel};
 use crate::spring::{Spring, SpringParams};
 use crate::tile_layouts::GridLayout;
+use crate::timed::{Easing, TimedParams};
 
 pub use crate::layouts::ChildLayout;
 
@@ -230,15 +233,17 @@ struct Slot {
     widget: gtk::Widget,
     /// The container made the item, so it lets go of the child on removal.
     wrapped: bool,
-    x: Spring,
-    y: Spring,
-    w: Spring,
-    h: Spring,
-    /// Visibility in percent (see `SHOWN`): below 100 only for a child added back while
-    /// its ghost was fading out.
-    shown: Spring,
+    x: Channel,
+    y: Channel,
+    w: Channel,
+    h: Channel,
+    /// Visibility in percent (see `SHOWN`): below 100 while a child fades in (reduced
+    /// motion), or is added back while its ghost was fading out.
+    shown: Channel,
+    /// Whether it grows as it is shown (full motion) or only fades (reduced motion).
+    shrink: bool,
     /// The layout's transform and opacity (see `N_TF`).
-    tf: [Spring; N_TF],
+    tf: [Channel; N_TF],
     /// The transform's pivot, and the drawing order (neither animated).
     origin: (f64, f64),
     z: i32,
@@ -273,12 +278,13 @@ impl Slot {
             item,
             widget,
             wrapped,
-            x: Spring::at_rest(0.0),
-            y: Spring::at_rest(0.0),
-            w: Spring::at_rest(0.0),
-            h: Spring::at_rest(0.0),
-            shown: Spring::at_rest(SHOWN),
-            tf: identity.map(Spring::at_rest),
+            x: Channel::at_rest(0.0),
+            y: Channel::at_rest(0.0),
+            w: Channel::at_rest(0.0),
+            h: Channel::at_rest(0.0),
+            shown: Channel::at_rest(SHOWN),
+            shrink: true,
+            tf: identity.map(Channel::at_rest),
             origin: (0.5, 0.5),
             z: 0,
             alloc_w: 0.0,
@@ -296,7 +302,7 @@ impl Slot {
         }
     }
 
-    fn springs_mut(&mut self) -> impl Iterator<Item = &mut Spring> {
+    fn springs_mut(&mut self) -> impl Iterator<Item = &mut Channel> {
         [&mut self.x, &mut self.y, &mut self.w, &mut self.h, &mut self.shown].into_iter().chain(self.tf.iter_mut())
     }
 
@@ -310,23 +316,28 @@ impl Slot {
 
     fn snap_to(&mut self, p: &ChildPlacement) {
         let t = p.rect;
-        self.x = Spring::at_rest(t.x);
-        self.y = Spring::at_rest(t.y);
-        self.w = Spring::at_rest(t.w);
-        self.h = Spring::at_rest(t.h);
-        self.tf = tf_values(p).map(Spring::at_rest);
+        self.x = Channel::at_rest(t.x);
+        self.y = Channel::at_rest(t.y);
+        self.w = Channel::at_rest(t.w);
+        self.h = Channel::at_rest(t.h);
+        self.tf = tf_values(p).map(Channel::at_rest);
         self.alloc_w = t.w;
         self.alloc_h = t.h;
     }
 
     /// Head for the transform and opacity of `p` (true if anything changed).
-    fn retarget_tf(&mut self, params: SpringParams, now: f64, p: &ChildPlacement) -> bool {
+    fn retarget_tf(&mut self, curve: Curve, now: f64, p: &ChildPlacement) -> bool {
         let targets = tf_values(p);
         let mut changed = false;
-        for (spring, target) in self.tf.iter_mut().zip(targets) {
-            changed |= spring.retarget(params, now, target);
+        for (channel, target) in self.tf.iter_mut().zip(targets) {
+            changed |= channel.retarget(curve, now, target);
         }
         changed
+    }
+
+    /// Whether the layout's transform or opacity for it is not `p`'s.
+    fn tf_differs(&self, p: &ChildPlacement) -> bool {
+        self.tf.iter().zip(tf_values(p)).any(|(c, t)| c.target() != t)
     }
 
     fn matches(&self, widget: &gtk::Widget) -> bool {
@@ -361,14 +372,17 @@ impl Slot {
 struct Ghost {
     /// The widget the app removed, to pick up the motion if it is added back.
     widget: glib::WeakRef<gtk::Widget>,
+    /// A texture, rendered once (a render-node picture would be replayed every frame).
     image: gdk::Paintable,
-    x: Spring,
-    y: Spring,
+    x: Channel,
+    y: Channel,
     w: f64,
     h: f64,
-    shown: Spring,
+    shown: Channel,
+    /// Shrinks as it fades (full motion), or only fades (reduced motion).
+    shrink: bool,
     /// The layout's transform and opacity when it went (they stay as they were).
-    tf: [Spring; N_TF],
+    tf: [Channel; N_TF],
     origin: (f64, f64),
     transform: ChildTransform,
     opacity: f64,
@@ -585,6 +599,15 @@ mod imp {
         /// Speed of the animation clock (1 = real time; 0.2 = slow motion).
         #[property(get, set = Self::set_time_scale, minimum = 0.0, maximum = 100.0, default = 1.0, explicit_notify)]
         pub(super) time_scale: Cell<f64>,
+        /// Duration in milliseconds of a timed curve for changes from now on, instead of
+        /// the spring (like `AdwTimedAnimation:duration`); 0 (the default) uses the spring.
+        /// Drag to reorder keeps the reorder spring.
+        #[property(get, set = Self::set_timed_duration, maximum = 60_000, default = 0, explicit_notify)]
+        pub(super) timed_duration: Cell<u32>,
+        /// The easing of the timed curve (`timed-duration` above 0). Reads `custom` for a
+        /// curve set from code that isn't a preset.
+        #[property(get = Self::timed_easing_preset, set = Self::set_timed_easing_preset, name = "timed-easing", type = EasingPreset, explicit_notify, builder(EasingPreset::Emphasized))]
+        pub(super) timed_easing: Cell<Easing>,
         /// How children can be selected, like `GtkFlowBox:selection-mode`.
         #[property(get, set = Self::set_selection_mode, explicit_notify, builder(gtk::SelectionMode::Single))]
         pub(super) selection_mode: Cell<gtk::SelectionMode>,
@@ -637,9 +660,8 @@ mod imp {
         pub(super) extent_watch: RefCell<Vec<(gtk::Adjustment, glib::SignalHandlerId)>>,
         /// Snap scrolling (see `Arrangement::snap`).
         pub(super) snap: RefCell<SnapState>,
-        /// Animation clock in seconds. Advances only while something moves.
-        pub(super) now: Cell<f64>,
-        pub(super) last_frame_time: Cell<Option<i64>>,
+        /// Animation clock. Advances only while something moves.
+        pub(super) clock: RefCell<AnimationClock>,
         pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
         pub(super) moving: Cell<bool>,
         /// The content box size at the last layout pass.
@@ -667,6 +689,8 @@ mod imp {
                 spring_mass: Cell::new(1.0),
                 spring_stiffness: Cell::new(300.0),
                 time_scale: Cell::new(1.0),
+                timed_duration: Cell::new(0),
+                timed_easing: Cell::new(Easing::EMPHASIZED),
                 selection_mode: Cell::new(gtk::SelectionMode::Single),
                 activate_on_single_click: Cell::new(true),
                 anchor: RefCell::default(),
@@ -695,8 +719,7 @@ mod imp {
                 measuring: Cell::new(false),
                 extent_watch: RefCell::default(),
                 snap: RefCell::default(),
-                now: Cell::new(0.0),
-                last_frame_time: Cell::new(None),
+                clock: RefCell::new(AnimationClock::new()),
                 tick: RefCell::default(),
                 moving: Cell::new(false),
                 last_size: Cell::new(None),
@@ -1235,8 +1258,42 @@ mod imp {
 
         fn set_time_scale(&self, value: f64) {
             if self.time_scale.replace(value) != value {
+                self.clock.borrow_mut().set_time_scale(value);
                 self.obj().notify_time_scale();
             }
+        }
+
+        fn set_timed_duration(&self, ms: u32) {
+            if self.timed_duration.replace(ms) != ms {
+                self.obj().notify_timed_duration();
+            }
+        }
+
+        fn timed_easing_preset(&self) -> EasingPreset {
+            EasingPreset::for_easing(self.timed_easing.get())
+        }
+
+        fn set_timed_easing_preset(&self, preset: EasingPreset) {
+            if let Some(easing) = preset.easing() {
+                self.set_timed_easing(easing);
+            }
+        }
+
+        pub(super) fn set_timed_easing(&self, easing: Easing) {
+            if self.timed_easing.replace(easing) != easing {
+                self.obj().notify_timed_easing();
+            }
+        }
+
+        /// The timed curve for changes, if one is set.
+        pub(super) fn timed(&self) -> Option<TimedParams> {
+            let ms = self.timed_duration.get();
+            (ms > 0).then(|| TimedParams::new(ms as f64 / 1000.0, self.timed_easing.get()))
+        }
+
+        /// The animation clock's time.
+        pub(super) fn now(&self) -> f64 {
+            self.clock.borrow().now()
         }
 
         fn set_selection_mode(&self, mode: gtk::SelectionMode) {
@@ -1281,16 +1338,44 @@ mod imp {
             SpringParams::new(self.reorder_spring_damping_ratio.get(), self.reorder_spring_mass.get(), self.reorder_spring_stiffness.get())
         }
 
-        /// The spring for fading in and out: like `params`, but without overshoot.
-        fn fade_params(&self) -> SpringParams {
-            let (damping, mass, stiffness) = self.params().parts();
-            SpringParams::new(damping.max(1.0), mass, stiffness)
+        /// The curve for changes made now: the reorder spring while a child is dragged
+        /// (and for the drop), otherwise the timed curve if one is set, or the spring.
+        pub(super) fn curve(&self) -> Curve {
+            if self.reorder_settle.get() || self.reorder_drag.borrow().as_ref().is_some_and(|d| d.active) {
+                return Curve::Spring(self.reorder_params());
+            }
+            match self.timed() {
+                Some(timed) => Curve::Timed(timed),
+                None => Curve::Spring(self.params()),
+            }
+        }
+
+        /// The curve for fading in and out: like `curve`, but without overshoot.
+        fn fade_curve(&self) -> Curve {
+            self.curve().for_fading()
+        }
+
+        fn level(&self) -> MotionLevel {
+            crate::motion::level(&*self.obj())
         }
 
         /// Moves animate only at full motion (`gtk-enable-animations` on, no reduced
-        /// motion asked for); otherwise children go straight to their places.
+        /// motion asked for); at reduced motion children crossfade to their places, with
+        /// animations off they go straight there.
         fn animations_enabled(&self) -> bool {
-            crate::motion::level(&*self.obj()) == crate::motion::MotionLevel::Full
+            self.level() == MotionLevel::Full
+        }
+
+        /// The part of the container that can be seen (container coordinates): what the
+        /// nearest scrolling view shows of it, or all of it.
+        fn visible_rect(&self) -> Rect {
+            let obj = self.obj();
+            let all = Rect::new(0.0, 0.0, obj.width() as f64, obj.height() as f64);
+            let Some((view, _)) = self.scrollable() else { return all };
+            let Some(b) = view.compute_bounds(&*obj) else { return all };
+            let (x0, y0) = (all.x.max(b.x() as f64), all.y.max(b.y() as f64));
+            let (x1, y1) = ((all.x + all.w).min((b.x() + b.width()) as f64), (all.y + all.h).min((b.y() + b.height()) as f64));
+            Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
         }
 
         pub(super) fn index_of(&self, widget: &gtk::Widget) -> Option<usize> {
@@ -1449,22 +1534,31 @@ mod imp {
         /// there is nothing to draw.
         fn fade_out(&self, slot: &Slot) {
             let item = &slot.item;
-            if !(self.animations_enabled() && self.obj().is_mapped() && slot.placed && item.is_laid_out() && item.is_mapped()) {
+            let level = self.level();
+            if !(level != MotionLevel::Off && self.obj().is_mapped() && slot.placed && item.is_laid_out() && item.is_mapped()) {
                 return;
             }
-            let image = gtk::WidgetPaintable::new(Some(item)).current_image();
-            let now = self.now.get();
-            let mut shown = slot.shown;
-            shown.retarget(self.fade_params(), now, 0.0);
+            // Out of sight: nothing to fade.
+            if !slot.drawn_bounds().intersects(&self.visible_rect()) {
+                return;
+            }
+            let (w, h) = (item.width() as f64, item.height() as f64);
+            let picture = gtk::WidgetPaintable::new(Some(item)).current_image();
+            let scale = slot.current_tf.scale_x.abs().max(slot.current_tf.scale_y.abs()).max(1.0);
+            let image = crate::list_animator::to_texture(&picture, w, h, scale, item.upcast_ref()).unwrap_or(picture);
+            let now = self.now();
+            let mut shown = slot.shown.clone();
+            shown.retarget(self.fade_curve(), now, 0.0);
             self.ghosts.borrow_mut().push(Ghost {
                 widget: slot.widget.downgrade(),
                 image,
-                x: slot.x,
-                y: slot.y,
-                w: item.width() as f64,
-                h: item.height() as f64,
+                x: slot.x.clone(),
+                y: slot.y.clone(),
+                w,
+                h,
                 shown,
-                tf: slot.tf,
+                shrink: level == MotionLevel::Full,
+                tf: slot.tf.clone(),
                 origin: slot.origin,
                 transform: slot.current_tf,
                 opacity: slot.current_opacity,
@@ -1472,6 +1566,7 @@ mod imp {
                 current: slot.current,
                 current_shown: slot.current_shown,
             });
+            self.clock.borrow_mut().started();
             self.moving.set(true);
             self.ensure_tick();
         }
@@ -1486,18 +1581,20 @@ mod imp {
         /// Carry on from a fading picture: from where it is drawn, with its speed, growing
         /// back in.
         fn adopt_ghost(&self, slot: &mut Slot, ghost: Ghost) {
-            let now = self.now.get();
+            let now = self.now();
+            self.clock.borrow_mut().started();
             slot.x = ghost.x;
             slot.y = ghost.y;
-            slot.w = Spring::at_rest(ghost.w);
-            slot.h = Spring::at_rest(ghost.h);
+            slot.w = Channel::at_rest(ghost.w);
+            slot.h = Channel::at_rest(ghost.h);
+            slot.shrink = ghost.shrink;
             slot.tf = ghost.tf;
             slot.origin = ghost.origin;
             slot.z = ghost.z;
             slot.alloc_w = ghost.w;
             slot.alloc_h = ghost.h;
             slot.shown = ghost.shown;
-            slot.shown.retarget(self.fade_params(), now, SHOWN);
+            slot.shown.retarget(self.fade_curve(), now, SHOWN);
             slot.current = ghost.current;
             slot.current_shown = ghost.current_shown;
             slot.current_tf = ghost.transform;
@@ -1511,6 +1608,7 @@ mod imp {
             // Ghosts are drawn first, under everything else.
             for ghost in self.ghosts.borrow().iter() {
                 let (fade_opacity, scale) = fade(ghost.current_shown);
+                let scale = if ghost.shrink { scale } else { 1.0 };
                 let opacity = fade_opacity * ghost.opacity;
                 if opacity <= 0.0 {
                     continue;
@@ -1627,10 +1725,11 @@ mod imp {
 
         /// Approach: retarget springs that got a new target, then place every child.
         fn layout_and_place(&self, width: i32, height: i32) {
-            let p = self.params();
+            let p = self.curve();
+            let fade_curve = p.for_fading();
             // The drop of a drag used the reorder spring; later changes don't.
             self.reorder_settle.set(false);
-            let now = self.now.get();
+            let now = self.now();
             let size_mode = self.size_mode.get();
 
             let (targets, min_widths, arrangement) = self.arrange(width, height);
@@ -1655,9 +1754,15 @@ mod imp {
             if rearranged {
                 self.resize_animating.set(true);
             }
-            let animate = self.animations_enabled()
-                && last.is_some()
-                && (!external || rearranged || self.resize_animating.get() || (content && mode != gtk::SizeRequestMode::HeightForWidth));
+            let changing =
+                last.is_some() && (!external || rearranged || self.resize_animating.get() || (content && mode != gtk::SizeRequestMode::HeightForWidth));
+            let level = self.level();
+            let animate = level == MotionLevel::Full && changing;
+            // Reduced motion: nothing moves; what changes place crossfades from a picture of
+            // where it was to the child where it is now, new children fade in.
+            let crossfade = level == MotionLevel::Reduced && changing && self.obj().is_mapped();
+            let visible = if crossfade { self.visible_rect() } else { Rect::default() };
+            let mut started = false;
 
             let mut any_moving = false;
             let mut slots = self.slots.borrow_mut();
@@ -1671,8 +1776,8 @@ mod imp {
                 // A dragged child sits where the pointer put it, not in its slot. When it is
                 // let go, the next layout retargets it from there to its slot.
                 if let Some((px, py)) = slot.pinned {
-                    slot.x = Spring::at_rest(px);
-                    slot.y = Spring::at_rest(py);
+                    slot.x = Channel::at_rest(px);
+                    slot.y = Channel::at_rest(py);
                     placement.rect = Rect { x: px, y: py, ..placement.rect };
                 }
                 let t = placement.rect;
@@ -1683,13 +1788,17 @@ mod imp {
                     slot.snap_to(&placement);
                     if animate {
                         // New child: grow from zero height at its final spot.
-                        slot.h = Spring::at_rest(0.0);
+                        slot.h = Channel::at_rest(0.0);
                         slot.h.retarget(p, now, t.h);
+                        started = true;
+                    } else if crossfade && t.intersects(&visible) {
+                        // Reduced motion: fade in where it is.
+                        slot.shown = Channel::at_rest(0.0);
+                        slot.shown.retarget(fade_curve, now, SHOWN);
+                        slot.shrink = false;
+                        started = true;
                     }
-                } else if !animate {
-                    slot.snap_to(&placement);
-                    slot.shown = Spring::at_rest(SHOWN);
-                } else {
+                } else if animate {
                     if slot.target() != t {
                         let before = slot.rect_at(now);
                         slot.x.retarget(p, now, t.x);
@@ -1699,8 +1808,32 @@ mod imp {
                         // Shrinking: keep the larger size allocated and let the clip shrink.
                         slot.alloc_w = before.w.max(t.w);
                         slot.alloc_h = before.h.max(t.h);
+                        started = true;
                     }
-                    slot.retarget_tf(p, now, &placement);
+                    started |= slot.retarget_tf(p, now, &placement);
+                } else if crossfade {
+                    if slot.target() != t || slot.tf_differs(&placement) {
+                        // A dragged child follows the pointer (direct manipulation, not
+                        // motion); anything else leaves a fading picture where it was and
+                        // fades in at its new place. A fade-in still running from an
+                        // earlier change starts over from nothing there: nothing was shown
+                        // at the new place.
+                        if slot.pinned.is_none() {
+                            self.fade_out(slot);
+                            if t.intersects(&visible) {
+                                slot.shown = Channel::at_rest(0.0);
+                                slot.shown.retarget(fade_curve, now, SHOWN);
+                                slot.shrink = false;
+                                started = true;
+                            } else {
+                                slot.shown = Channel::at_rest(SHOWN);
+                            }
+                        }
+                        slot.snap_to(&placement);
+                    }
+                } else {
+                    slot.snap_to(&placement);
+                    slot.shown = Channel::at_rest(SHOWN);
                 }
 
                 let settled = slot.springs_mut().all(|s| s.is_settled(now));
@@ -1715,7 +1848,7 @@ mod imp {
                 let cur = slot.rect_at(now);
                 slot.current = cur;
                 slot.current_shown = slot.shown.value(now);
-                let (layout_tf, layout_opacity) = tf_from(slot.tf.map(|s| s.value(now)), slot.origin);
+                let (layout_tf, layout_opacity) = tf_from(std::array::from_fn(|i| slot.tf[i].value(now)), slot.origin);
                 slot.current_tf = layout_tf;
                 slot.current_opacity = layout_opacity;
 
@@ -1743,7 +1876,7 @@ mod imp {
                     plain = false;
                 }
                 let (_, scale) = fade(slot.current_shown);
-                if scale < 1.0 {
+                if slot.shrink && scale < 1.0 {
                     // Coming back from a fade: grow around the centre.
                     let (cx, cy) = ((cur.w / 2.0) as f32, (cur.h / 2.0) as f32);
                     transform = transform
@@ -1792,8 +1925,12 @@ mod imp {
                 band.widget.allocate(((x1 - x0) as i32).max(min_w), ((y1 - y0) as i32).max(min_h), -1, Some(transform));
             }
 
+            if started {
+                // The frame that first shows these changes may be slow: it must not count.
+                self.clock.borrow_mut().started();
+            }
             let mut ghosts = self.ghosts.borrow_mut();
-            if !animate {
+            if !animate && !crossfade {
                 ghosts.clear();
             }
             for ghost in ghosts.iter_mut() {
@@ -2091,7 +2228,7 @@ mod imp {
             if self.tick.borrow().is_some() {
                 return;
             }
-            self.last_frame_time.set(None);
+            self.clock.borrow_mut().stopped();
             let id = self.obj().add_tick_callback(|layout, clock| layout.imp().on_tick(clock));
             self.tick.replace(Some(id));
         }
@@ -2099,19 +2236,13 @@ mod imp {
         fn on_tick(&self, clock: &gdk::FrameClock) -> glib::ControlFlow {
             if !self.moving.get() {
                 self.tick.take();
-                self.last_frame_time.set(None);
+                self.clock.borrow_mut().stopped();
                 return glib::ControlFlow::Break;
             }
-            let frame_time = clock.frame_time();
-            if let Some(last) = self.last_frame_time.get() {
-                let dt_us = (frame_time - last).max(0);
-                self.now.set(self.now.get() + dt_us as f64 / 1e6 * self.time_scale.get());
-            }
-            self.last_frame_time.set(Some(frame_time));
+            let now = self.clock.borrow_mut().tick(clock);
 
             // Ghosts are drawn by the container itself, so they need a redraw; done
             // ones go.
-            let now = self.now.get();
             let mut ghosts = self.ghosts.borrow_mut();
             ghosts.retain(|g| !g.shown.is_settled(now));
             let any_ghosts = !ghosts.is_empty();
@@ -3263,6 +3394,41 @@ impl AnimatedContainer {
         self.imp().reorder_params()
     }
 
+    /// A timed curve for changes from now on instead of the spring (moves, resizes,
+    /// fades, layout swaps; drag to reorder keeps the reorder spring), or `None` for the
+    /// spring again. Running animations keep their curve until they are retargeted; a
+    /// retarget from a spring onto a timed curve, or back, keeps the position and speed.
+    /// Sets `timed-duration` (whole milliseconds) and the easing behind `timed-easing`.
+    ///
+    /// ```no_run
+    /// # fn f(container: &gtk_smth::AnimatedContainer) {
+    /// use gtk_smth::motion::DurationToken;
+    /// use gtk_smth::timed::{Easing, TimedParams};
+    /// container.set_timed(Some(TimedParams::new(DurationToken::Long2.seconds(), Easing::EMPHASIZED)));
+    /// # }
+    /// ```
+    pub fn set_timed(&self, timed: Option<TimedParams>) {
+        let _guard = self.freeze_notify();
+        match timed {
+            Some(t) => {
+                self.imp().set_timed_easing(t.easing());
+                self.set_timed_duration(((t.duration() * 1000.0).round() as u32).max(1));
+            }
+            None => self.set_timed_duration(0),
+        }
+    }
+
+    /// The timed curve for changes, if one is set (see [`set_timed`](Self::set_timed)).
+    pub fn timed(&self) -> Option<TimedParams> {
+        self.imp().timed()
+    }
+
+    /// The curve changes made now use: the reorder spring during a drag, otherwise the
+    /// timed curve if one is set, or the spring.
+    pub fn curve(&self) -> crate::motion::Curve {
+        self.imp().curve()
+    }
+
     /// Pin a child at a position (an app's own drag), or `None` to let it settle into its
     /// slot. With `reorderable` the container does this itself.
     pub fn set_pinned(&self, widget: &impl IsA<gtk::Widget>, position: Option<(f64, f64)>) {
@@ -3425,6 +3591,13 @@ impl AnimatedContainer {
     /// Whether any child (or a removed child's picture) is still moving.
     pub fn is_animating(&self) -> bool {
         self.imp().moving.get()
+    }
+
+    /// For tests: how far a child has faded in (1 when fully shown).
+    #[doc(hidden)]
+    pub fn shown_fraction(&self, widget: &impl IsA<gtk::Widget>) -> Option<f64> {
+        let widget = widget.as_ref();
+        self.imp().slots.borrow().iter().find(|s| s.matches(widget)).map(|s| fade(s.current_shown).0)
     }
 
     /// Children being drawn as they fade out after removal.

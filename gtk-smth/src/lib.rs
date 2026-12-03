@@ -122,6 +122,8 @@
 mod a11y;
 mod animated_container;
 mod animated_container_item;
+mod channel;
+mod driver;
 mod fast_label;
 mod flow;
 mod layout_manager;
@@ -134,6 +136,7 @@ mod pane_layout;
 mod relm4_support;
 pub mod spring;
 mod tile_layouts;
+pub mod timed;
 
 pub use animated_container::{AnimatedContainer, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
@@ -168,6 +171,7 @@ pub fn init() {
     SizeMode::static_type();
     TileLayoutKind::static_type();
     LayoutFeatures::static_type();
+    motion::EasingPreset::static_type();
 }
 
 /// Traits for calling methods on this crate's objects: `use gtk_smth::prelude::*;`.
@@ -190,4 +194,10 @@ pub mod subclass {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::layouts::{Config, SizeRange, compute, PADDING, ROW_HEIGHT, SPACING};
+
+    /// Turns the frame-pacing guard of [`AnimationClock`](crate::motion::AnimationClock)
+    /// off (or on again) for every animation, to show what it prevents.
+    pub fn set_frame_pacing_guard(on: bool) {
+        crate::motion::set_pacing_guard(on);
+    }
 }
