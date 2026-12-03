@@ -948,7 +948,13 @@ mod imp {
             let _ = now;
             self.apply(&list);
             if self.is_animating() || !self.ghosts.borrow().is_empty() {
+                // This frame is the first to show the change: time starts at its frame
+                // time, so the next frame is one frame further, not a repeat.
+                let fresh = self.tick.borrow().is_none();
                 self.ensure_tick();
+                if let (true, Some(frame_clock)) = (fresh, self.obj().frame_clock()) {
+                    self.clock.borrow_mut().tick(&frame_clock);
+                }
             }
         }
 

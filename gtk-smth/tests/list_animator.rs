@@ -213,7 +213,8 @@ fn arrivals_from_out_of_view() {
     store.insert(0, &far);
     next_frame(&f.window);
     let (drawn, base) = f.animator.row_rects(&far).expect("bound now");
-    assert!(drawn.y >= height - 1.0 && drawn.y <= height + 1.0, "starts just below the view: {drawn:?} (view {height})");
+    // (A frame or two into its way: time starts with the frame that first shows it.)
+    assert!(drawn.y >= height - 40.0 && drawn.y <= height + 1.0, "starts just below the view: {drawn:?} (view {height})");
     assert!(base.y < 1.0);
     settle(&f);
 

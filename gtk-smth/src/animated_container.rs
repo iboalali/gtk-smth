@@ -1942,7 +1942,7 @@ mod imp {
 
             self.moving.set(any_moving);
             if any_moving {
-                self.ensure_tick();
+                self.ensure_tick_in_frame();
             } else {
                 self.resize_animating.set(false);
             }
@@ -2231,6 +2231,17 @@ mod imp {
             self.clock.borrow_mut().stopped();
             let id = self.obj().add_tick_callback(|layout, clock| layout.imp().on_tick(clock));
             self.tick.replace(Some(id));
+        }
+
+        /// `ensure_tick` from a layout pass: this frame is the first to show the change,
+        /// so time starts at its frame time (the next frame is one frame further, not a
+        /// repeat of this one).
+        fn ensure_tick_in_frame(&self) {
+            let fresh = self.tick.borrow().is_none();
+            self.ensure_tick();
+            if let (true, Some(frame_clock)) = (fresh, self.obj().frame_clock()) {
+                self.clock.borrow_mut().tick(&frame_clock);
+            }
         }
 
         fn on_tick(&self, clock: &gdk::FrameClock) -> glib::ControlFlow {
