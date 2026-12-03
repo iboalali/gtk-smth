@@ -4,27 +4,34 @@
 //! and keeps its speed if it is sent on mid-flight.
 //!
 //! Move a card with its ← → buttons, with Ctrl+← / Ctrl+→ on a focused card (focus goes
-//! with it), or drag it: over a column the cards there make room where it would land
-//! (`begin_drop`), and it settles from where it is let go. Alt+Shift+↑/↓ moves it within
-//! its column. **Done** is narrower: with **Scale** on, a card moving there keeps its
-//! line breaks and is scaled (`SizeMode::Scale`, laid out once) instead of re-wrapping
-//! every frame. **+** adds a card.
+//! with it), or drag it. The drag is the container's own (`reorderable`): within a column
+//! the others make room; dragged well out of its column (the layout's `can-drag-out`) it
+//! becomes a drag and drop (the container's `drag-out` signal): its column closes the gap,
+//! and over a column, in this window or another one (**New window**), the cards there
+//! glide apart where it would land (`begin_drop`); dropped there it settles from where it
+//! is let go; dropped anywhere else, or with Escape, it goes back where it was.
+//! Alt+Shift+↑/↓ moves it within its column. **Done** is narrower: with **Scale** on, a
+//! card moving there keeps its line breaks and is scaled (`SizeMode::Scale`, laid out
+//! once) instead of re-wrapping every frame. **+** adds a card.
 //!
 //! `SMTH_BOARD_MODEL=1` binds each column to a `GListStore`: moves remove the item from
 //! one store and insert the same item into the other, and the containers match it by
-//! identity. `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` (crossfade) and `SMTH_TIMED` work as in
-//! the other demos.
+//! identity; a drop goes through `finish_drop_with`. `SMTH_RTL=1`,
+//! `SMTH_REDUCED_MOTION=1` (crossfade) and `SMTH_TIMED` work as in the other demos.
 //!
 //! `SMTH_BOARD=<file.mp4>` (or `-` for no video) runs a scripted tour and prints what it
-//! checks; `SMTH_CAPTURE=<dir>` saves PNGs of each step.
+//! checks (each check waits for its condition, see `gtk_smth_demos::tour`), then
+//! `checks: N ok, M failed`; the exit status is 1 if any failed. `SMTH_CAPTURE=<dir>`
+//! saves PNGs of each step.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-use std::time::Duration;
+use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene};
-use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ChildLayout, ListLayout, SizeMode, TransitionLayer};
+use gtk_smth::prelude::AnimatedLayoutManagerExt;
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, ListLayout, SizeMode, TransitionLayer};
+use gtk_smth_demos::tour::Tour;
 
 const CARDS: [(&str, &str); 12] = [
     ("Plan the garden", "Beds, paths and what goes where; ask about the soil first."),
@@ -48,6 +55,9 @@ const CSS: &str = "
 .drag-card { background: @card_bg_color; border-radius: 12px; box-shadow: 0 6px 18px alpha(black, 0.25); margin: 12px; padding: 10px 12px; }
 ";
 
+/// The margin around the drag picture (room for its shadow), as in `.drag-card`.
+const DRAG_MARGIN: f64 = 12.0;
+
 /// One column: a heading and a container in a scrolled window, and with
 /// `SMTH_BOARD_MODEL` the store it is bound to.
 struct Column {
@@ -58,26 +68,39 @@ struct Column {
     store: Option<gtk::gio::ListStore>,
 }
 
-/// A card being dragged: what it shows, the widget and column it came from, and where it
-/// was held.
-struct Drag {
+/// A card in a drag and drop (it left its column when it was dragged out): what it
+/// shows, where the pointer holds it, and where it came from, to go back on a cancel.
+struct CurrentDrag {
     object: glib::Object,
-    widget: gtk::Widget,
-    from: usize,
     hotspot: (f64, f64),
-    /// The column making room for it now.
-    over: Option<usize>,
+    from: Weak<Board>,
+    column: usize,
+    index: usize,
+    /// The card itself (without a model), to put back.
+    widget: Option<gtk::Widget>,
+    /// The board and column making room for it now.
+    over: Option<(Weak<Board>, usize)>,
+}
+
+thread_local! {
+    static DRAG: RefCell<Option<CurrentDrag>> = const { RefCell::new(None) };
+    /// Every open board window.
+    static BOARDS: RefCell<Vec<Rc<Board>>> = const { RefCell::new(Vec::new()) };
+    /// The next card's number (shared by the windows).
+    static NEXT: Cell<usize> = const { Cell::new(0) };
+    /// The tour plays the drag and drop itself (no real pointer).
+    static SCRIPTED: Cell<bool> = const { Cell::new(false) };
+    static FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Board {
+    app: adw::Application,
     window: adw::ApplicationWindow,
     layer: TransitionLayer,
     columns: Vec<Column>,
     /// Card widget → the object it shows ("title\ndescription").
     objects: RefCell<Vec<(glib::WeakRef<gtk::Widget>, glib::Object)>>,
-    drag: RefCell<Option<Drag>>,
     scale: Cell<bool>,
-    next: Cell<usize>,
 }
 
 fn card_text(object: &glib::Object) -> (String, String) {
@@ -93,6 +116,26 @@ fn card_content(title: &str, description: &str) -> gtk::Box {
         b.append(&gtk::Label::builder().label(description).xalign(0.0).wrap(true).css_classes(["dim-label"]).build());
     }
     b
+}
+
+fn new_object() -> glib::Object {
+    let n = NEXT.get();
+    NEXT.set(n + 1);
+    let (t, d) = CARDS[n % CARDS.len()];
+    let title = if n >= CARDS.len() { format!("{t} ({})", n / CARDS.len() + 1) } else { t.to_string() };
+    gtk::StringObject::new(&format!("{title}\n{d}")).upcast()
+}
+
+/// The drag and drop ended without a drop (Escape, or dropped where nothing takes it):
+/// the card goes back where it was.
+fn cancel_drag() {
+    let Some(d) = DRAG.take() else { return };
+    if let Some((board, k)) = d.over.as_ref().and_then(|(b, k)| Some((b.upgrade()?, *k))) {
+        board.columns[k].container.cancel_drop();
+    }
+    if let Some(board) = d.from.upgrade() {
+        board.put_back(d.column, d.index, &d.object, d.widget);
+    }
 }
 
 impl Board {
@@ -131,40 +174,12 @@ impl Board {
                 }
             });
         }
-        // Drag it to another column (or elsewhere in this one).
-        let source = gtk::DragSource::builder().actions(gdk::DragAction::MOVE).build();
-        let (me, c) = (Rc::downgrade(self), card.clone());
-        source.connect_prepare(move |_, x, y| {
-            let me = me.upgrade()?;
-            me.drag_prepare(c.upcast_ref(), x, y)
-        });
-        let (me, c) = (Rc::downgrade(self), card.clone());
-        source.connect_drag_begin(move |source, _| {
-            if let Some(me) = me.upgrade() {
-                me.drag_begin(source, c.upcast_ref());
-            }
-        });
-        let me = Rc::downgrade(self);
-        source.connect_drag_end(move |_, _, deleted| {
-            if let Some(me) = me.upgrade() {
-                me.drag_end(deleted);
-            }
-        });
-        card.add_controller(source);
         self.objects.borrow_mut().push((card.clone().upcast::<gtk::Widget>().downgrade(), object.clone()));
         card.upcast()
     }
 
-    fn new_object(&self) -> glib::Object {
-        let n = self.next.get();
-        self.next.set(n + 1);
-        let (t, d) = CARDS[n % CARDS.len()];
-        let title = if n >= CARDS.len() { format!("{t} ({})", n / CARDS.len() + 1) } else { t.to_string() };
-        gtk::StringObject::new(&format!("{title}\n{d}")).upcast()
-    }
-
     fn add_card(self: &Rc<Self>, column: usize) {
-        let object = self.new_object();
+        let object = new_object();
         let c = &self.columns[column];
         match &c.store {
             Some(store) => store.append(&object),
@@ -224,62 +239,95 @@ impl Board {
         }
     }
 
-    // Drag and drop between columns. The card stays in its column, transparent, while it
-    // is dragged (like libadwaita's tabs); the column under the pointer makes room for a
-    // stand-in; on the drop the card leaves its column and a card takes the stand-in's
-    // place, settling from where it was let go.
+    // Drag and drop. A drag starts as the column's own (cards make room within it); well
+    // out of the column the container emits `drag-out`: the card leaves its column (the
+    // gap closes, no picture is left: the drag icon carries it) and a real drag and drop
+    // starts. A column under the pointer makes room for a stand-in (`begin_drop`); on the
+    // drop the stand-in (or, with a model, the item inserted there) stays and settles from
+    // where it was let go. Cancelled, the card goes back where it was.
 
-    fn drag_prepare(&self, card: &gtk::Widget, x: f64, y: f64) -> Option<gdk::ContentProvider> {
-        let (from, _) = self.place_of(card)?;
-        let object = self.object_of(card)?;
-        let item = self.columns[from].container.item_for(card)?;
-        // The hotspot in the item (the card has the item's size).
-        let p = card.compute_point(&item, &graphene::Point::new(x as f32, y as f32))?;
-        self.drag.replace(Some(Drag { object, widget: card.clone(), from, hotspot: (p.x() as f64, p.y() as f64), over: None }));
-        Some(gdk::ContentProvider::for_value(&"board-card".to_value()))
-    }
-
-    fn drag_begin(&self, source: &gtk::DragSource, card: &gtk::Widget) {
-        let Some((title, description)) = self.object_of(card).map(|o| card_text(&o)) else { return };
+    /// Card `item` of column `k` was dragged out at (x, y) (container coordinates).
+    fn drag_out(self: &Rc<Self>, k: usize, item: &AnimatedContainerItem, x: f64, y: f64) {
+        let Some(card) = item.child() else { return };
+        let Some(object) = self.object_of(&card) else { return };
+        let c = &self.columns[k];
+        let Some(index) = c.container.layout_children().iter().position(|w| w == &card) else { return };
+        let rect = c.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
+        let hotspot = (x - rect.x, y - rect.y);
+        // Taken away now: its place closes.
+        let widget = match &c.store {
+            Some(store) => {
+                store.remove(index as u32);
+                None
+            }
+            None => {
+                c.container.remove(&card);
+                Some(card.clone())
+            }
+        };
+        DRAG.set(Some(CurrentDrag { object: object.clone(), hotspot, from: Rc::downgrade(self), column: k, index, widget, over: None }));
+        self.update_headings();
+        if SCRIPTED.get() {
+            // The tour plays the drop target itself.
+            return;
+        }
+        let (Some(surface), Some(device)) = (self.window.surface(), WidgetExt::display(&self.window).default_seat().and_then(|s| s.pointer())) else {
+            cancel_drag();
+            return;
+        };
+        let Some(p) = c.container.compute_point(&self.window, &graphene::Point::new(x as f32, y as f32)) else {
+            cancel_drag();
+            return;
+        };
+        let (sx, sy) = self.window.surface_transform();
+        let content = gdk::ContentProvider::for_value(&"board-card".to_value());
+        let Some(drag) = gdk::Drag::begin(&surface, &device, &content, gdk::DragAction::MOVE, p.x() as f64 + sx, p.y() as f64 + sy) else {
+            cancel_drag();
+            return;
+        };
         // The picture under the pointer: a card like this one, as wide.
+        let (title, description) = card_text(&object);
         let picture = card_content(&title, &description);
         picture.add_css_class("drag-card");
-        picture.set_size_request(card.width(), -1);
-        if let Some(drag) = source.drag() {
-            let icon = gtk::DragIcon::for_drag(&drag);
-            icon.set_child(Some(&picture));
-            if let Some(d) = self.drag.borrow().as_ref() {
-                drag.set_hotspot(d.hotspot.0 as i32 + 12, d.hotspot.1 as i32 + 12);
-            }
-        }
-        if let Some(item) = card.parent() {
-            item.set_opacity(0.0);
-        }
+        picture.set_size_request(rect.w.round() as i32, -1);
+        gtk::DragIcon::for_drag(&drag).set_child(Some(&picture));
+        drag.set_hotspot((hotspot.0 + DRAG_MARGIN) as i32, (hotspot.1 + DRAG_MARGIN) as i32);
+        drag.connect_cancel(|_, _| cancel_drag());
+        drag.connect_drop_performed(|_| {
+            DRAG.take();
+        });
     }
 
-    fn drag_end(&self, _deleted: bool) {
-        // Cancelled (or dropped nowhere): the card shows where it was.
-        if let Some(d) = self.drag.take() {
-            if let Some(c) = d.over {
-                self.columns[c].container.cancel_drop();
+    /// Back at `index` in column `k`, after a cancelled drag and drop.
+    fn put_back(self: &Rc<Self>, k: usize, index: usize, object: &glib::Object, widget: Option<gtk::Widget>) {
+        let c = &self.columns[k];
+        let at = index.min(c.container.layout_children().len());
+        match (&c.store, widget) {
+            (Some(store), _) => store.insert(at as u32, object),
+            (None, Some(card)) => {
+                c.container.insert(&card, at as i32, ChildLayout::default());
             }
-            if let Some(item) = d.widget.parent() {
-                item.set_opacity(1.0);
+            (None, None) => {
+                let card = self.build_card(object);
+                c.container.insert(&card, at as i32, ChildLayout::default());
             }
         }
+        self.update_headings();
     }
 
     /// The dragged card enters column `k` at (x, y) (container coordinates): a stand-in
     /// makes room where it would land.
     fn drop_enter(self: &Rc<Self>, k: usize, x: f64, y: f64) -> bool {
-        let Some((object, hotspot)) = self.drag.borrow().as_ref().map(|d| (d.object.clone(), d.hotspot)) else { return false };
+        let Some((object, hotspot)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.object.clone(), d.hotspot))) else { return false };
         let stand_in = self.build_card(&object);
         if self.columns[k].container.begin_drop(&stand_in, x, y, hotspot).is_none() {
             return false;
         }
-        if let Some(d) = self.drag.borrow_mut().as_mut() {
-            d.over = Some(k);
-        }
+        DRAG.with_borrow_mut(|d| {
+            if let Some(d) = d.as_mut() {
+                d.over = Some((Rc::downgrade(self), k));
+            }
+        });
         true
     }
 
@@ -287,53 +335,57 @@ impl Board {
         self.columns[k].container.drop_motion(x, y);
     }
 
-    fn drop_leave(&self, k: usize) {
-        let mut drag = self.drag.borrow_mut();
-        if let Some(d) = drag.as_mut().filter(|d| d.over == Some(k)) {
-            d.over = None;
-            drop(drag);
+    fn is_over(self: &Rc<Self>, k: usize) -> bool {
+        DRAG.with_borrow(|d| d.as_ref().and_then(|d| d.over.as_ref()).is_some_and(|(b, c)| *c == k && b.as_ptr() == Rc::as_ptr(self)))
+    }
+
+    fn drop_leave(self: &Rc<Self>, k: usize) {
+        if self.is_over(k) {
+            DRAG.with_borrow_mut(|d| {
+                if let Some(d) = d.as_mut() {
+                    d.over = None;
+                }
+            });
             self.columns[k].container.cancel_drop();
         }
     }
 
-    /// Dropped on column `k`: the card leaves its column, the stand-in stays.
-    fn drop_done(self: &Rc<Self>, k: usize) -> bool {
-        let Some(d) = self.drag.take() else { return false };
-        let (a, b) = (&self.columns[d.from], &self.columns[k]);
-        let dropped = match (&a.store, &b.store) {
-            (Some(sa), Some(sb)) => {
-                if let Some(n) = sa.find(&d.object) {
-                    sa.remove(n);
-                }
-                b.container.finish_drop_with(|position| sb.insert(position, &d.object))
-            }
-            _ => {
-                a.container.remove(&d.widget);
-                b.container.finish_drop()
-            }
+    /// Dropped on column `k`: the stand-in stays (with a model, the item goes into the
+    /// store where the stand-in made room, and its new card takes over).
+    fn drop_done(self: &Rc<Self>, k: usize) -> Option<AnimatedContainerItem> {
+        if !self.is_over(k) {
+            return None;
+        }
+        let d = DRAG.take()?;
+        let c = &self.columns[k];
+        let dropped = match &c.store {
+            Some(store) => c.container.finish_drop_with(|position| store.insert(position, &d.object)),
+            None => c.container.finish_drop(),
         };
         self.update_headings();
-        dropped.is_some()
+        if dropped.is_none() {
+            // Nothing took it: back where it was.
+            if let Some(board) = d.from.upgrade() {
+                board.put_back(d.column, d.index, &d.object, d.widget);
+            }
+        }
+        dropped
     }
 }
 
-fn build(app: &adw::Application) {
-    gtk_smth_demos::toggles::reduced_motion_from_env();
-    if std::env::var_os("SMTH_RTL").is_some() {
-        gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
-    }
-    if let Some(display) = gdk::Display::default() {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
-        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-    }
+/// A board window with its three columns; `cards` new cards in To do.
+fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
     let model = std::env::var_os("SMTH_BOARD_MODEL").is_some();
     let timed = gtk_smth_demos::toggles::timed_from_env();
     let row = gtk::Box::builder().spacing(12).margin_start(12).margin_end(12).margin_top(12).margin_bottom(12).build();
     let mut columns = Vec::new();
     for (k, name) in ["To do", "Doing", "Done"].into_iter().enumerate() {
         let container = AnimatedContainer::new();
-        container.set_layout(ListLayout::new().upcast_ref::<AnimatedLayoutManager>());
+        let layout = ListLayout::new();
+        // Dragged well out of the column, a card becomes a drag and drop.
+        layout.set_can_drag_out(true);
+        container.set_layout(layout.upcast_ref::<AnimatedLayoutManager>());
+        container.set_reorderable(true);
         container.set_selection_mode(gtk::SelectionMode::None);
         if let Some(t) = timed {
             container.set_timed(Some(t));
@@ -362,15 +414,7 @@ fn build(app: &adw::Application) {
     // toolbar view clip.
     layer.set_child(Some(&view));
     let window = adw::ApplicationWindow::builder().application(app).title("Board").default_width(1000).default_height(640).content(&layer).build();
-    let board = Rc::new(Board {
-        window: window.clone(),
-        layer: layer.clone(),
-        columns,
-        objects: RefCell::default(),
-        drag: RefCell::default(),
-        scale: Cell::new(false),
-        next: Cell::new(0),
-    });
+    let board = Rc::new(Board { app: app.clone(), window: window.clone(), layer: layer.clone(), columns, objects: RefCell::default(), scale: Cell::new(false) });
     for (k, c) in board.columns.iter().enumerate() {
         if let Some(store) = &c.store {
             let me = Rc::downgrade(&board);
@@ -379,28 +423,31 @@ fn build(app: &adw::Application) {
                 None => gtk::Label::new(None).upcast(),
             });
         }
-        // Drops.
-        let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
         let me = Rc::downgrade(&board);
+        c.container.connect_drag_out(move |_, item, x, y| {
+            if let Some(me) = me.upgrade() {
+                me.drag_out(k, item, x, y);
+            }
+        });
+        // Drops, from this window or another.
+        let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
         let to_container = move |me: &Board, x: f64, y: f64| {
             let c = &me.columns[k];
             c.scrolled.compute_point(&c.container, &graphene::Point::new(x as f32, y as f32)).map_or((x, y), |p| (p.x() as f64, p.y() as f64))
         };
-        let tc = to_container;
+        let me = Rc::downgrade(&board);
         drop.connect_enter(move |_, x, y| match me.upgrade() {
             Some(me) => {
-                let (x, y) = tc(&me, x, y);
+                let (x, y) = to_container(&me, x, y);
                 if me.drop_enter(k, x, y) { gdk::DragAction::MOVE } else { gdk::DragAction::empty() }
             }
             None => gdk::DragAction::empty(),
         });
         let me = Rc::downgrade(&board);
-        let tc = to_container;
         drop.connect_motion(move |_, x, y| {
-            if let Some(me) = me.upgrade() {
-                let (x, y) = tc(&me, x, y);
-                me.drop_motion(k, x, y);
-            }
+            let Some(me) = me.upgrade().filter(|me| me.is_over(k)) else { return gdk::DragAction::empty() };
+            let (x, y) = to_container(&me, x, y);
+            me.drop_motion(k, x, y);
             gdk::DragAction::MOVE
         });
         let me = Rc::downgrade(&board);
@@ -410,12 +457,13 @@ fn build(app: &adw::Application) {
             }
         });
         let me = Rc::downgrade(&board);
-        drop.connect_drop(move |_, _, _, _| me.upgrade().is_some_and(|me| me.drop_done(k)));
+        drop.connect_drop(move |_, _, _, _| me.upgrade().is_some_and(|me| me.drop_done(k).is_some()));
         c.scrolled.add_controller(drop);
     }
-    for k in 0..7 {
-        board.add_card(if k < 5 { 0 } else { 1 });
+    for _ in 0..cards {
+        board.add_card(0);
     }
+    board.update_headings();
 
     let add = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("Add a card").build();
     let me = Rc::downgrade(&board);
@@ -431,8 +479,16 @@ fn build(app: &adw::Application) {
             me.set_scale(t.is_active());
         }
     });
+    let another = gtk::Button::builder().label("New window").tooltip_text("Another board: drag cards between the windows").build();
+    let me = Rc::downgrade(&board);
+    another.connect_clicked(move |_| {
+        if let Some(me) = me.upgrade() {
+            new_board(&me.app, 2).window.present();
+        }
+    });
     header.pack_start(&add);
     header.pack_start(&scale);
+    header.pack_end(&another);
 
     let shortcuts = gtk::ShortcutController::new();
     shortcuts.set_scope(gtk::ShortcutScope::Global);
@@ -449,11 +505,34 @@ fn build(app: &adw::Application) {
         ));
     }
     window.add_controller(shortcuts);
+    let me = Rc::downgrade(&board);
+    window.connect_close_request(move |_| {
+        BOARDS.with_borrow_mut(|b| b.retain(|b| me.upgrade().is_none_or(|me| !Rc::ptr_eq(b, &me))));
+        glib::Propagation::Proceed
+    });
+    BOARDS.with_borrow_mut(|b| b.push(board.clone()));
+    board
+}
 
+fn build(app: &adw::Application) {
+    gtk_smth_demos::toggles::reduced_motion_from_env();
+    if std::env::var_os("SMTH_RTL").is_some() {
+        gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
+    }
+    if let Some(display) = gdk::Display::default() {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    let board = new_board(app, 5);
+    for _ in 0..2 {
+        board.add_card(1);
+    }
     if let Some(path) = std::env::var_os("SMTH_BOARD") {
+        SCRIPTED.set(true);
         script(app, &board, path.into());
     }
-    window.present();
+    board.window.present();
 }
 
 fn main() -> glib::ExitCode {
@@ -461,7 +540,8 @@ fn main() -> glib::ExitCode {
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Board").flags(flags).build();
     app.connect_activate(build);
-    app.run_with_args::<&str>(&[])
+    let code = app.run_with_args::<&str>(&[]);
+    if FAILED.get() { glib::ExitCode::FAILURE } else { code }
 }
 
 /// Where `card` is drawn, in the window.
@@ -473,9 +553,32 @@ fn on_screen(board: &Board, card: &gtk::Widget) -> Option<(f64, f64)> {
     Some((p.x() as f64, p.y() as f64))
 }
 
-/// A check in the tour.
+/// The middle of `card`'s final place in its container.
+fn middle(c: &AnimatedContainer, card: &gtk::Widget) -> Option<(f64, f64)> {
+    let n = c.layout_children().iter().position(|w| w == card)?;
+    let r = c.final_rects()[n]?;
+    Some((r.x + r.w / 2.0, r.y + r.h / 2.0))
+}
+
+/// `p` in `from`'s coordinates, in `to`'s.
+fn point_in(from: &impl IsA<gtk::Widget>, to: &impl IsA<gtk::Widget>, p: (f64, f64)) -> (f64, f64) {
+    from.compute_point(to, &graphene::Point::new(p.0 as f32, p.1 as f32)).map_or(p, |q| (q.x() as f64, q.y() as f64))
+}
+
+/// Nothing moves on the board any more (no animation, no flight, no fading picture).
+fn calm(board: &Board) -> bool {
+    board.layer.n_flights() == 0 && board.columns.iter().all(|c| !c.container.is_animating() && c.container.n_fading() == 0)
+}
+
+fn counts(board: &Board) -> Vec<usize> {
+    board.columns.iter().map(|c| c.container.layout_children().len()).collect()
+}
+
+/// A check on a board.
 type Check = Box<dyn Fn(&Rc<Board>) -> bool>;
-/// The card moved last, and where it was drawn before.
+/// A pointer path's two ends.
+type Line = ((f64, f64), (f64, f64));
+/// A moved card and where it was drawn before.
 type Moved = Rc<RefCell<Option<(gtk::Widget, (f64, f64))>>>;
 
 /// Run `f` after the first frame that has laid out `card` in its new column (the first
@@ -497,203 +600,452 @@ fn on_first_frame(board: &Rc<Board>, card: &gtk::Widget, f: impl Fn(&Rc<Board>, 
     board.window.queue_draw();
 }
 
+/// A pointer path in the tour: `steps` motions 25 ms apart from `from()` to `to()` (both
+/// asked when the path starts), handed to `motion`.
+fn path(
+    tour: &Tour,
+    ms: u64,
+    steps: u64,
+    ends: impl Fn() -> Option<Line> + 'static,
+    motion: impl Fn((f64, f64)) + 'static,
+) {
+    let line: Rc<Cell<Option<Line>>> = Rc::default();
+    let l = line.clone();
+    tour.at(ms, move || l.set(ends()));
+    let motion = Rc::new(motion);
+    for k in 1..=steps {
+        let (l, motion) = (line.clone(), motion.clone());
+        tour.at(ms + k * 25, move || {
+            if let Some((a, b)) = l.get() {
+                let t = k as f64 / steps as f64;
+                motion((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
+            }
+        });
+    }
+}
+
 /// The scripted tour: moves by button, by keyboard (focus follows), on mid-flight, out of
-/// a scrolled column, a drag and drop, and with Scale on into the narrow column, checking
-/// each step.
-fn script(app: &adw::Application, board: &Rc<Board>, path: std::path::PathBuf) {
+/// a scrolled column, a drag within a column, a drag out of one column into another (the
+/// container's own drag-out and drop-in), one cancelled, with Scale on into the narrow
+/// column, and a drag into a second window, checking each step. Checks wait for their
+/// condition (`Tour`), so slow frames make the tour longer, not wrong.
+fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBuf) {
     use gtk_smth::motion::{MotionLevel, level};
     use gtk_smth_demos::record::Recorder;
-    let at = |ms: u64, f: Box<dyn Fn()>| {
-        glib::timeout_add_local_once(Duration::from_millis(1500 + ms), f);
-    };
+    let tour = Tour::new(1500);
     let shot = |ms: u64, name: &'static str| {
         let w = board.window.clone();
-        at(ms, Box::new(move || {
+        tour.at(ms, move || {
             if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
                 gtk_smth_demos::record::save_png(&w, &std::path::Path::new(&dir).join(name));
             }
-        }));
+        });
     };
     let check = |ms: u64, what: &'static str, f: Check| {
         let b = board.clone();
-        at(ms, Box::new(move || println!("check {what}: {}", if f(&b) { "ok" } else { "FAILED" })));
+        tour.check(ms, what, move || f(&b));
     };
     let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
-    if path.as_os_str() != "-" {
+    if path_out.as_os_str() != "-" {
         let (r, window) = (recorder.clone(), board.window.clone());
-        at(0, Box::new(move || match Recorder::start(&window, &path) {
+        tour.at(0, move || match Recorder::start(&window, &path_out) {
             Ok(rec) => *r.borrow_mut() = Some(rec),
             Err(err) => eprintln!("can't start ffmpeg: {err}"),
-        }));
+        });
     }
     let full = || level(&gtk::Label::new(None)) == MotionLevel::Full;
     let report = |ms: u64, what: &'static str| {
         let b = board.clone();
-        at(ms, Box::new(move || {
+        tour.at(ms, move || {
             let counts: Vec<String> = b.columns.iter().map(|c| format!("{} {}", c.name, c.container.layout_children().len())).collect();
             println!("{what}: {}, flights {}", counts.join(", "), b.layer.n_flights());
-        }));
+        });
     };
+    check(0, "the board is shown and calm", Box::new(|b| b.columns[0].container.is_mapped() && calm(b)));
     report(100, "start");
     shot(100, "01-board.png");
     // A card on by its button: it flies, above both columns, and lands.
     let moved: Moved = Rc::default();
-    let (b, m) = (board.clone(), moved.clone());
-    at(300, Box::new(move || {
+    let (b, m, t) = (board.clone(), moved.clone(), tour.clone());
+    tour.at(300, move || {
         let card = b.columns[0].container.layout_children()[1].clone();
         let from = on_screen(&b, &card).unwrap_or_default();
         let new = b.move_card(&card, 1);
         *m.borrow_mut() = new.clone().map(|n| (n, from));
         let Some(new) = new else { return };
+        let t = t.clone();
         on_first_frame(&b, &new, move |b, card| {
             let c = &b.columns[1].container;
             let ok = if full() { c.is_flying(card) } else { c.shown_fraction(card).is_some_and(|f| f < 1.0) && !c.is_flying(card) };
-            println!("check the card flies (or fades in at reduced motion): {}", if ok { "ok" } else { "FAILED" });
+            t.report("the card flies (or fades in at reduced motion)", ok);
             // Reduced motion: in its new place at once.
             let now = on_screen(b, card).unwrap_or_default();
             let ok = !full() || ((now.0 - from.0).abs() < 60.0 && (now.1 - from.1).abs() < 60.0);
-            println!("check it starts where it was ({now:?}, was {from:?}): {}", if ok { "ok" } else { "FAILED" });
-            let ok = !full() || b.layer.n_flights() == 1;
-            println!("check drawn by the layer while it flies: {}", if ok { "ok" } else { "FAILED" });
+            t.report(&format!("it starts where it was ({now:?}, was {from:?})"), ok);
+            t.report("drawn by the layer while it flies", !full() || b.layer.n_flights() == 1);
         });
-    }));
+    });
     shot(420, "02-flying.png");
     let m = moved.clone();
     check(1800, "it landed in Doing", Box::new(move |b| {
         let Some((card, _)) = m.borrow().clone() else { return false };
-        b.place_of(&card).is_some_and(|(k, _)| k == 1) && !b.columns[1].container.is_animating() && b.layer.n_flights() == 0
+        b.place_of(&card).is_some_and(|(k, _)| k == 1) && calm(b)
     }));
     report(1850, "after the button");
 
     // By keyboard: focus a card in Doing, Ctrl+→ (focus goes with it).
     let b = board.clone();
-    at(2000, Box::new(move || {
+    tour.at(2000, move || {
         let card = b.columns[1].container.layout_children()[0].clone();
         if let Some(item) = b.columns[1].container.item_for(&card) {
             item.grab_focus();
         }
         b.move_focused(if b.window.direction() == gtk::TextDirection::Rtl { -1 } else { 1 });
-    }));
+    });
     check(2020, "focus followed the card to Done", Box::new(|b| {
         let done = &b.columns[2].container;
         gtk::prelude::RootExt::focus(&b.window).is_some_and(|f| done.layout_children().iter().any(|c| f.is_ancestor(c) || c.parent().as_ref() == Some(&f)))
     }));
     shot(2100, "03-keyboard.png");
+    check(2900, "and it landed", Box::new(|b| calm(b)));
 
-    // On mid-flight: To do → Doing, then after 150 ms on to Done.
+    // On mid-flight: To do → Doing, then once it is on its way, on to Done.
     let (b, m) = (board.clone(), moved.clone());
-    at(3100, Box::new(move || {
+    tour.at(3100, move || {
         let card = b.columns[0].container.layout_children()[0].clone();
-        *m.borrow_mut() = b.move_card(&card, 1).map(|n| (n, (0.0, 0.0)));
+        let from = on_screen(&b, &card).unwrap_or_default();
+        *m.borrow_mut() = b.move_card(&card, 1).map(|n| (n, from));
+    });
+    let m = moved.clone();
+    check(3150, "it is on its way", Box::new(move |b| {
+        let Some((card, from)) = m.borrow().clone() else { return false };
+        // Some way into the flight (at reduced motion nothing flies).
+        let now = on_screen(b, &card).unwrap_or(from);
+        !full() || (now.0 - from.0).abs() + (now.1 - from.1).abs() > 40.0
     }));
-    let (b, m) = (board.clone(), moved.clone());
-    at(3300, Box::new(move || {
+    let (b, m, t) = (board.clone(), moved.clone(), tour.clone());
+    tour.at(3300, move || {
         let Some((card, _)) = m.borrow().clone() else { return };
         let before = on_screen(&b, &card).unwrap_or_default();
         let new = b.move_card(&card, 1);
         *m.borrow_mut() = new.clone().map(|n| (n, before));
         let Some(new) = new else { return };
+        let t = t.clone();
         on_first_frame(&b, &new, move |b, card| {
             let now = on_screen(b, card).unwrap_or_default();
             let ok = !full() || ((now.0 - before.0).abs() < 60.0 && (now.1 - before.1).abs() < 60.0);
-            println!("check sent on mid-flight without a jump ({now:?}, was {before:?}): {}", if ok { "ok" } else { "FAILED" });
+            t.report(&format!("sent on mid-flight without a jump ({now:?}, was {before:?})"), ok);
         });
-    }));
+    });
     shot(3300, "04-on-mid-flight.png");
     let m = moved.clone();
     check(4400, "and landed in Done", Box::new(move |b| {
         let Some((card, _)) = m.borrow().clone() else { return false };
-        b.place_of(&card).is_some_and(|(k, _)| k == 2) && b.layer.n_flights() == 0
+        b.place_of(&card).is_some_and(|(k, _)| k == 2) && calm(b)
     }));
 
     // Out of a scrolled column: fill To do, scroll it down, move a card in view.
     let b = board.clone();
-    at(4500, Box::new(move || {
+    tour.at(4500, move || {
         for _ in 0..8 {
             b.add_card(0);
         }
-    }));
+    });
+    check(4600, "the new cards are in", Box::new(|b| calm(b)));
     let b = board.clone();
-    at(5500, Box::new(move || {
+    tour.at(5500, move || {
         let adj = b.columns[0].scrolled.vadjustment();
         adj.set_value(adj.upper() - adj.page_size());
-    }));
-    let (b, m) = (board.clone(), moved.clone());
-    at(5800, Box::new(move || {
+    });
+    let (b, m, t) = (board.clone(), moved.clone(), tour.clone());
+    tour.at(5800, move || {
         let c = &b.columns[0];
         let visible = c.container.layout_children().into_iter().rev().find(|w| {
             w.compute_bounds(&c.scrolled).is_some_and(|r| r.y() > 0.0 && r.y() + r.height() < c.scrolled.height() as f32)
         });
-        if let Some(card) = visible {
-            let from = on_screen(&b, &card).unwrap_or_default();
-            let new = b.move_card(&card, 1);
-            *m.borrow_mut() = new.clone().map(|n| (n, from));
-            let Some(new) = new else { return };
-            on_first_frame(&b, &new, move |b, card| {
-                let now = on_screen(b, card).unwrap_or_default();
-                let ok = !full() || ((now.0 - from.0).abs() < 60.0 && (now.1 - from.1).abs() < 60.0);
-                println!("check from a scrolled column it starts where it was shown ({now:?}, was {from:?}): {}", if ok { "ok" } else { "FAILED" });
-            });
-        }
-    }));
+        let Some(card) = visible else {
+            t.report("a card in view in the scrolled column", false);
+            return;
+        };
+        let from = on_screen(&b, &card).unwrap_or_default();
+        let new = b.move_card(&card, 1);
+        *m.borrow_mut() = new.clone().map(|n| (n, from));
+        let Some(new) = new else { return };
+        let t = t.clone();
+        on_first_frame(&b, &new, move |b, card| {
+            let now = on_screen(b, card).unwrap_or_default();
+            let ok = !full() || ((now.0 - from.0).abs() < 60.0 && (now.1 - from.1).abs() < 60.0);
+            t.report(&format!("from a scrolled column it starts where it was shown ({now:?}, was {from:?})"), ok);
+        });
+    });
     shot(5880, "05-from-scrolled.png");
+    check(6900, "and landed", Box::new(|b| calm(b)));
 
-    // A drag and drop from Doing into To do (what the drop target does, without a
-    // pointer): the column makes room, the card settles from where it is let go.
-    let counts: Rc<RefCell<Vec<usize>>> = Rc::default();
-    let (b, n) = (board.clone(), counts.clone());
-    at(7000, Box::new(move || {
-        *n.borrow_mut() = b.columns.iter().map(|c| c.container.layout_children().len()).collect();
-        let card = b.columns[1].container.layout_children()[0].clone();
-        if let Some(provider) = b.drag_prepare(&card, 20.0, 20.0) {
-            drop(provider);
-            if let Some(item) = card.parent() {
-                item.set_opacity(0.0);
-            }
-            b.columns[0].scrolled.vadjustment().set_value(0.0);
-            b.drop_enter(0, 120.0, 40.0);
-        }
-    }));
+    // A drag within a column (the container's own): the first card of Doing down past the
+    // second; the others make room, it settles in its new place.
+    let dragged: Rc<RefCell<Option<gtk::Widget>>> = Rc::default();
+    let (b, d) = (board.clone(), dragged.clone());
+    tour.at(7000, move || {
+        let c = &b.columns[1].container;
+        let card = c.layout_children()[0].clone();
+        let start = middle(c, &card).unwrap_or_default();
+        c.script_drag_begin(start);
+        *d.borrow_mut() = Some(card);
+    });
     let b = board.clone();
-    at(7200, Box::new(move || b.drop_motion(0, 120.0, 140.0)));
-    shot(7400, "06-dragging.png");
+    let d = dragged.clone();
+    path(
+        &tour,
+        7000,
+        12,
+        move || {
+            let c = &b.columns[1].container;
+            let card = d.borrow().clone()?;
+            let start = middle(c, &card)?;
+            let r = c.final_rects().get(1).copied().flatten()?;
+            Some((start, (start.0, r.y + r.h * 0.75)))
+        },
+        {
+            let b = board.clone();
+            move |p| b.columns[1].container.script_drag_to(p)
+        },
+    );
+    shot(7200, "06-reorder.png");
     let b = board.clone();
-    at(7600, Box::new(move || {
-        let ok = b.drop_done(0);
-        println!("check the drop was taken: {}", if ok { "ok" } else { "FAILED" });
+    tour.at(7400, move || b.columns[1].container.script_drag_end(true));
+    let d = dragged.clone();
+    check(7500, "dragged within Doing: it took the next place and settled", Box::new(move |b| {
+        let Some(card) = d.borrow().clone() else { return false };
+        b.columns[1].container.layout_children().iter().position(|w| w == &card) == Some(1) && calm(b)
     }));
-    let n = counts.clone();
-    check(8700, "the dropped card is in To do and Doing has one less", Box::new(move |b| {
-        let now: Vec<usize> = b.columns.iter().map(|c| c.container.layout_children().len()).collect();
+
+    // A drag out of Doing into To do: well out of its column it becomes a drag and drop
+    // (`drag-out`; here the tour plays the drop target), Doing closes the gap without a
+    // picture, To do makes room where it hovers, and the card settles from where it is
+    // let go.
+    let before: Rc<RefCell<Vec<usize>>> = Rc::default();
+    let release: Rc<Cell<(f64, f64)>> = Rc::default();
+    let (b, n, d) = (board.clone(), before.clone(), dragged.clone());
+    tour.at(8000, move || {
+        b.columns[0].scrolled.vadjustment().set_value(0.0);
+        *n.borrow_mut() = counts(&b);
+        let c = &b.columns[1].container;
+        let card = c.layout_children()[0].clone();
+        c.script_drag_begin(middle(c, &card).unwrap_or_default());
+        *d.borrow_mut() = Some(card);
+    });
+    let b = board.clone();
+    let d = dragged.clone();
+    path(
+        &tour,
+        8000,
+        14,
+        move || {
+            let (from, to) = (&b.columns[1].container, &b.columns[0].container);
+            let start = middle(from, &d.borrow().clone()?)?;
+            // Into the middle of To do, level with its second card.
+            let r = to.final_rects().get(1).copied().flatten()?;
+            Some((start, point_in(to, from, (r.x + r.w / 2.0, r.y + r.h / 2.0))))
+        },
+        {
+            let b = board.clone();
+            move |p| b.columns[1].container.script_drag_to(p)
+        },
+    );
+    let n = before.clone();
+    check(8400, "dragged out of Doing: it left, its place closes, no picture left behind", Box::new(move |b| {
         let before = n.borrow();
-        before.len() == 3 && now[0] == before[0] + 1 && now[1] + 1 == before[1] && !b.columns[0].container.is_animating()
+        DRAG.with_borrow(|d| d.is_some()) && before.len() == 3 && counts(b)[1] + 1 == before[1] && b.columns[1].container.n_fading() == 0
     }));
-    report(8750, "after the drop");
+    let (b, r) = (board.clone(), release.clone());
+    tour.at(8450, move || {
+        let to = &b.columns[0].container;
+        let Some(r1) = to.final_rects().get(1).copied().flatten() else { return };
+        let p = (r1.x + r1.w / 2.0, r1.y + r1.h / 2.0);
+        r.set(p);
+        let ok = b.drop_enter(0, p.0, p.1);
+        println!("drop enter over To do: {ok}");
+    });
+    let b = board.clone();
+    let r = release.clone();
+    path(
+        &tour,
+        8500,
+        8,
+        move || {
+            let start = r.get();
+            let to = &b.columns[0].container;
+            let r2 = to.final_rects().get(2).copied().flatten()?;
+            Some((start, (start.0, r2.y + r2.h * 0.6)))
+        },
+        {
+            let (b, r) = (board.clone(), release.clone());
+            move |p| {
+                r.set(p);
+                b.drop_motion(0, p.0, p.1);
+            }
+        },
+    );
+    check(8750, "To do makes room for it", Box::new(|b| b.columns[0].container.drop_child().is_some()));
+    shot(8760, "07-drop-placeholder.png");
+    let (b, r, t) = (board.clone(), release.clone(), tour.clone());
+    tour.at(8800, move || {
+        let hotspot = DRAG.with_borrow(|d| d.as_ref().map(|d| d.hotspot)).unwrap_or_default();
+        let dropped = b.drop_done(0);
+        t.report("the drop was taken", dropped.is_some());
+        let Some(card) = dropped.and_then(|i| i.child()) else { return };
+        let p = r.get();
+        let held = (p.0 - hotspot.0, p.1 - hotspot.1);
+        let t = t.clone();
+        on_first_frame(&b, &card, move |b, card| {
+            let c = &b.columns[0].container;
+            let r = c.drawn_placement(card).map(|p| p.rect).unwrap_or_default();
+            let ok = !full() || ((r.x - held.0).abs() < 30.0 && (r.y - held.1).abs() < 30.0);
+            t.report(&format!("the dropped card settles from where it was let go ({:.0}, {:.0}; held at {:.0}, {:.0})", r.x, r.y, held.0, held.1), ok);
+            let n = c.layout_children().len() as i32;
+            let at = c.layout_children().iter().position(|w| w == card).map_or(0, |k| k as i32 + 1);
+            t.report(&format!("its position in the set is {at} of {n}"), c.accessible_position(card) == Some((at, n)));
+        });
+    });
+    let n = before.clone();
+    check(8900, "the dropped card is in To do, Doing has one less, all calm", Box::new(move |b| {
+        let (now, before) = (counts(b), n.borrow());
+        before.len() == 3 && now[0] == before[0] + 1 && now[1] + 1 == before[1] && calm(b) && DRAG.with_borrow(|d| d.is_none())
+    }));
+    report(8950, "after the drop");
+
+    // Dragged out and cancelled (Escape): back where it was.
+    let title: Rc<RefCell<String>> = Rc::default();
+    let (b, n, d, ti) = (board.clone(), before.clone(), dragged.clone(), title.clone());
+    tour.at(9500, move || {
+        *n.borrow_mut() = counts(&b);
+        let c = &b.columns[1].container;
+        let card = c.layout_children()[0].clone();
+        *ti.borrow_mut() = b.object_of(&card).map(|o| card_text(&o).0).unwrap_or_default();
+        c.script_drag_begin(middle(c, &card).unwrap_or_default());
+        *d.borrow_mut() = Some(card);
+    });
+    let b = board.clone();
+    let d = dragged.clone();
+    path(
+        &tour,
+        9500,
+        10,
+        move || {
+            let c = &b.columns[1].container;
+            let start = middle(c, &d.borrow().clone()?)?;
+            // Up, out over the column's top.
+            Some((start, (start.0, -120.0)))
+        },
+        {
+            let b = board.clone();
+            move |p| b.columns[1].container.script_drag_to(p)
+        },
+    );
+    check(9800, "dragged out again", Box::new(|_| DRAG.with_borrow(|d| d.is_some())));
+    shot(9810, "08-dragged-out.png");
+    tour.at(9900, cancel_drag);
+    let (n, ti) = (before.clone(), title.clone());
+    check(10000, "cancelled: it is back where it was", Box::new(move |b| {
+        // (With a model the card is made anew: the same text in the first place.)
+        let first = b.columns[1].container.layout_children().first().and_then(|w| b.object_of(w)).map(|o| card_text(&o).0);
+        !ti.borrow().is_empty() && first.as_deref() == Some(ti.borrow().as_str()) && counts(b) == *n.borrow() && calm(b)
+    }));
 
     // Scale on: into the narrow column, laid out once at its final width.
     let b = board.clone();
-    at(8900, Box::new(move || b.set_scale(true)));
-    let (b, m) = (board.clone(), moved.clone());
-    at(9000, Box::new(move || {
+    tour.at(10900, move || b.set_scale(true));
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(11000, move || {
         let card = b.columns[1].container.layout_children()[0].clone();
-        *m.borrow_mut() = b.move_card(&card, 1).map(|n| (n, (0.0, 0.0)));
-    }));
-    let m = moved.clone();
-    check(9100, "scaled: laid out at its final width while it flies", Box::new(move |b| {
-        let Some((card, _)) = m.borrow().clone() else { return false };
-        let c = &b.columns[2].container;
-        let Some(n) = c.layout_children().iter().position(|w| w == &card) else { return false };
-        let final_w = c.final_rects()[n].map_or(0.0, |r| r.w);
-        let item = c.item_for(&card).unwrap();
-        (item.width() as f64 - final_w.ceil()).abs() < 1.0
-    }));
-    shot(9120, "07-scaled.png");
-    report(10300, "end");
-    let (a, r, w) = (app.clone(), recorder.clone(), board.window.clone());
-    at(10500, Box::new(move || {
+        let Some(new) = b.move_card(&card, 1) else { return };
+        let t = t.clone();
+        on_first_frame(&b, &new, move |b, card| {
+            let c = &b.columns[2].container;
+            let Some(n) = c.layout_children().iter().position(|w| w == card) else { return };
+            let final_w = c.final_rects()[n].map_or(0.0, |r| r.w);
+            let item = c.item_for(card).unwrap();
+            t.report("scaled: laid out at its final width while it flies", (item.width() as f64 - final_w.ceil()).abs() < 1.0);
+        });
+    });
+    shot(11120, "09-scaled.png");
+    check(11200, "and landed", Box::new(|b| calm(b)));
+
+    // Into another window: a card dragged out of this one and dropped on the second
+    // window's Doing column (the second window plays its drop target).
+    let other: Rc<RefCell<Option<Rc<Board>>>> = Rc::default();
+    let (o, a) = (other.clone(), app.clone());
+    tour.at(12300, move || {
+        let w2 = new_board(&a, 2);
+        w2.window.present();
+        *o.borrow_mut() = Some(w2);
+    });
+    let o = other.clone();
+    tour.check(12400, "the second window is shown", move || o.borrow().as_ref().is_some_and(|w2| w2.columns[1].container.is_mapped() && calm(w2)));
+    let (b, n, d, o) = (board.clone(), before.clone(), dragged.clone(), other.clone());
+    tour.at(12500, move || {
+        let mut c = counts(&b);
+        c.extend(o.borrow().as_ref().map(|w2| counts(w2)).unwrap_or_default());
+        *n.borrow_mut() = c;
+        let col = &b.columns[0].container;
+        let card = col.layout_children()[0].clone();
+        col.script_drag_begin(middle(col, &card).unwrap_or_default());
+        *d.borrow_mut() = Some(card);
+    });
+    let b = board.clone();
+    let d = dragged.clone();
+    path(
+        &tour,
+        12500,
+        10,
+        move || {
+            let c = &b.columns[0].container;
+            let start = middle(c, &d.borrow().clone()?)?;
+            Some((start, (start.0, -120.0)))
+        },
+        {
+            let b = board.clone();
+            move |p| b.columns[0].container.script_drag_to(p)
+        },
+    );
+    let o = other.clone();
+    tour.at(12850, move || {
+        let Some(w2) = o.borrow().clone() else { return };
+        let ok = w2.drop_enter(1, 120.0, 40.0);
+        println!("drop enter over the second window's Doing: {ok}");
+    });
+    let o = other.clone();
+    tour.at(12900, move || {
+        if let Some(w2) = o.borrow().clone() {
+            w2.drop_motion(1, 120.0, 60.0);
+        }
+    });
+    let (o, t) = (other.clone(), tour.clone());
+    tour.at(13100, move || {
+        let ok = o.borrow().clone().is_some_and(|w2| w2.drop_done(1).is_some());
+        t.report("the second window took the drop", ok);
+    });
+    let (n, o) = (before.clone(), other.clone());
+    tour.check(13200, "the card moved into the second window", move || {
+        let Some(w2) = o.borrow().clone() else { return false };
+        let b = BOARDS.with_borrow(|b| b.first().cloned());
+        let Some(b) = b else { return false };
+        let mut now = counts(&b);
+        now.extend(counts(&w2));
+        let before = n.borrow();
+        before.len() == 6 && now[0] + 1 == before[0] && now[4] == before[4] + 1 && calm(&b) && calm(&w2)
+            && w2.columns[1].container.layout_children().first().is_some_and(|w| w2.columns[1].container.accessible_position(w) == Some((1, now[4] as i32)))
+    });
+    shot(13300, "10-other-window.png");
+    report(13400, "end");
+    let (a, r, w, t) = (app.clone(), recorder.clone(), board.window.clone(), tour.clone());
+    tour.at(13600, move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }
+        t.summary();
+        FAILED.set(t.results().1 > 0);
         a.quit();
-    }));
+    });
+    tour.start();
 }
