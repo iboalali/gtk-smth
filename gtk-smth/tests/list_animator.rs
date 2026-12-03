@@ -404,6 +404,30 @@ fn reduced_motion_crossfades() {
     settle(&f);
     assert_eq!(f.animator.n_ghosts(), 0);
     assert_eq!(row.opacity(), 1.0);
+    f.window.destroy();
+    // A grid view that gets another column count from a resize alone switches at once:
+    // no movement, no pictures (a model change still crossfades, above).
+    let items = strings(300, "");
+    let store = store_of(&items);
+    let grid = gtk::GridView::new(Some(gtk::NoSelection::new(Some(store.clone()))), Some(label_factory()));
+    grid.set_max_columns(10);
+    let g = window_with(&grid, 400, 400);
+    let columns = |g: &Fixture| {
+        let mut xs: Vec<i32> = (0..30).filter_map(|i| g.animator.row_rects(&items[i])).map(|(_, b)| b.x as i32).collect();
+        xs.sort();
+        xs.dedup();
+        xs.len()
+    };
+    settle(&g);
+    let before = columns(&g);
+    g.window.set_default_size(200, 400);
+    wait_for("fewer columns", || columns(&g) < before);
+    assert!(!g.animator.is_animating(), "a resize alone doesn't animate at reduced motion");
+    assert_eq!(g.animator.n_ghosts(), 0, "and leaves no pictures");
+    let (drawn, base) = g.animator.row_rects(&items[before]).unwrap();
+    assert_eq!(drawn, base);
+    g.window.destroy();
+    let (f, store, _) = list_window(&items);
     // Animations off: nothing.
     settings.set_property_from_value("gtk-interface-reduced-motion", &old);
     settings.set_gtk_enable_animations(false);

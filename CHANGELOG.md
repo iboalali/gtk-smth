@@ -58,6 +58,11 @@ bumps the patch version.
   new place; insertions fade in, removals and filtered-out children fade out (none of them
   grow or shrink). `ListAnimator` does the same for rows that move (it already only faded
   insertions and removals). With animations off both still change at once.
+- At reduced motion a re-layout caused only by a resize (`PaneLayout` becoming a row, a
+  new arrangement key) changes at once in `AnimatedContainer` instead of crossfading every
+  visible child; changes of the content (children, order, filter, sort, spans, the
+  layout's settings, a layout swap) still crossfade. `ListAnimator` already switched a grid
+  view's column change on resize at once at reduced motion; now documented and tested.
 - The pictures of removed children in `AnimatedContainer` are textures rendered once, as in
   `ListAnimator`, instead of render nodes replayed every frame; only children that can be
   seen get one.

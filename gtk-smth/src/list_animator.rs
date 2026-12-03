@@ -458,7 +458,10 @@ mod imp {
             let old_size = self.last_size.replace((width, height));
             // Only a size that was drawn: no animation when the window first opens.
             if old_size != (width, height) && self.drawn_size.get() == old_size && self.capture.borrow().is_none() && self.moves() {
-                // A grid view may get another column count: note where rows are.
+                // A grid view may get another column count: note where rows are. Only at
+                // full motion: at reduced motion a re-layout caused by a resize alone
+                // switches at once (crossfading every cell for a window drag would be more
+                // motion, not less); model changes still crossfade.
                 self.capture_rows(None);
             }
             let child = self.child.borrow().clone();
@@ -1361,7 +1364,8 @@ glib::wrapper! {
     ///
     /// Moves follow [`motion::level`]: at reduced motion rows go straight to their places
     /// and crossfade there (a picture of the old place fades out while the row fades in),
-    /// new rows fade in and removed ones fade out; with animations off nothing animates.
+    /// new rows fade in and removed ones fade out; a grid view that gets another column
+    /// count from a resize alone switches at once. With animations off nothing animates.
     /// The moves run on a spring ([`set_spring`](Self::set_spring)) or a timed curve
     /// ([`set_timed`](Self::set_timed)); time starts with the first frame that shows a
     /// change.

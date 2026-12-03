@@ -397,9 +397,16 @@ is acceptable (an upstream GTK API for item animations would make it safe)
   child that moves again mid-fade leaves a picture at its current opacity and starts its
   fade-in again from nothing (nothing was shown at the new place). Insertions fade in,
   removals and filter changes fade out. A dragged child still follows the pointer (direct
-  manipulation, not motion) and crossfades into its slot when dropped. A change of the
-  container's width that changes the arrangement (a grid's column count) crossfades too;
-  a plain resize changes at once, as at full motion. `ListAnimator` crossfades moved rows
+  manipulation, not motion) and crossfades into its slot when dropped. A re-layout caused
+  only by a resize switches at once (owner's decision, 2026-12-03; it used to crossfade
+  when the arrangement key changed, such as `PaneLayout` becoming a row): crossfading every
+  visible child for a window drag is more motion, not less. Changes of the content
+  (insert, remove, move, filter, sort, spans, the layout's settings, a layout swap) still
+  crossfade. (The tile layouts keep no arrangement key, so a grid's new column count on
+  resize already changed at once in the container, at full motion too, as in stock
+  containers.) `ListAnimator` does the same: a grid view's column change on resize moves
+  its cells at full motion and switches at once at reduced motion (it already did; now
+  tested). `ListAnimator` crossfades moved rows
   from the pictures it already takes before each change. Pictures are textures rendered
   once, and only for children in view (`visible_rect`), so a layout swap of a long
   container costs one texture per visible child in the frame of the change.

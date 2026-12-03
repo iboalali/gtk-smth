@@ -1351,7 +1351,8 @@ fn flow_layout_matches_gtk_flowbox() {
     gtk::style_context_remove_provider_for_display(&gdk::Display::default().unwrap(), &provider);
 }
 
-fn panes_become_a_snapping_row_when_narrow() {
+/// Three panes side by side in a scrolled window 1200 px wide; settled.
+fn pane_window() -> (gtk::Window, AnimatedContainer, PaneLayout, gtk::ScrolledWindow) {
     let layout = AnimatedContainer::new();
     let panes = PaneLayout::new();
     layout.set_layout(panes.upcast_ref::<AnimatedLayoutManager>());
@@ -1367,7 +1368,12 @@ fn panes_become_a_snapping_row_when_narrow() {
         .build();
     let window = gtk::Window::builder().child(&scrolled).default_width(1300).default_height(400).build();
     window.present();
-    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating() && layout.n_fading() == 0);
+    (window, layout, panes, scrolled)
+}
+
+fn panes_become_a_snapping_row_when_narrow() {
+    let (window, layout, panes, scrolled) = pane_window();
     assert!(!panes.narrow());
     let rects = layout.final_rects();
     assert!(rects.iter().all(|r| r.unwrap().w >= 320.0));
@@ -1489,6 +1495,22 @@ fn reduced_motion_crossfades() {
     layout.remove(&a);
     assert!(layout.n_fading() >= 1, "a fades");
     wait_for("settling", || !layout.is_animating() && layout.n_fading() == 0);
+    // A re-layout caused by a resize alone switches at once, even when the arrangement
+    // changes (panes side by side become a row): no pictures, no fades. Crossfading every
+    // child on screen for a window drag would be more motion, not less.
+    let (pane_window, panes, pane_layout, scrolled) = pane_window();
+    scrolled.set_width_request(500);
+    wait_for("the row", || pane_layout.narrow());
+    assert_eq!(panes.n_fading(), 0, "no pictures for a resize");
+    assert!(!panes.is_animating(), "a resize switches at once");
+    let first = panes.layout_children()[0].clone();
+    assert_eq!(panes.position_of(&first).map(|(x, _)| x as i32), panes.final_rects()[0].map(|r| r.x as i32));
+    // A change of the content still crossfades: closing a pane.
+    panes.remove(&first);
+    assert_eq!(panes.n_fading(), 1, "the closed pane fades out");
+    wait_for("fading", || panes.is_animating());
+    wait_for("settling", || !panes.is_animating() && panes.n_fading() == 0);
+    pane_window.destroy();
     // A spring animation jumps.
     let anim = SpringAnimation::new(&layout, 0.0_f64);
     anim.animate_to(10.0);

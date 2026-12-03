@@ -40,8 +40,10 @@
 //! Reduced motion (`motion::level` is `Reduced`): nothing moves. A child that changes place,
 //! size or transform leaves a ghost where it was (fading out, not shrinking) and fades in at
 //! its new place, already laid out there; new children fade in, removed and filtered-out
-//! ones fade out. Ghosts are textures rendered once, and only for children in view. With
-//! animations off everything changes at once.
+//! ones fade out. Ghosts are textures rendered once, and only for children in view. A
+//! re-layout caused only by a resize (a grid that gets another column count as the window
+//! narrows) changes at once instead: crossfading every child on screen for a window drag
+//! is more motion, not less. With animations off everything changes at once.
 //!
 //! Size modes (`SizeMode`), position always comes from the allocation transform:
 //! - `Clip`: a child is allocated once at its final size (or the larger of old and new
@@ -1765,8 +1767,12 @@ mod imp {
             let level = self.level();
             let animate = level == MotionLevel::Full && changing;
             // Reduced motion: nothing moves; what changes place crossfades from a picture of
-            // where it was to the child where it is now, new children fade in.
-            let crossfade = level == MotionLevel::Reduced && changing && self.obj().is_mapped();
+            // where it was to the child where it is now, new children fade in. Only for a
+            // change of the content (children, order, spans, the layout or its settings):
+            // a re-layout caused by a resize alone (a grid that gets another column count)
+            // switches at once, instead of crossfading every child on screen.
+            let size_only = external && !content && !swapped;
+            let crossfade = level == MotionLevel::Reduced && changing && !size_only && self.obj().is_mapped();
             let visible = if crossfade { self.visible_rect() } else { Rect::default() };
             let mut started = false;
 
@@ -3160,8 +3166,9 @@ glib::wrapper! {
     /// turns the children towards their new places keeping their speed. It follows
     /// [`motion::level`](crate::motion::level): at reduced motion nothing moves, children
     /// crossfade (a picture of the old place fades out while the child fades in at the new
-    /// one; new children fade in, removed and filtered-out ones fade out); with animations
-    /// off they go straight to their places. Time starts with the first frame that shows a
+    /// one; new children fade in, removed and filtered-out ones fade out; a re-layout
+    /// caused by a resize alone changes at once); with animations off they go straight to
+    /// their places. Time starts with the first frame that shows a
     /// change, so a slow frame (building the new children, say) doesn't skip the start.
     ///
     /// It works like `GtkFlowBox`: every child is wrapped in an [`AnimatedContainerItem`]

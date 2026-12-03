@@ -76,7 +76,9 @@ container.set_timed(Some(emphasized)); // or `timed-duration` / `timed-easing` i
 ```
 
 Everything follows the desktop's motion settings: with reduced motion the container and
-`ListAnimator` crossfade instead of moving, with animations off they change at once. Time
+`ListAnimator` crossfade instead of moving (a re-layout caused by a resize alone, such
+as a grid getting another column count, changes at once), with animations off they change
+at once. Time
 starts with the first frame that shows a change, so a slow first frame (building many
 widgets, decoding a picture) doesn't make an animation skip its start.
 
