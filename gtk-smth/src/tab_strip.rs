@@ -49,8 +49,8 @@ use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use crate::animated_container::AnimatedContainer;
 use crate::animated_container_item::AnimatedContainerItem;
 use crate::layout_manager::{
-    AnimatedLayoutManager, AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, Arrangement, DecorationContext, DragPosition,
-    LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, Rect, ReorderContext, ReorderKind,
+    AnimatedLayoutManager, AnimatedLayoutManagerExt, AnimatedLayoutManagerImpl, Arrangement, ChildPlacement, DecorationContext, DragPosition,
+    LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, Rect, ReorderContext, ReorderKind, Sticky,
 };
 use crate::motion::Curve;
 use crate::timed::{Easing, TimedParams};
@@ -669,16 +669,21 @@ mod imp {
             partial.set_button(gdk::BUTTON_PRIMARY);
             partial.set_propagation_phase(gtk::PropagationPhase::Capture);
             partial.connect_pressed(glib::clone!(#[strong] weak, move |g, n, x, y| {
-                let (Some(_), Some(container)) = (weak.upgrade(), g.widget().and_downcast::<AnimatedContainer>()) else { return };
+                let (Some(layout), Some(container)) = (weak.upgrade(), g.widget().and_downcast::<AnimatedContainer>()) else { return };
                 if n != 1 {
                     return;
                 }
                 let Some(item) = container.child_at_pos(x, y) else { return };
+                // Pinned tabs are always in view.
+                if layout.imp().info(&item).pinned {
+                    return;
+                }
                 let Some(index) = container.layout_children_items().iter().position(|i| i == &item) else { return };
                 let Some(rect) = container.final_rects()[index] else { return };
-                let Some((view, adjustment)) = horizontal_view(&container) else { return };
-                let Some(bounds) = container.compute_bounds(&view) else { return };
-                let (start, end) = (-bounds.x() as f64, -bounds.x() as f64 + view.width() as f64);
+                let Some((_, adjustment)) = horizontal_view(&container) else { return };
+                // In view: not cut off by the view's edges or under the pinned tabs.
+                let area = container.visible_area();
+                let (start, end) = (area.x, area.x + area.w);
                 let at_end = adjustment.value() >= adjustment.upper() - adjustment.page_size() - 0.5;
                 if (rect.x < start - 0.5 || rect.x + rect.w > end + 0.5) && !at_end {
                     container.scroll_to(&item);
@@ -954,6 +959,20 @@ mod imp {
                     r
                 })
                 .collect();
+            // Pinned tabs stay where they are while the others scroll (libadwaita gives them
+            // a box of their own); the others scroll out of sight under them.
+            let placements = rects
+                .iter()
+                .zip(&sizings)
+                .map(|(&r, s)| {
+                    let placement = ChildPlacement::new(r);
+                    if s.kind == Kind::Pinned {
+                        placement.with_sticky(Sticky::start(gtk::Orientation::Horizontal, r.x).covering(p.spacing))
+                    } else {
+                        placement
+                    }
+                })
+                .collect();
             // What a close would hold.
             let last = (0..children.len()).filter(|&k| sizings[k].kind == Kind::Tab).map(|k| (children.item(k).downgrade(), ws[k])).collect();
             self.last.replace(last);
@@ -971,7 +990,7 @@ mod imp {
                     }
                 });
             }
-            Arrangement::from_rects(rects)
+            Arrangement { placements, follows_scroll: true, ..Arrangement::default() }
         }
 
         fn navigate(&self, cx: &NavigationContext, from: usize, step: Navigation) -> Option<usize> {
@@ -1079,9 +1098,11 @@ mod imp {
                     return DragPosition::Out;
                 }
             }
-            // On the row, inside the visible part and inside its section (or group).
-            let mut lo = cx.visible.x + sp;
-            let mut hi = cx.visible.x + cx.visible.w - slot.w - sp;
+            // On the row, inside the visible part (out from under the pinned tabs, unless it
+            // is one) and inside its section (or group).
+            let area = if info.pinned { cx.visible } else { cx.scroll_area };
+            let mut lo = area.x + sp;
+            let mut hi = area.x + area.w - slot.w - sp;
             if let Some((s_lo, s_hi)) = self.section_extent(cx) {
                 lo = lo.max(s_lo);
                 hi = hi.min(s_hi - slot.w);
@@ -1128,8 +1149,20 @@ mod imp {
             let separator = gdk::RGBA::new(color.red(), color.green(), color.blue(), color.alpha() * 0.15);
             let hovered = self.hovered.borrow().as_ref().and_then(|w| w.upgrade());
             let quiet = |item: &AnimatedContainerItem| item.is_selected() || hovered.as_ref() == Some(item) || item.has_css_class("dragging");
-            // Children along the row as drawn (right to left too), skipping faded ones.
-            let drawn: Vec<Option<Rect>> = (0..cx.len()).map(|k| cx.drawn(k).filter(|p| p.opacity > 0.5 && p.rect.w > 1.0).map(|p| p.rect)).collect();
+            // Children along the row as drawn (right to left too), skipping faded ones, and
+            // what shows of those that scroll under the pinned tabs.
+            let area = cx.scroll_area();
+            let (lo, hi) = (area.x, area.x + area.w);
+            let drawn: Vec<Option<Rect>> = (0..cx.len())
+                .map(|k| {
+                    let p = cx.drawn(k).filter(|p| p.opacity > 0.5 && p.rect.w > 1.0)?;
+                    if p.sticky.is_some() {
+                        return Some(p.rect);
+                    }
+                    let (x0, x1) = (p.rect.x.max(lo), (p.rect.x + p.rect.w).min(hi));
+                    (x1 - x0 > 1.0).then_some(Rect { x: x0, w: x1 - x0, ..p.rect })
+                })
+                .collect();
             let mut order: Vec<usize> = (0..cx.len()).filter(|&k| drawn[k].is_some()).collect();
             order.sort_by(|&a, &b| drawn[a].map(|r| r.x).unwrap_or_default().total_cmp(&drawn[b].map(|r| r.x).unwrap_or_default()));
             for pair in order.windows(2) {
@@ -1143,7 +1176,9 @@ mod imp {
                 let y = ra.y + (ra.h - h) / 2.0;
                 snapshot.append_color(&separator, &graphene::Rect::new(x as f32, y as f32, 1.0, h as f32));
             }
-            // Each group's line, under its header and shown tabs.
+            // Each group's line, under its header and shown tabs (groups scroll: not under
+            // the pinned tabs).
+            snapshot.push_clip(&graphene::Rect::new(lo.max(-1e7) as f32, -1e7, (hi.min(1e7) - lo.max(-1e7)).max(0.0) as f32, 2e7));
             for k in 0..cx.len() {
                 let Some(group) = self.info(cx.item(k)).header_of else { continue };
                 let (Some(rgba), Some(header)) = (group.color(), cx.drawn(k).map(|p| p.rect)) else { continue };
@@ -1165,6 +1200,7 @@ mod imp {
                 snapshot.append_color(&rgba, &bounds);
                 snapshot.pop();
             }
+            snapshot.pop();
         }
     }
 }

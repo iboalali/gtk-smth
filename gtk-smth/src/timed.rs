@@ -457,6 +457,12 @@ impl Timed {
         *self = Self::at_rest(self.target);
     }
 
+    /// The same motion moved by `delta` (value and target alike).
+    pub(crate) fn shift(&mut self, delta: f64) {
+        self.base += delta;
+        self.target += delta;
+    }
+
     /// When the last running curve ends (`None` at rest).
     pub fn end_time(&self) -> Option<f64> {
         let ends = self.segments.iter().map(Segment::end).chain(self.carry.map(|c| c.start + c.duration));

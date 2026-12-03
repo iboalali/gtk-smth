@@ -193,6 +193,72 @@ fn pinned_tabs() {
     s.window.destroy();
 }
 
+/// Where a child is drawn, in the scrolled window's coordinates (on screen).
+fn on_screen(s: &Strip, item: &AnimatedContainerItem) -> f64 {
+    let r = s.container.drawn_placement(item).unwrap().rect;
+    s.container.compute_point(&s.scrolled, &gtk::graphene::Point::new(r.x as f32, 0.0)).unwrap().x() as f64
+}
+
+fn pinned_tabs_stay_while_the_others_scroll() {
+    let s = strip(14, 500);
+    let (zero, one) = (s.tab("0"), s.tab("1"));
+    s.tabs.set_tab_pinned(&zero, true);
+    s.tabs.set_tab_pinned(&one, true);
+    s.settle();
+    let adjustment = s.scrolled.hadjustment();
+    assert!(adjustment.upper() > adjustment.page_size() + 300.0, "scrolls");
+    let (x0, x1) = (on_screen(&s, &zero), on_screen(&s, &one));
+    // Scrolled: the pinned tabs stay where they were on screen, at once (no animation).
+    adjustment.set_value(400.0);
+    iterate(30);
+    assert!(!s.container.is_animating(), "scrolling isn't a change to animate");
+    assert!((on_screen(&s, &zero) - x0).abs() < 0.5 && (on_screen(&s, &one) - x1).abs() < 0.5, "pinned tabs stay put");
+    // The others scroll under them, out of sight and out of reach.
+    let pinned_end = s.container.drawn_placement(&one).unwrap().rect;
+    let area = s.container.visible_area();
+    assert!(area.x >= pinned_end.x + pinned_end.w, "{area:?} starts after the pinned tabs {pinned_end:?}");
+    let under = s.items().into_iter().find(|i| {
+        let r = s.container.drawn_placement(i).unwrap().rect;
+        !s.tabs.is_tab_pinned(i) && r.x < area.x && r.x + r.w > area.x
+    });
+    let under = under.expect("a tab partly under the pinned ones");
+    assert!(!under.can_target(), "the pointer doesn't reach the part under the pinned tabs");
+    let (px, py) = (pinned_end.x + pinned_end.w / 2.0, pinned_end.y + pinned_end.h / 2.0);
+    assert_eq!(s.container.child_at_pos(px, py).as_ref(), Some(&one), "the pinned tab is on top");
+    // Scrolling to a tab brings it out from under them.
+    s.container.scroll_to(&under);
+    s.settle();
+    wait_for("the scroll", || s.container.final_rects()[s.items().iter().position(|i| i == &under).unwrap()].unwrap().x >= s.container.visible_area().x - 0.5);
+    // Back at the start nothing is covered.
+    adjustment.set_value(0.0);
+    iterate(30);
+    assert!(s.items().iter().all(|i| i.can_target()), "reachable again");
+    assert!((on_screen(&s, &zero) - x0).abs() < 0.5);
+    // Pinning a tab while scrolled: it glides from where it is to the pinned ones, without
+    // a jump.
+    adjustment.set_value(400.0);
+    iterate(30);
+    let last = s.tab("13");
+    s.container.scroll_to(&last);
+    s.settle();
+    let before = on_screen(&s, &last);
+    s.container.set_time_scale(0.2);
+    s.tabs.set_tab_pinned(&last, true);
+    wait_for("the first frames", || s.container.is_animating());
+    iterate(20);
+    let first = on_screen(&s, &last);
+    assert!((first - before).abs() < 40.0, "no jump: {before} → {first}");
+    s.container.set_time_scale(1.0);
+    s.settle();
+    let after = on_screen(&s, &last);
+    assert!(after < before - 100.0, "it went to the pinned tabs: {after}");
+    let scroll = adjustment.value();
+    adjustment.set_value(scroll - 50.0);
+    iterate(30);
+    assert!((on_screen(&s, &last) - after).abs() < 0.5, "and stays there");
+    s.window.destroy();
+}
+
 fn centre(s: &Strip, item: &AnimatedContainerItem) -> (f64, f64) {
     let r = s.rect(item);
     (r.x + r.w / 2.0, r.y + r.h / 2.0)
@@ -367,6 +433,24 @@ fn right_to_left() {
     s.settle();
     assert_eq!(s.titles(), ["0", "1", "2"]);
     s.window.destroy();
+
+    // A pinned tab stays at the right while the others scroll.
+    let s = strip(14, 500);
+    s.container.set_direction(gtk::TextDirection::Rtl);
+    let zero = s.tab("0");
+    s.tabs.set_tab_pinned(&zero, true);
+    s.settle();
+    let adjustment = s.scrolled.hadjustment();
+    let x0 = on_screen(&s, &zero);
+    assert!(x0 > 300.0, "at the right: {x0}");
+    let value = adjustment.value();
+    adjustment.set_value(if value > 200.0 { value - 300.0 } else { value + 300.0 });
+    iterate(30);
+    assert!((on_screen(&s, &zero) - x0).abs() < 0.5, "stays put");
+    let area = s.container.visible_area();
+    let pinned = s.container.drawn_placement(&zero).unwrap().rect;
+    assert!(area.x + area.w <= pinned.x, "the others show left of it: {area:?}, {pinned:?}");
+    s.window.destroy();
 }
 
 fn swapping_layouts_and_selectable() {
@@ -449,11 +533,12 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 10] = [
+    let tests: [(&str, fn()); 11] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
         ("pinned_tabs", pinned_tabs),
+        ("pinned_tabs_stay_while_the_others_scroll", pinned_tabs_stay_while_the_others_scroll),
         ("drag_on_the_row", drag_on_the_row),
         ("groups", groups),
         ("selection_passes_on_and_scrolls", selection_passes_on_and_scrolls),

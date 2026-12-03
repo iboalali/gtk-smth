@@ -156,6 +156,11 @@ impl Spring {
         self.params
     }
 
+    /// The same motion moved by `delta` (value and target alike).
+    pub(crate) fn shift(&mut self, delta: f64) {
+        self.target += delta;
+    }
+
     /// Displacement from the target and velocity at time `now`.
     fn state(&self, now: f64) -> (f64, f64) {
         if self.d0 == 0.0 && self.v0 == 0.0 {

@@ -1147,6 +1147,116 @@ mod stack {
 
 use stack::{Features, StackLayout};
 
+/// A list of 40 px rows in sections of five; each section's first row is its header,
+/// sticky at the top of the view inside its section (CSS sticky headers).
+mod sections {
+    use super::*;
+    use gtk::subclass::prelude::*;
+    use gtk_smth::subclass::prelude::*;
+    use gtk_smth::{Arrangement, ChildPlacement, LayoutChildren, Rect, Sticky};
+
+    pub const ROW: f64 = 40.0;
+    pub const SECTION: usize = 5;
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct SectionsLayout;
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for SectionsLayout {
+            const NAME: &'static str = "TestSectionsLayout";
+            type Type = super::SectionsLayout;
+            type ParentType = AnimatedLayoutManager;
+        }
+
+        impl ObjectImpl for SectionsLayout {}
+
+        impl AnimatedLayoutManagerImpl for SectionsLayout {
+            fn request_mode(&self) -> gtk::SizeRequestMode {
+                gtk::SizeRequestMode::ConstantSize
+            }
+
+            fn measure(&self, children: &LayoutChildren, orientation: gtk::Orientation, _for_size: i32) -> (i32, i32) {
+                match orientation {
+                    gtk::Orientation::Horizontal => (100, 100),
+                    _ => {
+                        let h = (children.len() as f64 * ROW) as i32;
+                        (h, h)
+                    }
+                }
+            }
+
+            fn allocate(&self, children: &LayoutChildren, width: i32, _height: i32) -> Arrangement {
+                Arrangement::new(
+                    (0..children.len())
+                        .map(|k| {
+                            let p = ChildPlacement::new(Rect::new(0.0, k as f64 * ROW, width as f64, ROW));
+                            if k % SECTION == 0 {
+                                let from = k as f64 * ROW;
+                                p.with_sticky(Sticky::start(gtk::Orientation::Vertical, 0.0).within(from, from + SECTION as f64 * ROW)).with_z(1)
+                            } else {
+                                p
+                            }
+                        })
+                        .collect(),
+                )
+            }
+        }
+    }
+
+    glib::wrapper! {
+        pub struct SectionsLayout(ObjectSubclass<imp::SectionsLayout>) @extends AnimatedLayoutManager;
+    }
+}
+
+fn sticky_section_headers() {
+    use sections::{ROW, SectionsLayout};
+    let container = AnimatedContainer::new();
+    let layout: SectionsLayout = glib::Object::new();
+    container.set_layout(layout.upcast_ref::<AnimatedLayoutManager>());
+    let rows: Vec<gtk::Widget> = (0..20).map(|_| block(100, 40)).collect();
+    for r in &rows {
+        container.append(r, ChildLayout::default());
+    }
+    let scrolled = gtk::ScrolledWindow::builder().child(&container).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let window = gtk::Window::builder().child(&scrolled).default_width(200).default_height(200).build();
+    window.present();
+    wait_for("allocation", || container.height() > 0 && scrolled.vadjustment().page_size() > 0.0);
+    iterate(50);
+    let on_screen = |w: &gtk::Widget| {
+        let r = container.drawn_placement(w).unwrap().rect;
+        container.compute_point(&scrolled, &gtk::graphene::Point::new(0.0, r.y as f32)).unwrap().y() as f64
+    };
+    let pad = on_screen(&rows[0]);
+    let adjustment = scrolled.vadjustment();
+    let scroll_to = |v: f64| {
+        adjustment.set_value(v);
+        iterate(30);
+        assert!(!container.is_animating(), "scrolling doesn't animate");
+    };
+    // Scrolled into its section: the header stays at the top, the rows scroll on.
+    scroll_to(60.0);
+    assert!((on_screen(&rows[0]) - pad).abs() < 0.5, "stuck: {}", on_screen(&rows[0]));
+    assert!((on_screen(&rows[1]) - (pad + ROW - 60.0)).abs() < 0.5);
+    // Near its section's end the next header pushes it out.
+    scroll_to(180.0);
+    assert!((on_screen(&rows[0]) - (pad + 5.0 * ROW - ROW - 180.0)).abs() < 0.5, "pushed: {}", on_screen(&rows[0]));
+    assert!((on_screen(&rows[5]) - (pad + 5.0 * ROW - 180.0)).abs() < 0.5, "the next one where it is: {}", on_screen(&rows[5]));
+    scroll_to(220.0);
+    assert!((on_screen(&rows[5]) - pad).abs() < 0.5, "then it sticks");
+    // A header is drawn over the rows (no cover: they scroll under it, as in CSS).
+    let header = container.drawn_placement(&rows[5]).unwrap().rect;
+    assert!(rows[6].can_target());
+    let hit = container.child_at_pos(10.0, header.y + 5.0).and_then(|i| i.child());
+    assert_eq!(hit.as_ref(), Some(&rows[5]));
+    // Back to the start: everything where it was.
+    scroll_to(0.0);
+    assert!((on_screen(&rows[0]) - pad).abs() < 0.5 && (on_screen(&rows[5]) - (pad + 5.0 * ROW)).abs() < 0.5);
+    window.destroy();
+}
+
 /// GTK's warnings and criticals while `f` runs.
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     logged("Gtk", f)
@@ -1745,7 +1855,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 24] = [
+    let tests: [(&str, fn()); 25] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -1770,6 +1880,7 @@ fn main() {
         ("slow_first_frame_does_not_jump", slow_first_frame_does_not_jump),
         ("container_slow_frame_does_not_jump", container_slow_frame_does_not_jump),
         ("container_timed_curve", container_timed_curve),
+        ("sticky_section_headers", sticky_section_headers),
     ];
     for (name, test) in tests {
         let mut complaints = gtk_complaints(test);

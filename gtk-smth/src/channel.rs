@@ -74,6 +74,15 @@ impl Channel {
     pub(crate) fn snap(&mut self) {
         *self = Self::at_rest(self.target());
     }
+
+    /// The same motion moved by `delta`: every value and the target (a child that starts or
+    /// stops sticking keeps its place on screen).
+    pub(crate) fn shift(&mut self, delta: f64) {
+        match self {
+            Channel::Spring(s) => s.shift(delta),
+            Channel::Timed(t) => t.shift(delta),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -100,6 +109,23 @@ mod tests {
             assert!((c.value(at + 5.0) + 20.0).abs() < 0.1);
             c.snap();
             assert_eq!(c.value(0.0), -20.0);
+        }
+    }
+
+    #[test]
+    fn shifting_moves_the_whole_motion() {
+        let spring: Curve = Preset::Layout.into();
+        let timed: Curve = TimedParams::new(0.3, Easing::EASE).into();
+        for curve in [spring, timed] {
+            let mut c = Channel::at_rest(0.0);
+            c.retarget(curve, 0.0, 100.0);
+            let mut moved = c.clone();
+            moved.shift(-40.0);
+            for t in [0.0, 0.05, 0.1, 0.2, 5.0] {
+                assert!((moved.value(t) - (c.value(t) - 40.0)).abs() < 1e-9, "{curve:?} at {t}");
+                assert!((moved.velocity(t) - c.velocity(t)).abs() < 1e-9);
+            }
+            assert_eq!(moved.target(), 60.0);
         }
     }
 }

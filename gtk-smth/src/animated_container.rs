@@ -136,7 +136,7 @@ pub use crate::animated_container_item::AnimatedContainerItem;
 pub use crate::layout_manager::Rect;
 use crate::layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerExt, Arrangement, ChildPlacement, ChildTransform, DecorationContext, DragPosition,
-    LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, ReorderContext, ReorderKind,
+    LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, ReorderContext, ReorderKind, Sticky,
 };
 use crate::channel::Channel;
 use crate::motion::{AnimationClock, Curve, EasingPreset, MotionLevel};
@@ -277,6 +277,13 @@ struct Slot {
     pinned: Option<(f64, f64)>,
     /// The model item it shows, with a bound model.
     model_item: Option<glib::Object>,
+    /// Placed by the scroll position (the layout's, mirrored; none while dragged), and how
+    /// far that moves it from its place in the content now.
+    sticky: Option<Sticky>,
+    offset: (f64, f64),
+    /// Partly hidden under a sticky child that covers: the pointer can't reach it (its
+    /// `can-target` before, to put back).
+    covered: Option<bool>,
 }
 
 impl Slot {
@@ -307,6 +314,9 @@ impl Slot {
             placed: false,
             pinned: None,
             model_item: None,
+            sticky: None,
+            offset: (0.0, 0.0),
+            covered: None,
         }
     }
 
@@ -395,6 +405,7 @@ impl crate::layout_manager::DrawnChildren for SlotsDrawn<'_> {
             transform: s.current_tf,
             opacity: s.current_opacity * fade(s.current_shown).0,
             z: s.z,
+            sticky: s.sticky,
         })
     }
 }
@@ -424,6 +435,9 @@ struct Ghost {
     /// there, and doesn't fade or shrink.
     clip: Option<[Channel; 4]>,
     current_clip: Option<Rect>,
+    /// It was a sticky child: drawn with them, where it stuck when it went.
+    sticky: bool,
+    offset: (f64, f64),
 }
 
 impl Ghost {
@@ -518,6 +532,17 @@ pub(super) struct ScrollAnimation {
     tick: gtk::TickCallbackId,
 }
 
+/// What the container does when the view scrolls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScrollFollow {
+    /// Nothing (GTK moves the container as a whole).
+    None,
+    /// Draw again (the layout's drawing depends on the scroll position).
+    Draw,
+    /// Place again (sticky children, overlays).
+    Place,
+}
+
 /// Snap scrolling: the adjustment watched, a pending check after scrolling stops, and a
 /// running settle animation.
 #[derive(Default)]
@@ -602,6 +627,18 @@ const REORDER_MOVES: [(&str, Navigation, [gdk::Key; 2]); 6] = [
     ("start", Navigation::Start, [gdk::Key::Home, gdk::Key::KP_Home]),
     ("end", Navigation::End, [gdk::Key::End, gdk::Key::KP_End]),
 ];
+
+/// How far a sticky child with box `r` is moved by the scroll position (see `Sticky`),
+/// with the view's sticky edges `edges` (left, top, right, bottom).
+fn sticky_offset(sticky: Option<&Sticky>, r: Rect, edges: Option<[f64; 4]>) -> (f64, f64) {
+    match (sticky, edges) {
+        (Some(s), Some(e)) => match s.orientation {
+            gtk::Orientation::Horizontal => (s.offset(r, e[0], e[2]), 0.0),
+            _ => (0.0, s.offset(r, e[1], e[3])),
+        },
+        _ => (0.0, 0.0),
+    }
+}
 
 /// Opacity and scale for a visibility in percent.
 fn fade(shown: f64) -> (f64, f64) {
@@ -726,6 +763,10 @@ mod imp {
         pub(super) snap: RefCell<SnapState>,
         /// A smooth scroll to a child (the layout's `scroll_animated`).
         pub(super) scroll_anim: RefCell<Option<ScrollAnimation>>,
+        /// Widgets drawn above the children that stay in view (`add_overlay`).
+        pub(super) overlays: RefCell<Vec<gtk::Widget>>,
+        /// What scrolling the view does to us, and the adjustments watched for it.
+        pub(super) scroll_watch: RefCell<(ScrollFollow, Vec<(gtk::Adjustment, Vec<glib::SignalHandlerId>)>)>,
         /// Animation clock. Advances only while something moves.
         pub(super) clock: RefCell<AnimationClock>,
         pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
@@ -789,6 +830,8 @@ mod imp {
                 extent_watch: RefCell::default(),
                 snap: RefCell::default(),
                 scroll_anim: RefCell::default(),
+                overlays: RefCell::default(),
+                scroll_watch: RefCell::new((ScrollFollow::None, Vec::new())),
                 clock: RefCell::new(AnimationClock::new()),
                 tick: RefCell::default(),
                 moving: Cell::new(false),
@@ -1108,6 +1151,10 @@ mod imp {
             }
             self.drop_recent();
             self.ghosts.borrow_mut().clear();
+            for overlay in self.overlays.take() {
+                overlay.unparent();
+            }
+            self.follow_scroll(ScrollFollow::None);
             for slot in self.slots.take() {
                 slot.item.unparent();
                 if slot.wrapped {
@@ -1706,6 +1753,8 @@ mod imp {
                 current_shown: slot.current_shown,
                 current_clip: clip.as_ref().map(|_| slot.current),
                 clip,
+                sticky: slot.sticky.is_some(),
+                offset: slot.offset,
             });
             self.clock.borrow_mut().started();
             self.moving.set(true);
@@ -1733,8 +1782,12 @@ mod imp {
                     slot.h = h;
                 }
                 None => {
+                    // Where it is drawn (a sticky child's picture stayed where it stuck);
+                    // the next layout pass takes it on from there.
                     slot.x = ghost.x;
                     slot.y = ghost.y;
+                    slot.x.shift(ghost.offset.0);
+                    slot.y.shift(ghost.offset.1);
                     slot.w = Channel::at_rest(ghost.w);
                     slot.h = Channel::at_rest(ghost.h);
                 }
@@ -1757,21 +1810,82 @@ mod imp {
 
         fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
-            // The layout's decorations, under everything else.
-            {
+            let layout = self.layout.borrow().clone();
+            // The layout's decorations, under everything else; and its mask over the
+            // children that scroll.
+            let mask = {
                 let slots = self.slots.borrow();
                 let drawn = SlotsDrawn(&slots);
                 let cx = DecorationContext {
                     children: &drawn,
+                    container: &obj,
                     rtl: obj.direction() == gtk::TextDirection::Rtl,
                     width: obj.width() as f64,
                     height: obj.height() as f64,
                 };
-                let layout = self.layout.borrow().clone();
                 layout.snapshot_below(&cx, snapshot);
+                layout.children_mask(&cx)
+            };
+            // Children that scroll don't show where sticky children cover them.
+            let b = self.cover_bounds();
+            let clip = (!b.iter().all(|v| v.is_infinite())).then(|| {
+                let big = 1e7;
+                let (x0, x1, y0, y1) = (b[0].max(-big), b[1].min(big), b[2].max(-big), b[3].min(big));
+                graphene::Rect::new(x0 as f32, y0 as f32, (x1 - x0).max(0.0) as f32, (y1 - y0).max(0.0) as f32)
+            });
+            if let Some(clip) = &clip {
+                snapshot.push_clip(clip);
             }
-            // Then the pictures of removed children, under the children.
-            for ghost in self.ghosts.borrow().iter() {
+            if let Some((node, mode)) = &mask {
+                snapshot.push_mask(*mode);
+                snapshot.append_node(node);
+                snapshot.pop();
+            }
+            // The pictures of removed children, under the children; then the children in
+            // the layout's drawing order, within one level those at rest first, then moving
+            // ones, then the dragged one on top. Sticky children (and their pictures) come
+            // last, over the ones that scroll; a dragged child isn't masked.
+            self.snapshot_ghosts(snapshot, false);
+            let slots = self.slots.borrow();
+            let layer = |s: &Slot| if s.pinned.is_some() { 2 } else if s.settled { 0 } else { 1 };
+            let by_order = |mut order: Vec<usize>| {
+                if order.iter().any(|&n| slots[n].z != 0 || layer(&slots[n]) != 0) {
+                    order.sort_by_key(|&n| (slots[n].z, layer(&slots[n])));
+                }
+                order
+            };
+            let shown = |n: &usize| slots[*n].item.is_laid_out();
+            let scrolling: Vec<usize> = (0..slots.len()).filter(shown).filter(|&n| slots[n].sticky.is_none()).collect();
+            let (under_mask, over_mask): (Vec<usize>, Vec<usize>) =
+                if mask.is_some() { scrolling.into_iter().partition(|&n| slots[n].pinned.is_none()) } else { (scrolling, Vec::new()) };
+            for n in by_order(under_mask) {
+                self.snapshot_slot(&slots[n], snapshot);
+            }
+            if mask.is_some() {
+                snapshot.pop();
+            }
+            for n in by_order(over_mask) {
+                self.snapshot_slot(&slots[n], snapshot);
+            }
+            if clip.is_some() {
+                snapshot.pop();
+            }
+            self.snapshot_ghosts(snapshot, true);
+            for n in by_order((0..slots.len()).filter(shown).filter(|&n| slots[n].sticky.is_some()).collect()) {
+                self.snapshot_slot(&slots[n], snapshot);
+            }
+            drop(slots);
+            for overlay in self.overlays.borrow().iter() {
+                obj.snapshot_child(overlay, snapshot);
+            }
+            if let Some(band) = self.rubberband.borrow().as_ref() {
+                obj.snapshot_child(&band.widget, snapshot);
+            }
+        }
+
+        /// Draw the pictures of removed children (those of sticky children, or the others).
+        fn snapshot_ghosts(&self, snapshot: &gtk::Snapshot, sticky: bool) {
+            for ghost in self.ghosts.borrow().iter().filter(|g| g.sticky == sticky) {
                 let (fade_opacity, scale) = fade(ghost.current_shown);
                 let scale = if ghost.shrink { scale } else { 1.0 };
                 let opacity = fade_opacity * ghost.opacity;
@@ -1801,53 +1915,43 @@ mod imp {
                     snapshot.pop();
                 }
             }
+        }
 
-            // In the layout's drawing order; within one level, children at rest first, then
-            // moving ones, then the dragged one on top.
-            let slots = self.slots.borrow();
-            let layer = |s: &Slot| if s.pinned.is_some() { 2 } else if s.settled { 0 } else { 1 };
-            let mut order: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out()).collect();
-            if order.iter().any(|&n| slots[n].z != 0) || order.iter().any(|&n| layer(&slots[n]) != 0) {
-                order.sort_by_key(|&n| (slots[n].z, layer(&slots[n])));
+        /// Draw one child where it is now.
+        fn snapshot_slot(&self, slot: &Slot, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let (fade_opacity, _) = fade(slot.current_shown);
+            let opacity = fade_opacity * slot.current_opacity;
+            let faded = opacity < 1.0;
+            if faded {
+                snapshot.push_opacity(opacity);
             }
-            for slot in order.into_iter().map(|n| &slots[n]) {
-                let (fade_opacity, _) = fade(slot.current_shown);
-                let opacity = fade_opacity * slot.current_opacity;
-                let faded = opacity < 1.0;
-                if faded {
-                    snapshot.push_opacity(opacity);
-                }
-                if slot.settled || !slot.clipped {
-                    obj.snapshot_child(&slot.item, snapshot);
-                } else if let Some(t) = &slot.hit {
-                    // A transformed child is clipped in its own coordinates.
-                    let r = slot.current;
-                    let bounds = graphene::Rect::new(0.0, 0.0, r.w.max(0.0) as f32, r.h.max(0.0) as f32);
+            if slot.settled || !slot.clipped {
+                obj.snapshot_child(&slot.item, snapshot);
+            } else if let Some(t) = &slot.hit {
+                // A transformed child is clipped in its own coordinates.
+                let r = slot.current;
+                let bounds = graphene::Rect::new(0.0, 0.0, r.w.max(0.0) as f32, r.h.max(0.0) as f32);
+                snapshot.save();
+                snapshot.transform(Some(t));
+                snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, CLIP_RADIUS));
+                if let Ok(inverse) = t.clone().invert() {
                     snapshot.save();
-                    snapshot.transform(Some(t));
-                    snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, CLIP_RADIUS));
-                    if let Ok(inverse) = t.clone().invert() {
-                        snapshot.save();
-                        snapshot.transform(Some(&inverse));
-                        obj.snapshot_child(&slot.item, snapshot);
-                        snapshot.restore();
-                    }
-                    snapshot.pop();
-                    snapshot.restore();
-                } else {
-                    let r = slot.current;
-                    let bounds = graphene::Rect::new(r.x as f32, r.y as f32, r.w.max(0.0) as f32, r.h.max(0.0) as f32);
-                    snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, CLIP_RADIUS));
+                    snapshot.transform(Some(&inverse));
                     obj.snapshot_child(&slot.item, snapshot);
-                    snapshot.pop();
+                    snapshot.restore();
                 }
-                if faded {
-                    snapshot.pop();
-                }
+                snapshot.pop();
+                snapshot.restore();
+            } else {
+                let r = slot.current;
+                let bounds = graphene::Rect::new(r.x as f32, r.y as f32, r.w.max(0.0) as f32, r.h.max(0.0) as f32);
+                snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, CLIP_RADIUS));
+                obj.snapshot_child(&slot.item, snapshot);
+                snapshot.pop();
             }
-            drop(slots);
-            if let Some(band) = self.rubberband.borrow().as_ref() {
-                obj.snapshot_child(&band.widget, snapshot);
+            if faded {
+                snapshot.pop();
             }
         }
 
@@ -1883,6 +1987,7 @@ mod imp {
                 if mirror {
                     p.rect.x = width as f64 - p.rect.x - p.rect.w;
                     p.transform = p.transform.mirrored();
+                    p.sticky = p.sticky.map(|s| s.mirrored(width as f64));
                 }
                 placements[n] = Some(p);
                 min_widths[n] = mins[k];
@@ -1891,10 +1996,189 @@ mod imp {
             (placements, min_widths, arrangement)
         }
 
-        /// Every child's final box at the current size (`None` for those without space).
+        /// Every child's final box at the current size (`None` for those without space);
+        /// a sticky child where it sticks at the current scroll position.
         pub(super) fn final_rects(&self) -> Vec<Option<Rect>> {
             let obj = self.obj();
-            self.arrange(obj.width(), obj.height()).0.into_iter().map(|p| p.map(|p| p.rect)).collect()
+            let placements = self.arrange(obj.width(), obj.height()).0;
+            let edges = if placements.iter().flatten().any(|p| p.sticky.is_some()) { self.sticky_edges() } else { None };
+            placements
+                .into_iter()
+                .map(|p| {
+                    p.map(|p| {
+                        let (dx, dy) = sticky_offset(p.sticky.as_ref(), p.rect, edges);
+                        Rect { x: p.rect.x + dx, y: p.rect.y + dy, ..p.rect }
+                    })
+                })
+                .collect()
+        }
+
+        /// The scrolling view's edges in container coordinates, moved in by the
+        /// container's padding: where sticky children's distances are measured from (left,
+        /// top, right, bottom). `None` outside a scrolling view.
+        pub(super) fn sticky_edges(&self) -> Option<[f64; 4]> {
+            let obj = self.obj();
+            let (view, _) = self.scrollable()?;
+            let b = view.compute_bounds(&*obj)?;
+            let own = obj.compute_bounds(&*obj)?;
+            let (left, top) = (-own.x() as f64, -own.y() as f64);
+            let right = (own.x() + own.width()) as f64 - obj.width() as f64;
+            let bottom = (own.y() + own.height()) as f64 - obj.height() as f64;
+            Some([b.x() as f64 + left, b.y() as f64 + top, (b.x() + b.width()) as f64 - right, (b.y() + b.height()) as f64 - bottom])
+        }
+
+        /// Where children that scroll show, along each axis (from x, to x, from y, to y):
+        /// everything outside is covered by sticky children that cover (see
+        /// `Sticky::cover`). Unbounded without such children.
+        pub(super) fn cover_bounds(&self) -> [f64; 4] {
+            let mut b = [f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY];
+            for slot in self.slots.borrow().iter().filter(|s| s.placed && s.item.is_laid_out()) {
+                let Some(margin) = slot.sticky.and_then(|s| s.cover) else { continue };
+                let r = slot.current;
+                // Only while it sticks: then nothing that scrolls shows between the view's
+                // edge and it.
+                let (offset, lo, hi, start, end) = match slot.sticky.map(|s| s.orientation) {
+                    Some(gtk::Orientation::Horizontal) => (slot.offset.0, 0, 1, r.x, r.x + r.w),
+                    _ => (slot.offset.1, 2, 3, r.y, r.y + r.h),
+                };
+                if offset > 0.0 {
+                    b[lo] = b[lo].max(end + margin);
+                } else if offset < 0.0 {
+                    b[hi] = b[hi].min(start - margin);
+                }
+            }
+            b
+        }
+
+        /// How much of the view sticky children that cover take at its edges along an axis
+        /// (start, end) once they stick, whether they stick now or not.
+        pub(super) fn sticky_covers(&self, horizontal: bool) -> (f64, f64) {
+            let (Some(edges), Some((view, _))) = (self.sticky_edges(), self.scrollable()) else { return (0.0, 0.0) };
+            let Some(b) = view.compute_bounds(&*self.obj()) else { return (0.0, 0.0) };
+            let (pad_start, pad_end) = if horizontal {
+                (edges[0] - b.x() as f64, (b.x() + b.width()) as f64 - edges[2])
+            } else {
+                (edges[1] - b.y() as f64, (b.y() + b.height()) as f64 - edges[3])
+            };
+            let (mut start, mut end) = (0.0_f64, 0.0_f64);
+            for slot in self.slots.borrow().iter().filter(|s| s.placed && s.item.is_laid_out()) {
+                let Some(sticky) = slot.sticky.filter(|s| (s.orientation == gtk::Orientation::Horizontal) == horizontal) else { continue };
+                let Some(margin) = sticky.cover else { continue };
+                let t = slot.target();
+                let size = if horizontal { t.w } else { t.h };
+                if let Some(inset) = sticky.start {
+                    start = start.max(pad_start + inset + size + margin);
+                }
+                if let Some(inset) = sticky.end {
+                    end = end.max(pad_end + inset + size + margin);
+                }
+            }
+            (start, end)
+        }
+
+        /// Mark the children partly under a sticky child that covers (the pointer can't
+        /// reach them; see `layout_and_place`), and let the others be reached again.
+        fn update_covered(&self) {
+            let b = self.cover_bounds();
+            let unbounded = b.iter().all(|v| v.is_infinite());
+            let v = self.visible_rect();
+            let mut slots = self.slots.borrow_mut();
+            for slot in slots.iter_mut() {
+                let d = slot.drawn_bounds();
+                let covered = !unbounded
+                    && slot.placed
+                    && slot.sticky.is_none()
+                    && d.intersects(&v)
+                    && (d.x < b[0] || d.x + d.w > b[1] || d.y < b[2] || d.y + d.h > b[3]);
+                match (slot.covered, covered) {
+                    (None, true) => {
+                        slot.covered = Some(slot.item.can_target());
+                        slot.item.set_can_target(false);
+                    }
+                    (Some(before), false) => {
+                        slot.covered = None;
+                        slot.item.set_can_target(before);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        /// Overlays fill the part of the view where children that scroll show, aligned
+        /// there by their `halign` / `valign` and margins (as in `GtkOverlay`).
+        fn place_overlays(&self) {
+            let overlays = self.overlays.borrow().clone();
+            if overlays.is_empty() {
+                return;
+            }
+            let area = self.visible_area(true);
+            for overlay in overlays {
+                let (min_w, _, _, _) = overlay.measure(gtk::Orientation::Horizontal, -1);
+                let w = (area.w.round() as i32).max(min_w);
+                let (min_h, _, _, _) = overlay.measure(gtk::Orientation::Vertical, w);
+                let h = (area.h.round() as i32).max(min_h);
+                let at = gsk::Transform::new().translate(&graphene::Point::new(area.x.round() as f32, area.y.round() as f32));
+                overlay.allocate(w, h, -1, Some(at));
+            }
+        }
+
+        /// Watch the view's scrolling when sticky children, overlays or the layout's
+        /// drawing depend on it.
+        fn follow_scroll(&self, follow: ScrollFollow) {
+            let adjustments: Vec<gtk::Adjustment> = match (follow, self.scrollable()) {
+                (ScrollFollow::None, _) | (_, None) => Vec::new(),
+                (_, Some((_, s))) => [s.hadjustment(), s.vadjustment()].into_iter().flatten().collect(),
+            };
+            let mut watch = self.scroll_watch.borrow_mut();
+            watch.0 = follow;
+            if watch.1.len() == adjustments.len() && watch.1.iter().zip(&adjustments).all(|((a, _), b)| a == b) {
+                return;
+            }
+            for (adjustment, handlers) in watch.1.drain(..) {
+                for h in handlers {
+                    adjustment.disconnect(h);
+                }
+            }
+            for adjustment in adjustments {
+                let weak = self.obj().downgrade();
+                let on_scroll = move || {
+                    let Some(obj) = weak.upgrade() else { return };
+                    match obj.imp().scroll_watch.borrow().0 {
+                        ScrollFollow::Place => obj.queue_allocate(),
+                        ScrollFollow::Draw => obj.queue_draw(),
+                        ScrollFollow::None => {}
+                    }
+                };
+                let f = on_scroll.clone();
+                let value = adjustment.connect_value_changed(move |_| f());
+                // The page size changes too (sticky to the end edge, overlays).
+                let changed = adjustment.connect_changed(move |_| on_scroll());
+                watch.1.push((adjustment, vec![value, changed]));
+            }
+        }
+
+        /// How far the content goes on past the view in `orientation` (before, after).
+        pub(crate) fn scrolled_out(&self, orientation: gtk::Orientation) -> (f64, f64) {
+            let Some((_, s)) = self.scrollable() else { return (0.0, 0.0) };
+            let adjustment = if orientation == gtk::Orientation::Horizontal { s.hadjustment() } else { s.vadjustment() };
+            let Some(a) = adjustment else { return (0.0, 0.0) };
+            let before = (a.value() - a.lower()).max(0.0);
+            let after = (a.upper() - a.value() - a.page_size()).max(0.0);
+            // Right to left, a horizontal view's value counts from the left all the same.
+            (before, after)
+        }
+
+        /// The part of the container the view shows, minus what sticky children cover with
+        /// `uncovered`.
+        pub(crate) fn visible_area(&self, uncovered: bool) -> Rect {
+            let v = self.visible_rect();
+            if !uncovered {
+                return v;
+            }
+            let b = self.cover_bounds();
+            let (x0, x1) = (v.x.max(b[0]), (v.x + v.w).min(b[1]));
+            let (y0, y1) = (v.y.max(b[2]), (v.y + v.h).min(b[3]));
+            Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
         }
 
         /// Approach: retarget springs that got a new target, then place every child.
@@ -1943,6 +2227,9 @@ mod imp {
             let crossfade = level == MotionLevel::Reduced && changing && !size_only && self.obj().is_mapped();
             let visible = if crossfade { self.visible_rect() } else { Rect::default() };
             let mut started = false;
+            // Sticky children are placed by the scroll position.
+            let any_sticky = targets.iter().flatten().any(|p| p.sticky.is_some()) || self.slots.borrow().iter().any(|s| s.sticky.is_some());
+            let edges = if any_sticky { self.sticky_edges() } else { None };
 
             let mut any_moving = false;
             let mut slots = self.slots.borrow_mut();
@@ -1953,14 +2240,31 @@ mod imp {
                     slot.placed = false;
                     continue;
                 };
-                // A dragged child sits where the pointer put it, not in its slot. When it is
-                // let go, the next layout retargets it from there to its slot.
+                // A dragged child sits where the pointer put it, not in its slot (and doesn't
+                // stick). When it is let go, the next layout retargets it from there to its
+                // slot.
                 if let Some((px, py)) = slot.pinned {
                     slot.x = Channel::at_rest(px);
                     slot.y = Channel::at_rest(py);
                     placement.rect = Rect { x: px, y: py, ..placement.rect };
+                    placement.sticky = None;
                 }
                 let t = placement.rect;
+                // A child is drawn at its animated place in the content plus how far sticking
+                // moves its final place now. When that changes with the layout (it starts or
+                // stops sticking, its final place moves), the motion shifts so that it stays
+                // where it is drawn; scrolling alone moves it at once.
+                let offset = sticky_offset(placement.sticky.as_ref(), t, edges);
+                if slot.placed && (slot.sticky.is_some() || placement.sticky.is_some()) {
+                    let before = sticky_offset(slot.sticky.as_ref(), slot.target(), edges);
+                    let (dx, dy) = (before.0 - offset.0, before.1 - offset.1);
+                    if dx != 0.0 || dy != 0.0 {
+                        slot.x.shift(dx);
+                        slot.y.shift(dy);
+                    }
+                }
+                slot.sticky = placement.sticky;
+                slot.offset = offset;
                 slot.origin = (placement.transform.origin_x, placement.transform.origin_y);
                 slot.z = placement.z;
                 if !slot.placed {
@@ -2032,7 +2336,9 @@ mod imp {
                 } else {
                     any_moving = true;
                 }
-                let cur = slot.rect_at(now);
+                let mut cur = slot.rect_at(now);
+                cur.x += slot.offset.0;
+                cur.y += slot.offset.1;
                 slot.current = cur;
                 slot.current_shown = slot.shown.value(now);
                 let (layout_tf, layout_opacity) = tf_from(std::array::from_fn(|i| slot.tf[i].value(now)), slot.origin);
@@ -2076,11 +2382,27 @@ mod imp {
                 slot.item.allocate(aw as i32, ah as i32, -1, Some(transform));
             }
 
-            // Position in the set, for screen readers, when the order or visibility changed
-            // (only for layouts with list semantics).
             let laid_out: Vec<AnimatedContainerItem> =
                 slots.iter().filter(|s| s.placed).map(|s| s.item.clone()).collect();
+            let any_sticky = slots.iter().any(|s| s.placed && s.sticky.is_some());
             drop(slots);
+            // Children partly under a sticky child that covers can't be reached by the
+            // pointer there: GTK picks children in child order, not drawing order, so it would
+            // find them before the sticky child on top. Clicks on what shows of them reach
+            // the container (which knows what is drawn where), like libadwaita's tabs that
+            // are not fully visible.
+            self.update_covered();
+            self.place_overlays();
+            self.follow_scroll(if any_sticky || !self.overlays.borrow().is_empty() {
+                ScrollFollow::Place
+            } else if arrangement.follows_scroll {
+                ScrollFollow::Draw
+            } else {
+                ScrollFollow::None
+            });
+
+            // Position in the set, for screen readers, when the order or visibility changed
+            // (only for layouts with list semantics).
             if *self.a11y_items.borrow() != laid_out {
                 // The layout says which children count and how (a group header among
                 // tabs doesn't: "tab 4 of 12").
@@ -2128,7 +2450,7 @@ mod imp {
                 ghosts.clear();
             }
             for ghost in ghosts.iter_mut() {
-                ghost.current = Rect { x: ghost.x.value(now), y: ghost.y.value(now), w: ghost.w, h: ghost.h };
+                ghost.current = Rect { x: ghost.x.value(now) + ghost.offset.0, y: ghost.y.value(now) + ghost.offset.1, w: ghost.w, h: ghost.h };
                 ghost.current_shown = ghost.shown.value(now);
                 ghost.current_clip = ghost.clip_at(now);
                 any_moving = true;
@@ -2572,9 +2894,14 @@ mod imp {
                     let Some(p) = obj.compute_point(&widget, &graphene::Point::new(rect.x as f32, rect.y as f32)) else {
                         return;
                     };
+                    // A child that scrolls has to come out from under sticky children that
+                    // cover (as they will be once they stick).
+                    let sticky = self.slots.borrow()[index].sticky.is_some();
+                    let covers = |horizontal: bool| if sticky { (0.0, 0.0) } else { self.sticky_covers(horizontal) };
+                    let ((top, bottom), (left, right)) = (covers(false), covers(true));
                     for (adjustment, start, size, spacing) in [
-                        (scrollable.vadjustment(), p.y() as f64, rect.h, margin_y),
-                        (scrollable.hadjustment(), p.x() as f64, rect.w, margin_x),
+                        (scrollable.vadjustment(), p.y() as f64 - top, rect.h + top + bottom, margin_y),
+                        (scrollable.hadjustment(), p.x() as f64 - left, rect.w + left + right, margin_x),
                     ] {
                         let Some(adjustment) = adjustment else { continue };
                         // With the spacing around it, so it doesn't sit flush on the edge.
@@ -3396,6 +3723,7 @@ mod imp {
                 kind,
                 rtl: self.obj().direction() == gtk::TextDirection::Rtl,
                 visible: self.visible_rect(),
+                scroll_area: self.visible_area(true),
             };
             f(&layout, &cx)
         }
@@ -3700,15 +4028,18 @@ impl AnimatedContainer {
     /// The item drawn at a point (the topmost, as drawn right now), like
     /// `GtkFlowBox::child_at_pos`.
     pub fn child_at_pos(&self, x: f64, y: f64) -> Option<AnimatedContainerItem> {
+        let b = self.imp().cover_bounds();
+        // Children that scroll don't show where sticky children cover them.
+        let uncovered = x >= b[0] && x <= b[1] && y >= b[2] && y <= b[3];
         let slots = self.imp().slots.borrow();
         let layer = |s: &Slot| if s.pinned.is_some() { 2 } else if s.settled { 0 } else { 1 };
-        // Topmost first: the layout's drawing order, then dragged, moving, at rest; the
-        // first in child order among equals, as before.
+        // Topmost first: sticky ones, then the layout's drawing order, then dragged,
+        // moving, at rest; the first in child order among equals, as before.
         slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.item.is_laid_out() && s.drawn_at(x, y))
-            .max_by_key(|(n, s)| (s.z, layer(s), std::cmp::Reverse(*n)))
+            .filter(|(_, s)| s.item.is_laid_out() && (uncovered || s.sticky.is_some()) && s.drawn_at(x, y))
+            .max_by_key(|(n, s)| (s.sticky.is_some(), s.z, layer(s), std::cmp::Reverse(*n)))
             .map(|(_, s)| s.item.clone())
     }
 
@@ -3884,6 +4215,7 @@ impl AnimatedContainer {
             transform: s.current_tf,
             opacity: s.current_opacity,
             z: s.z,
+            sticky: s.sticky,
         })
     }
 
@@ -3982,6 +4314,43 @@ impl AnimatedContainer {
     /// The child being dragged to a new place (`reorderable`), once the drag started.
     pub fn dragged_child(&self) -> Option<AnimatedContainerItem> {
         self.imp().reorder_drag.borrow().as_ref().filter(|d| d.active).map(|d| d.item.clone())
+    }
+
+    /// Add a widget drawn above the children that stays in view while they scroll (an
+    /// indicator at the view's edge, a "back to top" button): it fills the part of the view
+    /// where children that scroll show (see [`visible_area`](Self::visible_area)), aligned
+    /// there by its `halign`, `valign` and margins, like a `GtkOverlay` overlay. It isn't a
+    /// child for the layout, the selection or keyboard navigation. Layouts add theirs in
+    /// `attached` and take them away in `detached`.
+    pub fn add_overlay(&self, widget: &impl IsA<gtk::Widget>) {
+        let widget = widget.as_ref();
+        if widget.parent().is_some() {
+            glib::g_critical!("AnimatedContainer", "Can't add an overlay that already has a parent");
+            return;
+        }
+        widget.set_parent(self);
+        self.imp().overlays.borrow_mut().push(widget.clone());
+        self.queue_allocate();
+    }
+
+    /// Take away an overlay added with [`add_overlay`](Self::add_overlay).
+    pub fn remove_overlay(&self, widget: &impl IsA<gtk::Widget>) {
+        let widget = widget.as_ref();
+        let mut overlays = self.imp().overlays.borrow_mut();
+        if let Some(n) = overlays.iter().position(|o| o == widget) {
+            overlays.remove(n);
+            drop(overlays);
+            widget.unparent();
+            self.queue_allocate();
+        }
+    }
+
+    /// The part of the container the scrolling view shows where children that scroll can
+    /// be seen: what sticky children cover is left out (see
+    /// [`Sticky::cover`](crate::Sticky::cover)). All of the container outside a scrolling
+    /// view.
+    pub fn visible_area(&self) -> Rect {
+        self.imp().visible_area(true)
     }
 
     /// Where a child is drawn right now.

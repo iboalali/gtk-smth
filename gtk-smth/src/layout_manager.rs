@@ -265,9 +265,87 @@ impl ChildTransform {
     }
 }
 
+/// Placement by the scroll position, like CSS `position: sticky`: a child that would
+/// scroll past the view's edge stays at a distance from it instead (pinned tabs, the
+/// header of a section). It is not animated: as the view scrolls the child stays put at
+/// once, while changes of its place (moves, opening, closing) still animate on top.
+///
+/// Distances are measured as the child's own position is: from where the content starts
+/// when the view is scrolled to its start (the container's padding included), so a child
+/// with `start` equal to its own position keeps its place on screen. In layout
+/// coordinates, before mirroring (`start` is the left edge; the container mirrors it for
+/// right to left). Outside a scrolling view it changes nothing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sticky {
+    /// The direction it sticks in (the view's scrolling direction).
+    pub orientation: gtk::Orientation,
+    /// Stays at least this far from the view's start edge (CSS `left` / `top`).
+    pub start: Option<f64>,
+    /// Stays at least this far from the view's end edge (CSS `right` / `bottom`).
+    pub end: Option<f64>,
+    /// It doesn't leave this span along `orientation` (from, to; layout coordinates), like
+    /// a CSS sticky box doesn't leave its containing block: the next section's header
+    /// pushes this one out.
+    pub within: Option<(f64, f64)>,
+    /// Children that scroll are hidden where it covers them, while it sticks: not drawn
+    /// under it (it may be see-through) and not hit by the pointer. The number is how far
+    /// past its far edge the hidden part reaches (the spacing to the next child, say);
+    /// from the view's edge to there nothing that scrolls shows. `None`: they scroll
+    /// under it, as in CSS.
+    pub cover: Option<f64>,
+}
+
+impl Sticky {
+    /// Stays at least `inset` from the view's start edge in `orientation`.
+    pub fn start(orientation: gtk::Orientation, inset: f64) -> Self {
+        Self { orientation, start: Some(inset), end: None, within: None, cover: None }
+    }
+
+    /// Stays at least `inset` from the view's end edge in `orientation`.
+    pub fn end(orientation: gtk::Orientation, inset: f64) -> Self {
+        Self { orientation, start: None, end: Some(inset), within: None, cover: None }
+    }
+
+    /// Kept inside a span (see [`within`](Self::within)).
+    pub fn within(self, from: f64, to: f64) -> Self {
+        Self { within: Some((from, to)), ..self }
+    }
+
+    /// Hides the children that scroll where it covers them (see [`cover`](Self::cover)).
+    pub fn covering(self, margin: f64) -> Self {
+        Self { cover: Some(margin), ..self }
+    }
+
+    /// How far a child with box `rect` is moved along its orientation while the view's
+    /// sticky edges are `lo` and `hi` (the view's edges, shifted inwards by the container's
+    /// padding).
+    pub(crate) fn offset(&self, rect: Rect, lo: f64, hi: f64) -> f64 {
+        let (pos, size) = match self.orientation {
+            gtk::Orientation::Horizontal => (rect.x, rect.w),
+            _ => (rect.y, rect.h),
+        };
+        let mut forward = self.start.map_or(0.0, |inset| (lo + inset - pos).max(0.0));
+        let mut back = self.end.map_or(0.0, |inset| (hi - inset - size - pos).min(0.0));
+        if let Some((from, to)) = self.within {
+            forward = forward.min((to - size - pos).max(0.0));
+            back = back.max((from - pos).min(0.0));
+        }
+        forward + back
+    }
+
+    /// The same in a mirror (right to left), for a container `width` wide.
+    pub(crate) fn mirrored(&self, width: f64) -> Self {
+        if self.orientation != gtk::Orientation::Horizontal {
+            return *self;
+        }
+        Self { start: self.end, end: self.start, within: self.within.map(|(a, b)| (width - b, width - a)), ..*self }
+    }
+}
+
 /// Where one child goes: its box (the size it is allocated, in the container's content
-/// box), a transform on top, its opacity, and its drawing order (higher on top; equal
-/// ones in child order). All of it is animated.
+/// box), a transform on top, its opacity, its drawing order (higher on top; equal ones
+/// in child order), and optionally placement by the scroll position ([`Sticky`]; sticky
+/// children are drawn above the others). All but the stickiness is animated.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChildPlacement {
     /// The child's box (it is allocated this size).
@@ -278,12 +356,19 @@ pub struct ChildPlacement {
     pub opacity: f64,
     /// Drawing order: higher on top.
     pub z: i32,
+    /// Placed by the scroll position (`None`: scrolls with the content).
+    pub sticky: Option<Sticky>,
 }
 
 impl ChildPlacement {
-    /// A plain box: no transform, opaque, drawing order 0.
+    /// A plain box: no transform, opaque, drawing order 0, scrolls with the content.
     pub fn new(rect: Rect) -> Self {
-        Self { rect, transform: ChildTransform::IDENTITY, opacity: 1.0, z: 0 }
+        Self { rect, transform: ChildTransform::IDENTITY, opacity: 1.0, z: 0, sticky: None }
+    }
+
+    /// Placed by the scroll position.
+    pub fn with_sticky(self, sticky: Sticky) -> Self {
+        Self { sticky: Some(sticky), ..self }
     }
 
     /// With this transform.
@@ -314,6 +399,11 @@ pub struct Arrangement {
     /// Snap scrolling in this direction: when scrolling stops, the view settles with a
     /// child's start edge on its start edge (like CSS `scroll-snap-align: start`).
     pub snap: Option<gtk::Orientation>,
+    /// The layout's drawing depends on the scroll position (a mask that fades the
+    /// children at the view's edges, decorations that stay in view): the container draws
+    /// again whenever the view scrolls. (Sticky children and overlays are placed again
+    /// anyway.)
+    pub follows_scroll: bool,
 }
 
 impl Arrangement {
@@ -473,6 +563,9 @@ pub struct ReorderContext<'a> {
     pub rtl: bool,
     /// The part of the container the scrolling view shows (all of it outside one).
     pub visible: Rect,
+    /// The part of `visible` where children that scroll show: what sticky children cover
+    /// is left out (see [`Sticky::cover`]).
+    pub scroll_area: Rect,
 }
 
 /// The default reorder rule: a drag takes the place of the child whose final box is under
@@ -540,6 +633,7 @@ pub(crate) trait DrawnChildren {
 /// Indices are into all children, in child order, as in [`ReorderContext`].
 pub struct DecorationContext<'a> {
     pub(crate) children: &'a dyn DrawnChildren,
+    pub(crate) container: &'a AnimatedContainer,
     /// Right to left.
     pub rtl: bool,
     /// The container's width.
@@ -564,10 +658,27 @@ impl DecorationContext<'_> {
         self.children.item(k)
     }
 
-    /// Where child `k` is drawn now (box, transform, opacity including a fade), or `None`
-    /// if it takes no space.
+    /// Where child `k` is drawn now (box, transform, opacity including a fade, and
+    /// whether it is sticky), or `None` if it takes no space.
     pub fn drawn(&self, k: usize) -> Option<ChildPlacement> {
         self.children.drawn(k)
+    }
+
+    /// The part of the container the scrolling view shows (all of it outside one).
+    pub fn visible(&self) -> Rect {
+        self.container.imp().visible_area(false)
+    }
+
+    /// The part of the view where children that scroll show: [`visible`](Self::visible)
+    /// minus what sticky children cover (see [`Sticky::cover`]).
+    pub fn scroll_area(&self) -> Rect {
+        self.container.imp().visible_area(true)
+    }
+
+    /// How far the content goes on past the view (before its start, after its end) in
+    /// `orientation`: what is scrolled out of sight. Zero outside a scrolling view.
+    pub fn scrolled_out(&self, orientation: gtk::Orientation) -> (f64, f64) {
+        self.container.imp().scrolled_out(orientation)
     }
 }
 
@@ -720,6 +831,7 @@ type MeasureFn = fn(&AnimatedLayoutManager, &LayoutChildren, gtk::Orientation, i
 type AllocateFn = fn(&AnimatedLayoutManager, &LayoutChildren, i32, i32) -> Arrangement;
 type NavigateFn = fn(&AnimatedLayoutManager, &NavigationContext, usize, Navigation) -> Option<usize>;
 type MarginsFn = fn(&AnimatedLayoutManager) -> (f64, f64);
+type MaskFn = fn(&AnimatedLayoutManager, &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)>;
 type PositionsFn = fn(&AnimatedLayoutManager, &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>>;
 
 /// The class structure of [`AnimatedLayoutManager`]: the virtual methods, filled in
@@ -749,6 +861,7 @@ pub struct AnimatedLayoutManagerClass {
     scroll_animated: Option<fn(&AnimatedLayoutManager) -> bool>,
     accessible_positions: Option<PositionsFn>,
     motion: Option<fn(&AnimatedLayoutManager) -> Option<LayoutMotion>>,
+    children_mask: Option<MaskFn>,
 }
 
 unsafe impl ClassStruct for AnimatedLayoutManagerClass {
@@ -917,6 +1030,15 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
     fn motion(&self) -> Option<LayoutMotion> {
         self.parent_motion()
     }
+
+    /// A mask over the children that scroll (not the sticky ones, nor a dragged child),
+    /// and how it applies (`gtk::Snapshot::push_mask`): edge fades where the content goes
+    /// on past the view, say. In container coordinates; asked for every frame drawn. Set
+    /// [`Arrangement::follows_scroll`] when it depends on the scroll position. Default
+    /// none.
+    fn children_mask(&self, cx: &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)> {
+        self.parent_children_mask(cx)
+    }
 }
 
 /// Chaining up to the parent class's implementation.
@@ -1022,6 +1144,11 @@ pub trait AnimatedLayoutManagerImplExt: AnimatedLayoutManagerImpl {
         (parent_class_of::<Self>().scroll_animated.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `children_mask`.
+    fn parent_children_mask(&self, cx: &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)> {
+        (parent_class_of::<Self>().children_mask.expect("vfunc"))(&manager_of(self), cx)
+    }
+
     /// The parent class's `motion`.
     fn parent_motion(&self) -> Option<LayoutMotion> {
         (parent_class_of::<Self>().motion.expect("vfunc"))(&manager_of(self))
@@ -1077,6 +1204,7 @@ unsafe impl<T: AnimatedLayoutManagerImpl> IsSubclassable<T> for AnimatedLayoutMa
         klass.scroll_animated = Some(|o| imp_of::<T>(o).scroll_animated());
         klass.accessible_positions = Some(|o, items| imp_of::<T>(o).accessible_positions(items));
         klass.motion = Some(|o| imp_of::<T>(o).motion());
+        klass.children_mask = Some(|o, cx| imp_of::<T>(o).children_mask(cx));
     }
 }
 
@@ -1167,6 +1295,10 @@ mod defaults {
         None
     }
 
+    pub(super) fn children_mask(_: &AnimatedLayoutManager, _: &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)> {
+        None
+    }
+
     pub(super) fn accessible_positions(_: &AnimatedLayoutManager, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
         default_accessible_positions(items)
     }
@@ -1196,6 +1328,7 @@ impl imp::AnimatedLayoutManager {
         klass.scroll_animated = Some(defaults::scroll_animated);
         klass.accessible_positions = Some(defaults::accessible_positions);
         klass.motion = Some(defaults::motion);
+        klass.children_mask = Some(defaults::children_mask);
     }
 }
 
@@ -1324,6 +1457,11 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
         positions
     }
 
+    /// A mask over the children that scroll.
+    fn children_mask(&self, cx: &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)> {
+        (class_of(self.upcast_ref()).children_mask.expect("vfunc"))(self.upcast_ref(), cx)
+    }
+
     /// The timing the layout asks for by default.
     fn motion(&self) -> Option<LayoutMotion> {
         (class_of(self.upcast_ref()).motion.expect("vfunc"))(self.upcast_ref())
@@ -1404,6 +1542,30 @@ mod tests {
         let t = ChildTransform { translate_x: 5.0, rotation: 20.0, skew_x: 3.0, origin_x: 0.25, ..ChildTransform::IDENTITY };
         assert_eq!(t.mirrored().mirrored(), t);
         assert_eq!(t.mirrored().rotation, -20.0);
+    }
+
+    #[test]
+    fn sticky_offsets_like_css() {
+        let h = gtk::Orientation::Horizontal;
+        let r = Rect::new(300.0, 0.0, 50.0, 30.0);
+        // Scrolled past it: kept `start` from the edge; not yet: where it is.
+        let s = Sticky::start(h, 10.0);
+        assert_eq!(s.offset(r, 400.0, 900.0), 110.0);
+        assert_eq!(s.offset(r, 100.0, 600.0), 0.0);
+        // Inside its span: pushed out at the span's end.
+        let s = Sticky::start(h, 0.0).within(300.0, 500.0);
+        assert_eq!(s.offset(r, 420.0, 900.0), 120.0);
+        assert_eq!(s.offset(r, 480.0, 900.0), 150.0, "no further than the span's end minus its size");
+        // At the end edge: moved back.
+        let s = Sticky::end(h, 0.0);
+        assert_eq!(s.offset(r, 0.0, 320.0), -30.0);
+        assert_eq!(s.offset(r, 0.0, 600.0), 0.0);
+        // Mirrored: the start inset becomes the end one, the span flips.
+        let m = Sticky::start(h, 5.0).within(0.0, 100.0).mirrored(1000.0);
+        assert_eq!((m.start, m.end, m.within), (None, Some(5.0), Some((900.0, 1000.0))));
+        // Vertical ones don't mirror.
+        let v = Sticky::start(gtk::Orientation::Vertical, 5.0);
+        assert_eq!(v.mirrored(1000.0), v);
     }
 
     /// A 3 × 2 grid of 100 × 50 cells with 10 between, the last row one short.
