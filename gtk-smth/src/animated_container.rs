@@ -37,6 +37,12 @@
 //! while the others close the gap. If the same widget is added back before it is gone, it
 //! continues from where the ghost is, with the ghost's speed.
 //!
+//! Reduced motion (`motion::level` is `Reduced`): nothing moves. A child that changes place,
+//! size or transform leaves a ghost where it was (fading out, not shrinking) and fades in at
+//! its new place, already laid out there; new children fade in, removed and filtered-out
+//! ones fade out. Ghosts are textures rendered once, and only for children in view. With
+//! animations off everything changes at once.
+//!
 //! Size modes (`SizeMode`), position always comes from the allocation transform:
 //! - `Clip`: a child is allocated once at its final size (or the larger of old and new
 //!   while it shrinks) and its size animates as a rounded clip. Frames do no layout inside
@@ -3150,9 +3156,13 @@ glib::wrapper! {
     /// [`FeaturedLayout`](crate::FeaturedLayout), [`PaneLayout`](crate::PaneLayout) or an
     /// app's own). Inserting, removing, moving, re-spanning, hiding, filtering or sorting
     /// children, changing the layout's settings and swapping the layout all animate on
-    /// springs, and a change mid-flight turns the children towards their new places
-    /// keeping their speed. With reduced motion or animations off
-    /// ([`motion::level`](crate::motion::level)) children go straight to their places.
+    /// springs (or a timed curve, [`set_timed`](Self::set_timed)), and a change mid-flight
+    /// turns the children towards their new places keeping their speed. It follows
+    /// [`motion::level`](crate::motion::level): at reduced motion nothing moves, children
+    /// crossfade (a picture of the old place fades out while the child fades in at the new
+    /// one; new children fade in, removed and filtered-out ones fade out); with animations
+    /// off they go straight to their places. Time starts with the first frame that shows a
+    /// change, so a slow frame (building the new children, say) doesn't skip the start.
     ///
     /// It works like `GtkFlowBox`: every child is wrapped in an [`AnimatedContainerItem`]
     /// (methods take the app's widget or its item); the child order is the layout order and

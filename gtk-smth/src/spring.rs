@@ -7,14 +7,16 @@
 //! position and speed: a click in the middle of an animation turns the value towards the
 //! new target without a jolt. Each segment keeps its own spring parameters, so changing
 //! the parameters only affects later retargets. [`AnimatedContainer`](crate::AnimatedContainer)
-//! runs on exactly these springs.
+//! runs on exactly these springs. For a fixed duration and an easing curve instead, see
+//! [`timed`](crate::timed): the same three levels on a timed curve.
 //!
 //! Three levels:
 //!
 //! - [`Spring`]: one number, one segment at a time; the building block.
 //! - [`SpringValue`]: a value of any [`Animatable`] type (a number, a point, a rect, a
 //!   colour, a transform), stepped by time you pass in. For custom-drawn canvases that
-//!   already have a frame clock callback driving many values, and for tests.
+//!   already have a frame clock callback driving many values, and for tests;
+//!   [`AnimationClock`](crate::motion::AnimationClock) gives that time from the frame clock.
 //! - [`SpringAnimation`]: a [`SpringValue`] driven by a widget's frame clock, with
 //!   callbacks on every change and when it settles, following [`motion::level`]
 //!   (reduced motion and disabled animations jump to the target).
@@ -56,7 +58,7 @@ use crate::layout_manager::{ChildTransform, Rect};
 /// A spring's physical parameters: damping ratio, mass and stiffness.
 ///
 /// A damping ratio below 1 overshoots and bounces, 1 is critically damped (the fastest
-/// without overshoot), above 1 creeps in. See [`motion::Preset`]
+/// without overshoot), above 1 creeps in. See [`motion::Preset`](crate::motion::Preset)
 /// for named ones.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpringParams {

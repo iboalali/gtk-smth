@@ -20,8 +20,16 @@
 //!   ([`spring::SpringValue`]) stepped by time for custom-drawn canvases, or driven by a
 //!   widget's frame clock ([`spring::SpringAnimation`]), for one number or several
 //!   ([`spring::Animatable`]), with retargeting that keeps position and velocity.
-//! - [`motion`] has named spring presets (including Material 3's) and the one switch
-//!   that follows `gtk-enable-animations` and `gtk-interface-reduced-motion`.
+//! - [`timed`] has timed curves next to the springs: cubic Béziers and paths, Material 3's
+//!   easing (the emphasized curve as Android's path) and CSS's, on a value stepped by hand
+//!   ([`timed::TimedValue`]) or on a frame clock ([`timed::TimedAnimation`]), retargeted
+//!   additively so nothing jumps. The container and [`ListAnimator`] can run on one
+//!   instead of their springs.
+//! - [`motion`] has named presets (Material 3's springs, easing curves and durations), the
+//!   one switch that follows `gtk-enable-animations` and `gtk-interface-reduced-motion`
+//!   (at reduced motion the container and [`ListAnimator`] crossfade instead of moving),
+//!   and [`motion::AnimationClock`], the frame time everything runs on: it starts with the
+//!   first frame that shows a change, so a slow first frame doesn't skip the start.
 //! - [`FastLabel`] is a measuring stick for text cost, not a label to ship.
 //!
 //! # Plain GTK
@@ -104,7 +112,7 @@
 //! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel`,
 //! `SmthListAnimator`, `SmthListAnimatorModel`, and the
 //! enums and flags `SmthAnimatedContainerSizeMode`, `SmthTileLayoutKind`,
-//! `SmthLayoutFeatures`. Call [`init`] (or each type's `static_type()`) before building
+//! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
 //! a `.ui` file that names them. The CSS nodes are `animatedcontainer`,
 //! `animatedcontaineritem` and `listanimator`.
 //!

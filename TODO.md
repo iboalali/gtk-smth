@@ -149,7 +149,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       `ChildTransform`, an app's own). Retargeting keeps position and velocity; settling
       by a precision per value. Demo: `springs` (boxes on a `DrawingArea`, zoom with
       Ctrl+scroll or a pinch)
-- [ ] **Motion presets and reduced motion.** Named spring and easing presets (including
+- [x] **Motion presets and reduced motion.** Named spring and easing presets (including
       Material 3's standard/emphasized springs and 150/300/450 ms emphasized easing, so
       Linux apps can match their Android versions), and one switch that follows
       `gtk-enable-animations` and `gtk-interface-reduced-motion` (crossfade or instant)
@@ -161,19 +161,25 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
         name, so it works at the library's `v4_14` feature level), with
         `connect_level_changed`. The container and `SpringAnimation` move only at `Full`
         and otherwise jump; an app's own drawing can crossfade at `Reduced`
-  - [ ] Easing presets (Material 3's emphasized, emphasized decelerate/accelerate and
-        standard curves at 150/300/450 ms): needs a timed animation type next to the
-        springs (cubic Bézier and Material's path-based emphasized curve, and an answer for
-        retargeting a timed curve mid-flight, which springs don't need). Left open to keep
-        the spring API small
-  - [ ] Crossfade instead of jumping in the container at `Reduced` (moves are instant
-        now; fades of removed and filtered children could stay)
-- [ ] **Frame-pacing guard.** An animation started in a slow frame (one that builds many
-      widgets or decodes pictures) must not jump: start timing from the first presented
-      frame. (The container and `SpringAnimation` already start their clock at the first
-      tick after a change, not at the change, so a gap before the first frame doesn't
-      count; a slow first frame still does, because the second tick's frame time includes
-      it.)
+  - [x] Easing presets and a timed animation type, `gtk_smth::timed`: `Easing` (cubic
+        Béziers and multi-piece paths, solved exactly; Material 3's standard, emphasized as
+        Android's path, accelerate/decelerate; legacy and CSS), `TimedValue<T>`,
+        `TimedAnimation<T>`; `motion::EasingPreset`, `motion::DurationToken` (50–1000 ms).
+        Retargeting is additive (see findings). The container and `ListAnimator` take a
+        timed curve instead of their springs (`set_timed`, `timed-duration`,
+        `timed-easing`)
+  - [x] Crossfade instead of jumping in the container at `Reduced`: moved children
+        crossfade from a picture of the old place to the child at the new one, insertions
+        fade in, removals and filter changes fade out; `ListAnimator` crossfades moved rows
+        the same way. `MotionKind::Effect` lets an app's own fades run at `Reduced`
+- [x] **Frame-pacing guard.** An animation started in a slow frame (one that builds many
+      widgets or decodes pictures) must not jump: time starts with the first frame that
+      shows the change. `motion::AnimationClock` (used by `SpringAnimation`,
+      `TimedAnimation`, `AnimatedContainer` and `ListAnimator`, public for apps that step
+      values by hand) counts the two frame intervals after a start as at most one refresh
+      interval each. Tests simulate a 300 ms first frame (and check that the test would see
+      the jump with the guard off); the `springs` demo has a "Slow start" and a "Guard"
+      switch, the tile demos and `long-list` take `PROTO_SLOW_FIRST_FRAME`
 - [ ] **A test layout like a tab strip:** variable-width items in groups, a live drag
       where the others glide into their slots, open/close/pin animated, scrolling when
       too many
@@ -352,6 +358,75 @@ gliding out of the way in a long list, rows with live content while they move in
 of view, or `GtkBuilderListItemFactory` templates. Open questions for the owner: whether
 any app needs one of those; whether relying on allocating GTK's row widgets from outside
 is acceptable (an upstream GTK API for item animations would make it safe)
+
+## Findings from timed curves, reduced motion and frame pacing
+
+- **Material 3's values, checked against official sources** (2026-12-03): AndroidX
+  `compose/material3/.../tokens/MotionTokens.kt` (durations, easing Béziers),
+  `StandardMotionTokens.kt` / `ExpressiveMotionTokens.kt` and `MotionScheme.kt` (springs),
+  the Android framework's `core/res/res/interpolator/*.xml` (standard, emphasized
+  accelerate/decelerate as control points; `emphasized.xml` and
+  `fast_out_extra_slow_in.xml` as the path), material-web's `v0_192/_md-sys-motion.scss`.
+  The spring presets added earlier were right; only the note about expressive effects was
+  wrong (the expressive scheme has its own effects tokens, with the standard values).
+  material-components-android's generated `tokens.xml` (token version 34.0.0) differs on
+  two curves, emphasized accelerate `(0.3, 0, 0.8, 0.2)` and emphasized decelerate
+  `(0.1, 0.7, 0.1, 1)`; AndroidX (token version 41.1.19), the framework and material-web
+  agree on `(0.3, 0, 0.8, 0.15)` and `(0.05, 0.7, 0.1, 1)`, which the library uses.
+- **Emphasized is a path, not a Bézier.** Android defines it as two cubic pieces
+  (`M 0,0 C 0.05, 0, 0.133333, 0.06, 0.166666, 0.4 C 0.208333, 0.82, 0.25, 1, 1, 1`);
+  Compose's `EasingEmphasizedCubicBezier` is `(0.2, 0, 0, 1)`, the same as standard, a
+  single-Bézier stand-in. `Easing::EMPHASIZED` is the path. Android's `PathInterpolator`
+  samples a path into a table and interpolates; the library solves each piece for the
+  time (Newton, bisection as fallback), within 0.002 of a dense sampling.
+- **Retargeting a timed curve: additive**, like UIKit. Restarting from the current value
+  with a fresh curve (CSS transitions, Compose's `tween`, which ignores the initial
+  velocity) jolts: the speed drops to the new curve's start. Switching to a spring keeps
+  the speed but drops the duration and easing the design asked for. Additive keeps both:
+  the running curve finishes, a new one over the full duration adds the difference of
+  the targets. Position is always continuous; speed is continuous for every curve that
+  starts at rest (all of Material's but the decelerating ones), and a decelerating curve
+  adds its own starting speed, as it would from rest. Two retargets in one frame are
+  exactly one curve; it arrives one duration after the last retarget. More than eight
+  running curves on one number (a drag) fold into one from the current value, carrying the
+  speed on in a term that fades out over the duration (`v·d·τ(1−τ)²`: the speed at the
+  start, nothing at the end). The same term carries the speed when a value switches from a
+  spring to a timed curve; the other way a spring simply starts with the speed.
+- **Reduced motion crossfades.** At `Reduced` the container leaves a picture where a
+  child was (fading, not shrinking) and lays the child out at its new place, fading in; a
+  child that moves again mid-fade leaves a picture at its current opacity and starts its
+  fade-in again from nothing (nothing was shown at the new place). Insertions fade in,
+  removals and filter changes fade out. A dragged child still follows the pointer (direct
+  manipulation, not motion) and crossfades into its slot when dropped. A change of the
+  container's width that changes the arrangement (a grid's column count) crossfades too;
+  a plain resize changes at once, as at full motion. `ListAnimator` crossfades moved rows
+  from the pictures it already takes before each change. Pictures are textures rendered
+  once, and only for children in view (`visible_rect`), so a layout swap of a long
+  container costs one texture per visible child in the frame of the change.
+- **Effects at reduced motion.** `SpringAnimation` used to jump at `Reduced` unless
+  `follow_motion` was off, which also made it run with animations off. `MotionKind::Effect`
+  runs at `Reduced` and jumps when animations are off: what an app's own crossfade needs.
+- **Frame pacing.** After something starts, `AnimationClock` counts each of the next two
+  frame intervals as at most one refresh interval (`gdk_frame_clock_get_refresh_info`,
+  60 Hz if unknown): one covers the frame the change was made in, one the frame it was
+  first drawn in (an event handler starts before a frame, a layout pass during one). Like
+  Android's `ValueAnimator`, which moves its start time past a slow first frame. Other
+  animations on the same clock (in the same container) hold still during the stall instead
+  of jumping. A slow frame later in an animation still counts: that is real time passing.
+  The container and `ListAnimator` started their clock on the tick after the change, so
+  their first two frames both showed the start; they now take the base from the layout
+  frame.
+- **Cost.** The container and `ListAnimator` evaluate each number through a spring or timed
+  enum now. Before (b0763f0) and after, interleaved, 6 rounds, headless GNOME Shell, CPU ms
+  per frame, median (min–max): `tiles-prototype` (`PROTO_SEED=7 PROTO_BENCH=6`, system
+  Pango) 5.86 (5.75–6.03) before, 5.99 (5.90–6.27) after; `long-list` list
+  (`PROTO_BENCH=8`) 4.97 (4.81–5.16) → 4.90 (4.77–5.03); grid 8.51 (7.81–8.96) → 8.47
+  (7.84–8.82). The lists show no change; the tiles may be ~0.1 ms (2 %) slower (after was
+  higher in 4 of 6 pairs, the ranges overlap; the machine shares its CPU with a VM). Not
+  chased further yet.
+- **Tests and theme reloads.** Setting `gtk-interface-reduced-motion` reloads the theme,
+  which may resize rows and labels; at reduced motion that resize is itself a crossfade,
+  so the tests wait for it to pass before changing anything.
 
 ## Animation features
 

@@ -1360,7 +1360,11 @@ glib::wrapper! {
     /// ```
     ///
     /// Moves follow [`motion::level`]: at reduced motion rows go straight to their places
-    /// and only fade in and out; with animations off nothing animates.
+    /// and crossfade there (a picture of the old place fades out while the row fades in),
+    /// new rows fade in and removed ones fade out; with animations off nothing animates.
+    /// The moves run on a spring ([`set_spring`](Self::set_spring)) or a timed curve
+    /// ([`set_timed`](Self::set_timed)); time starts with the first frame that shows a
+    /// change.
     ///
     /// How a row is moved: the list view's own row widget gets a transform, so its
     /// selection background, focus ring and click area move with it. Removed rows and rows

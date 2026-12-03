@@ -22,6 +22,50 @@ bumps the patch version.
   puts between the list view and its model, so it hears of each change first.
 - The `long-list` demo: 5000 rows in a list or grid view with filter, sort, shuffle, live
   changes while scrolling, sections, and a benchmark against the stock list view.
+- `gtk_smth::timed`: timed animations next to the springs. `Easing` (cubic Béziers and
+  multi-piece paths, solved exactly) with Material 3's curves (standard, standard
+  accelerate / decelerate, emphasized as Android's two-piece path, emphasized accelerate /
+  decelerate; values checked against AndroidX, the Android framework and material-web),
+  Material's legacy curves and CSS's; `TimedParams`, `Timed` (one number), `TimedValue<T>`
+  (stepped by hand) and `TimedAnimation<T>` (on a frame clock), for any `Animatable`.
+  Retargeting mid-flight is additive: the running curve finishes and a new one adds the
+  difference, so neither position nor speed jumps, and it arrives one duration after the
+  last retarget.
+- `motion`: `EasingPreset` (a GObject enum, `SmthEasingPreset`), `DurationToken`
+  (Material 3's 50–1000 ms), `Curve` (a spring or a timed curve), `MotionKind` (an
+  `Effect` such as a fade still runs at reduced motion) and `AnimationClock`, the
+  animation time from a frame clock for values stepped by hand.
+- Frame pacing: time starts with the first frame that shows a change. A slow first frame
+  (building many widgets, decoding a picture) no longer makes an animation skip its start,
+  in `SpringAnimation`, `TimedAnimation`, `AnimatedContainer` and `ListAnimator` (and in an
+  app's own drawing on `AnimationClock`).
+- `AnimatedContainer` and `ListAnimator` can run on a timed curve instead of their springs:
+  `set_timed`, `timed`, and the `timed-duration` (ms) and `timed-easing` properties;
+  `AnimatedContainer::curve`. A retarget from a spring onto a timed curve or back keeps the
+  position and speed.
+- `SpringAnimation::set_kind` / `kind` and the same on `TimedAnimation`.
+- `Spring::moving` is public (a spring at a value with a speed, heading for a target), like
+  `Timed::moving`.
+- The `springs` demo has a Curves page (every easing preset plotted and played, sent back
+  mid-flight with a click) and, on both pages, a slow first frame on purpose and a switch
+  for the frame-pacing guard. The tile demos and `long-list` take `PROTO_TIMED`,
+  `PROTO_SLOW_FIRST_FRAME` and `PROTO_REDUCED_MOTION`.
+
+### Changed
+
+- At reduced motion `AnimatedContainer` crossfades instead of jumping: a child that changes
+  place or size leaves a picture of where it was that fades out while it fades in at the
+  new place; insertions fade in, removals and filtered-out children fade out (none of them
+  grow or shrink). `ListAnimator` does the same for rows that move (it already only faded
+  insertions and removals). With animations off both still change at once.
+- The pictures of removed children in `AnimatedContainer` are textures rendered once, as in
+  `ListAnimator`, instead of render nodes replayed every frame; only children that can be
+  seen get one.
+- `AnimatedContainer` and `ListAnimator` start their clock at the frame that first shows a
+  change; the next frame is one frame further instead of showing the start again.
+- The docs of `motion::Preset`: Material 3's expressive scheme has effects springs of its
+  own, with the same values as the standard ones (checked against AndroidX); the values
+  themselves were right.
 
 ## 0.1.0 — 2026-12-02
 

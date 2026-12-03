@@ -15,8 +15,8 @@ A Cargo workspace:
 
 | Path | What |
 |---|---|
-| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`); motion presets and reduced motion (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
-| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes and springs demos, a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
+| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
+| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
 | [shared-elements.md](shared-elements.md) | Research for shared element transitions |
 
@@ -59,6 +59,26 @@ zoom.set_precision(0.0005);
 zoom.connect_value_changed(glib::clone!(#[weak] drawing_area, move |_| drawing_area.queue_draw()));
 zoom.animate_to(2.0); // again mid-flight: it turns around, keeping its speed
 ```
+
+A timed curve works the same way, for transitions a design specifies by duration and easing
+(Material 3's tokens are in `gtk_smth::motion`). The container and `ListAnimator` can run
+on one too, instead of their springs:
+
+```rust
+use gtk_smth::motion::DurationToken;
+use gtk_smth::timed::{Easing, TimedAnimation, TimedParams};
+
+let emphasized = TimedParams::new(DurationToken::Long2.seconds(), Easing::EMPHASIZED);
+let offset = TimedAnimation::new(&drawing_area, 0.0_f64);
+offset.set_params(emphasized);
+offset.animate_to(240.0); // a new target mid-flight adds a curve on top: no jump, no jolt
+container.set_timed(Some(emphasized)); // or `timed-duration` / `timed-easing` in a .ui file
+```
+
+Everything follows the desktop's motion settings: with reduced motion the container and
+`ListAnimator` crossfade instead of moving, with animations off they change at once. Time
+starts with the first frame that shows a change, so a slow first frame (building many
+widgets, decoding a picture) doesn't make an animation skip its start.
 
 A long list stays a stock `GtkListView` (or `GtkGridView`), so GTK keeps creating widgets
 only for the visible rows, scrolling, selecting and reporting it to screen readers;
@@ -448,12 +468,13 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | Hidden children take no space | done; tested hiding and showing mid-animation, and hiding the focused child |
 | Right-to-left: layout mirrors | done; tested with drag, keyboard reordering (Left moves forward) and switching direction mid-run |
 | relm4 factory parent (`FactoryView`), `#[watch]`able properties | done, `tiles-relm4` |
-| GObject properties (`layout`, `size-mode`, `spring-*`, `time-scale`; `columns`, `homogeneous`, spacing and children per line on the layout object; `column-span`, `row-span`, `featured` per item) with notify, `.ui` / `GtkBuildable` support (a layout object inside `<property name="layout">`), bindings | done; tested from a `.ui` file and with bindings |
+| GObject properties (`layout`, `size-mode`, `spring-*`, `timed-duration`, `timed-easing`, `time-scale`; `columns`, `homogeneous`, spacing and children per line on the layout object; `column-span`, `row-span`, `featured` per item) with notify, `.ui` / `GtkBuildable` support (a layout object inside `<property name="layout">`), bindings | done; tested from a `.ui` file and with bindings |
 | Children wrapped in an item widget, like `GtkFlowBoxChild`: focusable, Enter/Space emit `child-activated` | done |
 | Accessible roles (`list` / `list-item` by default; the layout decides, and they change with it while shown), position in set (layouts with list semantics), key shortcuts; keyboard reordering (Alt+Shift+arrows, Home, End) through a `reorder` signal, announced | done; checked over AT-SPI |
 | Scroll a focused child into view (its final place, also while it moves) | done |
 | Proper size measurement (height-for-width; no child below its minimum) | done; works in a box, a window, a pane |
 | Removal animation (a picture of the child fades out; adding it back mid-fade turns it around) | done, also through relm4's factory |
+| Motion settings (`gtk-enable-animations`, `gtk-interface-reduced-motion`): reduced motion crossfades (a picture of the old place fades out while the child fades in at the new one; insertions, removals and filtering fade), animations off changes at once; springs or a timed curve (Material 3's easing and durations); a slow first frame doesn't skip the start | done; tested, also in `ListAnimator` |
 | Selection like `GtkFlowBox`: `selection-mode` (none, single, browse, multiple), `selected-children`, select / unselect / select-all / unselect-all, `selected-children-changed`, `child-activated`, `activate-on-single-click`; Ctrl/Shift click; keyboard (arrows, Home/End, Page Up/Down, Shift extends, Ctrl moves only, Ctrl+Space, Ctrl+A, Shift+Ctrl+A); `:selected` | done; ported from GTK 4.22's `gtkflowbox.c`; tested through moves, reorders, removal and re-adding, hidden children and right to left |
 | Rubber band selection (stock `rubberband` CSS node, Shift adds, Ctrl toggles, Escape cancels, autoscroll past the view's edge) | done; by area like `GtkGridView` rather than `GtkFlowBox`'s child-order range (see below) |
 | Accessible selection: `selected` / `selectable` on items, `multiselectable` on the container | done; checked over AT-SPI. The AT-SPI `Selection` interface is not possible: GTK implements it only for its own widget types |

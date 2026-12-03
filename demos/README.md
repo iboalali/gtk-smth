@@ -2,7 +2,7 @@
 
 The demo apps of the [gtk-smth library](../gtk-smth/) (crate `gtk-smth-demos`, in the
 repository's Cargo workspace): a tile demo that animates layout changes with springs, a
-panes demo, a springs demo on a cairo canvas, and three small Pango programs
+panes demo, a springs-and-curves demo on cairo canvases, and three small Pango programs
 that measure the cost of re-laying out text and check the
 [Pango fork](https://github.com/iboalali/pango)'s shaping cache for correctness. They use
 stock GTK 4, libadwaita and Pango through gtk-rs, so they run against either the system
@@ -36,7 +36,7 @@ cards come from.
 | `panes` | `PaneLayout` in an `AnimatedContainer` ([src/bin/panes.rs](src/bin/panes.rs)), a layout far from tiles: two to four panes side by side that become a horizontal, snap-scrolling row, one view wide, when the view is too narrow (**Narrow** squeezes it). **+** opens a pane, ✕ closes one, the arrows (or Alt+Shift+←/→) move the focused pane; the drop-down swaps the same container to Grid or List and back. All of it animates. |
 | `tiles-model` | `AnimatedContainer` driven by a `gio::ListStore` of `TileObject`s through `bind_model`, for apps without relm4 ([src/bin/tiles-model.rs](src/bin/tiles-model.rs)). Every button changes the store: shuffle and sort (one `splice`), move the first card to the end (remove + insert), insert, remove the selected. Spans are object properties bound to the items. Keyboard reordering and dragging (the container's, `reorderable`) move the item in the store, through `reorder`. The search field and sort drop-down use a `GtkFilterListModel` over a `GtkSortListModel` over the store, as `GtkFlowBox` wants it with a model. |
 | `long-list` | A long list (5000 rows) in a stock `GtkListView` or `GtkGridView`, animated from outside by `ListAnimator` ([src/bin/long-list.rs](src/bin/long-list.rs)). GTK does the virtualization, recycling, scrolling, selection (multiple, rubber band), sections and accessibility. The model chain is an app's: `gio::ListStore` → `GtkSortListModel` (drop-down; **Sections** by hundreds) → `GtkFilterListModel` (search field) → `GtkMultiSelection`. **+** inserts near the top of the view, the bin removes the selected rows, ✕ on a row removes it, **Shuffle** is one `splice`, **Live** inserts and removes near the view every 300 ms (also while scrolling), **List / Grid** swaps the view, a narrower window changes the grid's column count (animated), **Animate** off shows the stock list view, **Slow** runs at 20%. |
-| `springs` | Springs without a container ([src/bin/springs.rs](src/bin/springs.rs)), on a cairo `DrawingArea`: click and six boxes spring to a ring around the point, each a little softer than the one before; click again while they move and they turn towards the new point keeping their speed (`SpringValue<graphene::Point>`s stepped from one tick callback). Ctrl+scroll, a pinch, or Ctrl+plus/minus/0 spring the zoom (`SpringAnimation<f64>` on the area's frame clock). The drop-down picks the spring from `motion::Preset` (Material 3's included), **Slow** runs at 20%; with reduced motion or animations off everything jumps. |
+| `springs` | Springs without a container ([src/bin/springs.rs](src/bin/springs.rs)), on a cairo `DrawingArea`: click and six boxes spring to a ring around the point, each a little softer than the one before; click again while they move and they turn towards the new point keeping their speed (`SpringValue<graphene::Point>`s stepped from one tick callback). Ctrl+scroll, a pinch, or Ctrl+plus/minus/0 spring the zoom (`SpringAnimation<f64>` on the area's frame clock). The drop-down picks the spring from `motion::Preset` (Material 3's included). The **Curves** page plots every easing preset (`motion::EasingPreset`: Material 3's standard and emphasized curves, the emphasized one as Android's two-piece path, legacy and CSS) with a dot running along the curve and a box along a track; **Play** sends them all across, a click sends one back, also mid-flight (the retarget adds a curve on top: no jump), and the drop-down picks the duration (`motion::DurationToken`). On both pages **Slow** runs at 20%, **Slow start** makes the first frame of each animation take 300 ms (like a frame that builds many widgets) and **Guard** switches the frame-pacing guard: on, the animation still starts from its beginning; off, it skips the first 300 ms. With reduced motion or animations off everything jumps. |
 
 What to try:
 
@@ -161,7 +161,10 @@ To compare the two parts of the Pango change separately, switch one off with
 | `PROTO_LAYOUTS=<file.mp4>` | `tiles-prototype`: swaps the container through every layout in the drop-down (Flow and the ring included), selecting three cards in turn on the ring so it turns (once mid-turn), and prints each layout's roles and features. With `PROTO_CAPTURE`, saves each swap mid-animation and settled. |
 | `PROTO_PANES=<file.mp4>` | `panes`: opens and closes panes, reorders one, squeezes the view into the row, scrolls to a focused pane, lets go between two (it snaps), swaps to Grid and back and widens again, printing the boxes and the scroll position after each step. With `PROTO_CAPTURE`, saves PNGs of each step. |
 | `PROTO_SPRINGS=<file.mp4>` | `springs`: clicks (the second one mid-flight), zooms in and back out mid-flight, sends the boxes while zoomed out, printing box 1's position and velocity around each retarget, and quits. With `PROTO_CAPTURE`, saves PNGs. `PROTO_SPRINGS=-` runs it without a video: the recorder writes an idle stretch's frames in one go when drawing resumes, which stalls the frame clock for a moment, so take PNGs from a run without it. |
-| `PROTO_REDUCED_MOTION=1` | `springs`: asks GTK for reduced motion first (GTK ≥ 4.20); everything jumps. |
+| `PROTO_CURVES=<file.mp4>` | `springs`: the curves page; plays every curve, sends the emphasized one back at about 40 % of its time, prints the linear curve's progress after the first frames (the time that counted) and value and speed around the retarget, and quits. `-` for no video; `PROTO_CAPTURE` saves PNGs. |
+| `PROTO_REDUCED_MOTION=1` | Asks GTK for reduced motion first (GTK ≥ 4.20): in `springs` everything jumps; in the tile demos and `long-list` the container and the list animator crossfade instead of moving. |
+| `PROTO_TIMED=<ms>[,<easing>]` | The tile demos (`AnimatedContainer`) and `long-list` (`ListAnimator`) run on a timed curve instead of their springs; the easing is a preset's label in lower case with dashes (`emphasized`, the default, `standard`, `standard-decelerate`, `ease-in-out`, ...). |
+| `PROTO_SLOW_FIRST_FRAME=<ms>` | The first frame of each animation sleeps that long after painting (`springs`, the tile demos, `long-list`), like a frame that builds many widgets; `PROTO_PACING_GUARD=0` turns the frame-pacing guard off to see the jump it prevents. Not for benchmarks. |
 | `PROTO_A11Y_CYCLE=<seconds>` | `panes`: the next layout every few seconds (Panes, Grid, List, ...), for watching the roles change in an AT-SPI client. |
 | `PROTO_SELECTION_MODE=none\|single\|browse\|multiple` | `tiles-prototype`: start in that selection mode (default multiple). |
 | `PROTO_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step prints whether the container matches the store. |
@@ -502,10 +505,17 @@ picking by the drawn shape and its own navigation; features turned off (selectio
 band, reordering); roles changing while shown and after leaving the window; `FlowLayout`
 against a real `GtkFlowBox` at three widths, homogeneous or not; `PaneLayout` turning into
 a row, scrolling to focus sideways, snapping and back; a `SpringAnimation` on a real frame
-clock, retargeted, unmapped and dropped; reduced motion making the container and springs
-jump). The unit tests
+clock, retargeted, unmapped and dropped, and the same for a `TimedAnimation`; reduced
+motion making the container crossfade and springs jump, effects still run; the container on
+a linear timed curve, checked against the curve every frame; a 300 ms first frame for
+`SpringAnimation`, `TimedAnimation` and the container, each also run with the guard off to
+show the test would catch the jump; `gtk-smth/tests/list_animator.rs` does the same for
+`ListAnimator`). The unit tests
 also cover the default navigation, transforms (matrix round trip, pivots, mirroring), the
-`GtkFlowBox` port and the pane arithmetic. Every widget test also fails on any GTK warning
+`GtkFlowBox` port, the pane arithmetic, the easing curves (exact ends, monotonic, against a
+densely sampled Bézier, slopes), additive retargeting (no jump or jolt, on time, folding
+after eight curves), switching between a spring and a timed curve, Material 3's values and
+the animation clock with a simulated slow first frame. Every widget test also fails on any GTK warning
 or critical. Clicks and rubber bands go through the same
 code as the gestures (`script_click`, `script_rubberband_*`; GTK 4 can't synthesize
 pointer events). It needs a display and skips itself without one.
