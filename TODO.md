@@ -184,17 +184,23 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       where the others glide into their slots, open/close/pin animated, scrolling when
       too many. `TabStripLayout` and `TabGroup`, `tabs` demo, `gtk-smth/tests/tab_strip.rs`;
       the interface changes it needed are in the findings below
-  - [ ] Pinned tabs that stay in view while the others scroll (libadwaita puts them in a
-        box of their own); needs placement by scroll position that doesn't animate (see
-        findings)
-  - [ ] Edge fades and "needs attention" marks at the strip's scrolled edges (a mask over
-        the children: a `snapshot_above` or mask hook)
-  - [ ] Dragging a tab into another strip with a live placeholder that grows and follows
-        the pointer (libadwaita does); today the demo inserts on drop. Part of drags
-        between containers (above)
+  - [x] Pinned tabs that stay in view while the others scroll: sticky placement in the
+        layout interface (`Sticky`, like CSS `position: sticky`), see "Findings from the
+        tab strip, round two"
+  - [x] Edge fades and "needs attention" marks at the strip's scrolled edges
+        (`children_mask`, overlays, `AnimatedContainerItem:needs-attention`)
+  - [x] Dragging a tab into another strip with a live placeholder that grows and follows
+        the pointer (`begin_drop` / `drop_motion` / `finish_drop` / `cancel_drop`; the
+        demo does it between windows)
+  - [x] Timing like libadwaita: 200 ms (250 ms for reorders) of `ease`, through the
+        layout's own motion (`LayoutMotion`); an app's spring or curve still wins
   - [ ] Dragging a group header moves the whole group; dragging a tab into or out of a
         group (today a grouped tab drags inside its group, and joins or leaves through the
-        API)
+        API). Not wanted for now (owner, 2026-12-03); left open
+  - [ ] The source side of a drag out: libadwaita closes the gap in the strip the tab
+        left while the drag goes on; here the tab leaves when the drag starts (the demo
+        closes it), which is the same picture except that the source strip doesn't scroll
+        back by half a tab
 
 ## Findings from the library split
 
@@ -446,7 +452,8 @@ is acceptable (an upstream GTK API for item animations would make it safe)
 - **Decided by the owner (2026-12-03)** on this round's open questions:
   - Drag to reorder keeps the reorder spring when a timed curve is set (the children
     making room and the drop follow the pointer). Kept; documented on `set_timed`, the
-    `timed-duration` property and in the README.
+    `timed-duration` property and in the README. A layout's own motion (the tab strip,
+    like libadwaita) times its drags; see "Findings from the tab strip, round two".
   - At reduced motion a re-layout caused only by a resize switches at once; model
     changes still crossfade (see "Reduced motion crossfades" above). Done, tested in the
     container and `ListAnimator`.
@@ -484,8 +491,9 @@ interface didn't have, and what changed:
   filter and the layout's hiding don't overwrite each other.
 - **One role for every child.** A group header among tabs is a button with an `expanded`
   state. **New: `child_accessible_role_for(item)`** (default the old
-  `child_accessible_role`). Two limits: positions in the set (`LIST_SEMANTICS`) count
-  every shown child, headers included ("tab 4 of 13" when one of them is a header); and a
+  `child_accessible_role`). Two limits: positions in the set (`LIST_SEMANTICS`) counted
+  every shown child, headers included ("tab 4 of 13" when one of them is a header; fixed
+  in round two: `accessible_positions`); and a
   role change gives the item a new accessible object, so properties the app set before
   are gone (the demo sets the header's label after `set_group_header`).
 - **Children appeared and left one way.** A new child grew down from no height, a removed
@@ -513,7 +521,7 @@ interface didn't have, and what changed:
   over. The demo starts a real drag and drop (`GdkDrag`, the tab's picture as the icon):
   dropped on another window's strip it opens there, dropped nowhere in a new window,
   cancelled (Escape) back where it was. libadwaita's live placeholder in the receiving
-  strip is not done (it is the open "drags between containers" item).
+  strip came in round two (`begin_drop`).
 - **Decorations.** Separators (hidden next to the selected, hovered or dragged tab) and a
   group's colour line follow the tabs as they move, so they need the drawn places, not
   the final ones. **New: `snapshot_below(cx, snapshot)`** with `DecorationContext`
@@ -535,13 +543,10 @@ interface didn't have, and what changed:
   doesn't scroll under the pointer), pinning and grouping moves (`request_reorder`, so a
   bound model follows), the selection passing on, right to left (the container mirrors;
   the drag rule is geometric).
-- **Still missing for full `AdwTabBar` parity:** pinned tabs that stay put while the rest
-  scrolls (libadwaita gives them a box of their own; a layout here can't place by the
-  scroll position without every scroll step becoming an animated change), edge fades and
-  "needs attention" marks at the scrolled edges (a mask over the children), the live
-  placeholder, a context menu (the app's), and touch-only details (libadwaita drags out
-  only with a mouse; the layout doesn't know the device). Timing: libadwaita uses 200 ms
-  (250 ms for reorders) of `ease`; here the container's spring or timed curve.
+- **Still missing for full `AdwTabBar` parity** (after round two): a context menu (the
+  app's), and touch-only details (libadwaita drags out only with a mouse; the layout
+  doesn't know the device). Pinned tabs, edge fades, attention marks, the live placeholder
+  and the timing are done (round two, below).
 - Checked: unit tests of the widths and the drag rule; nine widget tests
   (`tests/tab_strip.rs`: widths and scrolling, open and close sideways, closing with the
   pointer, pinned sections, a drag on the row with drag out, groups and collapse, the
@@ -559,6 +564,94 @@ interface didn't have, and what changed:
   place each frame showed ~0.1 ms more there). Nothing on the frame path does more than a
   virtual call and a borrow; the remaining ~1 % (0.05–0.12 ms, inside the spread; the
   binary also grew by 160 kB) goes with the deferred idle-machine re-check.
+
+## Findings from the tab strip, round two
+
+Pinned tabs that stay, screen-reader positions, edge fades and attention marks, the live
+placeholder and libadwaita's timing. Each went through the layout interface as a general
+hook with a default that keeps the old behaviour; libadwaita 1.9's `AdwTabBox` / `AdwTab`
+read again for the values.
+
+- **Positions in the set.** **New: `accessible_positions(items)`** answers
+  `(position, size)` or `None` per child (default `default_accessible_positions`: every
+  shown child, the old numbering). The tab strip counts tabs only, so a header is
+  outside the set and the tabs read "tab 3 of 12" around it. Checked over AT-SPI in a
+  headless shell during the scripted tour: the `Work group` button has no
+  `posinset`/`setsize`, the tabs number 1–12 around it, collapsed tabs leave the count,
+  and a tab dragged into another window joins that window's set.
+- **Sticky placement.** libadwaita puts pinned tabs in a box of their own. Here a layout
+  can now give a child **`ChildPlacement::sticky`** (`Sticky::start` / `end` with an
+  inset, optionally `.within(from, to)` and `.covering(margin)`), the CSS
+  `position: sticky` rule measured from the visible part of the view (inside the
+  container's padding). The container adds the offset at draw time and moves it into the
+  animation when a child's place or stickiness changes, so scrolling never animates but
+  pinning, unpinning and reordering stay continuous. A covering sticky child hides what
+  scrolls under it: those children are clipped to the uncovered part, made
+  untargetable while covered (GTK picks in sibling order, not drawing order, so without
+  that a click on a pinned tab could land on a tab scrolled underneath), and
+  `scroll_to_item` scrolls a child out from under the covered part. The pinned tabs use
+  `Sticky::start(..).covering(spacing)`, so they stay while the rest scrolls, in both
+  text directions; section headers in a list (`within`) are the other use, tested in
+  `tests/widget.rs`. **`ReorderContext::scroll_area`** (the visible area minus the
+  covered part) keeps a dragged scrolling tab out from under the pinned ones.
+  **`Arrangement::follows_scroll`** asks for a redraw on scrolling (edge fades depend on
+  it); sticky children and overlays are placed again on each scroll step.
+- **Edge fades.** **New: `children_mask(cx)`**: a mask over the non-sticky children (the
+  decorations and sticky children aren't masked). `DecorationContext` gained `visible()`,
+  `scroll_area()` and `scrolled_out(orientation)`. The tab strip draws `AdwTabBox`'s
+  fades: 36 px wide, starting 6 px in, opacity ramping over the first 6 px scrolled.
+- **Needs attention.** **New: `AnimatedContainerItem:needs-attention`** (adds the style
+  class `needs-attention`). The tab strip draws libadwaita's mark under the tab (60 % of
+  the tab's width, 20–180 px, 14 px pinned; grows and shrinks over 250 ms of
+  `ease-in-out`) and an indicator at the left or right edge while an attention tab's
+  middle is scrolled out there (a 250 ms crossfade, accent at 50 %, full accent with
+  `prefers-contrast: more` on GTK 4.20+). **New: `AnimatedContainer::add_overlay` /
+  `remove_overlay`**: widgets the container draws above its children and places over the
+  uncovered visible area, like `GtkOverlay`. libadwaita sizes the mark from the tab's
+  centre box; this strip doesn't know a tab's content, so it uses the tab's width minus
+  its padding (close for the demo's tabs).
+- **The live placeholder.** **New: `AnimatedContainer::begin_drop(widget, x, y, hotspot)`,
+  `drop_motion`, `finish_drop`, `cancel_drop`, `drop_child`**: a child joins invisibly
+  where it would land, its place opens (the others glide apart) and it follows the
+  pointer by the layout's reorder rules; dropped it shows and settles, cancelled it
+  closes again. `TabStripLayout::begin_drop` also scrolls a scrolling strip by half the
+  new tab (and back on leave), as libadwaita does. A container bound to a model refuses
+  (a critical): the child would have to come from the model. The demo drags between
+  windows with a tab-shaped drag icon whose width eases to the width the tab will have
+  under it.
+- **Timing.** Verified from `adw-tab-box.c`: opening, closing, focus scrolling, scrolling
+  and resizing take 200 ms, reordering 250 ms, all with `ADW_EASE` =
+  `cubic-bezier(0.25, 0.1, 0.25, 1)` (`Easing::EASE`); the attention mark 250 ms of
+  `ease-in-out` (`adw-tab.c`); the edge indicators a 250 ms revealer crossfade. **New:
+  `motion()`** returns a `LayoutMotion` (curves for changes, reorders and scrolling) and
+  the container's **`layout-motion`** property (default on) uses it; setting a spring,
+  reorder spring or timed curve on the container turns it off, so the app's choice wins.
+  While a layout's motion is in use, a drag in the tab strip uses its 250 ms `ease`
+  rather than the reorder spring: libadwaita over the "drag keeps the reorder spring" rule
+  (decided 2026-12-03 for the container's own timed curve), which still holds when the
+  app sets a timed curve. `motion::level` applies as before (reduced: crossfades;
+  off: jumps). The container's smooth scroll now runs on the frame-paced clock
+  (`AnimationClock`), so a slow first frame doesn't jump it.
+- **Pinning while scrolled to the end** moves the view: the strip gets shorter (a pinned
+  tab is narrow), so the adjustment is clamped. libadwaita does the same.
+- **Tests that fail if a fix is undone:** `pinned_tabs_stay_while_the_others_scroll`
+  (no sticky offset: the pinned tab scrolls away; no shift into the animation: it
+  jumps), `attention_and_edge_fades` (no mask: the right edge isn't faded; the edge
+  indicator and the mark), `timing_like_libadwaita` (opening takes 0.19–0.24 s, a drag
+  250 ms, a set spring turns the layout's motion off), `drop_from_outside`, header
+  positions in `groups`, the RTL pinned check, `sticky_section_headers`, unit tests of
+  the sticky offsets and of moving a running animation. The scripted tour (`SMTH_TABS`)
+  checks the pinned tab, an attention mark at the edge, a tab dragged in from another
+  window and one that only passes by.
+- **A test environment quirk (old):** in a headless GNOME Shell under `dbus-run-session`,
+  `groups` fails at "the header is a button" (the widget reports `tab`) at this round's
+  base too; over AT-SPI in the same setup the header is a `button`, and on a desktop
+  session the test passes. Not chased.
+- **Cost**, on a layout that uses none of it: `tiles-prototype` (`SMTH_SEED=7
+  SMTH_BENCH=6`, system Pango), before (ceb6c1d) and after, interleaved, 5 pairs,
+  headless GNOME Shell, CPU ms per frame, median (min–max): 6.40 (6.06–6.41) → 6.36
+  (6.30–6.50), after higher in 2 of 5; snapshot 4.12 → 4.07. No change within the spread
+  (the machine shares its CPU with a VM).
 
 ## Animation features
 

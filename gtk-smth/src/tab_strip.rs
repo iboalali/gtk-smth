@@ -14,7 +14,18 @@
 //!   click; when the pointer leaves, the tabs take their new widths.
 //! - **Pinned tabs** sit at the start, narrow (their natural width: show an icon only);
 //!   pinning moves a tab to the end of the pinned tabs, unpinning to the start of the
-//!   others. A drag or a keyboard move stays inside its section.
+//!   others. A drag or a keyboard move stays inside its section. They stay in view while
+//!   the others scroll (sticky placement, covering the tabs that scroll under them).
+//! - **Edges.** A scrolled edge fades the tabs out over 36 px, as `AdwTabBox` does.
+//! - **Needs attention** (`AnimatedContainerItem:needs-attention`): a mark under the tab,
+//!   and an indicator at the left or right edge while the tab is scrolled out there.
+//! - **Dropping a tab in** from another strip: [`begin_drop`](TabStripLayout::begin_drop)
+//!   opens a placeholder that follows the pointer, the others glide apart;
+//!   [`finish_drop`](TabStripLayout::finish_drop) or
+//!   [`cancel_drop`](TabStripLayout::cancel_drop) end it.
+//! - **Timing** like libadwaita: 200 ms of `ease`, 250 ms for reorders and drags (the
+//!   layout's `motion`, used while the container's `layout-motion` is on; an app that sets
+//!   a spring or timed curve on the container gets its own).
 //! - **Groups** ([`TabGroup`]): a header (any widget: a chip with the group's name) and the
 //!   tabs after it, with a line in the group's colour under them. Collapsing a group hides
 //!   its tabs (they narrow away, leave keyboard navigation and the accessibility tree); a
@@ -36,7 +47,8 @@
 //!   first. A middle click asks to close (`close-request`); a vertical mouse wheel scrolls
 //!   sideways.
 //! - **Accessibility:** the container is a `tab-list`, tabs are `tab`s (with `selected`),
-//!   group headers are buttons with an `expanded` state.
+//!   group headers are buttons with an `expanded` state. Positions in the set count tabs
+//!   only ("tab 3 of 12" with a header among them).
 //!
 //! Separators between tabs are drawn by the layout (hidden next to the selected, hovered or
 //! dragged tab), as is the group line.

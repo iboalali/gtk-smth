@@ -76,7 +76,11 @@ container.set_timed(Some(emphasized)); // or `timed-duration` / `timed-easing` i
 ```
 
 Drag to reorder keeps the container's reorder spring even with a timed curve set: the
-children making room and the drop follow the pointer, which a fixed duration can't.
+children making room and the drop follow the pointer, which a fixed duration can't. A
+layout can bring its own timing (`motion()`, used while the container's `layout-motion` is
+on): `TabStripLayout` times everything like libadwaita's tab bar, 200 ms of `ease` and 250
+ms for reorders, drags included. Setting a spring or a timed curve on the container turns
+`layout-motion` off, so the app's choice wins.
 `timed-easing` names a preset; a curve set from code that is none of them reads `custom`
 (read only).
 
@@ -658,6 +662,16 @@ another window; libadwaita's shortcuts; smooth scrolling to the selected tab; `t
 its container, hiding children, roles per child, how children enter and leave, where a
 dragged child goes and is drawn, decorations, smooth scrolling); what changed and why is in
 [TODO.md](TODO.md#findings-from-the-tab-strip). Demo: `tabs`.
+
+**Tab strip, round two** (2026-12-03): pinned tabs stay in view while the others scroll
+(sticky placement in the layout interface, like CSS `position: sticky`, also good for
+section headers); screen readers count tabs only, not group headers (positions in the set
+from the layout); edge fades and "needs attention" marks with an indicator at the edge
+while such a tab is scrolled out of view; dragging a tab over another strip opens a live
+placeholder that follows the pointer, between windows in the demo; and libadwaita's timing
+(200 ms of `ease`, 250 ms for reorders), which an app's own spring or curve overrides. New
+hooks and why: [TODO.md](TODO.md#findings-from-the-tab-strip-round-two). Moving whole
+groups and dragging tabs into or out of groups are left open.
 
 **List model** (added with selection): `tiles-model` is the same demo for apps without
 relm4: `TileObject`s in a `gio::ListStore`, shown through `bind_model`. Shuffle and sort are

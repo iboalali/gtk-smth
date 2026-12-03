@@ -79,8 +79,41 @@ bumps the patch version.
   mid-flight with a click) and, on both pages, a slow first frame on purpose and a switch
   for the frame-pacing guard. The tile demos and `long-list` take `SMTH_TIMED`,
   `SMTH_SLOW_FIRST_FRAME` and `SMTH_REDUCED_MOTION`.
+- `TabStripLayout`, round two: pinned tabs stay at the start while the others scroll;
+  screen readers count tabs only (a group header has no position: "tab 3 of 12");
+  `AdwTabBox`'s edge fades at the scrolled edges; needs-attention marks under tabs and an
+  indicator at the edge a marked tab is scrolled past; `begin_drop` / `finish_drop` /
+  `cancel_drop` for a tab dragged in from another strip (a live placeholder, and the view
+  scrolls by half a tab as in libadwaita); libadwaita's timing (200 ms of `ease`, 250 ms
+  for reorders and drags, verified from `adw-tab-box.c`).
+- Layout interface, each with a default that keeps the old behaviour:
+  `accessible_positions(items)` and `default_accessible_positions` (positions in the set
+  per child); `motion()` with `LayoutMotion` (a layout's own curves for changes, reorders
+  and scrolling); `children_mask(cx)` (a mask over the scrolling children);
+  `ChildPlacement::sticky` with `Sticky` (`start`, `end`, `within`, `covering`: CSS
+  `position: sticky` for a child, which doesn't animate on scroll and hides what scrolls
+  under it), `Arrangement::follows_scroll`, `ReorderContext::scroll_area`,
+  `DecorationContext::visible`, `scroll_area` and `scrolled_out`.
+- `AnimatedContainer`: `layout-motion` (use the layout's own timing; on by default, off
+  once the app sets a spring or timed curve); overlays (`add_overlay`, `remove_overlay`)
+  drawn above the children and placed over the uncovered visible area; `visible_area`;
+  a child dragged in from outside (`begin_drop`, `drop_motion`, `finish_drop`,
+  `cancel_drop`, `drop_child`; refused with a bound model).
+- `AnimatedContainerItem:needs-attention` (style class `needs-attention`).
+- The `tabs` demo: tabs dragged between windows open a live placeholder, a Ping button
+  marks a tab as needing attention, and the tour checks both and the pinned tab.
 
 ### Changed
+
+- **Breaking:** `ChildPlacement` has a new public field `sticky` (a struct literal needs
+  `sticky: None`; `ChildPlacement::new(rect).with_…` is unaffected), and `ReorderContext`
+  one named `scroll_area` (built by the container; only code that builds one, such as a
+  test, needs it).
+- While a layout with its own timing is in use (`layout-motion`), drags follow its reorder
+  curve instead of the reorder spring; `TabStripLayout` does that like libadwaita. With a
+  timed curve set by the app, drags keep the reorder spring as before.
+- The container's smooth scroll runs on the frame-paced `AnimationClock`, so a slow first
+  frame doesn't make it jump.
 
 - The demos' environment variables (scripted runs, benchmarks, captures) are named
   `SMTH_*` instead of `PROTO_*` (`SMTH_BENCH`, `SMTH_SEED`, `SMTH_CAPTURE`, `SMTH_TIMED`,

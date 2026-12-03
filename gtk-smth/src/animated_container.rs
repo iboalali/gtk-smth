@@ -31,6 +31,13 @@
 //! height-for-width) puts children in their new places without animating, like any stock
 //! container, unless the layout's arrangement changes with it.
 //!
+//! Sticky children (a layout's `ChildPlacement::sticky`) stay in view while a scrolled
+//! window scrolls: their offset from the scroll position is added at draw time and moved
+//! into the animation when their place changes, so scrolling never animates but a new
+//! place does, from where they were drawn. Overlays (`add_overlay`) are drawn above the
+//! children over the visible part. A child dragged in from outside (`begin_drop`) makes
+//! room where it would land and follows the pointer until it is dropped or leaves.
+//!
 //! Removal: a removed child is unparented right away, like in any stock container (the app
 //! can put it somewhere else at once), but the container keeps drawing a still image of
 //! it (a "ghost", from `GtkWidgetPaintable`) that shrinks and fades away where it was,
@@ -705,7 +712,7 @@ mod imp {
         pub(super) time_scale: Cell<f64>,
         /// Duration in milliseconds of a timed curve for changes from now on, instead of
         /// the spring (like `AdwTimedAnimation:duration`); 0 (the default) uses the spring.
-        /// Drag to reorder keeps the reorder spring.
+        /// Drag to reorder keeps the reorder spring. Setting it turns `layout-motion` off.
         #[property(get, set = Self::set_timed_duration, maximum = 60_000, default = 0, explicit_notify)]
         pub(super) timed_duration: Cell<u32>,
         /// The easing of the timed curve (`timed-duration` above 0). Reads `custom` for a
@@ -1500,8 +1507,9 @@ mod imp {
             SpringParams::new(self.reorder_spring_damping_ratio.get(), self.reorder_spring_mass.get(), self.reorder_spring_stiffness.get())
         }
 
-        /// The curve for changes made now: the reorder spring while a child is dragged
-        /// (and for the drop), otherwise the timed curve if one is set, or the spring.
+        /// The curve for changes made now: while a child is dragged (and for the drop) the
+        /// layout's reorder curve when `layout-motion` is in use, else the reorder spring;
+        /// otherwise the layout's change curve, the timed curve if one is set, or the spring.
         pub(super) fn curve(&self) -> Curve {
             let layout = self.layout_curves();
             if self.reorder_settle.get() || self.reorder_drag.borrow().as_ref().is_some_and(|d| d.active) {
@@ -4220,7 +4228,10 @@ impl AnimatedContainer {
     /// fades, layout swaps), or `None` for the spring again. Drag to reorder keeps the
     /// reorder spring even then: the children making room and the drop follow the
     /// pointer's speed, which a fixed duration can't (set
-    /// [`set_reorder_spring`](Self::set_reorder_spring) to change it). Running animations keep their curve until they are retargeted; a
+    /// [`set_reorder_spring`](Self::set_reorder_spring) to change it). A layout with its own
+    /// timing (`layout-motion`, as `TabStripLayout` does like libadwaita: 250 ms of `ease`
+    /// for a drag) times drags as well, until the app sets a spring or a timed curve, which
+    /// turns `layout-motion` off. Running animations keep their curve until they are retargeted; a
     /// retarget from a spring onto a timed curve, or back, keeps the position and speed.
     /// Sets `timed-duration` (whole milliseconds) and the easing behind `timed-easing`.
     ///
@@ -4247,8 +4258,9 @@ impl AnimatedContainer {
         self.imp().timed()
     }
 
-    /// The curve changes made now use: the reorder spring during a drag, otherwise the
-    /// timed curve if one is set, or the spring.
+    /// The curve changes made now use: during a drag the layout's reorder curve (with
+    /// `layout-motion`) or the reorder spring, otherwise the layout's change curve (with
+    /// `layout-motion`), the timed curve if one is set, or the spring.
     pub fn curve(&self) -> crate::motion::Curve {
         self.imp().curve()
     }

@@ -16,12 +16,18 @@
 //!   container animates every one of them with its springs and retargets them mid-flight.
 //!   The `Arrangement` it returns can also ask for scroll snapping and name the
 //!   arrangement, so a switch between two arrangements animates even when it comes with a
-//!   resize (a resize alone doesn't animate, like in every stock container).
+//!   resize (a resize alone doesn't animate, like in every stock container). A placement
+//!   can be sticky (`Sticky`, like CSS `position: sticky`): it stays in view while the
+//!   view scrolls, without animating the scroll.
+//! - **Timing.** `motion` can give the layout's own curves (the tab strip times itself
+//!   like libadwaita); the app's spring or curve on the container overrides it.
+//! - **Drawing.** `snapshot_below` draws decorations at the children's drawn places,
+//!   `children_mask` masks the scrolling children (edge fades).
 //! - **Keyboard.** `navigate` picks the next child for a direction, Home/End and pages;
 //!   the default steps through the order left and right and goes to the nearest child up
 //!   and down, on the children's final places.
-//! - **Accessibility.** The container's role and the children's roles, and whether
-//!   children get a position in a set.
+//! - **Accessibility.** The container's role and the children's roles, whether children
+//!   get a position in a set, and which (`accessible_positions`: a header can stay out).
 //! - **Features.** Which tile features the layout wants: selection, the rubber band, drag
 //!   and keyboard reordering, spans, list semantics. A layout that leaves one out doesn't
 //!   get it.
