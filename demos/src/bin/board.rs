@@ -905,7 +905,8 @@ fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBu
             t.report(&format!("the dropped card settles from where it was let go ({:.0}, {:.0}; held at {:.0}, {:.0})", r.x, r.y, held.0, held.1), ok);
             let n = c.layout_children().len() as i32;
             let at = c.layout_children().iter().position(|w| w == card).map_or(0, |k| k as i32 + 1);
-            t.report(&format!("its position in the set is {at} of {n}"), c.accessible_position(card) == Some((at, n)));
+            let title = b.object_of(card).map(|o| card_text(&o).0).unwrap_or_default();
+            t.report(&format!("its position in the set is {at} of {n} ({title:?})"), c.accessible_position(card) == Some((at, n)));
         });
     });
     let n = before.clone();
