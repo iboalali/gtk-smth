@@ -23,7 +23,8 @@ const POLL: Duration = Duration::from_millis(10);
 
 enum Step {
     Run(Box<dyn FnOnce()>),
-    Check { what: String, cond: Box<dyn Fn() -> bool> },
+    /// Wait for `cond`; then report it (`then` is `None`) or run `then`.
+    Check { what: String, cond: Box<dyn Fn() -> bool>, then: Option<Box<dyn FnOnce()>> },
 }
 
 struct Inner {
@@ -62,7 +63,14 @@ impl Tour {
     /// At `ms`, wait until `cond` holds (up to [`TIMEOUT`]) and print `check <what>: ok`
     /// (or `FAILED` if it never did). Later steps wait for it.
     pub fn check(&self, ms: u64, what: impl Into<String>, cond: impl Fn() -> bool + 'static) {
-        self.0.steps.borrow_mut().push((ms, Step::Check { what: what.into(), cond: Box::new(cond) }));
+        self.0.steps.borrow_mut().push((ms, Step::Check { what: what.into(), cond: Box::new(cond), then: None }));
+    }
+
+    /// At `ms`, wait until `cond` holds (up to [`TIMEOUT`]), then run `then` (which prints
+    /// what it saw); if it never held, print `check <what>: FAILED`. For observations that
+    /// need the change to have shown (a frame drawn) rather than a fixed delay.
+    pub fn wait_then(&self, ms: u64, what: impl Into<String>, cond: impl Fn() -> bool + 'static, then: impl FnOnce() + 'static) {
+        self.0.steps.borrow_mut().push((ms, Step::Check { what: what.into(), cond: Box::new(cond), then: Some(Box::new(then)) }));
     }
 
     /// Print the outcome of a check made elsewhere (in a frame callback, say) and count it.
@@ -109,17 +117,21 @@ impl Tour {
                 f();
                 tour.next();
             }
-            Step::Check { what, cond } => tour.wait_for(due, what, cond),
+            Step::Check { what, cond, then } => tour.wait_for(due, what, cond, then),
         });
     }
 
-    fn wait_for(&self, due: Instant, what: String, cond: Box<dyn Fn() -> bool>) {
+    fn wait_for(&self, due: Instant, what: String, cond: Box<dyn Fn() -> bool>, then: Option<Box<dyn FnOnce()>>) {
         let begun = Instant::now();
+        let then = RefCell::new(then);
         let finish = move |tour: &Tour, ok: bool| {
             let waited = Instant::now().saturating_duration_since(due);
             tour.0.delay.set(tour.0.delay.get() + waited);
             if ok {
-                tour.report(&what, true);
+                match then.take() {
+                    Some(then) => then(),
+                    None => tour.report(&what, true),
+                }
             } else {
                 tour.report(&format!("{what} (gave up after {:.1} s)", waited.as_secs_f64()), false);
             }

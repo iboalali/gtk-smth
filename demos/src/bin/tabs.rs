@@ -24,7 +24,9 @@
 //!   the model, so **Group** is off then.
 //!
 //! `SMTH_TABS=<file.mp4>` (or `-` for no video) runs a scripted tour and prints what it
-//! checks; `SMTH_CAPTURE=<dir>` saves PNGs of each step. `SMTH_TIMED`,
+//! checks (each check waits for its condition, see `gtk_smth_demos::tour`), then
+//! `checks: N ok, M failed`; the exit status is 1 if any failed. `SMTH_CAPTURE=<dir>`
+//! saves PNGs of each step. `SMTH_TIMED`,
 //! `SMTH_REDUCED_MOTION` and `SMTH_SLOW_FIRST_FRAME` work as in the other demos.
 
 use std::cell::{Cell, RefCell};
@@ -137,6 +139,8 @@ thread_local! {
     static SCRIPTED: Cell<bool> = const { Cell::new(false) };
     /// What a cancelled drag out does (the tour's stand-in for Escape).
     static CANCEL_DRAG: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    /// A check in the tour failed: the exit status says so.
+    static FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn next_title() -> (String, &'static str) {
@@ -708,7 +712,8 @@ fn main() -> glib::ExitCode {
         }
         w.window.present();
     });
-    app.run_with_args::<&str>(&[])
+    let code = app.run_with_args::<&str>(&[]);
+    if FAILED.get() { glib::ExitCode::FAILURE } else { code }
 }
 
 /// Where tab `n` is drawn, in the scrolled window's coordinates (on screen).
@@ -755,9 +760,10 @@ fn capture(window: &adw::ApplicationWindow, name: &str) {
 /// keyboard, and check each step.
 fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     use gtk_smth_demos::record::Recorder;
-    let at = |ms: u64, f: Box<dyn Fn()>| {
-        glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
-    };
+    // Steps at their times on an idle machine; checks wait for their condition and the
+    // steps after them wait too (see `gtk_smth_demos::tour`).
+    let tour = gtk_smth_demos::tour::Tour::new(800);
+    let at = |ms: u64, f: Box<dyn Fn()>| tour.at(ms, f);
     let shot = |ms: u64, name: &'static str| {
         let window = w.window.clone();
         at(ms, Box::new(move || capture(&window, name)));
@@ -810,7 +816,7 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     report(1700, "many tabs");
     let check = |ms: u64, what: &'static str, f: Box<dyn Fn(&Window) -> bool>| {
         let w = w.clone();
-        at(ms, Box::new(move || println!("check {what}: {}", if f(&w) { "ok" } else { "FAILED" })));
+        tour.check(ms, what, move || f(&w));
     };
     check(1750, "the strip scrolls", Box::new(|w| w.scrolled.hadjustment().upper() > w.scrolled.hadjustment().page_size() + 1.0));
     // Select the last: it scrolls into view, smoothly.
@@ -1068,11 +1074,14 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
         });
         !title.is_empty() && back.is_some_and(|(_, r)| r.is_some_and(|r| r.x >= area.x - 0.5 && r.x + r.w <= area.x + area.w + 0.5))
     }));
-    let (r, window, app) = (recorder, w.window.clone(), app.clone());
+    let (r, window, app, t) = (recorder, w.window.clone(), app.clone(), tour.clone());
     at(16900, Box::new(move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), window.frame_clock()) {
             rec.finish(clock.frame_time());
         }
+        t.summary();
+        FAILED.set(t.results().1 > 0);
         app.quit();
     }));
+    tour.start();
 }

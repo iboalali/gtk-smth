@@ -454,8 +454,13 @@ fn build_ui(app: &adw::Application) {
 /// the store after each step.
 fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, path: std::path::PathBuf) {
     use gtk_smth_demos::record::Recorder;
-    let at = |ms: u64, f: Box<dyn Fn()>| {
-        glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
+    // Steps run in order; a scripted drag or rubber band is waited for before the next
+    // step (see `gtk_smth_demos::tour`).
+    let tour = gtk_smth_demos::tour::Tour::new(800);
+    let at = |ms: u64, f: Box<dyn Fn()>| tour.at(ms, f);
+    let idle = |ms: u64, what: &'static str| {
+        let d = demo.clone();
+        tour.check(ms, what, move || d.layout.dragged_child().is_none() && d.layout.rubberband_rect().is_none());
     };
     let shot = |ms: u64, name: &'static str| {
         if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
@@ -464,10 +469,10 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
         }
     };
     let step = |ms: u64, what: &'static str, f: fn(&Demo)| {
-        let d = demo.clone();
+        let (d, t) = (demo.clone(), tour.clone());
         at(ms, Box::new(move || {
             f(&d);
-            println!("{what}: container in sync with the store: {}", d.in_sync());
+            t.report(&format!("{what}: container in sync with the store"), d.in_sync());
         }));
     };
     let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
@@ -506,6 +511,7 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
             d.layout.script_click(x + 20.0, y + 20.0, 1, gdk::ModifierType::CONTROL_MASK);
         }
     }));
+    idle(1300, "the rubber band ended");
     shot(1600, "1-selected.png");
     step(2200, "shuffle (one splice)", Demo::shuffle);
     shot(2350, "2-shuffle-mid.png");
@@ -523,10 +529,10 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
         }
     }));
     for (ms, action) in [(7000, "move-right"), (7500, "move-down")] {
-        let d = demo.clone();
+        let (d, t) = (demo.clone(), tour.clone());
         at(ms, Box::new(move || {
             let _ = d.layout.activate_action(&format!("animated-layout.{action}"), None);
-            println!("keyboard {action}: container in sync with the store: {}", d.in_sync());
+            t.report(&format!("keyboard {action}: container in sync with the store"), d.in_sync());
         }));
     }
     shot(7650, "6-keyboard-reorder.png");
@@ -535,6 +541,7 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
     let d = demo.clone();
     at(8600, Box::new(move || drag(&d, 0, (6.5, 2.5), 90)));
     shot(9600, "7-drag.png");
+    idle(10500, "the drag ended");
     step(11000, "add", Demo::add);
     step(11150, "add", Demo::add);
     step(11300, "add", Demo::add);
@@ -552,31 +559,32 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
     shot(13800, "10-span-from-object.png");
     // Filter through the model: tiles mentioning "wrap" stay, the rest fade out. Then
     // reorder in the filtered view (the item moves in the store under the filter).
-    let d = demo.clone();
+    let (d, t) = (demo.clone(), tour.clone());
     at(14600, Box::new(move || {
         d.set_query("wrap");
-        println!("filter \"wrap\": {} shown of {} in the store; in sync: {}", d.layout.layout_children().len(), d.store.n_items(), d.in_sync());
+        t.report(&format!("filter \"wrap\": {} shown of {} in the store; in sync", d.layout.layout_children().len(), d.store.n_items()), d.in_sync());
     }));
     shot(14750, "11-filter-fading.png");
     shot(15600, "12-filtered.png");
     let d = demo.clone();
     at(16000, Box::new(move || drag(&d, 0, (7.0, 0.0), 60)));
     shot(16700, "13-drag-filtered.png");
+    idle(17400, "the drag ended");
     let d = demo.clone();
     at(17600, Box::new(move || d.set_query("")));
     shot(17750, "14-filter-cleared.png");
     // Sort through the model: by size, by number; reordering is refused while sorted.
-    let d = demo.clone();
+    let (d, t) = (demo.clone(), tour.clone());
     at(18600, Box::new(move || {
         d.set_sort(2);
-        println!("sort by size: in sync: {}", d.in_sync());
+        t.report("sort by size: in sync", d.in_sync());
     }));
     shot(18750, "15-sort-by-size-moving.png");
     shot(19600, "16-sorted-by-size.png");
-    let d = demo.clone();
+    let (d, t) = (demo.clone(), tour.clone());
     at(20000, Box::new(move || {
         let first = d.layout.layout_children()[0].clone();
-        println!("reorder while sorted: refused: {}", !d.layout.request_reorder(&first, 3));
+        t.report("reorder while sorted: refused", !d.layout.request_reorder(&first, 3));
     }));
     let d = demo.clone();
     at(20400, Box::new(move || d.set_sort(1)));
@@ -592,14 +600,16 @@ fn run_features(app: &adw::Application, window: &adw::ApplicationWindow, demo: &
         layout.set_property("max-children-per-line", 6u32);
     }));
     shot(23500, "18-spacing-children-per-line.png");
-    let (r, w, app, d) = (recorder, window.clone(), app.clone(), demo.clone());
+    let (r, w, app, d, t) = (recorder, window.clone(), app.clone(), demo.clone(), tour.clone());
     at(24200, Box::new(move || {
-        println!("end: {} items, container in sync with the store: {}", d.store.n_items(), d.in_sync());
+        t.report(&format!("end: {} items, container in sync with the store", d.store.n_items()), d.in_sync());
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }
+        t.summary();
         app.quit();
     }));
+    tour.start();
 }
 
 /// A scripted drag of the tile at `index`, `step` px per frame for `frames` frames, let go.
@@ -615,7 +625,7 @@ fn drag(d: &Rc<Demo>, index: usize, step: (f64, f64), frames: u32) {
         n.set(k + 1);
         if k >= frames {
             layout.script_drag_end(true);
-            println!("drag: container in sync with the model: {}", d.in_sync());
+            println!("check drag: container in sync with the model: {}", if d.in_sync() { "ok" } else { "FAILED" });
             return glib::ControlFlow::Break;
         }
         layout.script_drag_to((start.0 + k as f64 * step.0, start.1 + k as f64 * step.1));

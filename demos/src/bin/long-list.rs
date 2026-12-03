@@ -566,8 +566,13 @@ type Step = Box<dyn Fn(&Rc<Demo>)>;
 /// `SMTH_DEMO`: a tour of the changes, with checks.
 fn run_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, path: std::path::PathBuf) {
     use gtk_smth_demos::record::Recorder;
-    let at = |ms: u64, f: Box<dyn Fn()>| {
-        glib::timeout_add_local_once(Duration::from_millis(800 + ms), f);
+    // Steps run in order; what a step did is looked at once two frames have shown it, not
+    // after a fixed delay (see `gtk_smth_demos::tour`).
+    let tour = gtk_smth_demos::tour::Tour::new(800);
+    let at = |ms: u64, f: Box<dyn Fn()>| tour.at(ms, f);
+    let frame_count = {
+        let w = window.clone();
+        move || w.frame_clock().map_or(0, |c| c.frame_counter())
     };
     let shot = |ms: u64, name: &'static str| {
         if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
@@ -576,17 +581,28 @@ fn run_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<D
         }
     };
     let step = |ms: u64, what: &'static str, f: Step| {
-        let d = demo.clone();
+        let (d, start) = (demo.clone(), Rc::new(Cell::new(i64::MAX)));
+        let (s, fc, w) = (start.clone(), frame_count.clone(), window.clone());
         at(ms, Box::new(move || {
             f(&d);
-            // A few frames later: what moves and how many pictures of gone rows fade.
-            let d = d.clone();
-            glib::timeout_add_local_once(Duration::from_millis(60), move || {
+            s.set(fc());
+            w.queue_draw();
+        }));
+        // Two frames later: what moves and how many pictures of gone rows fade.
+        let (d, fc, w) = (demo.clone(), frame_count.clone(), window.clone());
+        tour.wait_then(
+            ms + 1,
+            format!("{what}: two frames drawn"),
+            move || {
+                w.queue_draw();
+                fc() >= start.get().saturating_add(2)
+            },
+            move || {
                 let ghosts = d.animator.as_ref().map_or(0, ListAnimator::n_ghosts);
                 let animating = d.animator.as_ref().is_some_and(ListAnimator::is_animating);
                 println!("{what}: {} items, {} shown, rows moving {animating}, {ghosts} pictures", d.store.n_items(), d.selection.n_items());
-            });
-        }));
+            },
+        );
     };
     let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
     if path.as_os_str() != "-" {
@@ -652,16 +668,18 @@ fn run_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<D
     }));
     shot(14300, "10-grid-reflow-mid.png");
     step(15400, "grid: shuffle", Box::new(|d| d.shuffle()));
-    let (r, app, w, d) = (recorder, app.clone(), window.clone(), demo.clone());
+    let (r, app, w, d, t) = (recorder, app.clone(), window.clone(), demo.clone(), tour.clone());
     at(17000, Box::new(move || {
         let selected = d.selection.selection();
         println!("end: {} items, {} selected", d.store.n_items(), selected.size());
         if let Some(rec) = r.take() {
             rec.finish(w.frame_clock().map_or(0, |c| c.frame_time()));
         }
+        t.summary();
         w.close();
         app.quit();
     }));
+    tour.start();
 }
 
 fn main() -> glib::ExitCode {
