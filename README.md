@@ -489,7 +489,7 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | Selection like `GtkFlowBox`: `selection-mode` (none, single, browse, multiple), `selected-children`, select / unselect / select-all / unselect-all, `selected-children-changed`, `child-activated`, `activate-on-single-click`; Ctrl/Shift click; keyboard (arrows, Home/End, Page Up/Down, Shift extends, Ctrl moves only, Ctrl+Space, Ctrl+A, Shift+Ctrl+A); `:selected` | done; ported from GTK 4.22's `gtkflowbox.c`; tested through moves, reorders, removal and re-adding, hidden children and right to left |
 | Rubber band selection (stock `rubberband` CSS node, Shift adds, Ctrl toggles, Escape cancels, autoscroll past the view's edge) | done; by area like `GtkGridView` rather than `GtkFlowBox`'s child-order range (see below) |
 | Accessible selection: `selected` / `selectable` on items, `multiselectable` on the container | done; checked over AT-SPI. The AT-SPI `Selection` interface is not possible: GTK implements it only for its own widget types |
-| List model: `bind_model(model, create_widget_func)` like `GtkFlowBox::bind_model`, following `items-changed` | done; insertions grow in, removals fade out, an item removed and re-added in one change or one main loop turn moves (same widget, selection and focus kept); keyboard reordering moves the item in a bound `GListStore` |
+| List model: `bind_model(model, create_widget_func)` like `GtkFlowBox::bind_model`, following `items-changed` | done; insertions grow in, removals fade out, an item removed and re-added in one change or one main loop turn moves (same widget, selection and focus kept); keyboard reordering moves the item in a bound `GListStore`; a child dragged in from outside makes room with a stand-in and the app inserts it into the model on the drop (`finish_drop_with`) |
 | Filter and sort functions (`set_filter_func`, `set_sort_func`, `invalidate_*`, `AnimatedContainerItem::changed`) like `GtkFlowBox`; with a bound model ignored with `GtkFlowBox`'s warning | done; filtering animates like removal (fade out, grow back in, turns around mid-fade), sorting moves; filtered-out children keep their selection and leave keyboard navigation, the rubber band and the accessibility tree (checked over AT-SPI) |
 | `homogeneous`, `min/max-children-per-line` (with `columns` 0: `GtkFlowBox`'s line length), `row-spacing` / `column-spacing` | done, on the layout objects; spacing changes animate. `GridLayout` keeps all rows alike (its existing look; columns are equal cells because children span cells, see below); `FlowLayout` is `GtkFlowBox`'s own allocation (each line sized on its own, aligned columns, both orientations), tested against a real `GtkFlowBox` |
 | Drag to reorder (`reorderable`, opt-in) | done; through `reorder` (factory, bound `GListStore`, or the container), autoscroll, right to left, Escape, rubber band from the gaps, touch via long press; all demos use it. Drags between containers: not yet (TODO) |
@@ -672,6 +672,17 @@ placeholder that follows the pointer, between windows in the demo; and libadwait
 (200 ms of `ease`, 250 ms for reorders), which an app's own spring or curve overrides. New
 hooks and why: [TODO.md](TODO.md#findings-from-the-tab-strip-round-two). Moving whole
 groups and dragging tabs into or out of groups are left open.
+
+**Tab strip, round three** (2026-12-03): a tab dragged into a strip bound to a list model
+(or driven by a relm4 factory) makes room with a stand-in, and on the drop the app inserts
+it into its model at the position the drop made (`finish_drop_with`); the new tab takes
+over the stand-in's place without a jump, between windows in the demo
+(`SMTH_TABS_MODEL=1`). The attention mark is sized from the tab's content like `AdwTab`'s
+(`set_tab_content`); the strip a tab is dragged out of scrolls back by half the tab and
+holds the widths, and a tab that opens is scrolled into view, both as in `AdwTabBox`. A
+role changed by the layout now reads back right without a screen reader running (the
+group header test failed in a headless session). Details:
+[TODO.md](TODO.md#findings-from-the-tab-strip-round-three).
 
 **List model** (added with selection): `tiles-model` is the same demo for apps without
 relm4: `TileObject`s in a `gio::ListStore`, shown through `bind_model`. Shuffle and sort are

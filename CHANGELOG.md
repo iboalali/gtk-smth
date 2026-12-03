@@ -98,10 +98,26 @@ bumps the patch version.
   once the app sets a spring or timed curve); overlays (`add_overlay`, `remove_overlay`)
   drawn above the children and placed over the uncovered visible area; `visible_area`;
   a child dragged in from outside (`begin_drop`, `drop_motion`, `finish_drop`,
-  `cancel_drop`, `drop_child`; refused with a bound model).
+  `cancel_drop`, `drop_child`).
 - `AnimatedContainerItem:needs-attention` (style class `needs-attention`).
 - The `tabs` demo: tabs dragged between windows open a live placeholder, a Ping button
   marks a tab as needing attention, and the tour checks both and the pinned tab.
+- `AnimatedContainer::finish_drop_with(insert)` and `TabStripLayout::finish_drop_with`: a
+  child dragged in from outside also works with a bound model (and a relm4 factory):
+  `begin_drop` makes room with a stand-in the model doesn't count (it keeps its neighbours
+  while the model changes), and on the drop the app inserts the item at the position the
+  drop made; the new child takes over the stand-in's place and motion, so it settles from
+  where the pointer let it go.
+- `TabStripLayout`, round three: `set_tab_content` / `tab_content` (the attention mark is
+  60 % of the tab's content as `AdwTab` measures its icon and title: natural width, no
+  more than the tab gives it; the old estimate stays without one); the source side of a
+  drag out (the strip scrolls back by half the tab and holds the widths, as `AdwTabBox`
+  does when the drag and drop starts); a tab that opens is scrolled into view, as in
+  `AdwTabBox` (which also brings back a tab put back after a cancelled drag out).
+- The `tabs` demo: `SMTH_TABS_MODEL=1` binds every strip to a `GListStore` (tabs dragged
+  between windows go through the models); tabs name their content; the tour drags a tab
+  out and cancels. A test of a drop into a strip driven by a relm4 `FactoryVecDeque`
+  (`demos/tests/relm4_tabs.rs`).
 
 ### Changed
 
@@ -114,6 +130,20 @@ bumps the patch version.
   timed curve set by the app, drags keep the reorder spring as before.
 - The container's smooth scroll runs on the frame-paced `AnimationClock`, so a slow first
   frame doesn't make it jump.
+- `AnimatedContainer::drop_child` is the child making room for a drop from the moment it
+  joins (a layout asked from inside `begin_drop` already sees it); `finish_drop` on a
+  bound container is refused with a critical (use `finish_drop_with`).
+
+### Fixed
+
+- A child's accessible role changed by the layout (a tab strip's group header becoming a
+  `button`) read back as the old role (`gtk_accessible_get_accessible_role`) when no
+  assistive technology had looked at the widget, as in a headless session: GTK answers
+  from the widget's `accessible-role` property while its accessible object is unrealized,
+  and the replacement object made for the change wasn't realized. Now the property is set
+  too while GTK's own object is unrealized (no replacement needed then), and a
+  replacement for an object GTK had realized is realized as well. Over AT-SPI it was
+  already right.
 
 - The demos' environment variables (scripted runs, benchmarks, captures) are named
   `SMTH_*` instead of `PROTO_*` (`SMTH_BENCH`, `SMTH_SEED`, `SMTH_CAPTURE`, `SMTH_TIMED`,

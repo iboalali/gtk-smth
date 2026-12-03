@@ -197,10 +197,12 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
   - [ ] Dragging a group header moves the whole group; dragging a tab into or out of a
         group (today a grouped tab drags inside its group, and joins or leaves through the
         API). Not wanted for now (owner, 2026-12-03); left open
-  - [ ] The source side of a drag out: libadwaita closes the gap in the strip the tab
-        left while the drag goes on; here the tab leaves when the drag starts (the demo
-        closes it), which is the same picture except that the source strip doesn't scroll
-        back by half a tab
+  - [x] The source side of a drag out: the strip scrolls back by half the tab and holds
+        the widths when the app takes the tab away, a tab put back opens in view
+        (`AdwTabBox`'s `begin_drag` and `page_attached_cb`); see "Findings from the tab
+        strip, round three"
+  - [x] Dropping into a strip bound to a model (or a relm4 factory): `finish_drop_with`
+  - [x] The attention mark sized from the tab's content (`set_tab_content`)
 
 ## Findings from the library split
 
@@ -609,14 +611,15 @@ read again for the values.
   `remove_overlay`**: widgets the container draws above its children and places over the
   uncovered visible area, like `GtkOverlay`. libadwaita sizes the mark from the tab's
   centre box; this strip doesn't know a tab's content, so it uses the tab's width minus
-  its padding (close for the demo's tabs).
+  its padding (close for the demo's tabs). (Round three: `set_tab_content`.)
 - **The live placeholder.** **New: `AnimatedContainer::begin_drop(widget, x, y, hotspot)`,
   `drop_motion`, `finish_drop`, `cancel_drop`, `drop_child`**: a child joins invisibly
   where it would land, its place opens (the others glide apart) and it follows the
   pointer by the layout's reorder rules; dropped it shows and settles, cancelled it
   closes again. `TabStripLayout::begin_drop` also scrolls a scrolling strip by half the
   new tab (and back on leave), as libadwaita does. A container bound to a model refuses
-  (a critical): the child would have to come from the model. The demo drags between
+  (a critical): the child would have to come from the model. (Round three:
+  `finish_drop_with`.) The demo drags between
   windows with a tab-shaped drag icon whose width eases to the width the tab will have
   under it.
 - **Timing.** Verified from `adw-tab-box.c`: opening, closing, focus scrolling, scrolling
@@ -646,12 +649,94 @@ read again for the values.
 - **A test environment quirk (old):** in a headless GNOME Shell under `dbus-run-session`,
   `groups` fails at "the header is a button" (the widget reports `tab`) at this round's
   base too; over AT-SPI in the same setup the header is a `button`, and on a desktop
-  session the test passes. Not chased.
+  session the test passes. (Round three: a library bug, fixed.)
 - **Cost**, on a layout that uses none of it: `tiles-prototype` (`SMTH_SEED=7
   SMTH_BENCH=6`, system Pango), before (ceb6c1d) and after, interleaved, 5 pairs,
   headless GNOME Shell, CPU ms per frame, median (min–max): 6.40 (6.06–6.41) → 6.36
   (6.30–6.50), after higher in 2 of 5; snapshot 4.12 → 4.07. No change within the spread
   (the machine shares its CPU with a VM).
+
+## Findings from the tab strip, round three
+
+Dropping into a model, the attention mark's width, the source side of a drag out, and the
+`groups` test that failed headless. libadwaita 1.9 (`adw-tab-box.c`, `adw-tab.c`) read
+again for the behaviour.
+
+- **The header read as a tab without a screen reader (a library bug).** GTK 4.22's
+  `gtk_accessible_get_accessible_role` takes the role from the accessible object only
+  once it is realized, and from the widget's `accessible-role` property before. Objects
+  are realized when something may read them: the window's when shown, the others when an
+  AT-SPI client asks or their parent's is realized (and focus realizes the focused
+  widget's). On the desktop a listener realized them; in a headless session nothing did,
+  so the replacement object made for a role change (`a11y.rs`) stayed unrealized and the
+  getter answered the property, still `tab`. AT-SPI was right all along (asking realizes
+  the object, with the new role). Fix: while GTK's own object is unrealized, set the
+  property too (GTK allows it then) and make no replacement; when GTK had realized its own
+  object before its parent's, realize the replacement the same way (by naming the window
+  its parent for a moment, the public route that works from GTK 4.14). Whether an object
+  is realized is the `realized` property, new in GTK 4.22.4; before that the replacement
+  is always made and realized, the safe side. The tab strip test runs a role check again
+  in a child process on GTK's `test` accessibility backend (nothing realizes anything
+  there, whatever the session), so it fails without either half on a desktop and in a
+  headless shell. 10 of 10 runs pass in each.
+- **Dropping into a model.** `begin_drop` now works on a bound container: the widget is a
+  stand-in (made by the same function, so it has the right size). The model doesn't count
+  it: while `items-changed` is followed it steps out of the children and comes back
+  between the same neighbours, and its moves (`reorder` for a child without a model item)
+  only move it. **New: `finish_drop_with(insert)`** (container and tab strip): `insert`
+  gets the position the drop made (children before the stand-in, which is the model
+  position) and adds the item, to the model or through a relm4 `FactoryVecDeque` (relm4
+  inserts relative to its own widgets, so the stand-in is no trouble). The first child
+  that joins while `insert` runs takes over the stand-in's slot (its animation channels,
+  its drawn place and the drag), so it settles from where the pointer let it go; the
+  stand-in leaves without a picture. If nothing joins, the place closes as on a cancel.
+  `finish_drop` on a bound container is refused with a critical. `drop_child` now reads
+  the slot, so a layout asked from inside `begin_drop` (its first size) already knows the
+  stand-in. Tested on a `GListStore` (with the model changing during the drop) and on a
+  relm4 factory (`demos/tests/relm4_tabs.rs`); the demo drags between model-bound windows
+  (`SMTH_TABS_MODEL=1`).
+- **Attention mark width.** `adw_tab_size_allocate`: the mark is
+  `0.6 × centre_width`, clamped to 20–180 px (14 px pinned), centred on the whole tab,
+  where `centre_width = min(width − start − end, icon_nat + title_nat)` (natural widths;
+  the indicator button takes the start, the close button only overlaps the title).
+  **New: `TabStripLayout::set_tab_content(tab, content)`**: the app names the widget that
+  holds the icon and title; the strip takes `min(natural, allocated)` of it (less what the
+  tab is drawn narrower than allocated mid-animation). Without one, the old estimate
+  (the tab's width less twice its height). The demo's tabs are a content box (icon,
+  title) and a close button.
+- **The source side of a drag out.** `begin_drag` in `adw-tab-box.c`: the tab goes
+  transparent and its page is detached (the tab closes over 200 ms, with `hovering`
+  forced on so the widths are held as for a close under the pointer), and the box scrolls
+  by minus half the tab's natural width over 200 ms (`animate_scroll_relative`, clamped by
+  the adjustment). The widths are held until the pointer next leaves (`hovering` is reset
+  only by a leave or an unmap). Cancelled (`drag_end` with no success), the page is
+  attached again at its old index; `page_attached_cb` then opens it over 200 ms and
+  scrolls to it (`scroll_to_tab_full`; its `keep_selected_visible` argument is unused in
+  1.9), which is the "restore": there is no explicit scroll back. Dropped on the same bar,
+  the bar's own drop target opens a placeholder (and scrolls by plus half a tab), so the
+  two halves cancel out. Here: the tab strip listens to the container's `drag-out` (it
+  connects in `attached`, so it runs before the app's handler), scrolls back by half the
+  tab's natural width and marks the pointer as inside, so the app's removal holds the
+  widths; and, as in `page_attached_cb`, a tab that opens is scrolled into view (except
+  the drop placeholder and a tab that came from `finish_drop_with`, which open where the
+  pointer is, as libadwaita blocks that handler on a drop). The half is the item's natural
+  width: `AdwTab`'s natural width is a fixed 118 px (26 pinned), the demo's tab measures
+  about 100.
+- **Decided by the owner (2026-12-03):** hover on tabs covered by the pinned ones stays as
+  it is, matching libadwaita; pinning while scrolled to the end shifting the view stays as
+  it is, matching libadwaita.
+- **Tests that fail if a fix is undone:** `roles_without_a_screen_reader` (either half of
+  the role fix), `drop_into_a_model` (no hand-over: the new tab doesn't start at the
+  drop; no stepping out: the model's positions land on the wrong side of the stand-in),
+  `attention_mark_from_content` (content ignored: the mark is the 96 px estimate),
+  `drag_out_source_side` (no scroll back; no scroll to a tab that opens), and
+  `demos/tests/relm4_tabs.rs`. The scripted tour (`SMTH_TABS`, also with
+  `SMTH_TABS_MODEL=1`, reduced motion and `SMTH_TIMED`) drags a tab out, checks the scroll
+  back and the held widths, cancels and checks the tab is back in view; with a model the
+  tab dragged into the second window goes through `finish_drop_with`.
+- **Cost:** nothing on the frame path changed (a `RefCell` check per inserted child, a
+  scan for the stand-in per `items-changed`, the tab strip's look for an opened tab only
+  when one opened), so no benchmark this round.
 
 ## Animation features
 

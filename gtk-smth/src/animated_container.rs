@@ -106,7 +106,10 @@
 //! move, so apps remove and insert), keeps its widget: it moves to its new place instead
 //! of fading out and in, and keeps its selection and focus. Keyboard reordering goes
 //! through `reorder` as usual; with a bound `GListStore` and no handler that takes it, the
-//! container moves the item in the store.
+//! container moves the item in the store. A child dragged in from outside (`begin_drop`)
+//! makes room with a stand-in the model doesn't count, and on the drop the app inserts the
+//! item into its model at the position the drop made (`finish_drop_with`); the new child
+//! takes over the stand-in's place and motion.
 //!
 //! The rest of `GtkFlowBox` (ported from GTK 4.22): a filter function
 //! (`set_filter_func`, `invalidate_filter`; filtered-out children fade and shrink away,

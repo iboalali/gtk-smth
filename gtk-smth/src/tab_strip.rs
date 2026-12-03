@@ -17,12 +17,19 @@
 //!   others. A drag or a keyboard move stays inside its section. They stay in view while
 //!   the others scroll (sticky placement, covering the tabs that scroll under them).
 //! - **Edges.** A scrolled edge fades the tabs out over 36 px, as `AdwTabBox` does.
-//! - **Needs attention** (`AnimatedContainerItem:needs-attention`): a mark under the tab,
-//!   and an indicator at the left or right edge while the tab is scrolled out there.
+//! - **Needs attention** (`AnimatedContainerItem:needs-attention`): a mark under the tab
+//!   (60 % of the tab's middle, 20–180 px, 14 px pinned; name the middle with
+//!   [`set_tab_content`](TabStripLayout::set_tab_content) to size it like `AdwTab`), and an
+//!   indicator at the left or right edge while the tab is scrolled out there.
 //! - **Dropping a tab in** from another strip: [`begin_drop`](TabStripLayout::begin_drop)
 //!   opens a placeholder that follows the pointer, the others glide apart;
 //!   [`finish_drop`](TabStripLayout::finish_drop) or
-//!   [`cancel_drop`](TabStripLayout::cancel_drop) end it.
+//!   [`cancel_drop`](TabStripLayout::cancel_drop) end it. With a container bound to a list
+//!   model (or a relm4 factory), [`finish_drop_with`](TabStripLayout::finish_drop_with)
+//!   lets the app insert the tab at the position the drop made, and the new tab takes over
+//!   the placeholder's place without a jump.
+//! - **Opening** a tab scrolls it into view, as `AdwTabBox` does for every page attached
+//!   (a tab dropped in opens where the pointer put it).
 //! - **Timing** like libadwaita: 200 ms of `ease`, 250 ms for reorders and drags (the
 //!   layout's `motion`, used while the container's `layout-motion` is on; an app that sets
 //!   a spring or timed curve on the container gets its own).
@@ -33,7 +40,10 @@
 //! - **Drag to reorder** (the container's `reorderable`): the tab stays on the row, inside
 //!   the visible part of the strip, and takes another's place once it covers that one's
 //!   middle; with `can-drag-out` a drag well off the strip ends in the container's
-//!   `drag-out` signal, for the app to start a drag and drop or open a window.
+//!   `drag-out` signal, for the app to start a drag and drop or open a window. As in
+//!   `AdwTabBox`, the strip then scrolls back by half the tab and holds the widths, as for
+//!   a close under the pointer, when the app takes the tab away; put back (the drag was
+//!   cancelled), it opens again and is scrolled into view.
 //! - **Keyboard**, as in `AdwTabView` / `AdwTabBar`: arrows, Home/End and Page Up/Down in
 //!   the strip move between tabs (and select, in browse mode), Shift+arrows and
 //!   Shift+Home/End move the focused tab; window-wide (`shortcuts`): Ctrl+Page Up/Down and
