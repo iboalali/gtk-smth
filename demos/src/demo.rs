@@ -1283,7 +1283,7 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         })
         .default_width(960)
         .default_height(820)
-        .content(&view)
+        .content(&stats.meter(&view))
         .build();
 
     if let Some(seconds) = std::env::var("SMTH_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -2034,6 +2034,9 @@ fn run_bench(
     glib::timeout_add_local_once(Duration::from_millis(500), glib::clone!(#[weak] window, #[weak] columns, #[weak] layout, move || {
         (0..20).for_each(|_| d.add_random_tile());
         s.reset();
+        if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+            s.sample_nodes(25, 8);
+        }
         glib::timeout_add_local(Duration::from_millis(120), move || {
             let n = step.get();
             step.set(n + 1);
@@ -2053,12 +2056,21 @@ fn run_bench(
         });
     }));
     let (d, s) = (demo.clone(), stats.clone());
-    glib::timeout_add_local_once(Duration::from_millis(500 + seconds * 1000), glib::clone!(#[weak] app, move || {
+    glib::timeout_add_local_once(Duration::from_millis(500 + seconds * 1000), glib::clone!(#[weak] app, #[weak] window, move || {
         let snapshot = match &d.host {
             Host::Prototype(grid) => format!(" · snapshot {:.2} ms/frame", grid.avg_snapshot_ms()),
             Host::Libadwaita(_) => String::new(),
         };
-        println!("tiles={} {}{snapshot}", d.tiles.borrow().len(), s.get().summary());
+        let st = s.get();
+        println!("tiles={} {}{snapshot}", d.tiles.borrow().len(), st.summary());
+        println!("{}", st.phases_summary());
+        println!("{}", st.presented_summary());
+        if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+            let snapshot = gtk::Snapshot::new();
+            gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot, window.width() as f64, window.height() as f64);
+            let window_node = snapshot.to_node();
+            println!("{}", crate::render_profile::report(&s.take_samples(), window_node.as_ref()));
+        }
         app.quit();
     }));
 }

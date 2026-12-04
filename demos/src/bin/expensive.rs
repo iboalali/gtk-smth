@@ -308,6 +308,8 @@ fn bench(app: &adw::Application, window: &adw::ApplicationWindow, page: &Rc<Page
                 (p.measures() - start.1) as f64 / frames,
                 toggles.get()
             );
+            println!("{}", st.phases_summary());
+            println!("{}", st.presented_summary());
             a.quit();
         });
     });

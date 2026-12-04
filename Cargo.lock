@@ -414,6 +414,7 @@ dependencies = [
  "gtk-smth",
  "gtk4",
  "libadwaita",
+ "libc",
  "relm4",
 ]
 

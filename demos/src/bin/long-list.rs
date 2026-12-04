@@ -538,6 +538,8 @@ fn run_bench(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
                 let kind = if d.animator.is_some() { "animated" } else { "stock" };
                 let view = if d.list.borrow().is::<gtk::GridView>() { "grid" } else { "list" };
                 println!("bench {kind} {view}: {} · {} items", s.summary(), d.store.n_items());
+                println!("{}", s.phases_summary());
+                println!("{}", s.presented_summary());
                 if let Some(id) = scroll_tick.take() {
                     id.remove();
                 }

@@ -1,33 +1,72 @@
-//! Frame statistics measured the same way for both demo variants, from the frame clock:
-//! frames drawn while animating, frames missed, and how long each frame took (wall
-//! clock) from the start of the update phase (animation callbacks) to the end of painting.
+//! Frame statistics measured the same way for every demo, from the frame clock: frames
+//! drawn while animating, frames missed, and how long each frame took (wall clock) from
+//! the start of the update phase (animation callbacks) to the end of painting.
+//!
 //! It also counts the CPU time the GTK thread spent in those frames: unlike wall-clock
 //! time, that barely changes when other programs compete for the CPU, so it compares runs
-//! on a busy machine.
+//! on a busy machine. The CPU time is split by frame clock phase (update, layout, paint),
+//! and with a [`FrameStats::meter`] around the window's content the paint phase is split
+//! again into building the render nodes (snapshot) and rendering them (GSK, the rest).
+//!
+//! Drawn frames are not the same as frames on screen: the display shows at most one frame
+//! per refresh (60 Hz here), and the compositor may skip one. The stats read the frame
+//! clock's timings and count the frames that were presented, and the refreshes in between
+//! that showed no new frame.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Instant;
 
+use gtk::glib;
 use gtk::prelude::*;
+use gtk::subclass::prelude::*;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Stats {
+    /// Frames drawn while active.
     pub frames: u64,
+    /// Frame clock intervals missed between drawn frames.
     pub dropped: u64,
     pub fps: f64,
     pub work_us: u64,
     /// CPU time of the GTK thread inside frames.
     pub cpu_us: u64,
+    /// CPU time per frame clock phase: update (tick callbacks), layout (measure and
+    /// allocate), paint (snapshot and rendering).
+    pub update_us: u64,
+    pub layout_us: u64,
+    pub paint_us: u64,
+    /// CPU time spent building render nodes, if a meter is attached; part of `paint_us`.
+    pub snapshot_us: u64,
+    /// Drawn frames whose timings came back from the compositor.
+    pub reported: u64,
+    /// Of those, the frames the compositor presented.
+    pub presented: u64,
+    /// Refreshes between two presented frames that showed no new frame.
+    pub missed_refreshes: u64,
+    /// Time from the first to the last presented frame of each run of frames, in µs.
+    pub presented_span_us: u64,
+    /// Number of intervals in `presented_span_us`.
+    pub presented_intervals: u64,
 }
 
 impl Stats {
+    fn per_frame(&self, us: u64) -> f64 {
+        if self.frames == 0 { 0.0 } else { us as f64 / self.frames as f64 / 1000.0 }
+    }
+
     pub fn avg_work_ms(&self) -> f64 {
-        if self.frames == 0 { 0.0 } else { self.work_us as f64 / self.frames as f64 / 1000.0 }
+        self.per_frame(self.work_us)
     }
 
     pub fn avg_cpu_ms(&self) -> f64 {
-        if self.frames == 0 { 0.0 } else { self.cpu_us as f64 / self.frames as f64 / 1000.0 }
+        self.per_frame(self.cpu_us)
+    }
+
+    /// Frames on screen per second while animating.
+    pub fn presented_fps(&self) -> f64 {
+        if self.presented_span_us == 0 { 0.0 } else { self.presented_intervals as f64 * 1e6 / self.presented_span_us as f64 }
     }
 
     pub fn summary(&self) -> String {
@@ -40,27 +79,92 @@ impl Stats {
             self.avg_cpu_ms()
         )
     }
+
+    /// Frames on screen: presented of drawn, the rate on screen and refreshes without a
+    /// new frame.
+    pub fn presented_summary(&self) -> String {
+        format!(
+            "presented {} of {} reported frames · {:.1} fps on screen · {} refreshes without a new frame",
+            self.presented,
+            self.reported,
+            self.presented_fps(),
+            self.missed_refreshes
+        )
+    }
+
+    /// CPU ms per frame by phase.
+    pub fn phases_summary(&self) -> String {
+        let mut s = format!(
+            "cpu per frame: update {:.2} · layout {:.2} · paint {:.2}",
+            self.per_frame(self.update_us),
+            self.per_frame(self.layout_us),
+            self.per_frame(self.paint_us)
+        );
+        if self.snapshot_us > 0 {
+            s.push_str(&format!(
+                " (snapshot {:.2} · render {:.2})",
+                self.per_frame(self.snapshot_us),
+                self.per_frame(self.paint_us.saturating_sub(self.snapshot_us))
+            ));
+        }
+        s
+    }
 }
 
-/// CPU time this thread has run, in µs (Linux; 0 elsewhere).
-fn thread_cpu_us() -> u64 {
-    std::fs::read_to_string("/proc/thread-self/schedstat")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
-        .map_or(0, |ns| ns / 1000)
+/// CPU time this thread has run, in µs.
+pub fn thread_cpu_us() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid timespec to write to.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } != 0 {
+        return 0;
+    }
+    ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1000
+}
+
+/// Where the current frame is, for splitting its CPU time by phase.
+#[derive(Clone, Copy)]
+struct FrameMarks {
+    start: Instant,
+    cpu_start: u64,
+    /// CPU time at the end of the last phase seen.
+    cpu_mark: u64,
 }
 
 pub struct FrameStats {
     stats: Cell<Stats>,
-    /// Wall clock and thread CPU time at the start of the current frame.
-    frame_start: Cell<Option<(Instant, u64)>>,
+    frame: Cell<Option<FrameMarks>>,
     last_frame_time: Cell<Option<i64>>,
+    /// Frame counters of measured frames whose timings aren't complete yet.
+    pending: RefCell<VecDeque<i64>>,
+    /// The last presented measured frame: its counter and presentation time.
+    last_presented: Cell<Option<(i64, i64)>>,
+    /// Snapshot CPU time from the meter, added to the frame being painted.
+    snapshot_us: Rc<Cell<u64>>,
+    /// Render nodes the meter keeps for [`render_profile`](crate::render_profile).
+    samples: Rc<NodeSamples>,
+}
+
+/// Every `every`th frame's render nodes, up to `limit`; off while `every` is 0.
+#[derive(Default)]
+struct NodeSamples {
+    every: Cell<u32>,
+    limit: Cell<usize>,
+    seen: Cell<u32>,
+    nodes: RefCell<Vec<gtk::gsk::RenderNode>>,
 }
 
 impl FrameStats {
     /// Start measuring frames of `widget`'s window while `active()` returns true.
     pub fn attach(widget: &impl IsA<gtk::Widget>, active: impl Fn() -> bool + 'static) -> Rc<Self> {
-        let this = Rc::new(Self { stats: Cell::default(), frame_start: Cell::new(None), last_frame_time: Cell::new(None) });
+        let this = Rc::new(Self {
+            stats: Cell::default(),
+            frame: Cell::new(None),
+            last_frame_time: Cell::new(None),
+            pending: RefCell::default(),
+            last_presented: Cell::new(None),
+            snapshot_us: Rc::default(),
+            samples: Rc::default(),
+        });
         let active = Rc::new(active);
         let weak = Rc::downgrade(&this);
         widget.connect_realize(move |widget| {
@@ -70,10 +174,12 @@ impl FrameStats {
                 let Some(this) = w.upgrade() else { return };
                 if !a() {
                     this.last_frame_time.set(None);
-                    this.frame_start.set(None);
+                    this.frame.set(None);
                     return;
                 }
-                this.frame_start.set(Some((Instant::now(), thread_cpu_us())));
+                let cpu = thread_cpu_us();
+                this.frame.set(Some(FrameMarks { start: Instant::now(), cpu_start: cpu, cpu_mark: cpu }));
+                this.snapshot_us.set(0);
                 let frame_time = clock.frame_time();
                 let mut s = this.stats.get();
                 if let Some(last) = this.last_frame_time.get() {
@@ -88,19 +194,111 @@ impl FrameStats {
                 this.stats.set(s);
                 this.last_frame_time.set(Some(frame_time));
             });
+            // The phases' own handlers (GTK's tick callbacks, layout, rendering) run
+            // before these, which run after every other handler of the signal.
+            for (signal, phase) in [("update", 0), ("layout", 1), ("paint", 2)] {
+                let w = weak.clone();
+                clock.connect_closure(
+                    signal,
+                    true,
+                    glib::closure_local!(move |_: gtk::gdk::FrameClock| {
+                        let Some(this) = w.upgrade() else { return };
+                        let Some(mut marks) = this.frame.get() else { return };
+                        let cpu = thread_cpu_us();
+                        let spent = cpu.saturating_sub(marks.cpu_mark);
+                        marks.cpu_mark = cpu;
+                        this.frame.set(Some(marks));
+                        let mut s = this.stats.get();
+                        match phase {
+                            0 => s.update_us += spent,
+                            1 => s.layout_us += spent,
+                            _ => s.paint_us += spent,
+                        }
+                        this.stats.set(s);
+                    }),
+                );
+            }
             let w = weak.clone();
-            clock.connect_after_paint(move |_| {
+            clock.connect_after_paint(move |clock| {
                 let Some(this) = w.upgrade() else { return };
-                if let Some((start, cpu_start)) = this.frame_start.take() {
+                if let Some(marks) = this.frame.take() {
                     let mut s = this.stats.get();
                     s.frames += 1;
-                    s.work_us += start.elapsed().as_micros() as u64;
-                    s.cpu_us += thread_cpu_us().saturating_sub(cpu_start);
+                    s.work_us += marks.start.elapsed().as_micros() as u64;
+                    s.cpu_us += thread_cpu_us().saturating_sub(marks.cpu_start);
+                    s.snapshot_us += this.snapshot_us.take();
                     this.stats.set(s);
+                    this.pending.borrow_mut().push_back(clock.frame_counter());
                 }
+                this.collect_presented(clock);
             });
         });
         this
+    }
+
+    /// Reads the timings of measured frames the compositor has reported on.
+    fn collect_presented(&self, clock: &gtk::gdk::FrameClock) {
+        let mut pending = self.pending.borrow_mut();
+        let mut s = self.stats.get();
+        while let Some(&counter) = pending.front() {
+            // The clock keeps the timings of the last few frames only; an older frame
+            // that fell out of that history is not counted.
+            let Some(timings) = clock.timings(counter) else {
+                pending.pop_front();
+                continue;
+            };
+            if !timings.is_complete() {
+                break;
+            }
+            pending.pop_front();
+            s.reported += 1;
+            let presented = timings.presentation_time();
+            if presented == 0 {
+                continue;
+            }
+            s.presented += 1;
+            if let Some((last_counter, last_time)) = self.last_presented.get() {
+                // Only frames drawn one after the other: a pause between animations is not
+                // a missed refresh.
+                if counter - last_counter <= 2 && presented > last_time {
+                    let interval = match timings.refresh_interval() {
+                        i if i > 0 => i as f64,
+                        _ => 16_667.0,
+                    };
+                    let gap = (presented - last_time) as f64;
+                    s.missed_refreshes += ((gap / interval).round() as u64).saturating_sub(1);
+                    s.presented_span_us += (presented - last_time) as u64;
+                    s.presented_intervals += 1;
+                }
+            }
+            self.last_presented.set(Some((counter, presented)));
+        }
+        self.stats.set(s);
+    }
+
+    /// Wraps `child` (the window's content) in a widget that adds the CPU time spent
+    /// building its render nodes to the stats.
+    pub fn meter(&self, child: &impl IsA<gtk::Widget>) -> gtk::Widget {
+        let meter: SnapshotMeter = glib::Object::new();
+        meter.imp().spent.replace(Some(self.snapshot_us.clone()));
+        meter.imp().samples.replace(Some(self.samples.clone()));
+        child.set_parent(&meter);
+        meter.upcast()
+    }
+
+    /// From now on, keep the render nodes of every `every`th frame the meter draws, up
+    /// to `limit` frames; [`take_samples`](Self::take_samples) returns them.
+    pub fn sample_nodes(&self, every: u32, limit: usize) {
+        self.samples.every.set(every);
+        self.samples.limit.set(limit);
+        self.samples.seen.set(0);
+        self.samples.nodes.borrow_mut().clear();
+    }
+
+    /// The kept render nodes; stops keeping more.
+    pub fn take_samples(&self) -> Vec<gtk::gsk::RenderNode> {
+        self.samples.every.set(0);
+        self.samples.nodes.take()
     }
 
     pub fn get(&self) -> Stats {
@@ -109,5 +307,70 @@ impl FrameStats {
 
     pub fn reset(&self) {
         self.stats.set(Stats::default());
+        self.pending.borrow_mut().clear();
+        self.last_presented.set(None);
     }
+}
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct SnapshotMeter {
+        pub(super) spent: RefCell<Option<Rc<Cell<u64>>>>,
+        pub(super) samples: RefCell<Option<Rc<NodeSamples>>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for SnapshotMeter {
+        const NAME: &'static str = "SmthDemoSnapshotMeter";
+        type Type = super::SnapshotMeter;
+        type ParentType = gtk::Widget;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_layout_manager_type::<gtk::BinLayout>();
+        }
+    }
+
+    impl ObjectImpl for SnapshotMeter {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for SnapshotMeter {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let start = thread_cpu_us();
+            let samples = self.samples.borrow().clone();
+            let keep = samples.as_ref().is_some_and(|s| {
+                let every = s.every.get();
+                s.seen.set(s.seen.get() + 1);
+                every > 0 && s.seen.get().is_multiple_of(every) && s.nodes.borrow().len() < s.limit.get()
+            });
+            if keep {
+                // Build into a snapshot of its own so the node can be kept, then hand it
+                // over unchanged.
+                let own = gtk::Snapshot::new();
+                self.parent_snapshot(&own);
+                if let Some(node) = own.to_node() {
+                    snapshot.append_node(&node);
+                    if let Some(s) = samples {
+                        s.nodes.borrow_mut().push(node);
+                    }
+                }
+            } else {
+                self.parent_snapshot(snapshot);
+            }
+            if let Some(spent) = self.spent.borrow().as_ref() {
+                spent.set(spent.get() + thread_cpu_us().saturating_sub(start));
+            }
+        }
+    }
+}
+
+glib::wrapper! {
+    /// A bin that measures the CPU time of its child's snapshot.
+    pub struct SnapshotMeter(ObjectSubclass<imp::SnapshotMeter>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }

@@ -6,4 +6,5 @@ pub mod demo;
 pub mod record;
 pub mod toggles;
 pub mod stats;
+pub mod render_profile;
 pub mod tour;
