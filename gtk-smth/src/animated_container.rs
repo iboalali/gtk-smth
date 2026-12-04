@@ -5287,6 +5287,19 @@ impl AnimatedContainer {
         self.imp().dragged_out_hotspot.get()
     }
 
+    /// In a `drag-out` handler: the device that drags the child (a mouse or touchpad's
+    /// pointer, or a touchscreen), for `gdk::Drag::begin`, as `GtkDragSource` uses its
+    /// gesture's device. Not the seat's pointer: on Wayland a drag starts from the press
+    /// or touch that holds it, and a touch drag begun with the pointer has no press to
+    /// start from (the compositor ignores it: no drag icon, no drop, no cancel). `None`
+    /// outside the handler or for a scripted drag.
+    pub fn drag_out_device(&self) -> Option<gdk::Device> {
+        let imp = self.imp();
+        imp.dragged_out.borrow().as_ref()?;
+        imp.drag_gesture.borrow().as_ref()?.device()
+    }
+
+
     /// The child a drag from outside is making room for, if one is.
     pub fn drop_child(&self) -> Option<AnimatedContainerItem> {
         // The slot's flag, not the drag: a layout asked about the new child from inside

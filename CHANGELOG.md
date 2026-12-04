@@ -171,6 +171,10 @@ bumps the patch version.
 - `AnimatedContainer::drag_out_hotspot`: in a `drag-out` handler, where the pointer held
   the child (for the drag icon's hotspot; a layout may have kept the drawn box on a row,
   as the tab strip does).
+- `AnimatedContainer::drag_out_device`: in a `drag-out` handler, the device that drags
+  the child, for `gdk::Drag::begin` (as `GtkDragSource` uses its gesture's device). A
+  touch drag on Wayland has to start from the touch: begun with the seat's pointer, the
+  compositor ignores it (no drag icon, no drop, no cancel).
 - The `board` demo drags with the container's own drag: within a column, out of it (the
   column closes the gap) into another column or a second window (**New window**), where
   the cards glide apart for it; Escape or a drop elsewhere flies it back. Buttons and
