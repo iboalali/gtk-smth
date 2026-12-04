@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gtk::{gio, glib, graphene, prelude::*, subclass::prelude::*};
+use gtk::{gdk, gio, glib, graphene, prelude::*, subclass::prelude::*};
 use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ChildLayout, Departure, ListLayout, ScaleFit, SizeMode, TileLayout, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -797,6 +797,27 @@ fn cancelled_over_another_window() {
     window.destroy();
 }
 
+/// `with_drop_on_nothing` offers the app's own formats and
+/// `application/x-rootwindow-drop`; only a request for that one (what GNOME's compositor
+/// sends for a drag let go over no window) makes `dropped_on_nothing` true.
+fn drop_on_nothing_format() {
+    let label = gtk::Label::new(None);
+    let back = gtk_smth::DragReturn::new(&label, 0.0, 0.0, (0.0, 0.0), (10.0, 10.0));
+    let content = back.with_drop_on_nothing(&gdk::ContentProvider::for_value(&"card".to_value()));
+    let formats = content.formats();
+    assert!(formats.contain_mime_type("application/x-rootwindow-drop"), "offered: {formats}");
+    assert!(formats.contains_type(glib::Type::STRING), "the app's own value too: {formats}");
+    let write = |mime: &str| {
+        let stream = gio::MemoryOutputStream::new_resizable();
+        glib::MainContext::default().block_on(content.write_mime_type_future(mime, &stream, glib::Priority::DEFAULT))
+    };
+    // Something else asked for (not offered here, so it fails): not on nothing.
+    let _ = write("text/plain;charset=utf-8");
+    assert!(!back.dropped_on_nothing(), "another format asked for: not on nothing");
+    write("application/x-rootwindow-drop").expect("written");
+    assert!(back.dropped_on_nothing(), "the compositor asked for it");
+}
+
 /// Whether GTK tells assistive technologies `accessible` is hidden (the AT-SPI backend then
 /// leaves it out of the tree, `gtk_accessible_should_present`).
 fn a11y_hidden(accessible: &impl IsA<gtk::Accessible>) -> bool {
@@ -1267,7 +1288,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 15] = [
+    let tests: [(&str, fn()); 16] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
@@ -1283,6 +1304,7 @@ fn main() {
         ("scrolled_and_right_to_left", scrolled_and_right_to_left),
         ("without_a_layer_and_in_another_window", without_a_layer_and_in_another_window),
         ("cancelled_over_another_window", cancelled_over_another_window),
+        ("drop_on_nothing_format", drop_on_nothing_format),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

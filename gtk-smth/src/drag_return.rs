@@ -33,6 +33,18 @@
 //! (nothing else can take it) treats a `dnd-finished` that none of its drop targets took
 //! as a cancel and puts the child back. On Wayland GDK may also report a `cancel` after
 //! `dnd-finished`, or twice: a handler acts only for the drag that is still on.
+//!
+//! **Dropped on nothing.** X11 tells a drop where no window is (`NoTarget`) from Escape
+//! (`UserCancelled`); Wayland has a single `cancelled` event for every failed drag, and
+//! GDK reports each as `Error`. GNOME's compositor (mutter) has one way out, which
+//! [`with_drop_on_nothing`](DragReturn::with_drop_on_nothing) and
+//! [`dropped_on_nothing`](DragReturn::dropped_on_nothing) use: a drag offering
+//! `application/x-rootwindow-drop` let go over no window ends as a drop the compositor
+//! took (it asks for that format, then `dnd-finished`). Nothing else in the Wayland
+//! protocol tells them apart: Escape and a release over a window that doesn't take the
+//! drag go through the same code in mutter (no `dnd_drop_performed`, then `cancelled`),
+//! the app gets no pointer or key events during the drag, and the button state after it
+//! isn't sent.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -110,6 +122,9 @@ struct Inner {
     /// The controllers on the windows while the drag is on: one following the pointer,
     /// one for Escape, on each.
     watch: RefCell<Watch>,
+    /// The compositor asked for the "dropped on no window" format
+    /// ([`with_drop_on_nothing`](DragReturn::with_drop_on_nothing)).
+    on_nothing: Cell<bool>,
 }
 
 type Watch = Vec<(glib::WeakRef<gtk::Widget>, Vec<gtk::EventController>)>;
@@ -234,6 +249,7 @@ impl DragReturn {
             sample: RefCell::default(),
             picture: RefCell::default(),
             watch: RefCell::default(),
+            on_nothing: Cell::new(false),
         });
         if let Some((window, at)) = in_window(widget, x, y) {
             inner.seen(&window, at);
@@ -312,6 +328,42 @@ impl DragReturn {
         Departure::from_bounds(&origin, self.bounds(), self.inner.picture.borrow().clone())
     }
 
+    /// `content` with one more format that tells a drop on no window at all from the
+    /// other ways a drag ends, for [`dropped_on_nothing`](Self::dropped_on_nothing): give
+    /// the result to `gdk::Drag::begin`.
+    ///
+    /// On Wayland every failed drag ends in the same `cancel` (`Error`): Escape, a drop
+    /// where nothing takes it and a refused drop alike, so an app can't open "dropped
+    /// outside" in a window of its own from that. GNOME's compositor has a way: when a
+    /// drag that offers `application/x-rootwindow-drop` is let go over no window (the
+    /// desktop, the shell's top bar), it takes the drop itself, asks for that format and
+    /// ends the drag as done (`dnd-finished`, no `cancel`), and that request is what this
+    /// notices. `GtkNotebook` detaches its tabs that way. Over a window it changes
+    /// little: GTK windows (every `GtkWindow`, this app's or another's) take that format
+    /// where nothing else takes the drag and do nothing with it, so a drop there ends in
+    /// `dnd-finished` instead of `cancel`; the app treats a `dnd-finished` none of its
+    /// drop targets took as a cancel. Other windows refuse it as before. Compositors
+    /// without this (and X11) never ask for it: there a drop on nothing is a `cancel`
+    /// with `NoTarget` on X11, and `Error` on Wayland, as without it.
+    pub fn with_drop_on_nothing(&self, content: &impl IsA<gdk::ContentProvider>) -> gdk::ContentProvider {
+        let nothing: gdk::ContentProvider = glib::Object::new::<on_nothing::OnNothing>().upcast();
+        let weak = Rc::downgrade(&self.inner);
+        nothing.downcast_ref::<on_nothing::OnNothing>().expect("made above").set_asked(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.on_nothing.set(true);
+            }
+        });
+        gdk::ContentProvider::new_union(&[content.as_ref().clone(), nothing])
+    }
+
+    /// Whether the drag was let go over no window at all: the compositor asked for the
+    /// format [`with_drop_on_nothing`](Self::with_drop_on_nothing) adds. Read it in
+    /// `dnd-finished`. Only GNOME's compositor asks (see there); a drag cancelled with
+    /// `gdk::DragCancelReason::NoTarget` (X11) was dropped on nothing as well.
+    pub fn dropped_on_nothing(&self) -> bool {
+        self.inner.on_nothing.get()
+    }
+
     /// Where the pointer was seen at `(x, y)` in `window`'s coordinates `time` µs ago
     /// (`glib::monotonic_time`): for tests of the crossing between windows.
     #[doc(hidden)]
@@ -377,4 +429,61 @@ fn watch_window(inner: &Rc<Inner>, window: &gtk::Window, drag: &gdk::Drag) -> Ve
 /// GDK has no public call for this; emitting the signal is what its backends do.
 fn cancel(drag: &gdk::Drag) {
     drag.emit_by_name::<()>("cancel", &[&gdk::DragCancelReason::UserCancelled]);
+}
+
+/// The content provider for [`DragReturn::with_drop_on_nothing`]: one format, written as
+/// nothing, noting that it was asked for.
+mod on_nothing {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use gtk::{gdk, gio, glib, subclass::prelude::*};
+
+    /// The format GNOME's compositor asks for when a drag is let go over no window.
+    const MIME_TYPE: &str = "application/x-rootwindow-drop";
+
+    glib::wrapper! {
+        pub struct OnNothing(ObjectSubclass<imp::OnNothing>) @extends gdk::ContentProvider;
+    }
+
+    impl OnNothing {
+        pub(super) fn set_asked(&self, asked: impl Fn() + 'static) {
+            self.imp().asked.replace(Some(Box::new(asked)));
+        }
+    }
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct OnNothing {
+            pub(super) asked: RefCell<Option<Box<dyn Fn()>>>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for OnNothing {
+            const NAME: &'static str = "SmthDropOnNothing";
+            type Type = super::OnNothing;
+            type ParentType = gdk::ContentProvider;
+        }
+
+        impl ObjectImpl for OnNothing {}
+
+        impl ContentProviderImpl for OnNothing {
+            fn formats(&self) -> gdk::ContentFormats {
+                gdk::ContentFormats::new(&[MIME_TYPE])
+            }
+
+            fn write_mime_type_future(&self, mime_type: &str, _stream: &gio::OutputStream, _io_priority: glib::Priority) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>> + 'static>> {
+                if mime_type == MIME_TYPE
+                    && let Some(asked) = self.asked.borrow().as_ref()
+                {
+                    asked();
+                }
+                // Nothing to write: the request is the message.
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+    }
 }

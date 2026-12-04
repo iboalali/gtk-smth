@@ -171,6 +171,10 @@ bumps the patch version.
   where the drag started) doesn't run while the child flies; at reduced motion the child
   fades in at its place while a picture of the drag icon fades out, with animations off
   it is just back.
+  `with_drop_on_nothing` and `dropped_on_nothing`: tell a drop on no window at all from
+  Escape and a refused drop on GNOME's Wayland, where every cancel is `Error` (the
+  compositor takes a drag offering `application/x-rootwindow-drop` that is let go over
+  no window, as `GtkNotebook` uses it).
 - `AnimatedContainer::drag_out_hotspot`: in a `drag-out` handler, where the pointer held
   the child (for the drag icon's hotspot; a layout may have kept the drawn box on a row,
   as the tab strip does).
