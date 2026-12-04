@@ -1390,7 +1390,9 @@ this round, so not caused by it):
         spikes (following the navigation view's push, pop and swipe from its page offset;
         where a flight can be drawn near an `adw::Dialog`), 14 open questions and a
         phased plan
-  - [ ] The owner answers the design's open questions; then phase 0 (shared modules)
+  - [x] The owner answers the design's open questions: all 14 recommendations accepted
+        as written (2026-12-05), recorded as
+        [Decisions](shared-element-design.md#decisions). Phases 0–2 go into 0.2
   - Plan (before the research): `AnimatedContainer` is not the container for this. It
     animates children inside one container, while a shared element moves between
     containers, often on different screens, and either end may be a stock widget. The
@@ -1543,6 +1545,12 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       gtk-smth; reproduction kept locally), and a request for an official hook for item
       animations in `GtkListView` / `GtkGridView`, so `ListAnimator` needn't allocate
       GTK's private row widgets from outside
+- [ ] Let libadwaita know (a note, no merge request, written by hand like the Pango
+      note): a request for a public transition progress on `AdwNavigationView` (push, pop
+      and the swipe; today a follower has to read the moving page's allocation offset) and
+      a way to postpone a transition until the incoming page is ready (Android's
+      `postponeEnterTransition`), for shared element transitions (see
+      [shared-element-design.md](shared-element-design.md#binding-to-adwnavigationview))
 - [ ] Let upstream know: once the open items are done, post a short note on GNOME/pango
       (an issue or a comment) that the fork exists, what it changes and the numbers,
       disclosing AI assistance. No merge request (decided 2026-12-01): GTK's rules expect

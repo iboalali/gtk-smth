@@ -1,6 +1,7 @@
 # Shared element transitions: design
 
-Draft for the owner's review, 2026-12-04. **Nothing here is implemented yet.** The research
+Drafted 2026-12-04, decided by the owner 2026-12-05 (see [Decisions](#decisions)); built
+in phases, see the [plan](#phased-plan) for what is done. The research
 behind it is in [shared-elements.md](shared-elements.md) (Android Views, Jetpack Compose,
 GTK 4.22 / libadwaita 1.9); the to-do item is in [TODO.md](TODO.md#animation-features).
 Two throwaway spikes checked the riskiest assumptions; their results are in
@@ -64,7 +65,7 @@ Two throwaway spikes checked the riskiest assumptions; their results are in
   position, size and corner radii.
 - Animating the inside of the element (Android's `ChangeImageTransform` for picture
   content fits) in the first version; `Bounds` mode's crossfade covers a thumbnail
-  (cover) opening into a full picture (contain). See open question 12.
+  (cover) opening into a full picture (contain). See decision 12.
 - Replacing `Departure` / `move_child_to` between `AnimatedContainer`s. Those keep working
   as they are; the shared modules underneath become common.
 
@@ -125,7 +126,8 @@ Each one becomes a demo step and a test (see the [plan](#phased-plan)).
 
 ## Proposed public API
 
-A sketch; names are for review (open question 1, 2 and 6).
+A sketch from the draft; where the built API differs, the phase notes in the
+[plan](#phased-plan) say so.
 
 ### Rust
 
@@ -226,7 +228,7 @@ handle.update(rect, picture); // when it moves on the canvas; drop(handle) unreg
 Signals on the layer: `transition-started`, `transition-finished(committed)`,
 `element-hidden(key, hidden)` (for canvases), `resolve(key) -> Resolve` (Rust: the closure
 form above). Postponing: a target `SharedElement` with `postponed` set holds its flight
-for at most `postpone-timeout` (layer property, default 300 ms, open question 10); after
+for at most `postpone-timeout` (layer property, default 300 ms, decision 10); after
 that the flight starts without it and falls back.
 
 ### GObject and `.ui`
@@ -335,7 +337,7 @@ What A means in detail:
   to the target's resting box (its box with its page's slide taken out), with the
   navigation's progress as the progress: it reads as the photo zooming into place while
   the pages slide under it. The other choice, riding the sliding page (live bounds), makes
-  the element trail the page in from the edge (open question 4).
+  the element trail the page in from the edge (decision 4: direct, riding as an option).
 - **Progress.** A pure function of the view's offset: a swipe seeks, a cancel runs it
   back to 0, an interruption (pushing while a pop runs) starts a new transition from the
   element's drawn box with its speed (measured over the last two frames). The view's
@@ -471,7 +473,7 @@ existing tests guard it.
 - `Reduced`: no movement. The source fades out in place while the target fades in in
   place, over the same duration (or, following a navigation, by its crossfade). A swipe
   is direct manipulation: libadwaita slides the page with the fingers even at reduced
-  motion (spike), and the element follows the progress then too (open question 11).
+  motion (spike), and the element follows the progress then too (decision 11).
 - `Off`: no flight, no fade; the change is instant.
 
 ## Performance budget and benchmark
@@ -512,48 +514,45 @@ once. Like the existing benchmarks, the numbers go into this document and the RE
   container's own flight and the shared flight must not both move it (the shared flight
   wins while it runs, the container settles under it).
 
-## Open questions for the owner
+## Decisions
 
-1. **One scope widget or two?** Extend `TransitionLayer` into the scope, or add a
-   separate `SharedScope`. *Recommendation:* extend `TransitionLayer`; apps already put it
-   around their content and one overlay keeps the drawing order simple.
-2. **Wrapper widget or tag any widget?** *Recommendation:* the `SharedElement` wrapper
-   (same-frame live drawing, no opacity tricks, a natural `.ui` element), plus
-   `register_bounds` for canvases. A tag on any widget would need `GtkWidgetPaintable`
-   (one frame late) and hiding by opacity.
-3. **Navigation: follow (A), own transitions (B) or own view (C)?** *Recommendation:* A;
-   ask libadwaita (a note) for a public progress and postpone.
-4. **Path during a page slide: direct to the resting place, or ride the page?**
-   *Recommendation:* direct (the element zooms into place while the pages slide under
-   it), riding as an option.
-5. **Automatic on navigation, or always explicit?** *Recommendation:* automatic for keys
-   present on both pages of a followed navigation view, explicit everywhere else, and an
-   opt-out per page (`SharedElement`'s key unset) or per layer.
-6. **Key type.** *Recommendation:* strings and model items (and both), as `SharedKey`;
-   strings for `.ui`, items for lists, like the departure registry.
-7. **Default mode.** *Recommendation:* `Element` with `Scale` at `FillWidth`, top
-   aligned (the defaults of `SizeMode::Scale`); `Bounds` when the two ends look different
-   (row → page). A photo usually wants `Cover`, centred, which the gallery demo shows.
-8. **Curves.** *Recommendation:* followed navigation uses the view's progress; explicit
-   transitions default to libadwaita's navigation spring (damping 1, stiffness 1000), so
-   both feel the same; the container transform preset uses Material's emphasized 300 ms
-   when the app asks for Material motion.
-9. **Dialogs: window hook and our window subclasses?** *Recommendation:* yes, in phase 6;
-   until then a dialog transition fades.
-10. **Postpone timeout.** *Recommendation:* 300 ms by default (layer property), after which
-    the element flies without waiting (from where it is) or falls back if the target never
-    appears.
-11. **A swipe at reduced motion**: follow the fingers (the page does) or crossfade by the
-    progress? *Recommendation:* follow, as libadwaita does for the page.
-12. **Picture content fit (thumbnail cover → full picture contain)**: morph the picture's
-    own fit (`ChangeImageTransform`) or rely on `Bounds` mode's crossfade? *Recommendation:*
+The owner accepted every recommendation of the draft's open questions as written
+(2026-12-05). The numbers are the ones the rest of this document refers to.
+
+1. **One scope widget.** `TransitionLayer` is extended into the scope; no separate
+   `SharedScope`. Apps already put it around their content and one overlay keeps the
+   drawing order simple.
+2. **A wrapper widget.** `SharedElement` (same-frame live drawing, no opacity tricks, a
+   natural `.ui` element), plus `register_bounds` for canvases. A tag on any widget would
+   need `GtkWidgetPaintable` (one frame late) and hiding by opacity.
+3. **Navigation: follow `AdwNavigationView`** (option A). A note to libadwaita asking for
+   a public transition progress and a postpone comes later, written by hand, no merge
+   request (in [TODO.md](TODO.md#deferred)).
+4. **Path during a page slide: direct** to the resting place (the element zooms into
+   place while the pages slide under it); riding the page is an option.
+5. **Automatic on navigation**: keys present on both pages of a followed navigation view
+   fly; everywhere else a transition is explicit. Opt-out per page (`SharedElement`'s key
+   unset) or per layer.
+6. **Key type**: strings and model items (and both), as `SharedKey`; strings for `.ui`,
+   items for lists, like the departure registry.
+7. **Default mode**: `Element` with `Scale` at `FillWidth`, top aligned (the defaults of
+   `SizeMode::Scale`); `Bounds` when the two ends look different (row → page). A photo
+   usually wants `Cover`, centred, which the gallery demo shows.
+8. **Curves**: followed navigation uses the view's progress; explicit transitions default
+   to libadwaita's navigation spring (damping 1, stiffness 1000), so both feel the same;
+   the container transform preset uses Material's emphasized 300 ms when the app asks for
+   Material motion.
+9. **Dialogs**: the window hook and our window subclasses, in phase 6; until then a
+   dialog transition fades.
+10. **Postpone timeout**: 300 ms by default (a layer property), after which the element
+    flies without waiting (from where it is) or falls back if the target never appears.
+11. **A swipe at reduced motion** follows the fingers, as libadwaita does for the page.
+12. **Picture content fit** (thumbnail cover → full picture contain): `Bounds` mode's
     crossfade first; a `GtkPicture`-aware morph later if the gallery demo shows the need.
-13. **The source's place while it flies**: a hole (Material) or keep it visible?
-    *Recommendation:* a hole by default, `keep-source-visible` to opt out.
-14. **Release**: the shared modules refactor and the first phases could go into 0.2 (not
-    released yet, by the owner's decision of 2026-12-03) or wait for 0.3.
-    *Recommendation:* 0.2 with phases 0–2 (explicit transitions and the navigation view),
-    the rest after.
+13. **The source's place while it flies**: a hole by default, `keep-source-visible` to opt
+    out.
+14. **Release**: the shared modules and phases 0–2 (explicit transitions and the
+    navigation view) go into 0.2; the rest after.
 
 ## Phased plan
 
