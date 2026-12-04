@@ -36,8 +36,10 @@ changes per version in `CHANGELOG.md`.
   `TabStripLayout` in a real container (`gtk-smth/tests/tab_strip.rs`), the scale size
   mode, pictures while moving, children flying between containers and the receiver's
   opt-out (`accept-arrivals`, `Departure::forget`), drag out of every built-in layout
-  (`can-drag-out`, left to right and right to left) and drop in with a live placeholder,
-  with and without a bound model (`gtk-smth/tests/moves.rs`), the
+  (the container's `can-drag-out`, left to right and right to left, kept across layout
+  swaps) and drop in with a live placeholder hidden from screen readers, with and without
+  a bound model, and a cancelled drag flying back (`DragReturn`, reduced motion and off)
+  (`gtk-smth/tests/moves.rs`), the
   demo's ring layout (`demos/tests/ring.rs`), `ListAnimator` on relm4's
   `TypedListView` (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
@@ -55,4 +57,6 @@ changes per version in `CHANGELOG.md`.
 - Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_FEATURES`, `SMTH_DEMO`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
   checks that way. They end with `checks: N ok, M failed`; `board` and `tabs` exit with 1
-  on a failure.
+  on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
+  board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
+  `demos/README.md`).

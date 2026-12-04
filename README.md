@@ -112,23 +112,33 @@ Flying is the default; the receiving container can turn it off (`accept-arrivals
 comes in grows in like a new child while the old place fades out), and one move can opt
 out with `Departure::forget(&card)` between the removal and the insertion.
 
-Every layout can hand a dragged child over to a drag and drop: with the layout's
-`can-drag-out` on, a drag well past the container ends in its `drag-out` signal, where
-the app starts a `gdk::Drag` and takes the child away (no picture is left behind; the
-drag icon carries it). Over another container, in the same window or another one,
-`begin_drop` from a `GtkDropTarget` makes room where it would land, the others glide
-apart, and `finish_drop` (or `finish_drop_with`, for a bound model or a relm4 factory)
-keeps it there, settling from where the pointer let it go:
+Every layout can hand a dragged child over to a drag and drop: with the container's
+`can-drag-out` on (it stays when the layout is swapped; the layout decides where "out"
+is, and a tab strip never lets a pinned tab go), a drag well past the container ends in
+its `drag-out` signal, where the app starts a `gdk::Drag` and takes the child away (no
+picture is left behind; the drag icon carries it). Over another container, in the same
+window or another one, `begin_drop` from a `GtkDropTarget` makes room where it would
+land, the others glide apart, and `finish_drop` (or `finish_drop_with`, for a bound
+model or a relm4 factory) keeps it there, settling from where the pointer let it go. The
+stand-in that holds the gap is invisible to screen readers too. A cancelled drag (Escape,
+dropped nowhere, a refused drop) flies the child back into its place from where the
+pointer let it go (`DragReturn`), and GTK's own cancel animation doesn't run on top:
 
 ```rust
 column.set_reorderable(true);
-column.layout().set_can_drag_out(true); // gtk_smth::prelude::AnimatedLayoutManagerExt
+column.set_can_drag_out(true);
 column.connect_drag_out(|column, item, x, y| {
-    // start a gdk::Drag with a GtkDragIcon showing the card, then:
+    let hotspot = column.drag_out_hotspot().unwrap();
+    // start a gdk::Drag with a GtkDragIcon showing the card (hotspot), then:
+    let back = gtk_smth::DragReturn::new(column, x, y, hotspot, size);
+    back.track(&drag);
     column.remove(item);
+    // on the drag's `cancel`: column.insert_from(&card, index, layout, back.departure()?)
 });
 // In the other column's GtkDropTarget: enter → begin_drop(&stand_in, x, y, hotspot),
 // motion → drop_motion(x, y), leave → cancel_drop(), drop → finish_drop().
+// Clear the app's drag state on the drag's `dnd-finished`, not `drop-performed`: GTK
+// emits that before a drop target in the same app gets its `drop`.
 ```
 
 A child whose layout is expensive (a long document, markdown rendered into many labels)
@@ -545,7 +555,7 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | Filter and sort functions (`set_filter_func`, `set_sort_func`, `invalidate_*`, `AnimatedContainerItem::changed`) like `GtkFlowBox`; with a bound model ignored with `GtkFlowBox`'s warning | done; filtering animates like removal (fade out, grow back in, turns around mid-fade), sorting moves; filtered-out children keep their selection and leave keyboard navigation, the rubber band and the accessibility tree (checked over AT-SPI) |
 | `homogeneous`, `min/max-children-per-line` (with `columns` 0: `GtkFlowBox`'s line length), `row-spacing` / `column-spacing` | done, on the layout objects; spacing changes animate. `GridLayout` keeps all rows alike (its existing look; columns are equal cells because children span cells, see below); `FlowLayout` is `GtkFlowBox`'s own allocation (each line sized on its own, aligned columns, both orientations), tested against a real `GtkFlowBox` |
 | Drag to reorder (`reorderable`, opt-in) | done; through `reorder` (factory, bound `GListStore`, or the container), autoscroll, right to left, Escape, rubber band from the gaps, touch via long press; all demos use it |
-| Drags between containers and windows | done, for every layout: `can-drag-out` (the layout base class) ends a drag well past the container in `drag-out` for the app's `gdk::Drag`; the receiving container makes room live (`begin_drop`, `drop_motion`) and keeps the drop where the pointer let it go (`finish_drop`, `finish_drop_with` with a model); the `board` demo drags cards between columns and windows |
+| Drags between containers and windows | done, for every layout: the container's `can-drag-out` ends a drag well past it in `drag-out` for the app's `gdk::Drag`; the receiving container makes room live (`begin_drop`, `drop_motion`; the stand-in is hidden from screen readers) and keeps the drop where the pointer let it go (`finish_drop`, `finish_drop_with` with a model); a cancelled drag flies back from where it was let go (`DragReturn`); the `board` demo drags cards between columns and windows, also tried with a simulated real pointer |
 | Any layout, like `GtkLayoutManager`: a public layout object (`AnimatedLayoutManager`) apps subclass, swappable at run time with animation | done; measure in both directions, a box plus a full transform, opacity and drawing order per child (all animated), keyboard navigation, accessible roles and which tile features apply are up to the layout. Built in: Grid, Flow, List, Masonry, Featured, Panes (side by side, a snap-scrolling row when narrow); the `tiles-prototype` demo adds its own ring layout. Wrapping GTK's own layout managers: not directly possible (see TODO.md) |
 
 Details for the last round (2026-12-02):
@@ -750,14 +760,23 @@ rendering, the picture doesn't. Numbers, design and what shared elements can reu
 [TODO.md](TODO.md#findings-from-moving-children). Demos: `board`, `expensive`.
 
 **Drag out, drop in, opt-out** (2026-12-03): every layout (not only the tab strip) can
-end a drag that goes well past the container in `drag-out` (`can-drag-out`, now on the
-layout base class), and a child the handler takes away leaves no picture behind; the
+end a drag that goes well past the container in `drag-out` (`can-drag-out`, then on the
+layout base class, since 2026-12-04 on the container), and a child the handler takes away leaves no picture behind; the
 `board` demo drags cards with the container's own drag (within a column, out of it into
 another column, into a second window, Escape puts it back). Flying between containers
 stays the default; the receiver can turn it off (`accept-arrivals`), one move can opt out
 (`Departure::forget`). The demos' scripted tours wait for each check's condition instead
 of a fixed time, so a recording or a busy machine no longer fails them. Details:
 [TODO.md](TODO.md#findings-from-drag-out-drop-in-and-the-tours).
+
+**Drag cancel, the container's drag-out, the stand-in for screen readers** (2026-12-04):
+`can-drag-out` is the container's now (like `reorderable`, it survives a layout swap); a
+cancelled drag flies the child back from where the pointer let it go (`DragReturn`), with
+GTK's X11 slide-back turned off and GNOME Shell's fading copy going the same way; the
+drop's stand-in is out of the accessibility tree (checked over AT-SPI). Driving the board
+with a simulated real pointer found that a drop into another column of the same app was
+refused (the demos cleared their drag state on `drop-performed`); fixed. Details:
+[TODO.md](TODO.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in).
 
 **List model** (added with selection): `tiles-model` is the same demo for apps without
 relm4: `TileObject`s in a `gio::ListStore`, shown through `bind_model`. Shuffle and sort are

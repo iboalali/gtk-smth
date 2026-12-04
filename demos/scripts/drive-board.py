@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+# Drives the `board` demo with a real (simulated) pointer and keyboard: a headless GNOME
+# Shell's remote desktop (org.gnome.Mutter.RemoteDesktop), so GTK sees a real gdk::Drag.
+# Run it inside the headless session (see demos/README.md):
+#   drive-board.py target/release/board <capture dir> [a11y]
+# It drags a card into another column, cancels one with Escape, drops one on the header
+# bar and one outside the window, printing the board's `probe:` events; with `a11y` it
+# holds a drag over a column and prints that column's AT-SPI children (names and
+# positions) before, while the drop's stand-in holds the gap, and after the drop.
+import subprocess, sys, threading, time, os
+import gi
+gi.require_version('Gio', '2.0')
+from gi.repository import Gio, GLib
+
+board_bin, capture = sys.argv[1], sys.argv[2]
+env = dict(os.environ, SMTH_BOARD_PROBE='1', SMTH_CAPTURE=capture)
+proc = subprocess.Popen([board_bin], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+lines, cards, state = [], {}, {'pointer': None, 'calm': False}
+lock = threading.Lock()
+def reader():
+    pending = {}
+    for line in proc.stdout:
+        line = line.rstrip('\n')
+        if not line.startswith('probe: '):
+            continue
+        msg = line[7:]
+        with lock:
+            if msg.startswith('card '):
+                p = msg.split(' ', 7)
+                pending[(int(p[1]), int(p[2]))] = (float(p[3]), float(p[4]), float(p[5]), float(p[6]), p[7])
+            elif msg.startswith('window '):
+                pending = {}
+                state['calm'] = msg.endswith('true')
+            elif msg == 'geometry end':
+                cards.clear(); cards.update(pending)
+            elif msg.startswith('pointer ') or msg.startswith('drag-pointer '):
+                p = msg.split(); state['pointer'] = (float(p[1]), float(p[2]))
+            else:
+                lines.append(msg); print('  event:', msg, flush=True)
+threading.Thread(target=reader, daemon=True).start()
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+def rd(path, method, args=None, sig=None):
+    return bus.call_sync('org.gnome.Mutter.RemoteDesktop', path, 'org.gnome.Mutter.RemoteDesktop' + ('' if path.endswith('RemoteDesktop') else '.Session'),
+                         method, args, sig and GLib.VariantType(sig), 0, 5000, None)
+sp = rd('/org/gnome/Mutter/RemoteDesktop', 'CreateSession', None, '(o)').unpack()[0]
+rd(sp, 'Start')
+cur = [0.0, 0.0]
+def rel(dx, dy):
+    rd(sp, 'NotifyPointerMotionRelative', GLib.Variant('(dd)', (dx, dy)))
+    cur[0] += dx; cur[1] += dy
+def button(down):
+    rd(sp, 'NotifyPointerButton', GLib.Variant('(ib)', (272, down)))
+def key(sym, down):
+    rd(sp, 'NotifyKeyboardKeysym', GLib.Variant('(ub)', (sym, down)))
+def wait(cond, what, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        with lock:
+            if cond(): return True
+        time.sleep(0.05)
+    print('  TIMEOUT waiting for', what, flush=True); return False
+
+wait(lambda: state['calm'] and cards, 'the board')
+time.sleep(0.5)
+rel(-5000, -5000); cur[:] = [0, 0]
+time.sleep(0.2)
+rel(640, 400); time.sleep(0.3)
+wait(lambda: state['pointer'] is not None, 'a pointer report')
+off = (640 - state['pointer'][0], 400 - state['pointer'][1])
+print('window offset on screen', off, flush=True)
+def to_screen(p): return (p[0] + off[0], p[1] + off[1])
+def glide(target, steps=20, dt=0.016):
+    sx, sy = cur
+    for k in range(1, steps + 1):
+        tx = sx + (target[0] - sx) * k / steps; ty = sy + (target[1] - sy) * k / steps
+        rel(tx - cur[0], ty - cur[1]); time.sleep(dt)
+def centre(k, n):
+    x, y, w, h, t = cards[(k, n)]; return (x + w / 2, y + h / 3), t
+
+def atspi_snapshot(label):
+    gi.require_version('Atspi', '2.0')
+    from gi.repository import Atspi
+    desktop = Atspi.get_desktop(0)
+    apps = [desktop.get_child_at_index(i) for i in range(desktop.get_child_count())]
+    app = next((a for a in apps if a and a.get_name() in ('board', 'Board')), None)
+    if app is None:
+        print('  atspi: no app', [a.get_name() for a in apps if a], flush=True); return
+    out = []
+    def walk(node, depth):
+        try:
+            role = node.get_role_name()
+        except Exception:
+            return
+        if role in ('list',):
+            items = []
+            for i in range(node.get_child_count()):
+                c = node.get_child_at_index(i)
+                attrs = c.get_attributes() or {}
+                name = c.get_name()
+                if not name:
+                    def first_label(n):
+                        for j in range(n.get_child_count()):
+                            k = n.get_child_at_index(j)
+                            if k.get_role_name() == 'label' and k.get_name(): return k.get_name()
+                            r = first_label(k)
+                            if r: return r
+                    name = first_label(c)
+                items.append(f"{name} {attrs.get('posinset', '?')}/{attrs.get('setsize', '?')}")
+            out.append(items)
+            return
+        for i in range(node.get_child_count()):
+            walk(node.get_child_at_index(i), depth + 1)
+    walk(app, 0)
+    for k, items in enumerate(out):
+        print(f'  atspi [{label}] list {k}: {len(items)} children: {items}', flush=True)
+
+results = []
+def scenario(name, end_action, target_fn):
+    print(f'== {name}', flush=True)
+    wait(lambda: state['calm'], 'calm', 15); time.sleep(0.4)
+    start = len(lines)
+    with lock:
+        (p, title) = centre(1, 0)
+    glide(to_screen(p)); time.sleep(0.2)
+    button(True); time.sleep(0.1)
+    glide(to_screen((p[0], p[1] - 30)), 10)
+    glide(to_screen(target_fn(p)), 30); time.sleep(0.4)
+    end_action()
+    time.sleep(2.0)
+    with lock:
+        ev = lines[start:]
+    print(f'   {name}: dragged {title!r}; events {ev}', flush=True)
+    results.append((name, title, ev))
+
+# A: drop on To do's second card.
+def onto_todo(p):
+    x, y, w, h, _ = cards[(0, 1)]; return (x + w / 2, y + h / 2)
+if len(sys.argv) > 3 and sys.argv[3] == 'a11y':
+    wait(lambda: state['calm'], 'calm', 15); time.sleep(1.0)
+    atspi_snapshot('before')
+    with lock:
+        (p, title) = centre(1, 0)
+    glide(to_screen(p)); time.sleep(0.2)
+    button(True); time.sleep(0.1)
+    glide(to_screen((p[0], p[1] - 30)), 10)
+    glide(to_screen(onto_todo(p)), 30)
+    time.sleep(2.0)  # the stand-in holds the gap; the tree settles
+    atspi_snapshot(f'hovering To do with {title!r}')
+    button(False)
+    time.sleep(2.0)
+    atspi_snapshot('after the drop')
+    proc.terminate(); sys.exit(0)
+scenario('drop into To do', lambda: button(False), onto_todo)
+# B: out above the columns, then Escape.
+def esc():
+    key(0xff1b, True); key(0xff1b, False); time.sleep(0.05); button(False)
+scenario('Escape over the header', esc, lambda p: (p[0] + 40, 20))
+# C: released over the header bar (no drop target there).
+scenario('dropped nowhere (header bar)', lambda: button(False), lambda p: (p[0] + 60, 22))
+# D: released outside the window (the shell's top bar, if any, or the screen edge).
+scenario('dropped outside the window', lambda: button(False), lambda p: (p[0], -off[1] + 2 if off[1] > 2 else -100))
+wait(lambda: state['calm'], 'calm', 15)
+with lock:
+    print('final columns:', sorted(set((k for (k, n) in cards))), {k: sum(1 for (c, n) in cards if c == k) for k in range(3)}, flush=True)
+proc.terminate()

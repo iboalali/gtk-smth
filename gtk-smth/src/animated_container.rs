@@ -169,7 +169,11 @@
 //! `GListStore` (also behind `GtkFilterListModel` / `GtkSortListModel` without a sorter) or
 //! the container itself moves it. Past the view's edge it scrolls, it mirrors for right to
 //! left, Escape puts the child back, and a drag from a gap still draws the rubber band. On
-//! a touchscreen the scrolled window's long press starts it (a plain swipe scrolls).
+//! a touchscreen the scrolled window's long press starts it (a plain swipe scrolls). With
+//! `can-drag-out` (kept across layout swaps) a drag well past the container (where the
+//! layout says "out") ends in `drag-out`, for the app's drag and drop; another container
+//! makes room for it with `begin_drop` (its stand-in is hidden from screen readers), and a
+//! cancelled one flies back with [`DragReturn`](crate::DragReturn).
 //!
 //! Profiling showed the cost of reflowing is painting, not layout: a child whose size
 //! changes is re-snapshotted completely, while a child that only moves or is clipped

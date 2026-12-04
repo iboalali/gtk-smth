@@ -926,7 +926,8 @@ out) and reads the same switch. On the layout rather than the container because 
 rules; the price is that an app that swaps layouts sets it on each layout object. The
 Rust accessors moved from `TabStripLayout`'s inherent methods to
 `AnimatedLayoutManagerExt` (breaking only for code without the prelude; the GObject
-property is unchanged).
+property is unchanged). *Superseded on 2026-12-04: the owner moved the switch to the
+container (see the next section); the layout keeps where "out" is.*
 
 **No picture for a dragged-out child.** A child the `drag-out` handler takes away
 (removed from the container or its model while the signal runs) leaves no fading picture:
@@ -994,12 +995,145 @@ the tour's own check, and the list renumbers 1–11; after the drop into the sec
 the card is 1/1 in that window's Doing and the first window's To do counts 1–10.
 
 **Open:**
-- [ ] A cancelled drag and drop could fly back from where the pointer let go (a
+- [x] A cancelled drag and drop could fly back from where the pointer let go (a
       `Departure` from the last drop target position) instead of growing in at its old
-      place, as libadwaita's tabs do (they open again).
-- [ ] The board's real drag and drop (a `gdk::Drag` with a real pointer) was tried only
+      place, as libadwaita's tabs do (they open again). Done: `DragReturn` (next
+      section).
+- [x] The board's real drag and drop (a `gdk::Drag` with a real pointer) was tried only
       through the tour's stand-in for the drop target (headless sessions have no
-      pointer); worth a try by hand.
+      pointer); worth a try by hand. Tried with the headless shell's remote desktop
+      pointer (next section): it found a real bug. What still needs a hand check is listed
+      there.
+
+## Findings from drag cancel, the container's drag-out and the stand-in
+
+The owner's decisions after "drag out, drop in": `can-drag-out` belongs to the container;
+a cancelled drag flies back instead of growing in; the drop's stand-in is hidden from
+screen readers; the board's drag and drop tried with real input.
+
+**`can-drag-out` on the container** (`AnimatedContainer:can-drag-out`, off by default).
+Like `reorderable`, it is about what the container allows, so it survives a layout swap
+(tested: `can_drag_out_survives_a_layout_swap`, through Grid, Flow and the tab strip, and
+off again). The layout keeps where "out" is: `ReorderContext` carries the switch
+(`can_drag_out`), `is_dragged_out` is false while it is off, the default `drag_position`
+answers `Out` on `is_dragged_out`, and the tab strip's own still refuses pinned tabs. The
+container also ignores an `Out` while the switch is off, so a layout that answers `Out` on
+its own rule can't drag a child out of a container that doesn't allow it. The layout base
+class's property from the last round was never released, so it is gone rather than kept
+as a deprecated fallback (two switches that have to agree would be the worse API); the
+CHANGELOG lists the move from `TabStripLayout`'s own property straight to the container.
+
+**A cancelled drag flies back** (`DragReturn`). What GTK 4.22 does on a cancel:
+`gdk_drag_drop_done(drag, FALSE)` from the backend's `cancel` handler (`GdkDrag::cancel` is
+`G_SIGNAL_RUN_LAST`, so the app's handlers run first, and only the first `drop_done`
+counts). On X11 that animates: `gdk_x11_drag_drop_done` slides the drag surface from the
+pointer back to where the drag began, fading it out, over 500 ms (ease-out cubic). On
+Wayland GTK only unsets the drag; but GNOME Shell animates a failed drag itself: mutter's
+`meta_dnd_actor_drag_finish(…, FALSE)` freezes the icon surface's last frame
+(`meta_surface_actor_set_frozen`) and slides it back to the drag's start, fading to 0
+over 500 ms (ease-out cubic). The client can't take that copy away (it is frozen, and the
+compositor decides before the client hears `cancelled`). On Wayland every cancel arrives
+as `GDK_DRAG_CANCEL_ERROR` (`data_source_cancelled`), so an app can't tell Escape from
+"dropped nowhere" there. A drop that was performed and then refused leaves no copy (mutter
+destroys the icon on a performed drop). libadwaita 1.9's `AdwTabBox` passes `FALSE` on a
+cancel (GTK's animation runs) and attaches the page again at its old index, so the tab
+opens again (grows in) while the icon slides back: two animations; for
+`GDK_DRAG_CANCEL_NO_TARGET` (X11 only) it opens a window and passes `TRUE`.
+
+The choice: the child flies from where the pointer let it go, and GTK's own animation is
+turned off. `DragReturn::track` ends a cancelled drag as done (`drop_done(true)` from a
+handler that runs before GDK's), so on X11 the icon goes at once and only the real child
+moves. On GNOME Wayland the compositor's copy starts from the same box as the flying
+child and fades out heading the same way (to where the drag began, which is next to the
+child's place, at most a few drag thresholds off), so the copy reads as the card's own
+trail rather than a second card. The other way round (let the icon slide back, then show
+the child in place with no animation) looks worse on both: on GNOME the copy fades out
+next to the slot while the card is already sitting in it (two objects), and on X11 the
+child would pop in at the end of a slide that ends beside its slot. The tab strip demo
+does the same, so the board and the tabs are consistent; libadwaita's tabs differ (see
+above). Reduced motion: the child fades in at its place while a picture of the drag icon
+(taken on the cancel) fades out where it was let go; animations off: it is back at once.
+
+How it knows where the pointer let go: a `GtkDropControllerMotion` in the capture phase on
+the window the drag started in, while the drag is on, records the pointer over the whole
+window (a drop target below may or may not take the drag); a drop target or a scripted
+drag can report it too (`moved`). Over another window or the desktop the last place in the
+source window is kept, so the child comes in at the edge where the drag left (a child
+can't fly outside its window). The departure is made when the cancel comes (a departure is
+only good for a second). Tests: `cancelled_drag_flies_back` (flies from the box under the
+pointer, not faded or grown in, lands at its old index; reduced: fades in, not flying;
+off: back at once); the board and tabs tours check "cancelled: it flies back from where it
+was let go" on the first frame after the cancel.
+
+`AnimatedContainer::drag_out_hotspot` (new, read in the `drag-out` handler): where the
+pointer held the child when the drag started. The demos used the pointer minus the
+child's drawn box, which is wrong for a layout that keeps the drawn box on a row: in the
+tab strip a tab dragged down is held on the row, so at drag-out the pointer is ~80 px
+below it and the drag icon would hang ~45 px above the pointer (and a cancelled tab would
+fly from there). Tested in `drag_on_the_row`.
+
+**The stand-in is hidden from screen readers.** The stand-in (`begin_drop`) is marked
+before it joins, so screen readers never hear of it: its accessible state is `hidden`, it
+isn't counted in the positions in the set (the others keep "n of 3"), and it is **never
+mapped**: GTK sets `GTK_ACCESSIBLE_STATE_HIDDEN` to false in `gtk_widget_map`, after the
+`map` signal (a `map` override can't undo it), so a mapped stand-in was in the tree
+whatever its state said (the first version of the test failed exactly that way). It still
+takes its place in the layout (`is_laid_out` counts it), it was never drawn anyway. When
+the drop keeps it (`finish_drop`), it is mapped and announced with its position in the
+same layout pass; with a model (`finish_drop_with`) the new child takes over. Test:
+`drop_stand_in_is_hidden_from_screen_readers` (GTK's own `gtk_test_accessible_check_state`
+for `hidden`, and the positions), which fails without the "never mapped" part and without
+leaving the stand-in out of the positions (checked by undoing each).
+
+**AT-SPI** (Atspi from GObject introspection on the headless session's accessibility bus,
+the board driven with a real drag, each snapshot taken after holding still for 2 s):
+before, To do reads "Plan the garden 1/5 … Call the plumber 5/5"; hovering over it with a
+card (the stand-in holds the gap) it still has 5 children numbered n/5, Doing's remaining
+card reads 1/1; after the drop To do has 6 children, the dropped "Write the newsletter"
+2/6 and the rest renumbered.
+
+**Real input in the headless shell.** `gnome-shell --headless` has a remote desktop D-Bus
+interface (`org.gnome.Mutter.RemoteDesktop`): relative pointer motion, buttons and keysyms
+go through mutter like real input, so GTK runs a real `gdk::Drag` (mutter's grab, its
+drag icon, Escape). `demos/scripts/drive-board.py` drives the board that way, with the
+board's `SMTH_BOARD_PROBE` lines (card places, pointer, drag events); the window is
+maximized and the script finds its offset on screen (the shell's top bar) from the
+pointer's reported place. Results, plain and with `SMTH_BOARD_MODEL`:
+- **A bug: a drop into another column was refused.** The source's `drop-performed` came
+  before the drop target's `drop` (both in the same process), and the demo cleared its
+  drag state on `drop-performed`, so the target saw no drag and refused; the source got
+  `cancel`, found no state and did nothing: the card was gone, and the stand-in stayed in
+  the column as an invisible gap. The tabs demo had the same handler (a tab dragged to
+  another window would have been refused the same way). Both now clear the state on
+  `dnd-finished` (a drop taken clears it itself, a refused one ends in `cancel`), and a
+  drop the board can't take cancels its stand-in. The README's drag-out snippet says so.
+- Escape over the header bar, a drop on the header bar (no drop target there) and a drop
+  outside the window: each a `cancel` (`Error`, as Wayland reports every cancel), the card
+  put back flying from where the pointer let it go (frames in the captures).
+
+**Stability** (headless GNOME Shell, `GSETTINGS_BACKEND=memory`; "loaded" = a busy loop
+on each of the 8 hardware threads, killed by a trap): idle, board ×3, tabs ×3, board with
+model, RTL, reduced motion, timed and tabs with model, reduced ×2 each: 18 of 18 pass;
+loaded, board ×5 and tabs ×5, the same variants ×2 each, and board ×3 recording the
+video: 25 of 25 pass (board 28 checks, tabs 13; the checks waited up to 5.1 s in all).
+No benchmark: the hot paths only gained a flag check (`is_laid_out`, the positions list).
+
+**For the owner to check by hand** (a real session, a real mouse):
+- [ ] GNOME Wayland: drag a card out of a column and press Escape, and drop one on the
+      desktop: the compositor's fading copy and the card flying back should read as one
+      motion (the window captures can't show the compositor's copy).
+- [ ] X11 (or Xwayland, `GDK_BACKEND=x11`): the same; no icon should slide back, only the
+      card flies.
+- [ ] Tabs: drag a tab to a second window's strip (the same-app drop that was broken),
+      and cancel one; pinned tabs don't drag out.
+- [ ] A drop into another app that takes text (the board offers a string): the card
+      leaves; whether that should be allowed is the app's call.
+
+**Open:**
+- [ ] On Wayland GTK reports every cancel as `Error`, so the tabs demo can't open "dropped
+      nowhere" in a new window there (libadwaita has the same limit); only X11 can.
+- [ ] `DragReturn` follows the pointer over the window the drag started in only; a drag
+      cancelled over another window of the same app comes back from the edge where it left.
 
 ## Animation features
 

@@ -43,7 +43,8 @@
 //!   the drag threshold; never a pinned tab) ends in the container's `drag-out` signal, for the app to start a drag and drop or open a window. As in
 //!   `AdwTabBox`, the strip then scrolls back by half the tab and holds the widths, as for
 //!   a close under the pointer, when the app takes the tab away; put back (the drag was
-//!   cancelled), it opens again and is scrolled into view.
+//!   cancelled), it opens again and is scrolled into view, or, put back with a
+//!   `DragReturn` departure, flies back from where the pointer let it go.
 //! - **Keyboard**, as in `AdwTabView` / `AdwTabBar`: arrows, Home/End and Page Up/Down in
 //!   the strip move between tabs (and select, in browse mode), Shift+arrows and
 //!   Shift+Home/End move the focused tab; window-wide (`shortcuts`): Ctrl+Page Up/Down and

@@ -27,7 +27,7 @@ bumps the patch version.
   (`set_group_header`), a line in the group's colour and collapse (the tabs narrow away and
   leave the keyboard order and the accessibility tree); tabs open and close sideways; a
   drag stays on the row inside its section, takes a place once it covers a neighbour's
-  middle and passes a group as a whole, and with `can-drag-out` a drag well off the strip
+  middle and passes a group as a whole, and with the container's `can-drag-out` a drag well off the strip
   ends in `drag-out`; libadwaita's shortcuts (Ctrl+Page Up/Down, Ctrl+Tab, Ctrl+Home/End,
   Alt+1…0, Ctrl+Shift+Page Up/Down/Home/End; Shift+arrows in the strip); the selection
   passes on when the selected tab closes or its group collapses and is scrolled into view
@@ -152,16 +152,30 @@ bumps the patch version.
   container's picture of it fades out there; explicit `insert_from` / `arrive_with`
   still fly. `Departure::forget(key)` opts one move out (call it between the removal and
   the insertion).
-- `AnimatedLayoutManager:can-drag-out` (on the base class, so every layout has it; off by
-  default) with `AnimatedLayoutManagerExt::can_drag_out` / `set_can_drag_out`, and
-  `ReorderContext::is_dragged_out` (the pointer more than four drag thresholds past the
-  visible part): the default `drag_position` ends such a drag in the container's
-  `drag-out` signal, for every built-in layout (Grid, Flow, List, Masonry, Featured,
-  Panes) and an app's own.
+- `AnimatedContainer:can-drag-out` (off by default; like `reorderable` it stays when the
+  layout is swapped), `ReorderContext::is_dragged_out` (the pointer more than four drag
+  thresholds past the visible part; false while the switch is off) and
+  `ReorderContext::can_drag_out`: the default `drag_position` ends such a drag in the
+  container's `drag-out` signal, for every built-in layout (Grid, Flow, List, Masonry,
+  Featured, Panes) and an app's own; the layout decides where "out" is and may refuse a
+  child (`TabStripLayout`: never a pinned tab). The container ignores a layout's
+  `DragPosition::Out` while the switch is off.
+- `DragReturn`: a cancelled drag and drop (Escape, dropped where nothing takes it, a
+  refused drop) flies the child back into its place from where the pointer let it go,
+  instead of growing in there: it follows the drag's pointer over the window it started
+  in and gives a `Departure` at the drag icon's last box for `insert_from` /
+  `arrive_with`. It ends a cancelled drag as done, so GTK's own cancel animation (on X11
+  the icon slides back to where the drag started) doesn't run while the child flies; at
+  reduced motion the child fades in at its place while a picture of the drag icon fades
+  out, with animations off it is just back.
+- `AnimatedContainer::drag_out_hotspot`: in a `drag-out` handler, where the pointer held
+  the child (for the drag icon's hotspot; a layout may have kept the drawn box on a row,
+  as the tab strip does).
 - The `board` demo drags with the container's own drag: within a column, out of it (the
   column closes the gap) into another column or a second window (**New window**), where
-  the cards glide apart for it; Escape or a drop elsewhere puts it back. Buttons and
-  Ctrl+←/→ still move cards.
+  the cards glide apart for it; Escape or a drop elsewhere flies it back. Buttons and
+  Ctrl+←/→ still move cards. `SMTH_BOARD_PROBE` prints where the cards are and what a
+  drag and drop does, for driving the board with real (simulated) input.
 - `gtk_smth_demos::tour`: the demos' scripted runs run their steps in order and each check
   waits for its condition (up to 15 s) instead of looking at a fixed time, so slow frames
   (a recording, a busy machine) make a tour longer instead of failing it; tours print
@@ -170,10 +184,15 @@ bumps the patch version.
 
 ### Changed
 
-- **Breaking:** `TabStripLayout`'s own `can-drag-out` property moved to the layout base
-  class (same name and behaviour): `strip.set_can_drag_out(true)` now needs
-  `gtk_smth::prelude::*` (`AnimatedLayoutManagerExt`); the GObject property and `.ui`
-  files are unaffected.
+- **Breaking:** `TabStripLayout`'s own `can-drag-out` property moved to the container
+  (`AnimatedContainer:can-drag-out`, same behaviour): `strip.set_can_drag_out(true)`
+  becomes `container.set_can_drag_out(true)`, and a `.ui` file sets it on the container.
+  (For a while after 0.1 it was a property of the layout base class; that was never
+  released and is gone.) `ReorderContext` has a new public field `can_drag_out`.
+- A drop's stand-in (the child that holds the gap during `begin_drop`) is hidden from
+  screen readers: never mapped, out of the accessibility tree and not counted in the
+  positions in the set, so the others keep "n of 3" while a drag hovers; the child that
+  takes over joins with its own position.
 - A child taken away by the container's `drag-out` handler leaves no fading picture (the
   drag icon carries it on), as when `AdwTabBox` detaches a dragged tab; a tab dragged out
   of a `TabStripLayout` no longer narrows away as a picture.
