@@ -1126,8 +1126,13 @@ No benchmark: the hot paths only gained a flag check (`is_laid_out`, the positio
       card flies.
 - [ ] Tabs: drag a tab to a second window's strip (the same-app drop that was broken),
       and cancel one; pinned tabs don't drag out.
-- [ ] A drop into another app that takes text (the board offers a string): the card
-      leaves; whether that should be allowed is the app's call.
+- [x] A drop into another app that takes text (the board offered a string): the card
+      left. Settled (2026-12-04): the board and tabs drag a private boxed type
+      (`CardDrag`, `TabDrag`), which no other app can accept; the README and the
+      `drag-out` docs recommend it (text only as an extra format, as a copy). Checked
+      with real drags in the headless shell on Wayland and on X11 (Xwayland): the
+      offer's mime types for other apps are empty (`drag-offer` probe line), drops into
+      another column still take the card
 
 **Open:**
 - [ ] On Wayland GTK reports every cancel as `Error`, so the tabs demo can't open "dropped

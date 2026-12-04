@@ -21,7 +21,8 @@
 //!   [`Departure`] carries where a widget was from any other parent. The receiving
 //!   container can turn that off (`accept-arrivals`). Dragged well past its container
 //!   (the container's `can-drag-out`, with any layout), a child becomes a drag and drop
-//!   (the `drag-out` signal); a container it is dragged over makes room for it live
+//!   (the `drag-out` signal; give it a drag content type of the app's own, so other apps
+//!   can't take the child away); a container it is dragged over makes room for it live
 //!   ([`AnimatedContainer::begin_drop`]), and a cancelled drag flies it back from where
 //!   the pointer let go ([`DragReturn`]). Children with expensive layout can move laid
 //!   out once and scaled ([`SizeMode::Scale`], Compose's `ScaleToBounds`), or as a picture

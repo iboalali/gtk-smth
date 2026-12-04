@@ -141,6 +141,33 @@ column.connect_drag_out(|column, item, x, y| {
 // emits that before a drop target in the same app gets its `drop`.
 ```
 
+**Give the drag a content type of your own.** What the drag offers decides who can take
+the child away. A plain string (`ContentProvider::for_value(&"card".to_value())`) is
+offered to every app as `text/plain`, so dropping the card into a text editor or a
+terminal ends the drag as a success and the card is gone. Offer a type only your app
+knows instead, and have the drop targets ask for that type: a boxed type (or a GObject
+subclass) has no serializer, so it never turns into a mime type on the drag offer;
+other apps see nothing they can accept, while a drop in your own process, in any of its
+windows, gets the value directly (GDK hands a local drag's content over without a round
+trip, on Wayland and on X11). The `board` and `tabs` demos do this:
+
+```rust
+#[derive(Clone, glib::Boxed)]
+#[boxed_type(name = "MyAppCardDrag")]
+struct CardDrag(glib::Object); // whatever the drop needs: the item, an id
+
+// drag-out handler:
+let content = gdk::ContentProvider::for_value(&CardDrag(item.clone()).to_value());
+// each column:
+let drop = gtk::DropTarget::new(CardDrag::static_type(), gdk::DragAction::MOVE);
+drop.connect_drop(|_, value, _, _| value.get::<CardDrag>().is_ok_and(|CardDrag(item)| /* take it */ true));
+```
+
+Only if the app really wants to export the item (a card as text into a mail, say), add
+the text as a second format with `ContentProvider::new_union` and decide what a drop
+elsewhere means for the source (a copy, `DragAction::COPY`, rather than a move that
+deletes the card).
+
 A child whose layout is expensive (a long document, markdown rendered into many labels)
 can move laid out once at its final size and scaled into its moving box, like Compose's
 `ScaleToBounds`, instead of being laid out at every in-between size;

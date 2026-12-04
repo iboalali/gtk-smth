@@ -5404,6 +5404,15 @@ impl AnimatedContainer {
     /// container or from its model): a child taken away here leaves no fading picture,
     /// since the drag icon carries it on. Wherever it is dropped, a container's
     /// `GtkDropTarget` makes room for it with [`begin_drop`](Self::begin_drop).
+    ///
+    /// Give the drag a content type of the app's own (a boxed type or a GObject
+    /// subclass, `gdk::ContentProvider::for_value`) and have the drop targets ask for
+    /// that type. Such a type has no serializer, so it never becomes a mime type on the
+    /// drag offer: other apps can't accept the drag (a string would let any app that
+    /// takes text end it as a successful move, and the child would be gone), while a drop
+    /// in the same process, in any of its windows, gets the value directly on Wayland and
+    /// X11. Offer text only as an extra format, if the app really wants to export the
+    /// child, and then as a copy rather than a move.
     pub fn connect_drag_out<F: Fn(&Self, &AnimatedContainerItem, f64, f64) + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.connect_closure(
             "drag-out",
