@@ -420,19 +420,22 @@ impl Window {
         let me = Rc::downgrade(self);
         let (t, i) = (title.clone(), icon.clone());
         let (me2, t2, i2, back2) = (me.clone(), t.clone(), i.clone(), back.clone());
+        // After `back.track`, so `dropped_on_nothing` has its answer here.
         drag.connect_cancel(move |_, reason| {
             // Already over (dropped, or a cancel reported twice): nothing to do.
             if take_drag(id).is_none() {
                 probe(|| format!("cancel {reason:?} after the end"));
                 return;
             }
-            probe(|| format!("cancel {reason:?}"));
+            let nothing = back.dropped_on_nothing();
+            probe(|| format!("cancel {reason:?}{}", if nothing { " on nothing" } else { "" }));
             let Some(me) = me.upgrade() else { return };
             match reason {
                 // Dropped nowhere (X11): a window of its own.
-                gdk::DragCancelReason::NoTarget => me.tear_off(&t, &i),
-                // Escape, dropped on a window that refused it, an error (on Wayland every
-                // cancel): back where it was, flying from where the pointer let it go.
+                gdk::DragCancelReason::NoTarget if nothing => me.tear_off(&t, &i),
+                // Escape, dropped on a window that refused it (or, on X11, over a window
+                // of this app before GDK asked it), an error (on Wayland every cancel):
+                // back where it was, flying from where the pointer let it go.
                 _ => me.put_back(&t, &i, index, was_selected, &back),
             }
         });
