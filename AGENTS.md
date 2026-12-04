@@ -43,7 +43,8 @@ changes per version in `CHANGELOG.md`.
   demo's ring layout (`demos/tests/ring.rs`), `ListAnimator` on relm4's
   `TypedListView` (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
-  (`demos/tests/relm4_moves.rs`). The widget tests need a display (they
+  (`demos/tests/relm4_moves.rs`), and moving children drawn from cached images with the
+  Cairo renderer, live again when they change (`gtk-smth/tests/raster_cache.rs`). The widget tests need a display (they
   skip themselves without one) and fail on any GTK warning or critical.
 - The public API is what `gtk-smth/src/lib.rs` re-exports. GObject type names use the
   `Smth` prefix. Demo-only hooks are `#[doc(hidden)]` or in `gtk_smth::__private`.
@@ -53,7 +54,9 @@ changes per version in `CHANGELOG.md`.
 - MSRV: Rust 1.92 (gtk4-rs 0.11), 1.93 with the `relm4` feature (relm4 0.11).
 - A locked screen stops frame callbacks: run benchmarks and recordings in a headless GNOME
   Shell (see `demos/README.md`).
-- The display is 60 Hz; the frame stats count frames drawn, not presented.
+- The display is 60 Hz. The frame stats count frames drawn and, separately, frames
+  presented (the rate on screen and the refreshes without a new frame); the CPU time per
+  frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
 - Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_FEATURES`, `SMTH_DEMO`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
   checks that way. They end with `checks: N ok, M failed`; `board` and `tabs` exit with 1

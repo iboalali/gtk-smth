@@ -1318,8 +1318,9 @@ this round, so not caused by it):
       columns from the start, keeps its size and line breaks, and its shadow is whole
 - [ ] X11 (or Xwayland, `GDK_BACKEND=x11`): the same; no icon should slide back, only the
       card flies.
-- [ ] Tabs: drag a tab to a second window's strip (the same-app drop that was broken),
-      and cancel one; pinned tabs don't drag out.
+- [x] Tabs: drag a tab to a second window's strip (the same-app drop that was broken),
+      and cancel one; pinned tabs don't drag out. Checked by hand on a laptop
+      (2026-12-04, GNOME Wayland, at 992d966)
 - [ ] A touchscreen (board and tabs): drag a card or tab out with a finger; the drag
       icon should sit under the finger, a drop into another column or strip should take
       it, and lifting the finger elsewhere should fly it back.
@@ -1428,11 +1429,80 @@ this round, so not caused by it):
 
 ## Performance
 
-- [ ] **Next for low end.** ~13 of ~18 ms of CPU per frame is now outside text: layout
-      plus rendering, most likely Cairo rendering. Measure the split, then cache a moving
-      tile as a texture while it animates and keep the damaged area small
-- [ ] Count presented frames, not drawn frames (the display is 60 Hz)
+- [x] **Low end: where the frame goes.** Measured 2026-12-04 (see "Findings from the
+      software rendering split"): rendering is ~80% of the CPU per frame, and blurred
+      shadows are ~75% of that. Moving children are now drawn from cached images with
+      the Cairo renderer: 15.3 → 13.8 ms CPU per frame in Exact mode, 8.8 → 7.5 in Clip
+- [x] Count presented frames, not drawn frames (the display is 60 Hz): the benches print
+      the frames presented, the rate on screen and the refreshes without a new frame
+- [ ] Exact mode on the low end: the children that resize every frame redraw their
+      blurred shadows every frame (~6 ms of ~10 ms of rendering with the cache on). The
+      cost is in GSK's Cairo shadow drawing (nine pieces per shadow, each under a
+      non-rectangular clip; only the corner masks are cached), so the fix belongs in GTK
+      (a note, like the Pango one, if at all); nothing in the container can skip it
+      without dropping the shadow
+- [ ] Damage: GSK's container diff gives up after 30 rectangles and damages the whole
+      container, so with many moving tiles every frame redraws ~90% of the visible
+      content. With most tiles moving the real damage is nearly that big anyway; a
+      smaller damage would need GTK to keep more rectangles. Not worth more here for now
 - [ ] Retest on a real low-end device (Raspberry Pi or an old laptop)
+
+## Findings from the software rendering split
+
+Low-end setup as in [shaping-cache.md](shaping-cache.md) (`tiles-prototype`
+`SMTH_SEED=7 SMTH_BENCH=6`, Cairo renderer, 50% of one core, patched Pango, headless GNOME
+Shell at 60 Hz). The bench now splits the GTK thread's CPU time by frame clock phase
+(update, layout, paint) and the paint phase into building the render nodes (a meter
+around the window content) and rendering them; CPU time comes from
+`CLOCK_THREAD_CPUTIME_ID` now (the `/proc` reading before only advanced at scheduler
+ticks). `SMTH_RENDER_PROFILE=1` keeps a few frames' render nodes and draws them again with
+Cairo, leaving out one node type at a time; `GSK_DEBUG=diff` shows the damage.
+
+Five interleaved rounds each, median (range), CPU ms per frame:
+
+| Exact mode | before (cache off) | after (cache on) |
+|---|---|---|
+| Whole frame | 15.3 (14.8-16.3) | **13.8** (13.1-14.3) |
+| Layout (measure + allocate) | 0.81 | 0.79 |
+| Snapshot (render nodes) | 2.10 | 2.49 |
+| Rendering (GSK, Cairo) | 12.3 (12.0-13.2) | **10.4** (9.8-10.9) |
+| Update (tick callbacks) | 0.03 | 0.03 |
+| On screen | 32.1 fps, 164 refreshes without a new frame | 35.2 fps, 143 |
+
+| Clip mode | before | after |
+|---|---|---|
+| Whole frame | 8.8 (8.5-9.3) | **7.5** (7.0-7.8) |
+| Snapshot | 0.37 | 1.97 |
+| Rendering | 8.0 (7.8-8.5) | **4.9** (4.7-5.2) |
+| On screen | 51.9 fps, 48 refreshes without a new frame | 55.1 fps, 29 |
+
+- **Rendering is the frame, layout isn't.** In Exact mode 12.3 of 15.3 ms is GSK's
+  rendering; snapshot (with Pango's text work) is 2.1 and layout 0.8.
+- **Within rendering, Cairo drawing.** Drawing the visible content whole with Cairo costs
+  10.6-11.5 ms (two profile runs, 7 frames each); the renderer's 12.3 ms is that drawing,
+  clipped to the damage, plus diffing, clearing and committing the buffer (~1-2 ms). By
+  node type (cost when left out, ms per frame, one run): outset shadows 8.8 (102 per
+  frame: three per Adwaita `.card`), colors 2.6, text 2.1, every other type under 2.
+- **Damage.** `GSK_DEBUG=diff`: one rectangle, on average 575k of the 638k pixels of
+  visible content. GSK's container diff gives up once the damage has 30 rectangles and
+  takes the container's bounds. `GSK_DEBUG=full-redraw` costs 15.0 against 12.0 ms of
+  rendering, so damage saves ~3 ms; with most tiles moving there is little more to win.
+- **The fix: moving children from cached images** (`AnimatedContainer`, Cairo renderer
+  only). A child that only moves (its size has stopped animating, a plain translation) and
+  drew the same render node twice is rendered once into an image at the device scale and
+  drawn from it, on whole device pixels, while its node stays the same; GTK makes a new
+  node whenever the widget draws again, so content changes show at once. Only children in
+  view get an image (out of view they cost nothing to draw), and none bigger than the
+  visible area. GTK has no such cache for Cairo: it keeps each widget's render node, and
+  only the corner masks of blurred shadows.
+- **Texture nodes didn't pay.** The first version used `render_texture` and a texture
+  node; GSK's Cairo renderer copies a texture into a new surface on every draw (a 200 KB
+  allocation and copy per tile per frame), which ate the gain (Clip mode got slower). A
+  Cairo node holding the image surface is painted as it is.
+- **What it can't help.** In Exact mode most moving children also resize, and each new
+  size is new content: those still draw their shadows every frame (~6 ms with the cache
+  on); see the open item above.
+- With GL (`GSK_RENDERER=gl`) the cache stays off (no images in a GL run).
 
 ## Housekeeping
 

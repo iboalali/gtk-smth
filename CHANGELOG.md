@@ -192,8 +192,21 @@ bumps the patch version.
   (a recording, a busy machine) make a tour longer instead of failing it; tours print
   `checks: N ok, M failed` and exit with status 1 if one failed (`board`, `tabs`,
   `tiles-model`; `long-list` looks at a change once two frames have shown it).
+- Demo benches (`SMTH_BENCH`) print the CPU time per frame clock phase (update, layout,
+  paint; the tile demos also split paint into snapshot and rendering) and the frames the
+  display presented: how many, the rate on screen and the refreshes without a new frame.
+  `SMTH_RENDER_PROFILE=1` (tile demos) prints where Cairo rendering time goes by render
+  node type; `SMTH_RASTER_CACHE=0` turns the image cache below off for comparison.
 
 ### Changed
+
+- `AnimatedContainer` with software rendering (GTK's Cairo renderer): a child that only
+  moves is drawn from an image of its drawing, on whole device pixels, while its render
+  node stays the same; any change inside it shows at once (a new node), and GPU renderers
+  draw as before. On the low-end bench (Cairo, 50% of one core) CPU per frame goes from
+  15.3 to 13.8 ms in Exact mode and from 8.8 to 7.5 ms in Clip mode.
+- The demos' CPU time per frame comes from the thread's CPU clock
+  (`CLOCK_THREAD_CPUTIME_ID`) instead of `/proc`, which only advanced at scheduler ticks.
 
 - `demos/scripts/drive-board.py` checks each drag (it started, and ended in the right
   column or back in its place) and ends with `checks: N ok, M failed`; it runs on X11

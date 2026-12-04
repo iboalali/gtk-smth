@@ -586,6 +586,16 @@ the prototype. Now a tile only gets the clip when it is allocated bigger than it
 (reflow-text and clip modes, or a new tile below its minimum size). In exact mode moving
 tiles are drawn unclipped, with their shadow. The cheaper modes still cut the shadow.
 
+**Software rendering split** (added later). On the low-end setup (Cairo, half a core,
+patched Pango) the bench splits each frame's CPU time: in Exact mode 12.3 of 15.3 ms is
+rendering, 2.1 building render nodes and 0.8 layout. Drawing the frames' nodes again with
+Cairo one node type left out at a time puts ~75% of the rendering in the cards' blurred
+shadows (three per `.card`). Moving cards are now drawn from cached images while their
+drawing doesn't change (Cairo renderer only, live again on any change): 15.3 → 13.8 ms
+in Exact mode, 8.8 → 7.5 ms in Clip mode. Cards that resize still draw their shadows every
+frame; making that cheaper is GTK's Cairo shadow code. The benches also count the frames
+the display presented now, not only the frames drawn.
+
 **Matching stock widgets.** This is meant to become the base of real desktop apps, so every
 building block has to match the stock GTK/libadwaita widgets in functionality. That rules
 out `FastLabel` for real use (it stays as a measuring stick; tiles use `GtkLabel` again) and
