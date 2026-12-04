@@ -208,8 +208,11 @@ Real input in the headless shell: its remote desktop interface
 keys, so GTK runs a real `gdk::Drag` (mutter's grab, its drag icon, Escape, drops on other
 surfaces). [scripts/drive-board.py](scripts/drive-board.py) drives `board` that way with
 `SMTH_BOARD_PROBE` (where the cards are, what the drag does): a drop into another column,
-a cancel with Escape, a drop on the header bar and one outside the window; with `a11y` it
-prints a column's AT-SPI children while a drag hovers over it. Run the shell with
+a cancel with Escape, a drop on the header bar and one outside the window, each checked
+(`checks: N ok, M failed`, exit status 1 on a failure); with `a11y` it prints a column's
+AT-SPI children while a drag hovers over it. It runs on X11 as well: the same shell
+without `--no-x11`, `GDK_BACKEND=x11` and `DISPLAY` set to that shell's Xwayland (its log
+says which, `Using public X11 display`). Run the shell with
 `GSETTINGS_BACKEND=memory` and a throwaway `XDG_CONFIG_HOME`, so nothing touches the
 desktop's settings:
 

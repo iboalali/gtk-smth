@@ -195,6 +195,12 @@ bumps the patch version.
 
 ### Changed
 
+- `demos/scripts/drive-board.py` checks each drag (it started, and ended in the right
+  column or back in its place) and ends with `checks: N ok, M failed`; it runs on X11
+  (Xwayland) too. It moves like a hand: keys are held for a moment and the pointer keeps
+  moving a little before it lets go (on X11 a drag let go without a motion since it began
+  is `NoTarget`, and mutter loses the release of a key let go within a few ms of the
+  press that ends an X11 drag, so Xwayland repeats it).
 - **Breaking:** `TabStripLayout`'s own `can-drag-out` property moved to the container
   (`AnimatedContainer:can-drag-out`, same behaviour): `strip.set_can_drag_out(true)`
   becomes `container.set_can_drag_out(true)`, and a `.ui` file sets it on the container.

@@ -4,9 +4,18 @@
 # Run it inside the headless session (see demos/README.md):
 #   drive-board.py target/release/board <capture dir> [a11y]
 # It drags a card into another column, cancels one with Escape, drops one on the header
-# bar and one outside the window, printing the board's `probe:` events; with `a11y` it
-# holds a drag over a column and prints that column's AT-SPI children (names and
-# positions) before, while the drop's stand-in holds the gap, and after the drop.
+# bar and one outside the window, printing the board's `probe:` events and a check per
+# drag (it started, and ended as it should), then `checks: N ok, M failed` (exit status 1
+# if one failed); with `a11y` it holds a drag over a column and prints that column's
+# AT-SPI children (names and positions) before, while the drop's stand-in holds the gap,
+# and after the drop. It runs on Wayland and on X11 (Xwayland, `GDK_BACKEND=x11`).
+#
+# It moves like a hand: keys are held for a moment, and the pointer keeps moving a little
+# before it lets go. On X11 GDK's drag looks for the window under the pointer only when
+# the pointer moves, so a drag that begins on the last motion and is let go without
+# another one is a cancel (`NoTarget`) wherever it is; and mutter loses the release of a
+# key let go within a few ms of the press that ends an X11 drag, so Xwayland repeats that
+# key (Escape) until the next key event.
 import subprocess, sys, threading, time, os
 import gi
 gi.require_version('Gio', '2.0')
@@ -53,6 +62,8 @@ def button(down):
     rd(sp, 'NotifyPointerButton', GLib.Variant('(ib)', (272, down)))
 def key(sym, down):
     rd(sp, 'NotifyKeyboardKeysym', GLib.Variant('(ub)', (sym, down)))
+def tap(sym):
+    key(sym, True); time.sleep(0.06); key(sym, False)
 def wait(cond, what, timeout=10):
     end = time.time() + timeout
     while time.time() < end:
@@ -63,6 +74,9 @@ def wait(cond, what, timeout=10):
 
 wait(lambda: state['calm'] and cards, 'the board')
 time.sleep(0.5)
+# The first key the remote desktop sends to an Xwayland client is lost: one that does
+# nothing (Shift) goes first.
+tap(0xffe1)
 rel(-5000, -5000); cur[:] = [0, 0]
 time.sleep(0.2)
 rel(640, 400); time.sleep(0.3)
@@ -75,6 +89,10 @@ def glide(target, steps=20, dt=0.016):
     for k in range(1, steps + 1):
         tx = sx + (target[0] - sx) * k / steps; ty = sy + (target[1] - sy) * k / steps
         rel(tx - cur[0], ty - cur[1]); time.sleep(dt)
+def linger():
+    # A hand on the mouse doesn't stop dead: a few small moves, back where it was.
+    for d in (1, -1, 1, -1):
+        rel(d, 0); time.sleep(0.03)
 def centre(k, n):
     x, y, w, h, t = cards[(k, n)]; return (x + w / 2, y + h / 3), t
 
@@ -125,13 +143,23 @@ def scenario(name, end_action, target_fn):
     glide(to_screen(p)); time.sleep(0.2)
     button(True); time.sleep(0.1)
     glide(to_screen((p[0], p[1] - 30)), 10)
-    glide(to_screen(target_fn(p)), 30); time.sleep(0.4)
+    glide(to_screen(target_fn(p)), 30); linger(); time.sleep(0.4)
     end_action()
     time.sleep(2.0)
     with lock:
         ev = lines[start:]
     print(f'   {name}: dragged {title!r}; events {ev}', flush=True)
     results.append((name, title, ev))
+    return ev
+
+checks = [0, 0]
+def check(name, ok):
+    checks[0 if ok else 1] += 1
+    print(f'check {name}: {"ok" if ok else "FAILED"}', flush=True)
+def started(ev):
+    return any(e.startswith('drag-begin column') for e in ev)
+def put_back(ev):
+    return any(e.startswith('put-back') for e in ev) and not any(e.startswith('drop column') for e in ev)
 
 # A: drop on To do's second card.
 def onto_todo(p):
@@ -151,16 +179,23 @@ if len(sys.argv) > 3 and sys.argv[3] == 'a11y':
     time.sleep(2.0)
     atspi_snapshot('after the drop')
     proc.terminate(); sys.exit(0)
-scenario('drop into To do', lambda: button(False), onto_todo)
+ev = scenario('drop into To do', lambda: button(False), onto_todo)
+check('drop into To do', started(ev) and 'drop column 0 taken true' in ev)
 # B: out above the columns, then Escape.
 def esc():
-    key(0xff1b, True); key(0xff1b, False); time.sleep(0.05); button(False)
-scenario('Escape over the header', esc, lambda p: (p[0] + 40, 20))
-# C: released over the header bar (no drop target there).
-scenario('dropped nowhere (header bar)', lambda: button(False), lambda p: (p[0] + 60, 22))
+    tap(0xff1b); time.sleep(0.05); button(False)
+ev = scenario('Escape over the header', esc, lambda p: (p[0] + 40, 20))
+check('Escape over the header', started(ev) and put_back(ev))
+# C: released over the header bar (no drop target there). Also: a drag starts after an
+# Escape.
+ev = scenario('dropped nowhere (header bar)', lambda: button(False), lambda p: (p[0] + 60, 22))
+check('dropped nowhere (header bar)', started(ev) and put_back(ev))
 # D: released outside the window (the shell's top bar, if any, or the screen edge).
-scenario('dropped outside the window', lambda: button(False), lambda p: (p[0], -off[1] + 2 if off[1] > 2 else -100))
+ev = scenario('dropped outside the window', lambda: button(False), lambda p: (p[0], -off[1] + 2 if off[1] > 2 else -100))
+check('dropped outside the window', started(ev) and put_back(ev))
 wait(lambda: state['calm'], 'calm', 15)
 with lock:
     print('final columns:', sorted(set((k for (k, n) in cards))), {k: sum(1 for (c, n) in cards if c == k) for k in range(3)}, flush=True)
+print(f'checks: {checks[0]} ok, {checks[1]} failed', flush=True)
 proc.terminate()
+sys.exit(1 if checks[1] else 0)
