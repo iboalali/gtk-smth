@@ -67,11 +67,13 @@ const CSS: &str = "
 .board-column { background: alpha(currentColor, 0.04); border-radius: 12px; }
 .board-column animatedcontainer { padding: 8px; }
 .board-card { padding: 10px 12px; }
-.drag-card { background: @card_bg_color; border-radius: 12px; box-shadow: 0 6px 18px alpha(black, 0.25); margin: 12px; padding: 10px 12px; }
+.drag-card { border-radius: 12px; box-shadow: 0 6px 18px alpha(black, 0.25); margin: 24px; }
 ";
 
-/// The margin around the drag picture (room for its shadow), as in `.drag-card`.
-const DRAG_MARGIN: f64 = 12.0;
+/// The margin around the drag picture, as in `.drag-card`: room for its shadow, which
+/// reaches 24 px below the card (6 px down, 18 px of blur). The drag icon's surface ends
+/// at the margin, so a smaller one cuts the shadow off.
+const DRAG_MARGIN: f64 = 24.0;
 
 /// One column: a heading and a container in a scrolled window, and with
 /// `SMTH_BOARD_MODEL` the store it is bound to.
@@ -342,6 +344,9 @@ impl Board {
         let hotspot = c.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
         // What drags it (a touch drag has to start from the touch).
         let device = c.container.drag_out_device();
+        // The picture under the pointer: the card as it is on screen (its size and line
+        // breaks), taken before it goes.
+        let image = gtk::WidgetPaintable::new(Some(&card)).current_image();
         // Taken away now: its place closes.
         let widget = match &c.store {
             Some(store) => {
@@ -381,11 +386,11 @@ impl Board {
         probe(|| format!("drag-begin column {k} index {index} at {:.0} {:.0} hotspot {:.0} {:.0}", p.x(), p.y(), hotspot.0, hotspot.1));
         // What other apps are offered: only GDK's own marker for a drag within this app.
         probe(|| format!("drag-offer mime types {:?}", content.formats().union_serialize_mime_types().mime_types()));
-        // The picture under the pointer: a card like this one, as wide.
-        let (title, description) = card_text(&object);
-        let picture = card_content(&title, &description);
+        // The card's picture: not a new card measured by the drag icon, which takes its
+        // natural size (as wide as its text on one line).
+        let picture = gtk::Picture::for_paintable(&image);
+        picture.set_can_shrink(false);
         picture.add_css_class("drag-card");
-        picture.set_size_request(rect.w.round() as i32, -1);
         gtk::DragIcon::for_drag(&drag).set_child(Some(&picture));
         drag.set_hotspot((hotspot.0 + DRAG_MARGIN) as i32, (hotspot.1 + DRAG_MARGIN) as i32);
         // Follows the pointer over this window, and on a cancel keeps GTK from sliding

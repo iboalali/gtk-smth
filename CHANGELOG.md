@@ -222,6 +222,11 @@ bumps the patch version.
 
 ### Fixed
 
+- The `board` demo's drag picture is the card as it was on screen (its size, line breaks
+  and buttons) instead of a new card that the drag icon sized to its natural width (its
+  text on one line), and its margin leaves room for the whole shadow (it was cut off
+  below). The `tabs` demo's drag picture no longer grows past the tab's width for a long
+  title.
 - The `board` and `tabs` demos: a card or tab dropped on another app that took the drop
   and then failed it (on X11 that ends in `dnd-finished`, not `cancel`) was gone for
   good; now a card flies back and a tab opens in a window of its own. A `cancel` GDK

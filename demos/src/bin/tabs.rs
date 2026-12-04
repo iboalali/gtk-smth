@@ -140,6 +140,21 @@ thread_local! {
 }
 
 /// A tab's icon and title (from its content box).
+/// The title label inside a tab widget.
+fn find_label(widget: &gtk::Widget) -> Option<gtk::Label> {
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(label) = c.downcast_ref::<gtk::Label>() {
+            return Some(label.clone());
+        }
+        if let Some(label) = find_label(&c) {
+            return Some(label);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
 fn tab_parts(tab: &gtk::Widget) -> (String, String) {
     let title = tab.tooltip_text().map(|t| t.to_string()).unwrap_or_default();
     let icon = tab.first_child().and_then(|c| c.first_child()).and_downcast::<gtk::Image>().and_then(|i| i.icon_name()).map(|s| s.to_string()).unwrap_or_default();
@@ -368,6 +383,11 @@ impl Window {
         let picture = gtk::Box::builder().css_classes(["drag-tab"]).build();
         let inner = tab_widget(&title, &icon);
         inner.set_hexpand(true);
+        // The drag icon takes its child's natural size: a title asking for its full width
+        // would make the picture wider than the tab was. It gets the width it is given.
+        if let Some(label) = find_label(inner.upcast_ref()) {
+            label.set_max_width_chars(label.width_chars());
+        }
         picture.append(&inner);
         picture.set_size_request(rect.w as i32, rect.h as i32);
         let width = TimedAnimation::new(&picture, rect.w);
