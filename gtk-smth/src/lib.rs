@@ -151,6 +151,8 @@ mod departure;
 mod drag_return;
 mod driver;
 mod fast_label;
+mod fit;
+mod flight;
 mod flow;
 mod layout_manager;
 mod layouts;
@@ -158,6 +160,7 @@ mod list_animator;
 mod list_animator_model;
 pub mod motion;
 mod pane_layout;
+mod picture;
 #[cfg(feature = "relm4")]
 mod relm4_support;
 pub mod spring;
@@ -166,11 +169,12 @@ mod tile_layouts;
 pub mod timed;
 mod transition_layer;
 
-pub use animated_container::{AnimatedContainer, ScaleFit, SizeMode};
+pub use animated_container::{AnimatedContainer, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
 pub use departure::Departure;
 pub use drag_return::DragReturn;
 pub use fast_label::FastLabel;
+pub use fit::ScaleFit;
 pub use layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerClass, Arrangement, ChildPlacement, ChildTransform, LayoutChildren,
     DecorationContext, DragPosition, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, Rect, ReorderContext, ReorderKind, Sticky,

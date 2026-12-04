@@ -148,8 +148,8 @@ mod imp {
         /// How this child is fitted into its box in the `scale` size mode, instead of the
         /// container's `scale-fit` (setting it sets `scale-fit-set`): `cover` for a photo,
         /// `fill-width` for text.
-        #[property(get, set = Self::set_scale_fit, explicit_notify, builder(crate::animated_container::ScaleFit::FillWidth))]
-        pub(super) scale_fit: Cell<crate::animated_container::ScaleFit>,
+        #[property(get, set = Self::set_scale_fit, explicit_notify, builder(crate::fit::ScaleFit::FillWidth))]
+        pub(super) scale_fit: Cell<crate::fit::ScaleFit>,
         /// Whether `scale-fit` applies (otherwise the container's does).
         #[property(get, set = Self::set_scale_fit_set, explicit_notify)]
         pub(super) scale_fit_set: Cell<bool>,
@@ -187,7 +187,7 @@ mod imp {
                 needs_attention: Cell::new(false),
                 size_mode: Cell::new(crate::animated_container::SizeMode::ReflowAll),
                 size_mode_set: Cell::new(false),
-                scale_fit: Cell::new(crate::animated_container::ScaleFit::FillWidth),
+                scale_fit: Cell::new(crate::fit::ScaleFit::FillWidth),
                 scale_fit_set: Cell::new(false),
                 move_as_picture: Cell::new(false),
                 move_as_picture_set: Cell::new(false),
@@ -376,7 +376,7 @@ mod imp {
             }
         }
 
-        fn set_scale_fit(&self, fit: crate::animated_container::ScaleFit) {
+        fn set_scale_fit(&self, fit: crate::fit::ScaleFit) {
             let changed = self.scale_fit.replace(fit) != fit;
             self.set_scale_fit_set(true);
             if changed {
@@ -509,7 +509,7 @@ impl AnimatedContainerItem {
     }
 
     /// Its scale fit: its own if set, otherwise `container`'s.
-    pub(crate) fn scale_fit_or(&self, container: crate::animated_container::ScaleFit) -> crate::animated_container::ScaleFit {
+    pub(crate) fn scale_fit_or(&self, container: crate::fit::ScaleFit) -> crate::fit::ScaleFit {
         let imp = self.imp();
         if imp.scale_fit_set.get() { imp.scale_fit.get() } else { container }
     }

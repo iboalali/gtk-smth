@@ -1408,11 +1408,16 @@ this round, so not caused by it):
     tree), the per-turn registry that matches by widget or model item (the "key"), the
     `Scale` size mode with Compose's fits (sharedBounds' `ScaleToBounds`) and the
     texture taken from this frame's drawing (`move-as-picture`)
-  - [ ] First move the pieces both need out of `AnimatedContainer` into shared modules:
-        the closed-form springs with retargeting, the lookahead for the end position,
-        positioning through the allocation transform, the snapshot used by removal (a
-        picture of the outgoing element), and the size modes (Exact, ReflowWidth and Clip
-        match Compose's resize modes)
+  - [x] First move the pieces both need out of `AnimatedContainer` into shared modules
+        (phase 0 of the design, 2026-12-05): `flight.rs` (a box on four channels and a
+        layout's transform and opacity on eleven, retargeted without losing place or
+        speed, started from where a `Departure` left), `fit.rs` (`ScaleFit` and its
+        math) and `picture.rs` (a texture of a widget from this frame's drawing, only
+        the visible part). No behaviour change: the suite passes as before, and the
+        `expensive` (Clip, Scale, Scale as picture) and `tiles-prototype` benchmarks,
+        three interleaved rounds of the build before and after with GL and Cairo, are
+        within ±3 % of each other in both directions (the machine's spread), with the
+        same document layouts per frame
   - [ ] Build the transition on those shared modules so it works with any widget, and
         with `AnimatedContainer` too: a tile moving within the grid and a tile flying to a
         detail page should feel the same

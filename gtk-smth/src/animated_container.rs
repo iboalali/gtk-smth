@@ -203,6 +203,9 @@ use crate::layout_manager::{
     LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, ReorderContext, ReorderKind, Sticky,
 };
 use crate::channel::Channel;
+use crate::fit::ScaleFit;
+use crate::flight::{BoxChannels, TransformChannels};
+use crate::picture::{self, Picture};
 use crate::departure::Departure;
 use crate::transition_layer::TransitionLayer;
 use crate::motion::{AnimationClock, Curve, EasingPreset, MotionLevel};
@@ -259,47 +262,6 @@ pub enum SizeMode {
     Scale,
 }
 
-/// How a child in [`SizeMode::Scale`] is fitted into its animated box, like Jetpack
-/// Compose's `ContentScale`. The child is laid out at its final size; while it moves, that
-/// layout is scaled by this rule into the box drawn now and placed by the container's
-/// `scale-xalign` / `scale-yalign` (what sticks out is clipped to the box).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, glib::Enum)]
-#[enum_type(name = "SmthScaleFit")]
-pub enum ScaleFit {
-    /// Stretched to the box on both axes (the aspect ratio changes).
-    Fill,
-    /// Scaled uniformly to the box's width (Compose's default for `ScaleToBounds`): text
-    /// keeps its proportions, the height follows. The default.
-    #[default]
-    FillWidth,
-    /// Scaled uniformly to the box's height.
-    FillHeight,
-    /// Scaled uniformly to fit inside the box (letterboxed).
-    Contain,
-    /// Scaled uniformly to cover the box (cropped).
-    Cover,
-}
-
-impl ScaleFit {
-    /// The scale (x, y) and offset that put content of size `content` into a box of size
-    /// `bounds` with this fit, aligned by `align` (0 = left/top, 1 = right/bottom).
-    pub(crate) fn place(self, content: (f64, f64), bounds: (f64, f64), align: (f64, f64)) -> (f64, f64, f64, f64) {
-        const MIN: f64 = 1e-3;
-        let (cw, ch) = (content.0.max(1.0), content.1.max(1.0));
-        let (rx, ry) = ((bounds.0 / cw).max(MIN), (bounds.1 / ch).max(MIN));
-        let (sx, sy) = match self {
-            ScaleFit::Fill => (rx, ry),
-            ScaleFit::FillWidth => (rx, rx),
-            ScaleFit::FillHeight => (ry, ry),
-            ScaleFit::Contain => (rx.min(ry), rx.min(ry)),
-            ScaleFit::Cover => (rx.max(ry), rx.max(ry)),
-        };
-        let dx = (bounds.0 - cw * sx) * align.0;
-        let dy = (bounds.1 - ch * sy) * align.1;
-        (sx, sy, dx, dy)
-    }
-}
-
 /// What a rubber band does to the selection when it is let go, like `GtkFlowBox`: without
 /// modifiers it replaces the selection, Shift (`extend`) adds to it, Ctrl (`modify`)
 /// toggles the children under it. `selected[n]` is the selection before, `touched[n]`
@@ -323,55 +285,21 @@ fn range_between(len: usize, a: Option<usize>, b: Option<usize>) -> std::ops::Ra
     a.min(b)..=a.max(b)
 }
 
-/// The animated parts of a child's placement besides its box: its transform (without the
-/// pivot, which isn't animated) and its opacity, in units where the springs' settle
-/// threshold (0.1) is fine enough: degrees ×10, scale and opacity ×1000.
-const N_TF: usize = 11;
-const TF_UNITS: [f64; N_TF] = [1.0, 1.0, 10.0, 1000.0, 1000.0, 10.0, 10.0, 10.0, 10.0, 1.0, 1000.0];
-
-fn tf_values(p: &ChildPlacement) -> [f64; N_TF] {
-    let t = &p.transform;
-    let raw = [t.translate_x, t.translate_y, t.rotation, t.scale_x, t.scale_y, t.skew_x, t.skew_y, t.rotation_x, t.rotation_y, t.perspective, p.opacity];
-    std::array::from_fn(|i| raw[i] * TF_UNITS[i])
-}
-
-/// The transform and opacity for channel values (in units), with a pivot.
-fn tf_from(values: [f64; N_TF], origin: (f64, f64)) -> (ChildTransform, f64) {
-    let v: [f64; N_TF] = std::array::from_fn(|i| values[i] / TF_UNITS[i]);
-    let t = ChildTransform {
-        translate_x: v[0],
-        translate_y: v[1],
-        rotation: v[2],
-        scale_x: v[3],
-        scale_y: v[4],
-        skew_x: v[5],
-        skew_y: v[6],
-        rotation_x: v[7],
-        rotation_y: v[8],
-        perspective: v[9].max(0.0),
-        origin_x: origin.0,
-        origin_y: origin.1,
-    };
-    (t, v[10].clamp(0.0, 1.0))
-}
-
 struct Slot {
     item: AnimatedContainerItem,
     /// The widget the app added: the item's child if the container wrapped it, or the item.
     widget: gtk::Widget,
     /// The container made the item, so it lets go of the child on removal.
     wrapped: bool,
-    x: Channel,
-    y: Channel,
-    w: Channel,
-    h: Channel,
+    /// Its box in the content, animated.
+    geo: BoxChannels,
     /// Visibility in percent (see `SHOWN`): below 100 while a child fades in (reduced
     /// motion), or is added back while its ghost was fading out.
     shown: Channel,
     /// Whether it grows as it is shown (full motion) or only fades (reduced motion).
     shrink: bool,
-    /// The layout's transform and opacity (see `N_TF`).
-    tf: [Channel; N_TF],
+    /// The layout's transform and opacity.
+    tf: TransformChannels,
     /// The transform's pivot, and the drawing order (neither animated).
     origin: (f64, f64),
     z: i32,
@@ -465,29 +393,16 @@ pub(crate) fn set_raster_cache(on: bool) {
     RASTER_CACHE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A texture of a moving child (`move-as-picture`).
-struct Picture {
-    texture: gdk::Texture,
-    /// What it covers, in the child's coordinates (its drawing, shadow included).
-    bounds: graphene::Rect,
-    /// The allocation it was taken at.
-    size: (f64, f64),
-}
-
 impl Slot {
     fn new(item: AnimatedContainerItem, widget: gtk::Widget, wrapped: bool) -> Self {
-        let identity = tf_values(&ChildPlacement::new(Rect::default()));
         Self {
             item,
             widget,
             wrapped,
-            x: Channel::at_rest(0.0),
-            y: Channel::at_rest(0.0),
-            w: Channel::at_rest(0.0),
-            h: Channel::at_rest(0.0),
+            geo: BoxChannels::at_rest(Rect::default()),
             shown: Channel::at_rest(SHOWN),
             shrink: true,
-            tf: identity.map(Channel::at_rest),
+            tf: TransformChannels::identity(),
             origin: (0.5, 0.5),
             z: 0,
             alloc_w: 0.0,
@@ -518,41 +433,33 @@ impl Slot {
     }
 
     fn springs_mut(&mut self) -> impl Iterator<Item = &mut Channel> {
-        [&mut self.x, &mut self.y, &mut self.w, &mut self.h, &mut self.shown].into_iter().chain(self.tf.iter_mut())
+        self.geo.iter_mut().chain(std::iter::once(&mut self.shown)).chain(self.tf.iter_mut())
     }
 
     fn rect_at(&self, now: f64) -> Rect {
-        Rect { x: self.x.value(now), y: self.y.value(now), w: self.w.value(now), h: self.h.value(now) }
+        self.geo.rect_at(now)
     }
 
     fn target(&self) -> Rect {
-        Rect { x: self.x.target(), y: self.y.target(), w: self.w.target(), h: self.h.target() }
+        self.geo.target()
     }
 
     fn snap_to(&mut self, p: &ChildPlacement) {
         let t = p.rect;
-        self.x = Channel::at_rest(t.x);
-        self.y = Channel::at_rest(t.y);
-        self.w = Channel::at_rest(t.w);
-        self.h = Channel::at_rest(t.h);
-        self.tf = tf_values(p).map(Channel::at_rest);
+        self.geo = BoxChannels::at_rest(t);
+        self.tf = TransformChannels::at_rest(p);
         self.alloc_w = t.w;
         self.alloc_h = t.h;
     }
 
     /// Head for the transform and opacity of `p` (true if anything changed).
     fn retarget_tf(&mut self, curve: Curve, now: f64, p: &ChildPlacement) -> bool {
-        let targets = tf_values(p);
-        let mut changed = false;
-        for (channel, target) in self.tf.iter_mut().zip(targets) {
-            changed |= channel.retarget(curve, now, target);
-        }
-        changed
+        self.tf.retarget(curve, now, p)
     }
 
     /// Whether the layout's transform or opacity for it is not `p`'s.
     fn tf_differs(&self, p: &ChildPlacement) -> bool {
-        self.tf.iter().zip(tf_values(p)).any(|(c, t)| c.target() != t)
+        self.tf.differs(p)
     }
 
     fn matches(&self, widget: &gtk::Widget) -> bool {
@@ -621,7 +528,7 @@ struct Ghost {
     /// Shrinks as it fades (full motion), or only fades (reduced motion).
     shrink: bool,
     /// The layout's transform and opacity when it went (they stay as they were).
-    tf: [Channel; N_TF],
+    tf: TransformChannels,
     origin: (f64, f64),
     transform: ChildTransform,
     opacity: f64,
@@ -630,7 +537,7 @@ struct Ghost {
     current_shown: f64,
     /// The layout's `exit_rect`: the picture is clipped to a box (x, y, w, h) animating
     /// there, and doesn't fade or shrink.
-    clip: Option<[Channel; 4]>,
+    clip: Option<BoxChannels>,
     current_clip: Option<Rect>,
     /// It was a sticky child: drawn with them, where it stuck when it went.
     sticky: bool,
@@ -644,7 +551,6 @@ impl Ghost {
     /// The picture a child that moved to this container left where it was (container
     /// coordinates), fading out without shrinking: the old half of a crossfade.
     fn leaving(image: gdk::Paintable, at: Rect, curve: Curve, now: f64) -> Self {
-        let identity = tf_values(&ChildPlacement::new(Rect::default()));
         let mut shown = Channel::at_rest(SHOWN);
         shown.retarget(curve, now, 0.0);
         Ghost {
@@ -656,7 +562,7 @@ impl Ghost {
             h: at.h,
             shown,
             shrink: false,
-            tf: identity.map(Channel::at_rest),
+            tf: TransformChannels::identity(),
             origin: (0.5, 0.5),
             transform: ChildTransform::IDENTITY,
             opacity: 1.0,
@@ -672,11 +578,14 @@ impl Ghost {
     }
 
     fn clip_at(&self, now: f64) -> Option<Rect> {
-        self.clip.as_ref().map(|c| Rect::new(c[0].value(now), c[1].value(now), c[2].value(now).max(0.0), c[3].value(now).max(0.0)))
+        self.clip.as_ref().map(|c| {
+            let r = c.rect_at(now);
+            Rect::new(r.x, r.y, r.w.max(0.0), r.h.max(0.0))
+        })
     }
 
     fn settled(&self, now: f64) -> bool {
-        self.shown.is_settled(now) && self.clip.as_ref().is_none_or(|c| c.iter().all(|c| c.is_settled(now)))
+        self.shown.is_settled(now) && self.clip.as_ref().is_none_or(|c| c.is_settled(now))
     }
 }
 
@@ -2131,23 +2040,15 @@ mod imp {
                     layout.exit_rect(flip(slot.current)).map(flip)
                 })
                 .flatten()
-                .map(|to| {
-                    let from = slot.current;
-                    let curve = self.curve();
-                    let mut c = [from.x, from.y, from.w, from.h].map(Channel::at_rest);
-                    for (channel, target) in c.iter_mut().zip([to.x, to.y, to.w, to.h]) {
-                        channel.retarget(curve, now, target);
-                    }
-                    c
-                });
+                .map(|to| BoxChannels::starting(self.curve(), now, slot.current, to));
             if clip.is_none() {
                 shown.retarget(self.fade_curve(), now, 0.0);
             }
             self.ghosts.borrow_mut().push(Ghost {
                 widget: slot.widget.downgrade(),
                 image,
-                x: slot.x.clone(),
-                y: slot.y.clone(),
+                x: slot.geo.x.clone(),
+                y: slot.geo.y.clone(),
                 w,
                 h,
                 shown,
@@ -2195,8 +2096,8 @@ mod imp {
             Some(Departure {
                 native: native.downgrade(),
                 rect: Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64),
-                velocity: [slot.x.velocity(now), slot.y.velocity(now), slot.w.velocity(now), slot.h.velocity(now)],
-                tf: Some(slot.tf.iter().map(|c| (c.value(now), c.velocity(now))).collect()),
+                velocity: slot.geo.velocity(now),
+                tf: Some(slot.tf.capture(now)),
                 shown: (slot.shown.value(now), slot.shown.velocity(now)),
                 picture: None,
                 time: glib::monotonic_time(),
@@ -2255,21 +2156,12 @@ mod imp {
             self.clock.borrow_mut().started();
             match ghost.clip {
                 // It was narrowing to its exit box: carry on from the box as it is now.
-                Some([x, y, w, h]) => {
-                    slot.x = x;
-                    slot.y = y;
-                    slot.w = w;
-                    slot.h = h;
-                }
+                Some(clip) => slot.geo = clip,
                 None => {
                     // Where it is drawn (a sticky child's picture stayed where it stuck);
                     // the next layout pass takes it on from there.
-                    slot.x = ghost.x;
-                    slot.y = ghost.y;
-                    slot.x.shift(ghost.offset.0);
-                    slot.y.shift(ghost.offset.1);
-                    slot.w = Channel::at_rest(ghost.w);
-                    slot.h = Channel::at_rest(ghost.h);
+                    slot.geo = BoxChannels { x: ghost.x, y: ghost.y, w: Channel::at_rest(ghost.w), h: Channel::at_rest(ghost.h) };
+                    slot.geo.shift(ghost.offset.0, ghost.offset.1);
                 }
             }
             slot.shrink = ghost.shrink;
@@ -2457,8 +2349,7 @@ mod imp {
                 if let Some(p) = slot.picture.borrow().as_ref() {
                     snapshot.save();
                     snapshot.transform(Some(t));
-                    snapshot.translate(&graphene::Point::new(p.bounds.x(), p.bounds.y()));
-                    p.texture.snapshot(snapshot, p.bounds.width() as f64, p.bounds.height() as f64);
+                    p.snapshot(snapshot);
                     snapshot.restore();
                     return;
                 }
@@ -2581,21 +2472,9 @@ mod imp {
         /// scrolled partly out of view isn't rendered whole). `None` when it can't be
         /// rendered (no renderer yet, nothing drawn, nothing in view).
         fn take_picture(&self, slot: &Slot, transform: &gsk::Transform) -> Option<Picture> {
-            let obj = self.obj();
-            let native = obj.native()?;
-            let renderer = native.renderer()?;
             let inverse = transform.clone().invert().ok()?;
-            let (sx, sy) = {
-                let r = transform.transform_bounds(&graphene::Rect::new(0.0, 0.0, 1.0, 1.0));
-                (r.width() as f64, r.height() as f64)
-            };
-            let zoom = (native.surface().map_or(1.0, |s| s.scale()) * sx.max(sy).max(1.0)) as f32;
-            let tmp = gtk::Snapshot::new();
-            tmp.scale(zoom, zoom);
-            tmp.transform(Some(&inverse));
-            obj.snapshot_child(&slot.item, &tmp);
-            let node = tmp.to_node()?;
-            // What can be seen of it (child coordinates, then scaled like the node).
+            // What can be seen of it (child coordinates): where it is now and where it
+            // lands.
             let seen = {
                 let v = self.visible_rect();
                 let v = graphene::Rect::new(v.x as f32, v.y as f32, v.w as f32, v.h as f32);
@@ -2604,16 +2483,9 @@ mod imp {
                 let end = graphene::Rect::new(v.x() - (t.x + slot.offset.0) as f32, v.y() - (t.y + slot.offset.1) as f32, v.width(), v.height());
                 let margin = 32.0;
                 let u = now.union(&end);
-                graphene::Rect::new((u.x() - margin) * zoom, (u.y() - margin) * zoom, (u.width() + 2.0 * margin) * zoom, (u.height() + 2.0 * margin) * zoom)
+                graphene::Rect::new(u.x() - margin, u.y() - margin, u.width() + 2.0 * margin, u.height() + 2.0 * margin)
             };
-            let b = node.bounds().intersection(&seen)?;
-            if b.width() < 1.0 || b.height() < 1.0 {
-                return None;
-            }
-            let b = graphene::Rect::new(b.x().floor(), b.y().floor(), (b.x() + b.width()).ceil() - b.x().floor(), (b.y() + b.height()).ceil() - b.y().floor());
-            let texture = renderer.render_texture(node, Some(&b));
-            let bounds = graphene::Rect::new(b.x() / zoom, b.y() / zoom, b.width() / zoom, b.height() / zoom);
-            Some(Picture { texture, bounds, size: (slot.item.width() as f64, slot.item.height() as f64) })
+            picture::take(self.obj().upcast_ref(), slot.item.upcast_ref(), Some(transform), 1.0, Some(seen))
         }
 
         /// Draw one child where it is now.
@@ -2954,8 +2826,8 @@ mod imp {
                 // stick). When it is let go, the next layout retargets it from there to its
                 // slot.
                 if let Some((px, py)) = slot.pinned {
-                    slot.x = Channel::at_rest(px);
-                    slot.y = Channel::at_rest(py);
+                    slot.geo.x = Channel::at_rest(px);
+                    slot.geo.y = Channel::at_rest(py);
                     placement.rect = Rect { x: px, y: py, ..placement.rect };
                     placement.sticky = None;
                 }
@@ -2969,8 +2841,7 @@ mod imp {
                     let before = sticky_offset(slot.sticky.as_ref(), slot.target(), edges);
                     let (dx, dy) = (before.0 - offset.0, before.1 - offset.1);
                     if dx != 0.0 || dy != 0.0 {
-                        slot.x.shift(dx);
-                        slot.y.shift(dy);
+                        slot.geo.shift(dx, dy);
                     }
                 }
                 slot.sticky = placement.sticky;
@@ -2990,15 +2861,10 @@ mod imp {
                         (MotionLevel::Full, Some(from)) => {
                             slot.placed = true;
                             slot.snap_to(&placement);
-                            let v = departure.velocity;
-                            slot.x = Channel::moving(p, now, t.x, from.x - offset.0, v[0]);
-                            slot.y = Channel::moving(p, now, t.y, from.y - offset.1, v[1]);
-                            slot.w = Channel::moving(p, now, t.w, from.w, v[2]);
-                            slot.h = Channel::moving(p, now, t.h, from.h, v[3]);
+                            let start = Rect { x: from.x - offset.0, y: from.y - offset.1, ..from };
+                            slot.geo = BoxChannels::moving(p, now, t, start, departure.velocity);
                             if let Some(tf) = &departure.tf {
-                                for ((channel, target), &(value, velocity)) in slot.tf.iter_mut().zip(tf_values(&placement)).zip(tf) {
-                                    *channel = Channel::moving(p, now, target, value, velocity);
-                                }
+                                slot.tf.arrive(p, now, &placement, tf);
                             }
                             let (shown, speed) = departure.shown;
                             slot.shown = if shown < SHOWN { Channel::moving(fade_curve, now, SHOWN, shown, speed) } else { Channel::at_rest(SHOWN) };
@@ -3036,12 +2902,7 @@ mod imp {
                         // default its final spot with no height, so it grows down).
                         let flip = |r: Rect| if mirror { Rect { x: width as f64 - r.x - r.w, ..r } } else { r };
                         let from = flip(layout.enter_rect(flip(t)));
-                        for (channel, (a, b)) in
-                            [&mut slot.x, &mut slot.y, &mut slot.w, &mut slot.h].into_iter().zip([(from.x, t.x), (from.y, t.y), (from.w, t.w), (from.h, t.h)])
-                        {
-                            *channel = Channel::at_rest(a);
-                            channel.retarget(p, now, b);
-                        }
+                        slot.geo = BoxChannels::starting(p, now, from, t);
                         started = true;
                     } else if crossfade && t.intersects(&visible) {
                         // Reduced motion: fade in where it is.
@@ -3053,10 +2914,7 @@ mod imp {
                 } else if animate {
                     if slot.target() != t {
                         let before = slot.rect_at(now);
-                        slot.x.retarget(p, now, t.x);
-                        slot.y.retarget(p, now, t.y);
-                        slot.w.retarget(p, now, t.w);
-                        slot.h.retarget(p, now, t.h);
+                        slot.geo.retarget(p, now, t);
                         // Shrinking: keep the larger size allocated and let the clip shrink.
                         slot.alloc_w = before.w.max(t.w);
                         slot.alloc_h = before.h.max(t.h);
@@ -3110,7 +2968,7 @@ mod imp {
                 cur.y += slot.offset.1;
                 slot.current = cur;
                 slot.current_shown = slot.shown.value(now);
-                let (layout_tf, layout_opacity) = tf_from(std::array::from_fn(|i| slot.tf[i].value(now)), slot.origin);
+                let (layout_tf, layout_opacity) = slot.tf.at(now, slot.origin);
                 slot.current_tf = layout_tf;
                 slot.current_opacity = layout_opacity;
 
@@ -3139,9 +2997,7 @@ mod imp {
                 });
                 // Allocations are whole pixels; less than one pixel over is not worth a clip.
                 slot.clipped = match scaled {
-                    Some((sx, sy, dx, dy)) => {
-                        dx < -0.5 || dy < -0.5 || dx + aw * sx > cur.w + 0.5 || dy + ah * sy > cur.h + 0.5
-                    }
+                    Some(fitted) => fitted.overflows((aw, ah), (cur.w, cur.h)),
                     None => aw - cur.w >= 1.0 || ah - cur.h >= 1.0,
                 };
                 slot.picture_mode = !slot.settled
@@ -3153,7 +3009,7 @@ mod imp {
                 if slot.settled {
                     slot.raster.take();
                 }
-                slot.size_steady = slot.settled || mode == SizeMode::Clip || (slot.w.is_settled(now) && slot.h.is_settled(now));
+                slot.size_steady = slot.settled || mode == SizeMode::Clip || slot.geo.size_settled(now);
                 let mut transform = gsk::Transform::new().translate(&graphene::Point::new(cur.x as f32, cur.y as f32));
                 let mut plain = true;
                 if !layout_tf.is_identity() {
@@ -3171,11 +3027,10 @@ mod imp {
                     plain = false;
                 }
                 slot.hit = (!plain).then(|| transform.clone());
-                if let Some((sx, sy, dx, dy)) = scaled {
-                    let identity = (sx - 1.0).abs() < 1e-4 && (sy - 1.0).abs() < 1e-4 && dx.abs() < 0.01 && dy.abs() < 0.01;
-                    if !identity {
-                        transform = transform.translate(&graphene::Point::new(dx as f32, dy as f32)).scale(sx as f32, sy as f32);
-                    }
+                if let Some(f) = scaled
+                    && !f.is_identity()
+                {
+                    transform = transform.translate(&graphene::Point::new(f.dx as f32, f.dy as f32)).scale(f.sx as f32, f.sy as f32);
                 }
                 slot.alloc_transform = Some(transform.clone());
                 slot.item.allocate(aw as i32, ah as i32, -1, Some(transform));
@@ -5816,22 +5671,6 @@ impl AnimatedContainer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scale_fits_like_compose() {
-        // Content 200×100 into a box 100×100, centred.
-        let at = |fit: ScaleFit| fit.place((200.0, 100.0), (100.0, 100.0), (0.5, 0.5));
-        assert_eq!(at(ScaleFit::Fill), (0.5, 1.0, 0.0, 0.0));
-        assert_eq!(at(ScaleFit::FillWidth), (0.5, 0.5, 0.0, 25.0), "half as tall, centred down");
-        assert_eq!(at(ScaleFit::FillHeight), (1.0, 1.0, -50.0, 0.0), "sticks out on both sides");
-        assert_eq!(at(ScaleFit::Contain), (0.5, 0.5, 0.0, 25.0));
-        assert_eq!(at(ScaleFit::Cover), (1.0, 1.0, -50.0, 0.0));
-        // Aligned to the start and the bottom.
-        assert_eq!(ScaleFit::Contain.place((200.0, 100.0), (100.0, 100.0), (0.0, 1.0)), (0.5, 0.5, 0.0, 50.0));
-        // A box with no height yet (a child growing in): never a zero scale.
-        let (sx, sy, _, _) = ScaleFit::Fill.place((200.0, 100.0), (100.0, 0.0), (0.5, 0.5));
-        assert!(sx > 0.0 && sy > 0.0);
-    }
 
     #[test]
     fn rubberband_selects_like_flowbox() {
