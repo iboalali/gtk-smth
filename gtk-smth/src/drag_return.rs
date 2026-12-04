@@ -24,6 +24,15 @@
 //!
 //! libadwaita's tab bar (`AdwTabBox`, 1.9) leaves GTK's animation on and opens the tab
 //! again at its old place, so the icon slides back while the tab grows in.
+//!
+//! **Escape and failed drops on X11.** GTK's X11 drag (4.22) grabs only the pointer and
+//! handles no keys, so Escape would do nothing there; [`track`](DragReturn::track) cancels
+//! the drag on Escape over the window. A drop another app took and then failed
+//! (`XdndFinished` without success) ends in `dnd-finished`, not `cancel`; `track` keeps
+//! GDK's slide back from running then too. An app whose drag carries a type of its own
+//! (nothing else can take it) treats a `dnd-finished` that none of its drop targets took
+//! as a cancel and puts the child back. On Wayland GDK may also report a `cancel` after
+//! `dnd-finished`, or twice: a handler acts only for the drag that is still on.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -83,8 +92,9 @@ struct Inner {
     /// A picture of the drag icon, taken on a cancel at reduced motion (the outgoing half
     /// of the crossfade).
     picture: RefCell<Option<gdk::Paintable>>,
-    /// The controller following the pointer over the window, while the drag is on.
-    watch: RefCell<Option<(glib::WeakRef<gtk::Widget>, gtk::DropControllerMotion)>>,
+    /// The controllers on the window while the drag is on: one following the pointer,
+    /// one for Escape.
+    watch: RefCell<Option<(glib::WeakRef<gtk::Widget>, Vec<gtk::EventController>)>>,
 }
 
 impl Drop for Inner {
@@ -93,11 +103,13 @@ impl Drop for Inner {
     }
 }
 
-fn unwatch(watch: &RefCell<Option<(glib::WeakRef<gtk::Widget>, gtk::DropControllerMotion)>>) {
-    if let Some((widget, controller)) = watch.take()
+fn unwatch(watch: &RefCell<Option<(glib::WeakRef<gtk::Widget>, Vec<gtk::EventController>)>>) {
+    if let Some((widget, controllers)) = watch.take()
         && let Some(widget) = widget.upgrade()
     {
-        widget.remove_controller(&controller);
+        for controller in &controllers {
+            widget.remove_controller(controller);
+        }
     }
 }
 
@@ -127,7 +139,9 @@ impl DragReturn {
     /// Follow `drag`: where the pointer goes over the window the drag started in, until
     /// the drag ends. A cancelled drag is ended as done (`gdk::Drag::drop_done(true)`),
     /// so GTK doesn't slide its icon back while the child flies (see the module docs);
-    /// at reduced motion a picture of the drag icon is kept for the crossfade.
+    /// at reduced motion a picture of the drag icon is kept for the crossfade. Escape
+    /// over the window cancels the drag (`cancel` with `UserCancelled`): on X11 nothing
+    /// else does.
     pub fn track(&self, drag: &gdk::Drag) {
         let inner = &self.inner;
         unwatch(&inner.watch);
@@ -146,7 +160,27 @@ impl DragReturn {
             controller.connect_enter(follow.clone());
             controller.connect_motion(follow);
             root.add_controller(controller.clone());
-            inner.watch.replace(Some((root.downgrade(), controller)));
+            // Escape cancels. On Wayland the compositor holds the keyboard during a drag
+            // and cancels it itself; GTK's X11 drag grabs only the pointer and has no
+            // keyboard handling (GTK 4.22), so there Escape reaches the window and nothing
+            // else would end the drag.
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak_drag = drag.downgrade();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                if key != gdk::Key::Escape {
+                    return glib::Propagation::Proceed;
+                }
+                match weak_drag.upgrade() {
+                    Some(drag) => {
+                        cancel(&drag);
+                        glib::Propagation::Stop
+                    }
+                    None => glib::Propagation::Proceed,
+                }
+            });
+            root.add_controller(keys.clone());
+            inner.watch.replace(Some((root.downgrade(), vec![controller.upcast(), keys.upcast()])));
         }
         let weak: Weak<Inner> = Rc::downgrade(inner);
         drag.connect_cancel(move |drag, _| {
@@ -163,10 +197,15 @@ impl DragReturn {
             drag.drop_done(true);
         });
         let weak: Weak<Inner> = Rc::downgrade(inner);
-        drag.connect_dnd_finished(move |_| {
+        drag.connect_dnd_finished(move |drag| {
             if let Some(inner) = weak.upgrade() {
                 unwatch(&inner.watch);
             }
+            // On X11 a drop the target took and then failed (XdndFinished without
+            // success) ends here too, not in `cancel`, and GDK would slide its icon back
+            // after this handler; the app puts the child back instead (see the type's
+            // docs). After a drop that worked this is what GDK does anyway.
+            drag.drop_done(true);
         });
     }
 
@@ -193,4 +232,11 @@ impl DragReturn {
         let widget = self.inner.last.borrow().0.upgrade()?;
         Departure::from_bounds(&widget, self.bounds(), self.inner.picture.borrow().clone())
     }
+}
+
+/// Cancel `drag` as Escape would: its `cancel` signal with
+/// `GDK_DRAG_CANCEL_USER_CANCELLED`, GDK's own handler ending the drag after the app's.
+/// GDK has no public call for this; emitting the signal is what its backends do.
+fn cancel(drag: &gdk::Drag) {
+    drag.emit_by_name::<()>("cancel", &[&gdk::DragCancelReason::UserCancelled]);
 }

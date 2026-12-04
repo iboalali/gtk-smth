@@ -222,6 +222,10 @@ bumps the patch version.
 
 ### Fixed
 
+- `DragReturn::track`: Escape cancels the drag on X11 too. GTK's X11 drag grabs only the
+  pointer and handles no keys (4.22), so Escape did nothing until the button was let go.
+  A drop another app took and then failed on X11 (`dnd-finished` without a `cancel`) no
+  longer slides GTK's icon back while the app puts the child back.
 - A child dragged within its `AnimatedContainer` is drawn through the `TransitionLayer`
   above it from the moment it is picked up until it settled back into its place: before,
   it was drawn under the containers next to its own (columns of a board) and cut off by
