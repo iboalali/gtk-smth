@@ -39,6 +39,15 @@ use gtk::{gdk, glib, graphene};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Departure, DragReturn, ListLayout, SizeMode, TransitionLayer};
 use gtk_smth_demos::tour::Tour;
 
+/// What a dragged card carries: a type of this app's own, so only this app can take it.
+/// It has no serializer, so it never becomes a mime type on the clipboard or the drag
+/// offer: another app sees nothing it can accept (a text editor can't take a card away),
+/// while a drop in this process, in any of its windows, gets the value directly (GDK
+/// hands a local drag's content over without a round trip on Wayland and X11).
+#[derive(Clone, glib::Boxed)]
+#[boxed_type(name = "BoardDemoCardDrag")]
+struct CardDrag(glib::Object);
+
 const CARDS: [(&str, &str); 12] = [
     ("Plan the garden", "Beds, paths and what goes where; ask about the soil first."),
     ("Fix the bike", "Rear brake rubs."),
@@ -347,13 +356,15 @@ impl Board {
             return;
         };
         let (sx, sy) = self.window.surface_transform();
-        let content = gdk::ContentProvider::for_value(&"board-card".to_value());
+        let content = gdk::ContentProvider::for_value(&CardDrag(object.clone()).to_value());
         let Some(drag) = gdk::Drag::begin(&surface, &device, &content, gdk::DragAction::MOVE, p.x() as f64 + sx, p.y() as f64 + sy) else {
             probe(|| "drag-begin failed".into());
             cancel_drag();
             return;
         };
         probe(|| format!("drag-begin column {k} index {index} at {:.0} {:.0} hotspot {:.0} {:.0}", p.x(), p.y(), hotspot.0, hotspot.1));
+        // What other apps are offered: only GDK's own marker for a drag within this app.
+        probe(|| format!("drag-offer mime types {:?}", content.formats().union_serialize_mime_types().mime_types()));
         // The picture under the pointer: a card like this one, as wide.
         let (title, description) = card_text(&object);
         let picture = card_content(&title, &description);
@@ -533,7 +544,8 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
             }
         });
         // Drops, from this window or another.
-        let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+        // Only this app's own card type: text or files from elsewhere aren't cards.
+        let drop = gtk::DropTarget::new(CardDrag::static_type(), gdk::DragAction::MOVE);
         let to_container = move |me: &Board, x: f64, y: f64| {
             let c = &me.columns[k];
             c.scrolled.compute_point(&c.container, &graphene::Point::new(x as f32, y as f32)).map_or((x, y), |p| (p.x() as f64, p.y() as f64))
@@ -563,7 +575,12 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
         });
         let me = Rc::downgrade(&board);
         drop.connect_drop(move |_, value, _, _| {
-            probe(|| format!("drop-target drop column {k} value {:?}", value.get::<String>().ok()));
+            let Ok(CardDrag(object)) = value.get::<CardDrag>() else { return false };
+            probe(|| format!("drop-target drop column {k} card {:?}", card_text(&object).0));
+            // The card dropped is the one this app is dragging (the drag state has it too).
+            if DRAG.with_borrow(|d| d.as_ref().is_none_or(|d| d.object != object)) {
+                return false;
+            }
             me.upgrade().is_some_and(|me| me.drop_done(k).is_some())
         });
         c.scrolled.add_controller(drop);

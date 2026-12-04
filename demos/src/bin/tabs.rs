@@ -107,6 +107,16 @@ fn tab_widget(title: &str, icon: &str) -> gtk::Box {
 /// The margin around the dragged tab's picture (room for its shadow).
 const DRAG_MARGIN: f64 = 8.0;
 
+/// What a dragged tab carries: a type of this app's own, so only this app can take it.
+/// It has no serializer, so it never becomes a mime type on the drag offer: another app
+/// sees nothing it can accept, while a drop in this process, in any of its windows, gets
+/// the value directly (GDK hands a local drag's content over on Wayland and X11).
+#[derive(Clone, glib::Boxed)]
+#[boxed_type(name = "TabsDemoTabDrag")]
+struct TabDrag {
+    title: String,
+}
+
 /// A tab being dragged between strips (drag and drop): what it is, where the pointer holds
 /// it, and its picture under the pointer, which takes the width it would have in the strip
 /// it hovers over (as libadwaita's does).
@@ -343,7 +353,7 @@ impl Window {
         let (Some(surface), Some(device)) = (self.window.surface(), WidgetExt::display(&self.window).default_seat().and_then(|s| s.pointer())) else { return };
         let Some(p) = self.container.compute_point(&self.window, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
         let (sx, sy) = self.window.surface_transform();
-        let content = gdk::ContentProvider::for_value(&format!("{icon}\n{title}").to_value());
+        let content = gdk::ContentProvider::for_value(&TabDrag { title: title.clone() }.to_value());
         let Some(drag) = gdk::Drag::begin(&surface, &device, &content, gdk::DragAction::MOVE, p.x() as f64 + sx, p.y() as f64 + sy) else {
             return;
         };
@@ -652,7 +662,8 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
 
     // A tab dragged over this strip (from this or another window) makes room where it
     // hovers and stays there when dropped.
-    let drop = gtk::DropTarget::new(String::static_type(), gdk::DragAction::MOVE);
+    // Only this app's own tab type: text or files from elsewhere aren't tabs.
+    let drop = gtk::DropTarget::new(TabDrag::static_type(), gdk::DragAction::MOVE);
     let m = Rc::downgrade(&me);
     drop.connect_enter(move |_, x, y| match m.upgrade() {
         Some(me) if me.drop_enter(x, y) => gdk::DragAction::MOVE,
@@ -674,7 +685,14 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
         }
     });
     let m = Rc::downgrade(&me);
-    drop.connect_drop(move |_, _, _, _| m.upgrade().is_some_and(|me| me.drop_done()));
+    drop.connect_drop(move |_, value, _, _| {
+        // The tab dropped is the one this app is dragging (the drag state has the rest).
+        let Ok(TabDrag { title }) = value.get::<TabDrag>() else { return false };
+        if DRAG.with_borrow(|d| d.as_ref().is_none_or(|d| d.title != title)) {
+            return false;
+        }
+        m.upgrade().is_some_and(|me| me.drop_done())
+    });
     scrolled.add_controller(drop);
 
     // Ctrl+T and Ctrl+W, as in a browser.
