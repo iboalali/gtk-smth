@@ -904,6 +904,7 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
     // SMTH_TIMED: a timed curve instead of the springs; SMTH_SLOW_FIRST_FRAME: the first
     // frame of each animation is slow (see `toggles`).
     let slow_start = crate::toggles::SlowStart::from_env();
+    crate::toggles::raster_cache_from_env();
     crate::toggles::reduced_motion_from_env();
     if let Host::Prototype(grid) = &demo.host {
         if let Some(timed) = crate::toggles::timed_from_env() {
@@ -2058,7 +2059,10 @@ fn run_bench(
     let (d, s) = (demo.clone(), stats.clone());
     glib::timeout_add_local_once(Duration::from_millis(500 + seconds * 1000), glib::clone!(#[weak] app, #[weak] window, move || {
         let snapshot = match &d.host {
-            Host::Prototype(grid) => format!(" · snapshot {:.2} ms/frame", grid.avg_snapshot_ms()),
+            Host::Prototype(grid) => {
+                let (hits, renders) = grid.raster_cache_counts();
+                format!(" · snapshot {:.2} ms/frame · cached moving children drawn {hits}, rendered {renders}", grid.avg_snapshot_ms())
+            }
             Host::Libadwaita(_) => String::new(),
         };
         let st = s.get();

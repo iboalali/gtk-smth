@@ -198,6 +198,7 @@ fn mode_from_env() -> usize {
 
 fn build(app: &adw::Application) {
     gtk_smth_demos::toggles::reduced_motion_from_env();
+    gtk_smth_demos::toggles::raster_cache_from_env();
     let n_labels: usize = std::env::var("SMTH_LABELS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
     let container = AnimatedContainer::new();
     let grid = GridLayout::new();

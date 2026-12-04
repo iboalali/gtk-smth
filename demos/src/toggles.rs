@@ -15,6 +15,9 @@
 //!
 //! `SMTH_SLOW_FIRST_FRAME=<ms>` turns it on in the demos that use it;
 //! `SMTH_PACING_GUARD=0` turns the guard off.
+//!
+//! `SMTH_RASTER_CACHE=0` draws moving children live with software rendering instead of
+//! from cached images ([`raster_cache_from_env`]), for measuring.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -57,6 +60,14 @@ pub fn timed_from_env() -> Option<TimedParams> {
         }
     };
     Some(TimedParams::new(ms / 1000.0, easing.easing()?))
+}
+
+/// `SMTH_RASTER_CACHE=0`: with software rendering, draw moving children live every frame
+/// instead of from an image of their drawing.
+pub fn raster_cache_from_env() {
+    if std::env::var("SMTH_RASTER_CACHE").is_ok_and(|v| v == "0") {
+        gtk_smth::__private::set_raster_cache(false);
+    }
 }
 
 /// How long the first frame of each animation takes (0: as long as it takes).
