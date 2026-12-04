@@ -45,6 +45,19 @@
 //! drag go through the same code in mutter (no `dnd_drop_performed`, then `cancelled`),
 //! the app gets no pointer or key events during the drag, and the button state after it
 //! isn't sent.
+//!
+//! **`NoTarget` over the app's own window on X11.** GDK's X11 drag (4.22) looks for the
+//! window under the pointer only when the pointer moves (`gdk_drag_update` from its motion
+//! handler), and a release is a drop only once that window has answered (`XdndStatus`);
+//! any other release is a cancel with `NoTarget`. So a release that comes before that,
+//! over a window that takes the drag, is `NoTarget` as well: the pointer let go right
+//! after the drag began, or the app was busy and the drag's start and the release reach
+//! it together (seen under Xwayland: GTK's GL renderer waiting up to a second for a frame
+//! the compositor doesn't draw). An app that opens a window of its own on `NoTarget`
+//! would open one for a drop on its own window. [`track`](DragReturn::track) checks where
+//! the pointer is on `NoTarget`: [`dropped_on_nothing`](DragReturn::dropped_on_nothing)
+//! is true only when it is over none of the app's windows, and over one of them the app
+//! puts the child back as on any other cancel.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -122,8 +135,9 @@ struct Inner {
     /// The controllers on the windows while the drag is on: one following the pointer,
     /// one for Escape, on each.
     watch: RefCell<Watch>,
-    /// The compositor asked for the "dropped on no window" format
-    /// ([`with_drop_on_nothing`](DragReturn::with_drop_on_nothing)).
+    /// Let go over no window: the compositor asked for the "dropped on no window" format
+    /// ([`with_drop_on_nothing`](DragReturn::with_drop_on_nothing)), or (X11) a cancel
+    /// with `NoTarget` over none of the app's windows.
     on_nothing: Cell<bool>,
 }
 
@@ -262,7 +276,10 @@ impl DragReturn {
     /// doesn't slide its icon back while the child flies (see the module docs); at
     /// reduced motion a picture of the drag icon is kept for the crossfade. Escape over
     /// a window of the app cancels the drag (`cancel` with `UserCancelled`): on X11
-    /// nothing else does.
+    /// nothing else does. On a cancel with `NoTarget` it notes whether the pointer is over
+    /// one of the app's windows, for [`dropped_on_nothing`](Self::dropped_on_nothing):
+    /// call it before connecting the app's own `cancel` handler, which then sees the
+    /// answer.
     pub fn track(&self, drag: &gdk::Drag) {
         let inner = &self.inner;
         unwatch(&inner.watch);
@@ -277,14 +294,24 @@ impl DragReturn {
         }
         inner.watch.replace(watch);
         let weak: Weak<Inner> = Rc::downgrade(inner);
-        drag.connect_cancel(move |drag, _| {
-            if let Some(inner) = weak.upgrade() {
+        drag.connect_cancel(move |drag, reason| {
+            let inner = weak.upgrade();
+            if let Some(inner) = &inner {
                 inner.ended(drag);
             }
             // Done, as far as GDK's cancel animation goes: the child flies back instead.
             // GDK's own `cancel` handler runs after this one and its `drop_done(false)`
-            // is ignored (only the first call counts).
+            // is ignored (only the first call counts). This also takes the drag icon off
+            // the screen before the pointer check below.
             drag.drop_done(true);
+            if reason == gdk::DragCancelReason::NoTarget
+                && let Some(inner) = &inner
+            {
+                // GDK's X11 drag says `NoTarget` for a release over a window it hasn't
+                // looked up yet too (see the module docs): only over none of the app's
+                // windows is it a drop on nothing.
+                inner.on_nothing.set(!pointer_over_app(drag));
+            }
         });
         let weak: Weak<Inner> = Rc::downgrade(inner);
         drag.connect_dnd_finished(move |drag| {
@@ -356,12 +383,24 @@ impl DragReturn {
         gdk::ContentProvider::new_union(&[content.as_ref().clone(), nothing])
     }
 
-    /// Whether the drag was let go over no window at all: the compositor asked for the
-    /// format [`with_drop_on_nothing`](Self::with_drop_on_nothing) adds. Read it in
-    /// `dnd-finished`. Only GNOME's compositor asks (see there); a drag cancelled with
-    /// `gdk::DragCancelReason::NoTarget` (X11) was dropped on nothing as well.
+    /// Whether the drag was let go over no window at all. Read it in `dnd-finished` and
+    /// in `cancel`. In `dnd-finished`: the compositor asked for the format
+    /// [`with_drop_on_nothing`](Self::with_drop_on_nothing) adds (only GNOME's compositor
+    /// asks, see there). In a `cancel` with `gdk::DragCancelReason::NoTarget` (X11): the
+    /// pointer is over none of the app's windows. X11 says `NoTarget` for a release over
+    /// another app's window that takes no drags as well, which counts as nothing here, as
+    /// it does for `GtkNotebook`; over one of the app's own windows the drop was meant for
+    /// that window, but GDK never got as far as asking it (see the module docs), and this
+    /// is false. Needs [`track`](Self::track) connected before the app's `cancel` handler.
     pub fn dropped_on_nothing(&self) -> bool {
         self.inner.on_nothing.get()
+    }
+
+    /// A cancel with `NoTarget` while the pointer is over `surface` (`None`: over no
+    /// surface of the app), as [`track`](Self::track) notes it: for tests.
+    #[doc(hidden)]
+    pub fn no_target_over(&self, surface: Option<&gdk::Surface>) {
+        self.inner.on_nothing.set(!surface.is_some_and(is_app_window));
     }
 
     /// Where the pointer was seen at `(x, y)` in `window`'s coordinates `time` µs ago
@@ -422,6 +461,33 @@ fn watch_window(inner: &Rc<Inner>, window: &gtk::Window, drag: &gdk::Drag) -> Ve
     });
     window.add_controller(keys.clone());
     vec![controller.upcast(), keys.upcast()]
+}
+
+/// Whether the pointer that drives `drag` is over one of the app's windows (on its
+/// display), not counting the drag's own surfaces.
+fn pointer_over_app(drag: &gdk::Drag) -> bool {
+    // The seat's pointer: GDK's X11 drag follows it whatever device began the drag.
+    let Some(pointer) = drag.display().default_seat().and_then(|s| s.pointer()) else { return false };
+    let (surface, _, _) = pointer.surface_at_position();
+    let Some(surface) = surface else { return false };
+    let icon = gtk::DragIcon::for_drag(drag).surface();
+    if surface == drag.surface() || icon.as_ref() == Some(&surface) {
+        return false;
+    }
+    is_app_window(&surface)
+}
+
+/// Whether `surface` is (or belongs to, as a popup) one of the app's windows.
+fn is_app_window(surface: &gdk::Surface) -> bool {
+    let mut surface = surface.clone();
+    while let Some(popup) = surface.downcast_ref::<gdk::Popup>() {
+        let Some(parent) = popup.parent() else { break };
+        surface = parent;
+    }
+    gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .any(|w| w.is_visible() && w.surface().as_ref() == Some(&surface))
 }
 
 /// Cancel `drag` as Escape would: its `cancel` signal with

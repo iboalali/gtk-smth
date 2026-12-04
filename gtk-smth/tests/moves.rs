@@ -818,6 +818,38 @@ fn drop_on_nothing_format() {
     assert!(back.dropped_on_nothing(), "the compositor asked for it");
 }
 
+/// A cancel with `NoTarget` (X11) is a drop on nothing only over none of the app's
+/// windows: GDK's X11 drag also says `NoTarget` for a release over one of them that it
+/// hadn't asked yet, and that drop was meant for the window.
+fn no_target_over_a_window() {
+    let window = gtk::Window::builder().default_width(200).default_height(100).build();
+    let label = gtk::Label::new(Some("a window"));
+    window.set_child(Some(&label));
+    window.present();
+    wait_for("the window", || label.is_mapped());
+    let back = gtk_smth::DragReturn::new(&label, 0.0, 0.0, (0.0, 0.0), (10.0, 10.0));
+    let surface = window.surface().expect("a mapped window has a surface");
+    back.no_target_over(Some(&surface));
+    assert!(!back.dropped_on_nothing(), "over the app's window: not on nothing");
+    back.no_target_over(None);
+    assert!(back.dropped_on_nothing(), "over no window of the app");
+    // A popup of the window (a menu, a popover) is part of it.
+    // Not modal: nothing to give the focus back to when it closes.
+    let popover = gtk::Popover::builder().autohide(false).build();
+    popover.set_child(Some(&gtk::Label::new(Some("popup"))));
+    popover.set_parent(&label);
+    popover.popup();
+    wait_for("the popover", || popover.is_mapped());
+    let popup = popover.native().and_then(|n| n.surface()).expect("a mapped popover has a surface");
+    assert_ne!(popup, surface, "a surface of its own");
+    back.no_target_over(Some(&popup));
+    assert!(!back.dropped_on_nothing(), "over the window's popover: not on nothing");
+    popover.popdown();
+    wait_for("the popover gone", || !popover.is_mapped());
+    popover.unparent();
+    window.destroy();
+}
+
 /// Whether GTK tells assistive technologies `accessible` is hidden (the AT-SPI backend then
 /// leaves it out of the tree, `gtk_accessible_should_present`).
 fn a11y_hidden(accessible: &impl IsA<gtk::Accessible>) -> bool {
@@ -1288,7 +1320,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 16] = [
+    let tests: [(&str, fn()); 17] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
@@ -1305,6 +1337,7 @@ fn main() {
         ("without_a_layer_and_in_another_window", without_a_layer_and_in_another_window),
         ("cancelled_over_another_window", cancelled_over_another_window),
         ("drop_on_nothing_format", drop_on_nothing_format),
+        ("no_target_over_a_window", no_target_over_a_window),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

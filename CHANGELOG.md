@@ -246,6 +246,13 @@ bumps the patch version.
   pointer and handles no keys (4.22), so Escape did nothing until the button was let go.
   A drop another app took and then failed on X11 (`dnd-finished` without a `cancel`) no
   longer slides GTK's icon back while the app puts the child back.
+- `DragReturn::dropped_on_nothing` answers in a `cancel` with `NoTarget` (X11) too: true
+  only when the pointer is over none of the app's windows. GDK's X11 drag looks for the
+  window under the pointer only when the pointer moves, and says `NoTarget` for a
+  release that comes before that window answered, wherever it is; so the `tabs` demo
+  opened yet another window for a tab let go over one of its own windows (seen when the
+  app was busy as the drag began, the drag's start and the release reaching it
+  together). Now that tab flies back.
 - A child dragged within its `AnimatedContainer` is drawn through the `TransitionLayer`
   above it from the moment it is picked up until it settled back into its place: before,
   it was drawn under the containers next to its own (columns of a board) and cut off by

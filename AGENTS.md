@@ -38,8 +38,8 @@ changes per version in `CHANGELOG.md`.
   opt-out (`accept-arrivals`, `Departure::forget`), drag out of every built-in layout
   (the container's `can-drag-out`, left to right and right to left, kept across layout
   swaps) and drop in with a live placeholder hidden from screen readers, with and without
-  a bound model, and a cancelled drag flying back (`DragReturn`, reduced motion and off)
-  (`gtk-smth/tests/moves.rs`), the
+  a bound model, and a cancelled drag flying back (`DragReturn`, reduced motion and off,
+  over another window, a drop on nothing) (`gtk-smth/tests/moves.rs`), the
   demo's ring layout (`demos/tests/ring.rs`), `ListAnimator` on relm4's
   `TypedListView` (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
