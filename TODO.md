@@ -1311,9 +1311,11 @@ this round, so not caused by it):
   mutter loses that key release. Both are outside the library.
 
 **For the owner to check by hand** (a real session, a real mouse):
-- [ ] GNOME Wayland: drag a card out of a column and press Escape, and drop one on the
+- [x] GNOME Wayland: drag a card out of a column and press Escape, and drop one on the
       desktop: the compositor's fading copy and the card flying back should read as one
-      motion (the window captures can't show the compositor's copy).
+      motion (the window captures can't show the compositor's copy). Checked by hand on a
+      laptop (2026-12-04, at 992d966): the card flies back, stays above the other
+      columns from the start, keeps its size and line breaks, and its shadow is whole
 - [ ] X11 (or Xwayland, `GDK_BACKEND=x11`): the same; no icon should slide back, only the
       card flies.
 - [ ] Tabs: drag a tab to a second window's strip (the same-app drop that was broken),
