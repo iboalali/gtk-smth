@@ -385,6 +385,10 @@ struct Slot {
     placed: bool,
     /// While dragged: drawn at this position, on top, instead of its slot.
     pinned: Option<(f64, f64)>,
+    /// Dragged (pinned) and not yet settled back into its slot: drawn above everything,
+    /// through the `TransitionLayer` if there is one (not under the containers next to
+    /// this one, nor cut off by a scrolled window on the way).
+    lifted: bool,
     /// The model item it shows, with a bound model.
     model_item: Option<glib::Object>,
     /// Placed by the scroll position (the layout's, mirrored; none while dragged), and how
@@ -450,6 +454,7 @@ impl Slot {
             clipped: false,
             placed: false,
             pinned: None,
+            lifted: false,
             model_item: None,
             sticky: None,
             offset: (0.0, 0.0),
@@ -2272,7 +2277,11 @@ mod imp {
                 }
                 order
             };
-            let shown = |n: &usize| slots[*n].item.is_laid_out() && slots[*n].flying.is_none();
+            // A dragged child goes through the layer above us, if there is one, with the
+            // children flying in (on top of those).
+            let layer_above = TransitionLayer::above(obj.upcast_ref());
+            let lifted = |n: &usize| layer_above.is_some() && slots[*n].lifted && slots[*n].flying.is_none();
+            let shown = |n: &usize| slots[*n].item.is_laid_out() && slots[*n].flying.is_none() && !lifted(n);
             let scrolling: Vec<usize> = (0..slots.len()).filter(shown).filter(|&n| slots[n].sticky.is_none()).collect();
             let (under_mask, over_mask): (Vec<usize>, Vec<usize>) =
                 if mask.is_some() { scrolling.into_iter().partition(|&n| slots[n].pinned.is_none()) } else { (scrolling, Vec::new()) };
@@ -2294,15 +2303,17 @@ mod imp {
             }
             // Children flying in from another container: above everything, through the
             // layer above us if there is one (outside the clips of scrolled windows and
-            // pages on the way), otherwise here, on top.
+            // pages on the way), otherwise here, on top. A dragged child goes there too,
+            // above them.
             let flying: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out() && slots[n].flying.is_some()).collect();
+            let dragged: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out() && lifted(&n)).collect();
             let flying_ghosts = self.ghosts.borrow().iter().any(|g| g.flying);
-            if flying.is_empty() && !flying_ghosts {
+            if flying.is_empty() && dragged.is_empty() && !flying_ghosts {
                 if let Some(layer) = self.flight_layer.take().and_then(|l| l.upgrade()) {
                     layer.set_flight(obj.upcast_ref(), None);
                 }
             } else {
-                let layer = TransitionLayer::above(obj.upcast_ref());
+                let layer = layer_above;
                 let target = if layer.is_some() { gtk::Snapshot::new() } else { snapshot.clone() };
                 // Seen between where they left and this container's visible part: not over
                 // what lies past the far edge of a scrolled view.
@@ -2321,6 +2332,10 @@ mod imp {
                 }
                 if clip.is_some() {
                     target.pop();
+                }
+                // Held under the pointer: not clipped (like a drag icon).
+                for n in by_order(dragged) {
+                    self.snapshot_slot(&slots[n], &target);
                 }
                 if let Some(layer) = layer {
                     layer.set_flight(obj.upcast_ref(), target.to_node());
@@ -2910,6 +2925,11 @@ mod imp {
 
                 let settled = slot.springs_mut().all(|s| s.is_settled(now));
                 slot.settled = settled;
+                if settled && slot.pinned.is_none() && slot.lifted {
+                    // Back in place after a drag: drawn by the container again.
+                    slot.lifted = false;
+                    landed = true;
+                }
                 if settled && slot.flying.take().is_some() {
                     landed = true;
                 }
@@ -4351,6 +4371,7 @@ mod imp {
         pub(super) fn set_pinned(&self, item: &AnimatedContainerItem, position: Option<(f64, f64)>) {
             if let Some(slot) = self.slots.borrow_mut().iter_mut().find(|s| &s.item == item) {
                 slot.pinned = position;
+                slot.lifted |= position.is_some();
             }
             // Only places change, not sizes: no need to measure again.
             self.content_dirty.set(true);
@@ -5298,7 +5319,6 @@ impl AnimatedContainer {
         imp.dragged_out.borrow().as_ref()?;
         imp.drag_gesture.borrow().as_ref()?.device()
     }
-
 
     /// The child a drag from outside is making room for, if one is.
     pub fn drop_child(&self) -> Option<AnimatedContainerItem> {

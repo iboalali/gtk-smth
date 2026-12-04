@@ -480,6 +480,28 @@ fn drag_by(c: &AnimatedContainer, w: &impl IsA<gtk::Widget>, steps: usize, d: (f
     p
 }
 
+/// A child dragged within its container is drawn by the layer from the moment it is
+/// picked up: above the column next to it, not cut off by its own scrolled window; back
+/// in place once it settled.
+fn dragged_child_is_drawn_above() {
+    let board = board(3, true);
+    let (a, layer) = (&board.a, board.layer.as_ref().unwrap());
+    a.set_reorderable(true);
+    let w = board.cards[0].clone();
+    assert_eq!(layer.n_flights(), 0);
+    drag_by(a, &w, 8, (30.0, 2.0));
+    frames(a, 2);
+    assert_eq!(layer.n_flights(), 1, "the dragged child is drawn by the layer");
+    let sa = board.sa.compute_bounds(layer).unwrap();
+    let flight = layer.flight_bounds()[0];
+    assert!(flight.x() + flight.width() > sa.x() + sa.width() + 100.0, "over the next column, outside its own clip: {flight:?} vs {sa:?}");
+    a.script_drag_end(true);
+    frames(a, 1);
+    assert_eq!(layer.n_flights(), 1, "still drawn by the layer while it settles");
+    // Settled: drawn in place again.
+    wait_for("drawn in place", || !a.is_animating() && layer.n_flights() == 0);
+}
+
 /// Every built-in layout that reorders can drag a child out (the container's
 /// `can-drag-out`, the default `drag_position`): only with the switch on, only well past
 /// the visible part, in both text directions; a child the handler takes away leaves no
@@ -1174,12 +1196,13 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 13] = [
+    let tests: [(&str, fn()); 14] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
         ("moves_between_containers", moves_between_containers),
         ("accept_arrivals_opt_out", accept_arrivals_opt_out),
+        ("dragged_child_is_drawn_above", dragged_child_is_drawn_above),
         ("drag_out_of_every_layout", drag_out_of_every_layout),
         ("can_drag_out_survives_a_layout_swap", can_drag_out_survives_a_layout_swap),
         ("drop_stand_in_is_hidden_from_screen_readers", drop_stand_in_is_hidden_from_screen_readers),

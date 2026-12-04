@@ -222,6 +222,10 @@ bumps the patch version.
 
 ### Fixed
 
+- A child dragged within its `AnimatedContainer` is drawn through the `TransitionLayer`
+  above it from the moment it is picked up until it settled back into its place: before,
+  it was drawn under the containers next to its own (columns of a board) and cut off by
+  its scrolled window, until it was dragged out.
 - A child's accessible role changed by the layout (a tab strip's group header becoming a
   `button`) read back as the old role (`gtk_accessible_get_accessible_role`) when no
   assistive technology had looked at the widget, as in a headless session: GTK answers
