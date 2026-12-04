@@ -2,7 +2,7 @@
 
 Research from 2026-12-02 on Android Views, Jetpack Compose, and GTK 4.22 / libadwaita 1.9
 (read from source: AOSP main, androidx-main, MDC, GTK gtk-4-22 0d41402, libadwaita-1-9 bc155fc).
-This is research, not yet a design. The design step is deferred; see TODO.md.
+This is research; the design built on it is [shared-element-design.md](shared-element-design.md).
 
 ## Android View system
 - Transition framework: capture start values -> app mutates tree -> capture end values on next pre-draw -> createAnimator. Views paired by transitionName first, then instance/id. Start and end can be different objects.

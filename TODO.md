@@ -1169,11 +1169,17 @@ No benchmark: the hot paths only gained a flag check (`is_laid_out`, the positio
         (scale to bounds vs re-measure to bounds), overlay rendering, and how it builds on
         lookahead layout and `AnimatedVisibility` / `AnimatedContent`
   - Notes for both, plus what GTK 4.22 / libadwaita 1.9 offer, are in
-    [shared-elements.md](shared-elements.md). The design step is deferred for now
-  - [ ] Take the best ideas from both and design it for GTK4 / libadwaita: matching
+    [shared-elements.md](shared-elements.md); the design in
+    [shared-element-design.md](shared-element-design.md)
+  - [x] Take the best ideas from both and design it for GTK4 / libadwaita: matching
         elements by key across widget trees, drawing the element above both views while it
         moves, interruption and retargeting with springs like the rest of the prototype,
-        and how it fits `AnimatedContainer`, `AdwNavigationView` and relm4
+        and how it fits `AnimatedContainer`, `AdwNavigationView` and relm4. Draft for
+        review (2026-12-04): [shared-element-design.md](shared-element-design.md), with
+        spikes (following the navigation view's push, pop and swipe from its page offset;
+        where a flight can be drawn near an `adw::Dialog`), 14 open questions and a
+        phased plan
+  - [ ] The owner answers the design's open questions; then phase 0 (shared modules)
   - Plan (before the research): `AnimatedContainer` is not the container for this. It
     animates children inside one container, while a shared element moves between
     containers, often on different screens, and either end may be a stock widget. The
