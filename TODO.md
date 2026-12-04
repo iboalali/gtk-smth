@@ -1118,6 +1118,145 @@ loaded, board ×5 and tabs ×5, the same variants ×2 each, and board ×3 record
 video: 25 of 25 pass (board 28 checks, tabs 13; the checks waited up to 5.1 s in all).
 No benchmark: the hot paths only gained a flag check (`is_laid_out`, the positions list).
 
+**Touch, the held child, Escape on X11, failed drops, the drag picture** (the commits
+after the round above; each is in the CHANGELOG):
+- **A touch drag lost the item.** The demos began the `gdk::Drag` with the seat's
+  pointer; on Wayland the compositor ignores a drag that doesn't start from the press
+  that holds it, so a touch drag had no icon, no drop and no `cancel`, and the card or
+  tab was gone. `AnimatedContainer::drag_out_device` (read in `drag-out`) is the drag
+  gesture's device, as `GtkDragSource` uses; the demos start the drag with it.
+- **The held child was cut off.** A child held under the pointer was drawn with the
+  container's other children, inside its scrolled window: under the next column and cut
+  at its own column's edge until the drag icon took over. It is drawn through the
+  `TransitionLayer` from the moment it is picked up until it settled back (on top of its
+  own container without a layer). Test: `dragged_child_is_drawn_above`.
+- **Escape did nothing on X11.** GTK's X11 drag (4.22) grabs only the pointer and
+  handles no keys, so nothing ended the drag until the button was let go.
+  `DragReturn::track` cancels on Escape (the drag's `cancel` with `UserCancelled`, as
+  GDK's backends emit it). On Wayland the compositor holds the keyboard during a drag
+  and cancels it itself.
+- **A drop another app failed was gone for good** (X11: `XdndFinished` without success
+  ends in `dnd-finished`, no `cancel`, and GDK slides its icon back). `track` ends that
+  as done too (no slide back), and the demos treat a `dnd-finished` none of their drop
+  targets took as a cancel. Each drag has an id, and its `cancel` and `dnd-finished` act
+  only while it is the current one: on Wayland GDK reports a `cancel` after
+  `dnd-finished` (seen again in this round's touch run: `dnd-finished`, then
+  `cancel Error`), which had put a dropped tab back a second time.
+- **The drag picture** was a new card sized to its natural width (its text on one line)
+  with its shadow cut off below; it is a picture of the card as it was on screen, with
+  a 24 px margin for the whole shadow. The tabs' picture no longer widens for a long title.
+- Verified with real input in the headless GNOME Shell (the remote desktop pointer,
+  keyboard and touch; touch needs a screencast stream for its coordinates): on Wayland a
+  touch drag into another column is taken and one let go on the header bar flies back
+  (rerun on this round's build); Escape on X11 (Xwayland, `GDK_BACKEND=x11`) cancels and
+  the tab flies back; the drag picture checked in frames captured from the window.
+- **Not verified:** a real touchscreen (only the remote desktop's touch events); the drag
+  icon under the finger (the window captures don't show the compositor's drag icon); the
+  tabs' "another app takes the drop and fails it" path on X11. This round tried it with
+  a small GTK test app, but its window opens below the focused, maximized tabs window
+  (GNOME's focus-stealing prevention; Alt+Tab from the remote desktop keyboard didn't
+  raise it), so every drop "on it" landed on the tabs window's own page (the fly-back
+  point matched the pointer over that page). Those runs don't count. Note that a GTK test
+  app can't fail such a drop anyway with the drag offering the drop-on-nothing type: its
+  window's own drop target for that type takes the drop first (see below).
+
+**Dropped on nothing on Wayland.** The question: can an app on Wayland tell "let go over
+no window" from Escape and from a refused drop? What the protocol and GNOME do (GTK 4.22,
+mutter 50, read from the sources):
+- `wl_data_source` has `target`, `send`, `cancelled`, `dnd_drop_performed`,
+  `dnd_finished` and `action`. GDK maps `cancelled` to `cancel` with `Error`,
+  `dnd_drop_performed` to `drop-performed`, `dnd_finished` to `dnd-finished`; nothing
+  else.
+- mutter ends a drag in two places. On a release (`drag_grab_release`): over a window
+  whose client accepted a type and an action, it sends the drop (`dnd_drop_performed`,
+  then `dnd_finished` or `cancelled` when the target finishes or refuses); otherwise it
+  unsets the drag source, and the source gets `cancelled`. On Escape (`drag_grab_key`) it
+  does exactly the same unset. So Escape, a release over nothing and a release over a
+  window that doesn't take the type all arrive as one `cancelled`, with no
+  `dnd_drop_performed` before it. A refused drop does have `dnd_drop_performed` first,
+  but that tells "refused" apart, not "nothing" from Escape.
+- No side channel either: during the drag the app gets no pointer events (the
+  compositor's grab) and no key events (the grab handler eats them all), and Wayland
+  sends no button state after it. The last `target` event says whether the window under
+  the pointer accepted, which separates Escape over an accepting window from a release
+  there (a release would have dropped), but over nothing both look the same. The last
+  place the app saw the pointer (leaving its windows) is no better: Escape outside the
+  windows and a release outside them leave the same trail.
+- **The one signal:** `application/x-rootwindow-drop`. When a drag offers that type and
+  the pointer is over no client surface (the desktop, the shell's top bar or overview),
+  mutter accepts it on the source's behalf (`meta_wayland_drag_source_fake_acceptance`),
+  and on the release reads it from the source through a pipe
+  (`meta_wayland_data_source_fake_read`): the source gets `send` for that type, then
+  `dnd_finished` once the pipe closes, and mutter's drag icon goes without sliding back
+  (a successful drag). `GtkNotebook` uses exactly this to detach a tab
+  (`GtkNotebookRootContent`: the `send` sets `rootwindow_drop`, `dnd-finished` emits
+  `create-window`). libadwaita 1.9's `AdwTabBox` doesn't, so it can only detach on X11.
+  The catch is on the drop side: every `GtkWindow` has a drop target for that type
+  (`gtk-window-rootwindow-drop`, it finishes the drop with `MOVE` and reads nothing), so
+  a drag offering it, let go over any GTK 4 window where no other target takes it, ends
+  in `drop-performed` and `dnd-finished` instead of `cancel`. Adwaita's style doesn't
+  highlight a window as a drop target (`:not(window):drop(active)`), so nothing shows.
+- In the library: `DragReturn::with_drop_on_nothing(&content)` unions the app's content
+  with a provider for that type whose write notes the request, and
+  `DragReturn::dropped_on_nothing()` reads it in `dnd-finished`. The tabs demo: `cancel`
+  with `NoTarget` (X11) or `dnd-finished` with `dropped_on_nothing` opens a window of its
+  own; any other `cancel`, and a `dnd-finished` none of its strips took (a GTK window
+  took the type and did nothing, or another app took the drop and failed it), puts the
+  tab back flying. `track` now also keeps the reduced-motion picture on `dnd-finished`.
+- Verified with real input (the remote desktop pointer) in the headless shell. Wayland:
+  Escape below the strip, `cancel Error`, put back; let go on the shell's top bar,
+  `dnd-finished not taken on nothing`, a new window; let go on the window's page (no
+  strip), `dnd-finished not taken`, put back; over the second window of the app, the
+  same (below). X11 (Xwayland): the top bar, `cancel NoTarget`, a new window (mutter
+  never asks an X11 source for the type); the page, `dnd-finished not taken`, put back;
+  Escape, `cancel UserCancelled`, put back. A drop on another app's window: not verified
+  (the test app's window stayed below the tabs window, see above); from the GTK source,
+  over a GTK 4 window it ends in `dnd-finished` and the tab comes back, over any other
+  window in `cancel`, and it comes back too.
+- So the item is done for GNOME: other Wayland compositors don't implement
+  `application/x-rootwindow-drop` as far as this goes (only mutter's source was read),
+  and there a drop on nothing stays a `cancel` that puts the child back.
+
+**A cancel over another window of the app.** `DragReturn` followed the pointer over the
+window the drag started in only, so a drag cancelled over a second window of the app came
+back from where the pointer had left the first. Now `track` puts its pointer watch and its
+Escape key controller on every `GtkWindow` of the app (on the drag's display). A child can
+only fly inside its own window, and windows don't know where they are on screen (Wayland
+tells them nothing; GTK 4 has no window position on X11 either), so a place over another
+window has to be mapped into the first: when the pointer crosses from one window into
+another within a quarter of a second, the point where it left (carried on at its speed
+for the time between the two events) is taken as the point where it came in, which gives
+the second window's offset from the first. Crossing between overlapping or touching
+windows (the usual case) is a few ms, so that is close; over a gap of the desktop (longer
+than a quarter of a second) the offset stays unknown, and the last place known (where the
+pointer left the first window) is kept, as before. `bounds()` is now always in the
+coordinates of the widget the drag started over (it may lie outside its window), and the
+`Departure` is made from that widget. The child then flies in from outside its window
+toward its place, which reads as coming back from where it was let go; over the part of
+the first window the second covers, the flight is hidden under the second window until
+it comes out from under it. Other choices, not taken: fading in at its place (loses the
+"it came back from there" that the board and tabs give everywhere else), or the nearest
+edge toward the other window (the crossing gives a real point, so no need to guess a
+direction). Test: `cancelled_over_another_window` (a crossing at 1000 px/s 20 ms apart
+puts the release point 200 px into the other window outside the first's edge and the
+child flies from there; over a half-second gap the edge is kept). Real input (the tabs
+demo with `SMTH_TABS_PROBE=2`, a second window over the first): Escape over the second
+window, the tab flies back from (502, 437) against (501, 437) expected from the measured
+hotspot on Wayland, (505, 437) against (504, 437) on X11; a drop on the second window's
+page puts it back the same way.
+
+**Found on the way** (both on X11 through Xwayland, both the same with the build before
+this round, so not caused by it):
+- After a drag ended with Escape, the next drag doesn't start: the press and release
+  reach the window, but the container's drag gesture never begins a drag (no
+  `drag-out`); the drag after that one works. Wayland doesn't do this.
+- A tab let go over a window the app opened just before (the torn-off window) is a
+  `cancel` with `NoTarget`, as if no window were there, so the demo opens yet another
+  window. The window is XdndAware from its creation (GDK sets it on every surface), so
+  GDK's lookup of the window under the pointer misses it; not looked into further.
+- The first keysym the remote desktop sends to an Xwayland client is lost (a harness
+  matter: the driver presses Shift once first).
+
 **For the owner to check by hand** (a real session, a real mouse):
 - [ ] GNOME Wayland: drag a card out of a column and press Escape, and drop one on the
       desktop: the compositor's fading copy and the card flying back should read as one
@@ -1126,6 +1265,12 @@ No benchmark: the hot paths only gained a flag check (`is_laid_out`, the positio
       card flies.
 - [ ] Tabs: drag a tab to a second window's strip (the same-app drop that was broken),
       and cancel one; pinned tabs don't drag out.
+- [ ] A touchscreen (board and tabs): drag a card or tab out with a finger; the drag
+      icon should sit under the finger, a drop into another column or strip should take
+      it, and lifting the finger elsewhere should fly it back.
+- [ ] GNOME Wayland, tabs: drop a tab on the desktop or the top bar (a new window), on
+      another app's window and with Escape (it flies back each time); cancel one over a
+      second window of the app (it flies back from there, from outside its window).
 - [x] A drop into another app that takes text (the board offered a string): the card
       left. Settled (2026-12-04): the board and tabs drag a private boxed type
       (`CardDrag`, `TabDrag`), which no other app can accept; the README and the
@@ -1135,10 +1280,15 @@ No benchmark: the hot paths only gained a flag check (`is_laid_out`, the positio
       another column still take the card
 
 **Open:**
-- [ ] On Wayland GTK reports every cancel as `Error`, so the tabs demo can't open "dropped
-      nowhere" in a new window there (libadwaita has the same limit); only X11 can.
-- [ ] `DragReturn` follows the pointer over the window the drag started in only; a drag
-      cancelled over another window of the same app comes back from the edge where it left.
+- [x] On Wayland GTK reports every cancel as `Error`, so the tabs demo couldn't open
+      "dropped nowhere" in a new window there. Done for GNOME (2026-12-04): the
+      compositor's `application/x-rootwindow-drop`, `DragReturn::with_drop_on_nothing`;
+      a platform limit on other Wayland compositors (see above)
+- [x] `DragReturn` followed the pointer over the window the drag started in only. Done
+      (2026-12-04): every window of the app, the other window's place worked out from the
+      crossing (see above)
+- [ ] X11: the drag after an Escape cancel doesn't start (see "Found on the way")
+- [ ] X11: a drop on a window opened just before is `NoTarget` (see "Found on the way")
 
 ## Animation features
 

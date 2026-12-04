@@ -141,6 +141,35 @@ column.connect_drag_out(|column, item, x, y| {
 // emits that before a drop target in the same app gets its `drop`.
 ```
 
+`DragReturn` follows the pointer over every window of the app, so a drag cancelled over
+another of its windows flies back from where it was let go there (from outside the
+window, if that place is outside it); windows don't know where they are on screen, so it
+works out where the other window sits as the pointer crosses into it.
+
+**Dropped on nothing** (a tab torn off into a window of its own, say). On X11 a cancel
+says why: `NoTarget` for a drop where no window is, `UserCancelled` for Escape. On Wayland
+every failed drag is the same `cancelled` event (GDK reports `Error`), and nothing in the
+protocol tells Escape from "dropped nowhere". GNOME's compositor has one signal, the one
+`GtkNotebook` uses for detaching tabs: a drag that offers `application/x-rootwindow-drop`
+and is let go over no window ends as a drop the compositor took.
+`DragReturn::with_drop_on_nothing(&content)` adds that format, and
+`dropped_on_nothing()` says, in `dnd-finished`, whether it was asked for:
+
+```rust
+let back = gtk_smth::DragReturn::new(column, x, y, hotspot, size);
+let content = back.with_drop_on_nothing(&gdk::ContentProvider::for_value(&value));
+// gdk::Drag::begin(.., &content, ..); back.track(&drag);
+// dnd-finished, not taken by the app: back.dropped_on_nothing() → a new window,
+//   otherwise put the child back (a GTK window took the format and did nothing).
+// cancel: NoTarget (X11) → a new window, anything else → put it back.
+```
+
+Over a window it changes little: every `GtkWindow` (this app's or another GTK app's) takes
+that format where nothing else takes the drag and does nothing with it, so a drop there
+ends in `dnd-finished` instead of `cancel`; other windows refuse it as before. Other
+Wayland compositors never ask for it, and there "dropped nowhere" stays a cancel that
+puts the child back (libadwaita's tab bar has the same limit).
+
 **Give the drag a content type of your own.** What the drag offers decides who can take
 the child away. A plain string (`ContentProvider::for_value(&"card".to_value())`) is
 offered to every app as `text/plain`, so dropping the card into a text editor or a
@@ -802,7 +831,12 @@ cancelled drag flies the child back from where the pointer let it go (`DragRetur
 GTK's X11 slide-back turned off and GNOME Shell's fading copy going the same way; the
 drop's stand-in is out of the accessibility tree (checked over AT-SPI). Driving the board
 with a simulated real pointer found that a drop into another column of the same app was
-refused (the demos cleared their drag state on `drop-performed`); fixed. Details:
+refused (the demos cleared their drag state on `drop-performed`); fixed. Later the same
+day: touch drags start from the touch, the held child is drawn above everything, Escape
+cancels on X11, and two follow-ups: a tab dropped on no window opens in a window of its
+own on GNOME's Wayland too (the compositor's `application/x-rootwindow-drop`, as in
+`GtkNotebook`), and a drag cancelled over another window of the app flies back from where
+it was let go there. Details:
 [TODO.md](TODO.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in).
 
 **List model** (added with selection): `tiles-model` is the same demo for apps without
