@@ -86,6 +86,9 @@ struct Column {
 /// A card in a drag and drop (it left its column when it was dragged out): what it
 /// shows, where the pointer holds it, and where it came from, to go back on a cancel.
 struct CurrentDrag {
+    /// Which drag and drop this is: GDK may report a cancel after the drag ended (on
+    /// Wayland a `cancel` follows `dnd-finished`), which must not end a later one.
+    id: u64,
     object: glib::Object,
     hotspot: (f64, f64),
     /// Where the pointer last had it: a cancelled drag flies back from there.
@@ -101,6 +104,7 @@ struct CurrentDrag {
 
 thread_local! {
     static DRAG: RefCell<Option<CurrentDrag>> = const { RefCell::new(None) };
+    static DRAG_ID: Cell<u64> = const { Cell::new(0) };
     /// Every open board window.
     static BOARDS: RefCell<Vec<Rc<Board>>> = const { RefCell::new(Vec::new()) };
     /// The next card's number (shared by the windows).
@@ -198,6 +202,13 @@ fn probe_frames(window: &adw::ApplicationWindow, name: &'static str) {
         glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
             gtk_smth_demos::record::save_png(&w, &std::path::Path::new(&dir).join(format!("{name}-{k}-{ms}ms.png")));
         });
+    }
+}
+
+/// Drag and drop `id` ended without a drop, if it is still the current one.
+fn cancel_drag_of(id: u64) {
+    if DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.id == id)) {
+        cancel_drag();
     }
 }
 
@@ -329,6 +340,8 @@ impl Board {
         let Some(index) = c.container.layout_children().iter().position(|w| w == &card) else { return };
         let rect = c.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
         let hotspot = c.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
+        // What drags it (a touch drag has to start from the touch).
+        let device = c.container.drag_out_device();
         // Taken away now: its place closes.
         let widget = match &c.store {
             Some(store) => {
@@ -341,13 +354,16 @@ impl Board {
             }
         };
         let back = DragReturn::new(&c.container, x, y, hotspot, (rect.w, rect.h));
-        DRAG.set(Some(CurrentDrag { object: object.clone(), hotspot, back: back.clone(), from: Rc::downgrade(self), column: k, index, widget, over: None }));
+        let id = DRAG_ID.get() + 1;
+        DRAG_ID.set(id);
+        DRAG.set(Some(CurrentDrag { id, object: object.clone(), hotspot, back: back.clone(), from: Rc::downgrade(self), column: k, index, widget, over: None }));
         self.update_headings();
         if SCRIPTED.get() {
             // The tour plays the drop target itself.
             return;
         }
-        let (Some(surface), Some(device)) = (self.window.surface(), WidgetExt::display(&self.window).default_seat().and_then(|s| s.pointer())) else {
+        let device = device.or_else(|| WidgetExt::display(&self.window).default_seat().and_then(|s| s.pointer()));
+        let (Some(surface), Some(device)) = (self.window.surface(), device) else {
             cancel_drag();
             return;
         };
@@ -379,15 +395,19 @@ impl Board {
         drag.connect_cancel(move |_, reason| {
             probe(|| format!("cancel {reason:?}"));
             probe_frames(&window, "cancel");
-            cancel_drag();
+            cancel_drag_of(id);
         });
         // Not on `drop-performed`: GTK emits that before a drop target in this process
         // gets its `drop` (which needs the drag's state). A drop taken here clears it, a
-        // refused one ends in `cancel`; anything else (another app took it) ends here.
+        // refused one ends in `cancel`. Nothing else can take the card (its type is this
+        // app's own), so a drag that ends here still holding it wasn't dropped: on X11 a
+        // drop another app took and then failed (XdndFinished without success) ends
+        // like this, with no `cancel`. Back where it was.
         drag.connect_drop_performed(|_| probe(|| "drop-performed".into()));
-        drag.connect_dnd_finished(|_| {
-            probe(|| "dnd-finished".into());
-            DRAG.take();
+        drag.connect_dnd_finished(move |_| {
+            let held = DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.id == id));
+            probe(|| format!("dnd-finished{}", if held { " not taken" } else { "" }));
+            cancel_drag_of(id);
         });
     }
 

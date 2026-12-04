@@ -121,6 +121,9 @@ struct TabDrag {
 /// it, and its picture under the pointer, which takes the width it would have in the strip
 /// it hovers over (as libadwaita's does).
 struct CurrentDrag {
+    /// Which drag and drop this is: GDK may report a cancel after the drag ended (on
+    /// Wayland a `cancel` follows `dnd-finished`), which must not end a later one.
+    id: u64,
     title: String,
     icon: String,
     hotspot: (f64, f64),
@@ -133,6 +136,7 @@ struct CurrentDrag {
 
 thread_local! {
     static DRAG: RefCell<Option<CurrentDrag>> = const { RefCell::new(None) };
+    static DRAG_ID: Cell<u64> = const { Cell::new(0) };
 }
 
 /// A tab's icon and title (from its content box).
@@ -350,7 +354,9 @@ impl Window {
             });
             return;
         }
-        let (Some(surface), Some(device)) = (self.window.surface(), WidgetExt::display(&self.window).default_seat().and_then(|s| s.pointer())) else { return };
+        // What drags it (a touch drag has to start from the touch).
+        let device = self.container.drag_out_device().or_else(|| WidgetExt::display(&self.window).default_seat().and_then(|s| s.pointer()));
+        let (Some(surface), Some(device)) = (self.window.surface(), device) else { return };
         let Some(p) = self.container.compute_point(&self.window, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
         let (sx, sy) = self.window.surface_transform();
         let content = gdk::ContentProvider::for_value(&TabDrag { title: title.clone() }.to_value());
@@ -379,24 +385,27 @@ impl Window {
         // the tab itself flies back.
         let back = DragReturn::new(&self.container, x, y, hotspot, (rect.w, rect.h));
         back.track(&drag);
+        let id = next_drag_id();
         DRAG.with_borrow_mut(|d| {
-            *d = Some(CurrentDrag { title: title.clone(), icon: icon.clone(), hotspot, width, source_width: rect.w, back: Some(back.clone()) })
+            *d = Some(CurrentDrag { id, title: title.clone(), icon: icon.clone(), hotspot, width, source_width: rect.w, back: Some(back.clone()) })
         });
         let index = self.container.layout_children().iter().position(|w| w == &tab).unwrap_or(0);
         let was_selected = item.is_selected();
         self.close_tab(&tab);
         let me = Rc::downgrade(self);
         let (t, i) = (title.clone(), icon.clone());
+        let (me2, t2, i2) = (me.clone(), t.clone(), i.clone());
         drag.connect_cancel(move |_, reason| {
-            DRAG.with_borrow_mut(|d| d.take());
+            // Already over (dropped, or a cancel reported twice): nothing to do.
+            if take_drag(id).is_none() {
+                probe(|| format!("cancel {reason:?} after the end"));
+                return;
+            }
+            probe(|| format!("cancel {reason:?}"));
             let Some(me) = me.upgrade() else { return };
             match reason {
                 // Dropped nowhere: a window of its own.
-                gdk::DragCancelReason::NoTarget => {
-                    let w = new_window(&me.app, &me.windows, false);
-                    w.open_tab(&t, &i, None, true);
-                    w.window.present();
-                }
+                gdk::DragCancelReason::NoTarget => me.tear_off(&t, &i),
                 // Escape (or an error, or a refused drop; on Wayland every cancel): back
                 // where it was, flying from where the pointer let it go.
                 _ => me.put_back(&t, &i, index, was_selected, &back),
@@ -404,15 +413,34 @@ impl Window {
         });
         // Not on `drop-performed`: GTK emits that before a drop target in this process
         // gets its `drop` (which needs the drag's state). A drop taken here clears it, a
-        // refused one ends in `cancel`; anything else (another app took it) ends here.
-        drag.connect_dnd_finished(|_| {
-            DRAG.with_borrow_mut(|d| d.take());
+        // refused one ends in `cancel`. Nothing else can take the tab (its type is this
+        // app's own), so a drag that ends here still holding it was dropped outside the
+        // app: on X11 a drop another app took and then failed (XdndFinished without
+        // success) ends like this, with no `cancel`. A window of its own, as for a drop
+        // on nothing.
+        drag.connect_dnd_finished(move |_| {
+            let held = DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.id == id));
+            probe(|| format!("dnd-finished{}", if held { " not taken" } else { "" }));
+            if take_drag(id).is_some()
+                && let Some(me) = me2.upgrade()
+            {
+                me.tear_off(&t2, &i2);
+            }
         });
+    }
+
+    /// A tab dragged out and dropped outside every window: a window of its own.
+    fn tear_off(&self, title: &str, icon: &str) {
+        probe(|| format!("tear-off {title}"));
+        let w = new_window(&self.app, &self.windows, false);
+        w.open_tab(title, icon, None, true);
+        w.window.present();
     }
 
     /// A tab dragged out and cancelled comes back at `index`, flying from where the
     /// pointer let it go.
     fn put_back(self: &Rc<Self>, title: &str, icon: &str, index: usize, select: bool, back: &DragReturn) {
+        probe(|| format!("put-back {title} at {index}"));
         match back.departure() {
             Some(d) => {
                 self.container.arrive_with(d, || {
@@ -769,10 +797,53 @@ fn main() -> glib::ExitCode {
         if let Some(path) = std::env::var_os("SMTH_TABS") {
             script(app, &w, path.into());
         }
+        probe_tabs(&w, &windows);
         w.window.present();
     });
     let code = app.run_with_args::<&str>(&[]);
     if FAILED.get() { glib::ExitCode::FAILURE } else { code }
+}
+
+/// `SMTH_TABS_PROBE`: print a line for whoever drives the tabs from outside.
+fn probe(line: impl FnOnce() -> String) {
+    use std::io::Write;
+    if std::env::var_os("SMTH_TABS_PROBE").is_some() {
+        println!("probe: {}", line());
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// `SMTH_TABS_PROBE`: the first window maximized, where its tabs are (window coordinates),
+/// where the pointer goes and how many tabs every window has, printed as they change.
+fn probe_tabs(w: &Rc<Window>, windows: &Rc<RefCell<Vec<Rc<Window>>>>) {
+    if std::env::var_os("SMTH_TABS_PROBE").is_none() {
+        return;
+    }
+    w.window.maximize();
+    let motion = gtk::EventControllerMotion::new();
+    motion.connect_motion(|_, x, y| probe(|| format!("pointer {x:.0} {y:.0}")));
+    w.window.add_controller(motion);
+    let (first, windows) = (Rc::downgrade(w), Rc::downgrade(windows));
+    let last = RefCell::new(String::new());
+    glib::timeout_add_local(Duration::from_millis(200), move || {
+        let (Some(w), Some(windows)) = (first.upgrade(), windows.upgrade()) else { return glib::ControlFlow::Break };
+        let counts: Vec<String> = windows.borrow().iter().map(|w| w.container.layout_children().len().to_string()).collect();
+        let mut lines = vec![format!("windows {} calm {}", counts.join(" "), !w.container.is_animating())];
+        for (n, (tab, r)) in w.container.layout_children().iter().zip(w.container.final_rects()).enumerate() {
+            let Some(r) = r else { continue };
+            let Some(p) = w.container.compute_point(&w.window, &gtk::graphene::Point::new(r.x as f32, r.y as f32)) else { continue };
+            lines.push(format!("tab {n} {:.0} {:.0} {:.0} {:.0} {}", p.x(), p.y(), r.w, r.h, tab_parts(tab).1));
+        }
+        let text = lines.join("\n");
+        if *last.borrow() != text {
+            for l in &lines {
+                probe(|| l.clone());
+            }
+            probe(|| "geometry end".into());
+            last.replace(text);
+        }
+        glib::ControlFlow::Continue
+    });
 }
 
 /// Where tab `n` is drawn, in the scrolled window's coordinates (on screen).
@@ -782,11 +853,23 @@ fn on_screen(w: &Window, n: usize) -> f64 {
     w.container.compute_point(&w.scrolled, &gtk::graphene::Point::new(r.x as f32, 0.0)).map_or(f64::NAN, |p| p.x() as f64)
 }
 
+fn next_drag_id() -> u64 {
+    let id = DRAG_ID.get() + 1;
+    DRAG_ID.set(id);
+    id
+}
+
+/// Take the drag state if it is still drag and drop `id`'s (not ended by a drop, nor
+/// replaced by a later drag).
+fn take_drag(id: u64) -> Option<CurrentDrag> {
+    DRAG.with_borrow_mut(|d| if d.as_ref().is_some_and(|d| d.id == id) { d.take() } else { None })
+}
+
 /// The drag state a real drag out of a strip sets up, for the scripted tour.
 fn pretend_drag(title: &str, icon: &str, window: &adw::ApplicationWindow) {
     let width = TimedAnimation::new(window, 160.0);
     DRAG.with_borrow_mut(|d| {
-        *d = Some(CurrentDrag { title: title.into(), icon: icon.into(), hotspot: (60.0, 15.0), width, source_width: 160.0, back: None })
+        *d = Some(CurrentDrag { id: next_drag_id(), title: title.into(), icon: icon.into(), hotspot: (60.0, 15.0), width, source_width: 160.0, back: None })
     });
 }
 

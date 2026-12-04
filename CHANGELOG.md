@@ -222,6 +222,13 @@ bumps the patch version.
 
 ### Fixed
 
+- The `board` and `tabs` demos: a card or tab dropped on another app that took the drop
+  and then failed it (on X11 that ends in `dnd-finished`, not `cancel`) was gone for
+  good; now a card flies back and a tab opens in a window of its own. A `cancel` GDK
+  reports after the drag ended (on Wayland it follows `dnd-finished`) no longer puts a
+  dropped tab back a second time. A touch drag starts from the touch
+  (`drag_out_device`), so on Wayland it is a real drag and drop with its icon under the
+  finger instead of a card or tab that disappears.
 - `DragReturn::track`: Escape cancels the drag on X11 too. GTK's X11 drag grabs only the
   pointer and handles no keys (4.22), so Escape did nothing until the button was let go.
   A drop another app took and then failed on X11 (`dnd-finished` without a `cancel`) no
