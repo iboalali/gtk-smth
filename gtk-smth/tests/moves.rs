@@ -726,6 +726,77 @@ fn cancelled_drag_flies_back() {
     window.destroy();
 }
 
+/// A drag cancelled over another window of the app: the pointer crossed into it from the
+/// drag's window, so where that window sits is known, and the child flies back from the
+/// place it was let go there, mapped into its own window (outside it). Crossing over a gap
+/// (more than a quarter of a second between the windows) tells nothing: the last place
+/// known is kept.
+fn cancelled_over_another_window() {
+    if !animations() {
+        return;
+    }
+    let board = board(3, true);
+    let (a, window) = (&board.a, &board.window);
+    let other = gtk::Window::builder().default_width(300).default_height(200).build();
+    let label = gtk::Label::new(Some("another window"));
+    other.set_child(Some(&label));
+    other.present();
+    wait_for("the other window", || label.is_mapped());
+    let w = a.layout_children()[1].clone();
+    let r = a.final_rects()[1].unwrap();
+    // The window's right edge in the container's coordinates, at the card's height.
+    let edge = window.compute_point(a, &graphene::Point::new(window.width() as f32, 0.0)).unwrap().x() as f64;
+    let start = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    let back = gtk_smth::DragReturn::new(a, start.0, start.1, (r.w / 2.0, r.h / 2.0), (r.w, r.h));
+    // Dragged out: it leaves the column.
+    a.remove(&w);
+    wait_for("closed the gap", || {
+        frames(a, 1);
+        !a.is_animating() && a.n_fading() == 0
+    });
+    let now = glib::monotonic_time();
+    // In the drag's window, heading right at 1000 px/s, out at its right edge...
+    let wx = window.width() as f64;
+    for (k, x) in [wx - 60.0, wx - 40.0, wx - 20.0, wx - 1.0].into_iter().enumerate() {
+        back.seen_at(window, x, 100.0, now - 100_000 + k as i64 * 20_000);
+    }
+    // ...into the other window at its left edge 20 ms later: it sits about 15 px to the
+    // right of the first.
+    back.seen_at(&other, 1.0, 120.0, now - 20_000);
+    // Let go 200 px into it.
+    back.seen_at(&other, 200.0, 120.0, now);
+    let held = back.bounds();
+    let cx = held.x + r.w / 2.0;
+    assert!(cx > edge + 180.0 && cx < edge + 260.0, "let go beyond the window's right edge: {held:?}, edge {edge}");
+    let window_y = |y: f64| a.compute_point(window, &graphene::Point::new(0.0, y as f32)).unwrap().y() as f64;
+    // It came in 20 px lower in the other window than it left the first: let go at the
+    // height it came in, that is where it left.
+    assert!((window_y(held.y + r.h / 2.0) - 100.0).abs() < 2.0, "at the height it was let go: {held:?}");
+    let d = back.departure().expect("a departure in the drag's window");
+    a.insert_from(&w, 1, ChildLayout::default(), d);
+    frames(a, 1);
+    assert!(a.is_flying(&w), "it flies back");
+    let drawn = a.drawn_placement(&w).unwrap().rect;
+    assert!(drawn.x > edge - 40.0, "from outside the window, where it was let go: {drawn:?}, edge {edge}");
+    wait_for("landed", || {
+        frames(a, 1);
+        !a.is_animating() && !a.is_flying(&w)
+    });
+    assert!(dist(in_window(a, &w, window), final_in_window(a, &w, window)) < 1.0, "in its old place");
+
+    // Over a gap: the pointer left the window and came into the other one half a second
+    // later. Where that one sits isn't known: the last place known (the edge) is kept.
+    let back = gtk_smth::DragReturn::new(a, start.0, start.1, (r.w / 2.0, r.h / 2.0), (r.w, r.h));
+    let now = glib::monotonic_time();
+    back.seen_at(window, wx - 1.0, 100.0, now - 600_000);
+    back.seen_at(&other, 1.0, 120.0, now - 100_000);
+    back.seen_at(&other, 200.0, 120.0, now);
+    let held = back.bounds();
+    assert!((held.x + r.w / 2.0 - (edge - 1.0)).abs() < 2.0, "the last place known, at the edge: {held:?}, edge {edge}");
+    other.destroy();
+    window.destroy();
+}
+
 /// Whether GTK tells assistive technologies `accessible` is hidden (the AT-SPI backend then
 /// leaves it out of the tree, `gtk_accessible_should_present`).
 fn a11y_hidden(accessible: &impl IsA<gtk::Accessible>) -> bool {
@@ -1196,7 +1267,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 14] = [
+    let tests: [(&str, fn()); 15] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
@@ -1211,6 +1282,7 @@ fn main() {
         ("from_a_plain_container_and_models", from_a_plain_container_and_models),
         ("scrolled_and_right_to_left", scrolled_and_right_to_left),
         ("without_a_layer_and_in_another_window", without_a_layer_and_in_another_window),
+        ("cancelled_over_another_window", cancelled_over_another_window),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

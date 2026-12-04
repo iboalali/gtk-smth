@@ -162,12 +162,15 @@ bumps the patch version.
   `DragPosition::Out` while the switch is off.
 - `DragReturn`: a cancelled drag and drop (Escape, dropped where nothing takes it, a
   refused drop) flies the child back into its place from where the pointer let it go,
-  instead of growing in there: it follows the drag's pointer over the window it started
-  in and gives a `Departure` at the drag icon's last box for `insert_from` /
-  `arrive_with`. It ends a cancelled drag as done, so GTK's own cancel animation (on X11
-  the icon slides back to where the drag started) doesn't run while the child flies; at
-  reduced motion the child fades in at its place while a picture of the drag icon fades
-  out, with animations off it is just back.
+  instead of growing in there: it follows the drag's pointer over every window of the
+  app and gives a `Departure` at the drag icon's last box for `insert_from` /
+  `arrive_with`. Let go over another window of the app, the child flies back from there,
+  mapped into its own window (where the other window sits is worked out as the pointer
+  crosses into it; over a gap, the place where the pointer left is kept). It ends a
+  cancelled drag as done, so GTK's own cancel animation (on X11 the icon slides back to
+  where the drag started) doesn't run while the child flies; at reduced motion the child
+  fades in at its place while a picture of the drag icon fades out, with animations off
+  it is just back.
 - `AnimatedContainer::drag_out_hotspot`: in a `drag-out` handler, where the pointer held
   the child (for the drag icon's hotspot; a layout may have kept the drawn box on a row,
   as the tab strip does).

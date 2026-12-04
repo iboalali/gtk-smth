@@ -1,4 +1,4 @@
-//! `DragReturn`: where a drag and drop's picture was last seen over the app's window, so a
+//! `DragReturn`: where a drag and drop's picture was last seen over the app's windows, so a
 //! cancelled drag can fly the child back into its place from there.
 //!
 //! A child dragged out of an `AnimatedContainer` (`drag-out`) leaves it, and the drag icon
@@ -34,10 +34,10 @@
 //! as a cancel and puts the child back. On Wayland GDK may also report a `cancel` after
 //! `dnd-finished`, or twice: a handler acts only for the drag that is still on.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use gtk::{gdk, glib, prelude::*};
+use gtk::{gdk, glib, graphene, prelude::*};
 
 use crate::departure::Departure;
 use crate::layout_manager::Rect;
@@ -73,12 +73,19 @@ use crate::motion::{self, MotionLevel};
 /// With a bound model, put the item back inside
 /// [`AnimatedContainer::arrive_with`](crate::AnimatedContainer::arrive_with).
 ///
-/// The pointer is followed over the window the drag started in (a
-/// `GtkDropControllerMotion` on it while the drag is on); a drop target that moves a
-/// drop along can report it as well ([`moved`](Self::moved)), as can a scripted drag.
-/// Once the pointer leaves that window its last place there is kept, so a drag cancelled
-/// over another window or the desktop comes back in at the edge where it left (a child
-/// can't fly outside its window).
+/// The pointer is followed over every window of the app (a `GtkDropControllerMotion` on
+/// each while the drag is on); a drop target that moves a drop along can report it as
+/// well ([`moved`](Self::moved)), as can a scripted drag. A child can only fly inside its
+/// own window, so a place over another window is mapped into the window the drag started
+/// in. Windows don't know where they are on screen (on Wayland nothing tells them), so
+/// where another window sits is worked out when the pointer crosses into it: the point
+/// where it left the last window, carried on at its speed for the time between the two
+/// events, is the point where it came in. A drag cancelled over another window of the
+/// app then flies back from the place it was let go, coming in from outside the window
+/// if that place is outside it. When the pointer reached the other window over the
+/// desktop (a gap of more than a quarter of a second), or a drag ends over the desktop or
+/// another app, the last place known is kept: the child comes back in at the edge where
+/// the pointer left.
 #[derive(Clone)]
 pub struct DragReturn {
     inner: Rc<Inner>,
@@ -87,15 +94,42 @@ pub struct DragReturn {
 struct Inner {
     hotspot: (f64, f64),
     size: (f64, f64),
-    /// The pointer's last place, in this widget's coordinates.
-    last: RefCell<(glib::WeakRef<gtk::Widget>, f64, f64)>,
+    /// The widget the drag started over: the child flies back inside its window.
+    origin: glib::WeakRef<gtk::Widget>,
+    /// The pointer's last known place, in the coordinates of `origin`'s window (it may be
+    /// outside that window).
+    last: Cell<(f64, f64)>,
+    /// Where each window of the app the pointer was seen over sits, relative to `origin`'s
+    /// window (that window's offset is always 0, 0), as far as the drag has shown it.
+    offsets: RefCell<Vec<Offset>>,
+    /// The last place the pointer was seen, for working out where the next window sits.
+    sample: RefCell<Option<Sample>>,
     /// A picture of the drag icon, taken on a cancel at reduced motion (the outgoing half
     /// of the crossfade).
     picture: RefCell<Option<gdk::Paintable>>,
-    /// The controllers on the window while the drag is on: one following the pointer,
-    /// one for Escape.
-    watch: RefCell<Option<(glib::WeakRef<gtk::Widget>, Vec<gtk::EventController>)>>,
+    /// The controllers on the windows while the drag is on: one following the pointer,
+    /// one for Escape, on each.
+    watch: RefCell<Watch>,
 }
+
+type Watch = Vec<(glib::WeakRef<gtk::Widget>, Vec<gtk::EventController>)>;
+
+/// A window and where it sits relative to the drag's own window.
+type Offset = (glib::WeakRef<gtk::Widget>, (f64, f64));
+
+/// Where the pointer was last seen: over which window, where in it, when (µs) and how
+/// fast it was going (px/s).
+struct Sample {
+    window: glib::WeakRef<gtk::Widget>,
+    at: (f64, f64),
+    time: i64,
+    speed: (f64, f64),
+}
+
+/// The longest time between leaving one window and entering the next for the crossing to
+/// tell where the next one sits: a longer gap means the pointer went over something else
+/// (the desktop, another app) on the way, along a path the app never saw.
+const MAX_CROSSING_US: i64 = 250_000;
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -103,20 +137,85 @@ impl Drop for Inner {
     }
 }
 
-fn unwatch(watch: &RefCell<Option<(glib::WeakRef<gtk::Widget>, Vec<gtk::EventController>)>>) {
-    if let Some((widget, controllers)) = watch.take()
-        && let Some(widget) = widget.upgrade()
-    {
-        for controller in &controllers {
-            widget.remove_controller(controller);
+fn unwatch(watch: &RefCell<Watch>) {
+    for (widget, controllers) in watch.take() {
+        if let Some(widget) = widget.upgrade() {
+            for controller in &controllers {
+                widget.remove_controller(controller);
+            }
         }
+    }
+}
+
+impl Inner {
+    /// The drag ended (a cancel, or a drop that may still put the child back): stop
+    /// following it, and at reduced motion keep a picture of the drag icon for the
+    /// crossfade.
+    fn ended(&self, drag: &gdk::Drag) {
+        let reduced = self.origin.upgrade().is_some_and(|w| motion::level(&w) == MotionLevel::Reduced);
+        if reduced
+            && self.picture.borrow().is_none()
+            && let Some(child) = gtk::DragIcon::for_drag(drag).child()
+        {
+            self.picture.replace(crate::departure::texture_of(&child));
+        }
+        unwatch(&self.watch);
+    }
+
+    /// Where `window` sits relative to the origin's window, if known.
+    fn offset_of(&self, window: &gtk::Widget) -> Option<(f64, f64)> {
+        if self.origin.upgrade().and_then(|o| o.root()).is_some_and(|r| r.upcast_ref::<gtk::Widget>() == window) {
+            return Some((0.0, 0.0));
+        }
+        self.offsets.borrow().iter().find(|(w, _)| w.upgrade().as_ref() == Some(window)).map(|(_, o)| *o)
+    }
+
+    fn set_offset(&self, window: &gtk::Widget, offset: (f64, f64)) {
+        let mut offsets = self.offsets.borrow_mut();
+        offsets.retain(|(w, _)| w.upgrade().is_some_and(|w| &w != window));
+        offsets.push((window.downgrade(), offset));
+    }
+
+    /// The pointer is at `at` in `window`'s coordinates, now.
+    fn seen(&self, window: &gtk::Widget, at: (f64, f64)) {
+        self.seen_at(window, at, glib::monotonic_time());
+    }
+
+    fn seen_at(&self, window: &gtk::Widget, at: (f64, f64), time: i64) {
+        let mut sample = self.sample.borrow_mut();
+        let mut speed = (0.0, 0.0);
+        if let Some(prev) = sample.as_ref()
+            && let Some(prev_window) = prev.window.upgrade()
+        {
+            let dt = (time - prev.time).max(0) as f64 / 1e6;
+            if &prev_window == window {
+                // The speed, smoothed over the last few events.
+                if dt > 0.0 {
+                    let v = ((at.0 - prev.at.0) / dt, (at.1 - prev.at.1) / dt);
+                    speed = (0.5 * prev.speed.0 + 0.5 * v.0, 0.5 * prev.speed.1 + 0.5 * v.1);
+                } else {
+                    speed = prev.speed;
+                }
+            } else if time - prev.time <= MAX_CROSSING_US
+                && let Some(from) = self.offset_of(&prev_window)
+                && self.offset_of(window) != Some((0.0, 0.0))
+            {
+                // Crossed into another window: where it left the last one, carried on at
+                // its speed, is where it came in here.
+                let screen = (from.0 + prev.at.0 + prev.speed.0 * dt, from.1 + prev.at.1 + prev.speed.1 * dt);
+                self.set_offset(window, (screen.0 - at.0, screen.1 - at.1));
+            }
+        }
+        if let Some(o) = self.offset_of(window) {
+            self.last.set((at.0 + o.0, at.1 + o.1));
+        }
+        *sample = Some(Sample { window: window.downgrade(), at, time, speed });
     }
 }
 
 impl std::fmt::Debug for DragReturn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (_, x, y) = &*self.inner.last.borrow();
-        f.debug_struct("DragReturn").field("pointer", &(x, y)).field("hotspot", &self.inner.hotspot).field("size", &self.inner.size).finish()
+        f.debug_struct("DragReturn").field("pointer", &self.inner.last.get()).field("hotspot", &self.inner.hotspot).field("size", &self.inner.size).finish()
     }
 }
 
@@ -125,71 +224,46 @@ impl DragReturn {
     /// container's, in its `drag-out` handler), holding the child at `hotspot` (from its
     /// top left corner), the child being `size` big where it goes back to.
     pub fn new(widget: &impl IsA<gtk::Widget>, x: f64, y: f64, hotspot: (f64, f64), size: (f64, f64)) -> DragReturn {
-        DragReturn {
-            inner: Rc::new(Inner {
-                hotspot,
-                size,
-                last: RefCell::new((widget.upcast_ref::<gtk::Widget>().downgrade(), x, y)),
-                picture: RefCell::default(),
-                watch: RefCell::default(),
-            }),
+        let widget = widget.upcast_ref::<gtk::Widget>();
+        let inner = Rc::new(Inner {
+            hotspot,
+            size,
+            origin: widget.downgrade(),
+            last: Cell::new((x, y)),
+            offsets: RefCell::default(),
+            sample: RefCell::default(),
+            picture: RefCell::default(),
+            watch: RefCell::default(),
+        });
+        if let Some((window, at)) = in_window(widget, x, y) {
+            inner.seen(&window, at);
         }
+        DragReturn { inner }
     }
 
-    /// Follow `drag`: where the pointer goes over the window the drag started in, until
-    /// the drag ends. A cancelled drag is ended as done (`gdk::Drag::drop_done(true)`),
-    /// so GTK doesn't slide its icon back while the child flies (see the module docs);
-    /// at reduced motion a picture of the drag icon is kept for the crossfade. Escape
-    /// over the window cancels the drag (`cancel` with `UserCancelled`): on X11 nothing
-    /// else does.
+    /// Follow `drag`: where the pointer goes over the app's windows, until the drag
+    /// ends. A cancelled drag is ended as done (`gdk::Drag::drop_done(true)`), so GTK
+    /// doesn't slide its icon back while the child flies (see the module docs); at
+    /// reduced motion a picture of the drag icon is kept for the crossfade. Escape over
+    /// a window of the app cancels the drag (`cancel` with `UserCancelled`): on X11
+    /// nothing else does.
     pub fn track(&self, drag: &gdk::Drag) {
         let inner = &self.inner;
         unwatch(&inner.watch);
-        let start = inner.last.borrow().0.upgrade();
-        if let Some(root) = start.as_ref().and_then(|w| w.root()) {
-            let root = root.upcast::<gtk::Widget>();
-            let controller = gtk::DropControllerMotion::new();
-            // Before any drop target below sees it (and whether or not one takes it).
-            controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let weak = Rc::downgrade(inner);
-            let follow = move |c: &gtk::DropControllerMotion, x: f64, y: f64| {
-                if let (Some(inner), Some(w)) = (weak.upgrade(), c.widget()) {
-                    *inner.last.borrow_mut() = (w.downgrade(), x, y);
-                }
-            };
-            controller.connect_enter(follow.clone());
-            controller.connect_motion(follow);
-            root.add_controller(controller.clone());
-            // Escape cancels. On Wayland the compositor holds the keyboard during a drag
-            // and cancels it itself; GTK's X11 drag grabs only the pointer and has no
-            // keyboard handling (GTK 4.22), so there Escape reaches the window and nothing
-            // else would end the drag.
-            let keys = gtk::EventControllerKey::new();
-            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-            let weak_drag = drag.downgrade();
-            keys.connect_key_pressed(move |_, key, _, _| {
-                if key != gdk::Key::Escape {
-                    return glib::Propagation::Proceed;
-                }
-                match weak_drag.upgrade() {
-                    Some(drag) => {
-                        cancel(&drag);
-                        glib::Propagation::Stop
-                    }
-                    None => glib::Propagation::Proceed,
-                }
-            });
-            root.add_controller(keys.clone());
-            inner.watch.replace(Some((root.downgrade(), vec![controller.upcast(), keys.upcast()])));
+        let display = inner.origin.upgrade().map(|w| WidgetExt::display(&w));
+        let mut watch = Watch::new();
+        for window in gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()) {
+            if display.as_ref().is_some_and(|d| &WidgetExt::display(&window) != d) {
+                continue;
+            }
+            let controllers = watch_window(inner, &window, drag);
+            watch.push((window.upcast_ref::<gtk::Widget>().downgrade(), controllers));
         }
+        inner.watch.replace(watch);
         let weak: Weak<Inner> = Rc::downgrade(inner);
         drag.connect_cancel(move |drag, _| {
             if let Some(inner) = weak.upgrade() {
-                let reduced = inner.last.borrow().0.upgrade().is_some_and(|w| motion::level(&w) == MotionLevel::Reduced);
-                if reduced && let Some(child) = gtk::DragIcon::for_drag(drag).child() {
-                    inner.picture.replace(crate::departure::texture_of(&child));
-                }
-                unwatch(&inner.watch);
+                inner.ended(drag);
             }
             // Done, as far as GDK's cancel animation goes: the child flies back instead.
             // GDK's own `cancel` handler runs after this one and its `drop_done(false)`
@@ -199,7 +273,7 @@ impl DragReturn {
         let weak: Weak<Inner> = Rc::downgrade(inner);
         drag.connect_dnd_finished(move |drag| {
             if let Some(inner) = weak.upgrade() {
-                unwatch(&inner.watch);
+                inner.ended(drag);
             }
             // On X11 a drop the target took and then failed (XdndFinished without
             // success) ends here too, not in `cancel`, and GDK would slide its icon back
@@ -210,15 +284,20 @@ impl DragReturn {
     }
 
     /// The pointer is at `(x, y)` in `widget`'s coordinates: for a drop target's motion,
-    /// or a scripted drag. ([`track`](Self::track) follows it over the window by itself.)
+    /// or a scripted drag. ([`track`](Self::track) follows it over the app's windows by
+    /// itself.)
     pub fn moved(&self, widget: &impl IsA<gtk::Widget>, x: f64, y: f64) {
-        *self.inner.last.borrow_mut() = (widget.upcast_ref::<gtk::Widget>().downgrade(), x, y);
+        if let Some((window, at)) = in_window(widget.upcast_ref(), x, y) {
+            self.inner.seen(&window, at);
+        }
     }
 
     /// The box the child was last drawn in under the pointer, in the coordinates of the
-    /// widget the pointer was last seen over.
+    /// widget the drag started over (the one given to [`new`](Self::new)). Over another
+    /// window it is mapped into that widget's window, so it may lie outside it.
     pub fn bounds(&self) -> Rect {
-        let (_, x, y) = *self.inner.last.borrow();
+        let (x, y) = self.inner.last.get();
+        let (x, y) = self.inner.origin.upgrade().and_then(|o| from_window(&o, x, y)).unwrap_or((x, y));
         let (hx, hy) = self.inner.hotspot;
         Rect::new(x - hx, y - hy, self.inner.size.0, self.inner.size.1)
     }
@@ -226,12 +305,71 @@ impl DragReturn {
     /// Where the child flies back from: the drag icon's last box, as a [`Departure`] for
     /// [`AnimatedContainer::insert_from`](crate::AnimatedContainer::insert_from) or
     /// [`arrive_with`](crate::AnimatedContainer::arrive_with). Take it when the drag is
-    /// cancelled (a departure is only good for a moment). `None` if the widget the pointer
-    /// was last seen over is gone or out of its window.
+    /// cancelled (a departure is only good for a moment). `None` if the widget the drag
+    /// started over is gone or out of its window.
     pub fn departure(&self) -> Option<Departure> {
-        let widget = self.inner.last.borrow().0.upgrade()?;
-        Departure::from_bounds(&widget, self.bounds(), self.inner.picture.borrow().clone())
+        let origin = self.inner.origin.upgrade()?;
+        Departure::from_bounds(&origin, self.bounds(), self.inner.picture.borrow().clone())
     }
+
+    /// Where the pointer was seen at `(x, y)` in `window`'s coordinates `time` µs ago
+    /// (`glib::monotonic_time`): for tests of the crossing between windows.
+    #[doc(hidden)]
+    pub fn seen_at(&self, window: &impl IsA<gtk::Widget>, x: f64, y: f64, time: i64) {
+        self.inner.seen_at(window.upcast_ref(), (x, y), time);
+    }
+}
+
+/// The window `widget` is in, and `(x, y)` in `widget`'s coordinates in that window's.
+fn in_window(widget: &gtk::Widget, x: f64, y: f64) -> Option<(gtk::Widget, (f64, f64))> {
+    let root = widget.root()?.upcast::<gtk::Widget>();
+    let p = widget.compute_point(&root, &graphene::Point::new(x as f32, y as f32))?;
+    Some((root, (p.x() as f64, p.y() as f64)))
+}
+
+/// `(x, y)` in the coordinates of `widget`'s window, in `widget`'s.
+fn from_window(widget: &gtk::Widget, x: f64, y: f64) -> Option<(f64, f64)> {
+    let root = widget.root()?;
+    let p = root.compute_point(widget, &graphene::Point::new(x as f32, y as f32))?;
+    Some((p.x() as f64, p.y() as f64))
+}
+
+/// Follow the pointer over `window` while `drag` is on, and cancel the drag on Escape
+/// there; the controllers, for taking them off again.
+fn watch_window(inner: &Rc<Inner>, window: &gtk::Window, drag: &gdk::Drag) -> Vec<gtk::EventController> {
+    let controller = gtk::DropControllerMotion::new();
+    // Before any drop target below sees it (and whether or not one takes it).
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = Rc::downgrade(inner);
+    let follow = move |c: &gtk::DropControllerMotion, x: f64, y: f64| {
+        if let (Some(inner), Some(w)) = (weak.upgrade(), c.widget()) {
+            inner.seen(&w, (x, y));
+        }
+    };
+    controller.connect_enter(follow.clone());
+    controller.connect_motion(follow);
+    window.add_controller(controller.clone());
+    // Escape cancels. On Wayland the compositor holds the keyboard during a drag and
+    // cancels it itself; GTK's X11 drag grabs only the pointer and has no keyboard
+    // handling (GTK 4.22), so there Escape reaches the focused window and nothing else
+    // would end the drag.
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak_drag = drag.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key != gdk::Key::Escape {
+            return glib::Propagation::Proceed;
+        }
+        match weak_drag.upgrade() {
+            Some(drag) => {
+                cancel(&drag);
+                glib::Propagation::Stop
+            }
+            None => glib::Propagation::Proceed,
+        }
+    });
+    window.add_controller(keys.clone());
+    vec![controller.upcast(), keys.upcast()]
 }
 
 /// Cancel `drag` as Escape would: its `cancel` signal with
