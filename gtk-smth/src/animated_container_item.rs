@@ -166,6 +166,9 @@ mod imp {
         pub(super) filtered: Cell<bool>,
         /// Hidden by the container's layout (`AnimatedLayoutManagerImpl::hides_child`).
         pub(super) layout_hidden: Cell<bool>,
+        /// The stand-in that holds the gap for a drop (`AnimatedContainer::begin_drop`):
+        /// drawn nowhere and kept out of the accessibility tree.
+        pub(super) drop_stand_in: Cell<bool>,
         /// What the container's layout wants (selection, reordering).
         pub(super) features: Cell<crate::layout_manager::LayoutFeatures>,
         /// The role the container's layout gives it.
@@ -191,6 +194,7 @@ mod imp {
                 selected: Cell::new(false),
                 filtered: Cell::new(false),
                 layout_hidden: Cell::new(false),
+                drop_stand_in: Cell::new(false),
                 features: Cell::new(crate::layout_manager::LayoutFeatures::all()),
                 role: Cell::new(gtk::AccessibleRole::ListItem),
                 visible_handler: RefCell::default(),
@@ -313,15 +317,25 @@ mod imp {
             obj.notify_child();
         }
 
+        /// Laid out when the child is visible and neither the filter nor the layout hides
+        /// it.
+        pub(super) fn shown(&self) -> bool {
+            let child_visible = self.child.borrow().as_ref().is_none_or(|c| c.is_visible());
+            child_visible && !self.filtered.get() && !self.layout_hidden.get()
+        }
+
         /// Laid out when the child is visible and the filter keeps it.
         pub(super) fn update_child_visible(&self) {
-            let child_visible = self.child.borrow().as_ref().is_none_or(|c| c.is_visible());
-            let shown = child_visible && !self.filtered.get() && !self.layout_hidden.get();
+            let shown = self.shown();
+            let stand_in = self.drop_stand_in.get();
             let obj = self.obj();
-            obj.set_child_visible(shown);
+            // A drop's stand-in takes its place in the layout but is never mapped: GTK
+            // tells screen readers a widget is there whenever it maps (whatever its
+            // accessible state said), and nothing is there yet. It isn't drawn either.
+            obj.set_child_visible(shown && !stand_in);
             // `child-visible` alone keeps a widget in the accessibility tree
             // (`gtk_accessible_should_present` only looks at `visible`): say it's hidden.
-            obj.update_state(&[gtk::accessible::State::Hidden(!shown)]);
+            obj.update_state(&[gtk::accessible::State::Hidden(!shown || stand_in)]);
         }
 
         /// Its own accessible state, on a new accessible object (role change).
@@ -591,7 +605,7 @@ impl AnimatedContainerItem {
         if imp.role.replace(role) == role && (self.root().is_some() || self.accessible_role() == role) {
             return;
         }
-        crate::a11y::set_role(self.upcast_ref(), role, self.is_laid_out(), &|| imp.reapply_accessible());
+        crate::a11y::set_role(self.upcast_ref(), role, self.is_laid_out() && !imp.drop_stand_in.get(), &|| imp.reapply_accessible());
     }
 
     /// Shown large in the Featured layout (the `featured` property).
@@ -638,8 +652,16 @@ impl AnimatedContainerItem {
         true
     }
 
+    /// Only the container calls this: the item holds the gap for a drop (or no longer).
+    pub(crate) fn set_drop_stand_in(&self, on: bool) {
+        if self.imp().drop_stand_in.replace(on) != on {
+            self.imp().update_child_visible();
+        }
+    }
+
     /// Takes space in the layout: visible, and so is its child.
     pub(crate) fn is_laid_out(&self) -> bool {
-        self.should_layout() && self.is_child_visible()
+        let imp = self.imp();
+        self.should_layout() && (self.is_child_visible() || (imp.drop_stand_in.get() && imp.shown()))
     }
 }

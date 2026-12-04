@@ -630,6 +630,105 @@ fn can_drag_out_survives_a_layout_swap() {
     window.destroy();
 }
 
+/// Whether GTK tells assistive technologies `accessible` is hidden (the AT-SPI backend then
+/// leaves it out of the tree, `gtk_accessible_should_present`).
+fn a11y_hidden(accessible: &impl IsA<gtk::Accessible>) -> bool {
+    use glib::translate::ToGlibPtr;
+    // SAFETY: GTK's test helper takes the expected value as a gboolean vararg and returns
+    // NULL when it matches, or a message we own.
+    unsafe {
+        let message = gtk::ffi::gtk_test_accessible_check_state(
+            accessible.as_ref().to_glib_none().0,
+            gtk::ffi::GTK_ACCESSIBLE_STATE_HIDDEN,
+            glib::ffi::GTRUE,
+        );
+        if message.is_null() {
+            true
+        } else {
+            glib::ffi::g_free(message.cast());
+            false
+        }
+    }
+}
+
+/// The stand-in that holds the gap for a drop isn't there for screen readers: hidden from
+/// the accessibility tree and left out of the positions (the others stay "n of 3"); the
+/// child that takes over (the stand-in itself, or with a model the new child) joins with
+/// its right position, and a drag that only passes leaves the positions as they were.
+fn drop_stand_in_is_hidden_from_screen_readers() {
+    if !animations() {
+        return;
+    }
+    let board = board(1, true);
+    let (a, b, window) = (&board.a, &board.b, &board.window);
+    for k in 1..3 {
+        b.append(&card(&format!("b{k}")), ChildLayout::default());
+    }
+    wait_for("settled", || !b.is_animating());
+    frames(b, 2);
+    let others = b.layout_children();
+    let positions = |b: &AnimatedContainer, ws: &[gtk::Widget]| ws.iter().map(|w| b.accessible_position(w)).collect::<Vec<_>>();
+    assert_eq!(positions(b, &others), [Some((1, 3)), Some((2, 3)), Some((3, 3))]);
+
+    let w = board.cards[0].clone();
+    a.remove(&w);
+    let r = b.final_rects()[1].unwrap();
+    let item = b.begin_drop(&w, r.x + 30.0, r.y + 10.0, (20.0, 20.0)).expect("a place opens");
+    assert!(a11y_hidden(&item), "the stand-in is hidden from the accessibility tree from the start");
+    frames(b, 3);
+    assert!(a11y_hidden(&item), "and stays hidden while the gap moves");
+    assert_eq!(b.accessible_position(&w), None, "no position for the stand-in");
+    assert_eq!(positions(b, &others), [Some((1, 3)), Some((2, 3)), Some((3, 3))], "the others don't count it");
+    for o in &others {
+        assert!(!a11y_hidden(o), "the others are there");
+    }
+    let at = b.layout_children().iter().position(|c| c == &w).unwrap();
+    b.finish_drop().expect("dropped");
+    assert!(!a11y_hidden(&item), "dropped: a child now");
+    frames(b, 1);
+    assert_eq!(b.accessible_position(&w), Some((at as i32 + 1, 4)), "with its position");
+    let mut expected: Vec<Option<(i32, i32)>> = (1..=3).map(|k| Some((k, 4))).collect();
+    for e in expected.iter_mut().skip(at) {
+        *e = e.map(|(p, n)| (p + 1, n));
+    }
+    assert_eq!(positions(b, &others), expected, "the others renumbered around it");
+
+    // Passing by: nothing changes for screen readers.
+    let passer = card("passer");
+    let item = b.begin_drop(&passer, r.x + 30.0, r.y + 10.0, (20.0, 20.0)).unwrap();
+    frames(b, 2);
+    assert!(a11y_hidden(&item));
+    assert_eq!(b.accessible_position(&passer), None);
+    assert_eq!(b.accessible_position(&w), Some((at as i32 + 1, 4)), "the positions stay");
+    b.cancel_drop();
+    window.destroy();
+
+    // With a bound model: the new child that takes over is there, with its position; the
+    // stand-in never was.
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for n in ["p", "q", "r"] {
+        store.append(&gtk::StringObject::new(n));
+    }
+    let c = column();
+    c.bind_model(Some(&store), |o| card(&o.downcast_ref::<gtk::StringObject>().unwrap().string()));
+    let window = gtk::Window::builder().child(&c).default_width(400).default_height(500).build();
+    window.present();
+    wait_for("mapped", || c.is_mapped() && !c.is_animating());
+    frames(&c, 2);
+    let r = c.final_rects()[0].unwrap();
+    let stand_in = card("dropped");
+    let item = c.begin_drop(&stand_in, r.x + 30.0, r.y + 10.0, (20.0, 20.0)).unwrap();
+    frames(&c, 2);
+    assert!(a11y_hidden(&item));
+    let new = c.finish_drop_with(|position| store.insert(position, &gtk::StringObject::new("dropped"))).expect("taken over");
+    assert!(!a11y_hidden(&new), "the new child is there");
+    frames(&c, 1);
+    let at = c.layout_children().iter().position(|w| Some(w) == new.child().as_ref()).unwrap();
+    assert_eq!(c.accessible_position(&new), Some((at as i32 + 1, 4)), "with its position");
+    assert_eq!(c.layout_children().len(), 4, "the stand-in left");
+    window.destroy();
+}
+
 /// A child dragged in from outside makes room (the others glide apart), follows the
 /// pointer and settles from where it is let go; with a bound model through
 /// `finish_drop_with`. Its position in the set is right for screen readers.
@@ -1001,7 +1100,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 13] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
@@ -1009,6 +1108,7 @@ fn main() {
         ("accept_arrivals_opt_out", accept_arrivals_opt_out),
         ("drag_out_of_every_layout", drag_out_of_every_layout),
         ("can_drag_out_survives_a_layout_swap", can_drag_out_survives_a_layout_swap),
+        ("drop_stand_in_is_hidden_from_screen_readers", drop_stand_in_is_hidden_from_screen_readers),
         ("drop_in_settles_from_the_pointer", drop_in_settles_from_the_pointer),
         ("retarget_mid_flight_keeps_speed", retarget_mid_flight_keeps_speed),
         ("from_a_plain_container_and_models", from_a_plain_container_and_models),

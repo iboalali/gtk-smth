@@ -1007,6 +1007,9 @@ mod imp {
         /// The child whose `drag-out` is being emitted: taken away in the handler, it
         /// leaves no picture (the drag icon carries it on).
         pub(super) dragged_out: RefCell<Option<AnimatedContainerItem>>,
+        /// `begin_drop` is adding its stand-in: mark it before it joins, so screen
+        /// readers never hear of it.
+        pub(super) adding_stand_in: Cell<bool>,
     }
 
     impl Default for AnimatedContainer {
@@ -1077,6 +1080,7 @@ mod imp {
                 arrived: RefCell::default(),
                 flight_layer: RefCell::default(),
                 dragged_out: RefCell::default(),
+                adding_stand_in: Cell::new(false),
             }
         }
     }
@@ -1853,6 +1857,10 @@ mod imp {
             }
             let mut slot = Slot::new(item.clone(), widget.clone(), wrapped);
             slot.model_item = model_item;
+            if self.adding_stand_in.get() {
+                slot.placeholder = true;
+                item.set_drop_stand_in(true);
+            }
             self.insert_slot(slot, at);
             Some(item)
         }
@@ -2976,8 +2984,10 @@ mod imp {
                 slot.item.allocate(aw as i32, ah as i32, -1, Some(transform));
             }
 
+            // A drop's stand-in isn't there for screen readers: it doesn't count in the
+            // positions (the child that replaces it gets its own).
             let laid_out: Vec<AnimatedContainerItem> =
-                slots.iter().filter(|s| s.placed).map(|s| s.item.clone()).collect();
+                slots.iter().filter(|s| s.placed && !s.placeholder).map(|s| s.item.clone()).collect();
             if landed {
                 // Drawn in place again, from the next frame on.
                 obj.queue_draw();
@@ -3442,7 +3452,8 @@ mod imp {
         }
 
         fn announce_position(&self, item: &AnimatedContainerItem) {
-            let shown: Vec<AnimatedContainerItem> = self.slots.borrow().iter().filter(|s| s.item.is_laid_out()).map(|s| s.item.clone()).collect();
+            let shown: Vec<AnimatedContainerItem> =
+                self.slots.borrow().iter().filter(|s| s.item.is_laid_out() && !s.placeholder).map(|s| s.item.clone()).collect();
             let Some(k) = shown.iter().position(|i| i == item) else { return };
             // In the layout's numbers (a group header among tabs doesn't count).
             let layout = self.layout.borrow().clone();
@@ -4501,9 +4512,11 @@ mod imp {
             self.rubberband_end(false);
             self.reorder_drag_end(true);
             let at = self.slots.borrow().len();
-            let item = self.insert(widget, None, at)?;
+            self.adding_stand_in.set(true);
+            let item = self.insert(widget, None, at);
+            self.adding_stand_in.set(false);
+            let item = item?;
             let index = self.index_of(item.upcast_ref())?;
-            self.slots.borrow_mut()[index].placeholder = true;
             let size = self.final_rects()[index].map_or((0.0, 0.0), |r| (r.w, r.h));
             let start = (x - hotspot.0, y - hotspot.1);
             item.add_css_class("dragging");
@@ -4535,6 +4548,9 @@ mod imp {
                 if let Some(n) = index {
                     self.slots.borrow_mut()[n].placeholder = false;
                 }
+                // A child now: screen readers meet it (its position comes with the layout
+                // pass the end of the drag queues).
+                item.set_drop_stand_in(false);
                 // From here on like the end of one of our own drags.
                 if let Some(d) = self.reorder_drag.borrow_mut().as_mut() {
                     d.external = false;
