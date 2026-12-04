@@ -9,7 +9,8 @@
 //! becomes a drag and drop (the container's `drag-out` signal): its column closes the gap,
 //! and over a column, in this window or another one (**New window**), the cards there
 //! glide apart where it would land (`begin_drop`); dropped there it settles from where it
-//! is let go; dropped anywhere else, or with Escape, it goes back where it was.
+//! is let go; dropped anywhere else, or with Escape, it flies back into its place from
+//! where the pointer let it go (`DragReturn`).
 //! Alt+Shift+↑/↓ moves it within its column. **Done** is narrower: with **Scale** on, a
 //! card moving there keeps its line breaks and is scaled (`SizeMode::Scale`, laid out
 //! once) instead of re-wrapping every frame. **+** adds a card.
@@ -23,13 +24,19 @@
 //! checks (each check waits for its condition, see `gtk_smth_demos::tour`), then
 //! `checks: N ok, M failed`; the exit status is 1 if any failed. `SMTH_CAPTURE=<dir>`
 //! saves PNGs of each step.
+//!
+//! `SMTH_BOARD_PROBE=1` is for driving the board with real (simulated) input from outside,
+//! a headless GNOME Shell's remote desktop pointer, say: the window is maximized and it
+//! prints `probe:` lines with where the cards are (window coordinates), where the pointer
+//! is, and what the drag and drop does; with `SMTH_CAPTURE` it saves a few frames after a
+//! cancelled drag.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene};
-use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, ListLayout, SizeMode, TransitionLayer};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Departure, DragReturn, ListLayout, SizeMode, TransitionLayer};
 use gtk_smth_demos::tour::Tour;
 
 const CARDS: [(&str, &str); 12] = [
@@ -72,6 +79,8 @@ struct Column {
 struct CurrentDrag {
     object: glib::Object,
     hotspot: (f64, f64),
+    /// Where the pointer last had it: a cancelled drag flies back from there.
+    back: DragReturn,
     from: Weak<Board>,
     column: usize,
     index: usize,
@@ -125,15 +134,73 @@ fn new_object() -> glib::Object {
     gtk::StringObject::new(&format!("{title}\n{d}")).upcast()
 }
 
+/// `SMTH_BOARD_PROBE`: print a line for whoever drives the board from outside.
+fn probe(line: impl FnOnce() -> String) {
+    use std::io::Write;
+    if std::env::var_os("SMTH_BOARD_PROBE").is_some() {
+        println!("probe: {}", line());
+        let _ = std::io::stdout().flush();
+    }
+}
+
+/// `SMTH_BOARD_PROBE`: the window maximized, where every card is and where the pointer
+/// goes, printed as they change.
+fn probe_board(board: &Rc<Board>) {
+    if std::env::var_os("SMTH_BOARD_PROBE").is_none() {
+        return;
+    }
+    board.window.maximize();
+    let motion = gtk::EventControllerMotion::new();
+    motion.connect_motion(|_, x, y| probe(|| format!("pointer {x:.0} {y:.0}")));
+    board.window.add_controller(motion);
+    let drop_motion = gtk::DropControllerMotion::new();
+    drop_motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    drop_motion.connect_motion(|_, x, y| probe(|| format!("drag-pointer {x:.0} {y:.0}")));
+    board.window.add_controller(drop_motion);
+    let b = Rc::downgrade(board);
+    let last = RefCell::new(String::new());
+    glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+        let Some(b) = b.upgrade() else { return glib::ControlFlow::Break };
+        let mut lines = vec![format!("window {} {} calm {}", b.window.width(), b.window.height(), calm(&b))];
+        for (k, c) in b.columns.iter().enumerate() {
+            for (n, (card, r)) in c.container.layout_children().iter().zip(c.container.final_rects()).enumerate() {
+                let (Some(r), Some(title)) = (r, b.object_of(card).map(|o| card_text(&o).0)) else { continue };
+                let p = point_in(&c.container, &b.window, (r.x, r.y));
+                lines.push(format!("card {k} {n} {:.0} {:.0} {:.0} {:.0} {title}", p.0, p.1, r.w, r.h));
+            }
+        }
+        let text = lines.join("\n");
+        if *last.borrow() != text {
+            for l in &lines {
+                probe(|| l.clone());
+            }
+            probe(|| "geometry end".into());
+            last.replace(text);
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// `SMTH_BOARD_PROBE` with `SMTH_CAPTURE`: a few frames of the card flying back.
+fn probe_frames(window: &adw::ApplicationWindow, name: &'static str) {
+    let (Some(dir), Some(_)) = (std::env::var_os("SMTH_CAPTURE"), std::env::var_os("SMTH_BOARD_PROBE")) else { return };
+    for (k, ms) in [0u64, 60, 120, 200, 320, 600].into_iter().enumerate() {
+        let (w, dir) = (window.clone(), dir.clone());
+        glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
+            gtk_smth_demos::record::save_png(&w, &std::path::Path::new(&dir).join(format!("{name}-{k}-{ms}ms.png")));
+        });
+    }
+}
+
 /// The drag and drop ended without a drop (Escape, or dropped where nothing takes it):
-/// the card goes back where it was.
+/// the card flies back into its place from where the pointer let it go.
 fn cancel_drag() {
     let Some(d) = DRAG.take() else { return };
     if let Some((board, k)) = d.over.as_ref().and_then(|(b, k)| Some((b.upgrade()?, *k))) {
         board.columns[k].container.cancel_drop();
     }
     if let Some(board) = d.from.upgrade() {
-        board.put_back(d.column, d.index, &d.object, d.widget);
+        board.put_back(d.column, d.index, &d.object, d.widget, d.back.departure());
     }
 }
 
@@ -252,7 +319,7 @@ impl Board {
         let c = &self.columns[k];
         let Some(index) = c.container.layout_children().iter().position(|w| w == &card) else { return };
         let rect = c.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
-        let hotspot = (x - rect.x, y - rect.y);
+        let hotspot = c.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
         // Taken away now: its place closes.
         let widget = match &c.store {
             Some(store) => {
@@ -264,7 +331,8 @@ impl Board {
                 Some(card.clone())
             }
         };
-        DRAG.set(Some(CurrentDrag { object: object.clone(), hotspot, from: Rc::downgrade(self), column: k, index, widget, over: None }));
+        let back = DragReturn::new(&c.container, x, y, hotspot, (rect.w, rect.h));
+        DRAG.set(Some(CurrentDrag { object: object.clone(), hotspot, back: back.clone(), from: Rc::downgrade(self), column: k, index, widget, over: None }));
         self.update_headings();
         if SCRIPTED.get() {
             // The tour plays the drop target itself.
@@ -281,9 +349,11 @@ impl Board {
         let (sx, sy) = self.window.surface_transform();
         let content = gdk::ContentProvider::for_value(&"board-card".to_value());
         let Some(drag) = gdk::Drag::begin(&surface, &device, &content, gdk::DragAction::MOVE, p.x() as f64 + sx, p.y() as f64 + sy) else {
+            probe(|| "drag-begin failed".into());
             cancel_drag();
             return;
         };
+        probe(|| format!("drag-begin column {k} index {index} at {:.0} {:.0} hotspot {:.0} {:.0}", p.x(), p.y(), hotspot.0, hotspot.1));
         // The picture under the pointer: a card like this one, as wide.
         let (title, description) = card_text(&object);
         let picture = card_content(&title, &description);
@@ -291,17 +361,31 @@ impl Board {
         picture.set_size_request(rect.w.round() as i32, -1);
         gtk::DragIcon::for_drag(&drag).set_child(Some(&picture));
         drag.set_hotspot((hotspot.0 + DRAG_MARGIN) as i32, (hotspot.1 + DRAG_MARGIN) as i32);
-        drag.connect_cancel(|_, _| cancel_drag());
-        drag.connect_drop_performed(|_| {
+        // Follows the pointer over this window, and on a cancel keeps GTK from sliding
+        // its icon back while the card itself flies back.
+        back.track(&drag);
+        let window = self.window.clone();
+        drag.connect_cancel(move |_, reason| {
+            probe(|| format!("cancel {reason:?}"));
+            probe_frames(&window, "cancel");
+            cancel_drag();
+        });
+        // Not on `drop-performed`: GTK emits that before a drop target in this process
+        // gets its `drop` (which needs the drag's state). A drop taken here clears it, a
+        // refused one ends in `cancel`; anything else (another app took it) ends here.
+        drag.connect_drop_performed(|_| probe(|| "drop-performed".into()));
+        drag.connect_dnd_finished(|_| {
+            probe(|| "dnd-finished".into());
             DRAG.take();
         });
     }
 
-    /// Back at `index` in column `k`, after a cancelled drag and drop.
-    fn put_back(self: &Rc<Self>, k: usize, index: usize, object: &glib::Object, widget: Option<gtk::Widget>) {
+    /// Back at `index` in column `k`, after a cancelled drag and drop: flying from
+    /// `departure` (where the pointer let it go), or growing in without one.
+    fn put_back(self: &Rc<Self>, k: usize, index: usize, object: &glib::Object, widget: Option<gtk::Widget>, departure: Option<Departure>) {
         let c = &self.columns[k];
         let at = index.min(c.container.layout_children().len());
-        match (&c.store, widget) {
+        let insert = || match (&c.store, widget) {
             (Some(store), _) => store.insert(at as u32, object),
             (None, Some(card)) => {
                 c.container.insert(&card, at as i32, ChildLayout::default());
@@ -310,7 +394,16 @@ impl Board {
                 let card = self.build_card(object);
                 c.container.insert(&card, at as i32, ChildLayout::default());
             }
-        }
+        };
+        let from = departure.as_ref().map(|d| d.bounds());
+        let item = match departure {
+            Some(d) => c.container.arrive_with(d, insert),
+            None => {
+                insert();
+                None
+            }
+        };
+        probe(|| format!("put-back column {k} index {at} from {from:?} flying {}", item.and_then(|i| i.child()).is_some_and(|w| c.container.is_flying(&w))));
         self.update_headings();
     }
 
@@ -325,13 +418,20 @@ impl Board {
         DRAG.with_borrow_mut(|d| {
             if let Some(d) = d.as_mut() {
                 d.over = Some((Rc::downgrade(self), k));
+                d.back.moved(&self.columns[k].container, x, y);
             }
         });
         true
     }
 
     fn drop_motion(&self, k: usize, x: f64, y: f64) {
-        self.columns[k].container.drop_motion(x, y);
+        let c = &self.columns[k].container;
+        c.drop_motion(x, y);
+        DRAG.with_borrow(|d| {
+            if let Some(d) = d.as_ref() {
+                d.back.moved(c, x, y);
+            }
+        });
     }
 
     fn is_over(self: &Rc<Self>, k: usize) -> bool {
@@ -353,6 +453,9 @@ impl Board {
     /// store where the stand-in made room, and its new card takes over).
     fn drop_done(self: &Rc<Self>, k: usize) -> Option<AnimatedContainerItem> {
         if !self.is_over(k) {
+            // Not ours to take (no drag of this app's, or over another column): no stand-in
+            // stays behind.
+            self.columns[k].container.cancel_drop();
             return None;
         }
         let d = DRAG.take()?;
@@ -361,11 +464,12 @@ impl Board {
             Some(store) => c.container.finish_drop_with(|position| store.insert(position, &d.object)),
             None => c.container.finish_drop(),
         };
+        probe(|| format!("drop column {k} taken {}", dropped.is_some()));
         self.update_headings();
         if dropped.is_none() {
-            // Nothing took it: back where it was.
+            // Nothing took it: back where it was, from where it was let go.
             if let Some(board) = d.from.upgrade() {
-                board.put_back(d.column, d.index, &d.object, d.widget);
+                board.put_back(d.column, d.index, &d.object, d.widget, d.back.departure());
             }
         }
         dropped
@@ -437,6 +541,7 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
         let me = Rc::downgrade(&board);
         drop.connect_enter(move |_, x, y| match me.upgrade() {
             Some(me) => {
+                probe(|| format!("drop-enter column {k}"));
                 let (x, y) = to_container(&me, x, y);
                 if me.drop_enter(k, x, y) { gdk::DragAction::MOVE } else { gdk::DragAction::empty() }
             }
@@ -451,12 +556,16 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
         });
         let me = Rc::downgrade(&board);
         drop.connect_leave(move |_| {
+            probe(|| format!("drop-leave column {k}"));
             if let Some(me) = me.upgrade() {
                 me.drop_leave(k);
             }
         });
         let me = Rc::downgrade(&board);
-        drop.connect_drop(move |_, _, _, _| me.upgrade().is_some_and(|me| me.drop_done(k).is_some()));
+        drop.connect_drop(move |_, value, _, _| {
+            probe(|| format!("drop-target drop column {k} value {:?}", value.get::<String>().ok()));
+            me.upgrade().is_some_and(|me| me.drop_done(k).is_some())
+        });
         c.scrolled.add_controller(drop);
     }
     for _ in 0..cards {
@@ -531,6 +640,7 @@ fn build(app: &adw::Application) {
         SCRIPTED.set(true);
         script(app, &board, path.into());
     }
+    probe_board(&board);
     board.window.present();
 }
 
@@ -940,12 +1050,46 @@ fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBu
         },
         {
             let b = board.clone();
-            move |p| b.columns[1].container.script_drag_to(p)
+            move |p| {
+                let c = &b.columns[1].container;
+                c.script_drag_to(p);
+                // Once it is a drag and drop, where the window's pointer watch would see
+                // it (no real pointer here).
+                DRAG.with_borrow(|d| {
+                    if let Some(d) = d.as_ref() {
+                        d.back.moved(c, p.0, p.1);
+                    }
+                });
+            }
         },
     );
     check(9800, "dragged out again", Box::new(|_| DRAG.with_borrow(|d| d.is_some())));
     shot(9810, "08-dragged-out.png");
-    tour.at(9900, cancel_drag);
+    // Escape: it flies back into its place from where the pointer let it go (no second
+    // animation: it isn't grown in at its place).
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(9900, move || {
+        let held = DRAG.with_borrow(|d| d.as_ref().map(|d| d.back.bounds()));
+        cancel_drag();
+        let c = &b.columns[1].container;
+        let (Some(card), Some(held)) = (c.layout_children().first().cloned(), held) else {
+            t.report("cancelled: it flies back from where it was let go", false);
+            return;
+        };
+        let t = t.clone();
+        on_first_frame(&b, &card, move |b, card| {
+            let c = &b.columns[1].container;
+            let r = c.drawn_placement(card).map(|p| p.rect).unwrap_or_default();
+            let ok = if full() {
+                c.is_flying(card) && (r.x - held.x).abs() < 30.0 && (r.y - held.y).abs() < 30.0
+            } else {
+                // Reduced motion: fades in at its place; off: just there.
+                !c.is_flying(card)
+            };
+            t.report(&format!("cancelled: it flies back from where it was let go ({:.0}, {:.0}; let go at {:.0}, {:.0})", r.x, r.y, held.x, held.y), ok);
+        });
+    });
+    shot(9960, "08b-flying-back.png");
     let (n, ti) = (before.clone(), title.clone());
     check(10000, "cancelled: it is back where it was", Box::new(move |b| {
         // (With a model the card is made anew: the same text in the first place.)

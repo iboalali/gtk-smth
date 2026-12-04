@@ -11,7 +11,8 @@
 //! - Drag a tab: the others glide out of the way; it stays on the strip. Drag it well
 //!   off the strip and it becomes a drag and drop: drop it on another window's strip
 //!   (**New window**) to move it there, or anywhere else to open it in a new window;
-//!   Escape puts it back.
+//!   Escape flies it back into its place from where the pointer let it go
+//!   (`DragReturn`).
 //! - Keyboard, as in libadwaita: Ctrl+Page Up/Down, Ctrl+Tab, Alt+1…9 select;
 //!   Ctrl+Shift+Page Up/Down move the selected tab; in the strip, arrows move between
 //!   tabs and Shift+arrows move the focused one.
@@ -36,7 +37,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use gtk_smth::timed::{Easing, TimedAnimation, TimedParams};
-use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, DragReturn, Navigation, TabGroup, TabStripLayout, TransitionLayer};
 
 const TITLES: [&str; 16] = [
     "Inbox", "Calendar", "Notes", "Recipes", "Weather", "Maps", "Music", "Photos", "Reading list", "Projects", "Travel", "Budget",
@@ -115,6 +116,9 @@ struct CurrentDrag {
     hotspot: (f64, f64),
     width: TimedAnimation<f64>,
     source_width: f64,
+    /// For a tab dragged out of this app's strip: where the pointer last had it, so a
+    /// cancelled drag flies it back from there.
+    back: Option<DragReturn>,
 }
 
 thread_local! {
@@ -312,6 +316,16 @@ impl Window {
         if SCRIPTED.get() {
             // The tour: what a drag and drop would do here, without a real pointer.
             pretend_drag(&title, &icon, &self.window);
+            let rect = self.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
+            // Where the pointer holds it (the strip kept its drawn place on the row).
+            let hotspot = self.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
+            let back = DragReturn::new(&self.container, x, y, hotspot, (rect.w, rect.h));
+            DRAG.with_borrow_mut(|d| {
+                if let Some(d) = d.as_mut() {
+                    d.hotspot = hotspot;
+                    d.back = Some(back.clone());
+                }
+            });
             let index = self.container.layout_children().iter().position(|w| w == &tab).unwrap_or(0);
             let was_selected = item.is_selected();
             self.close_tab(&tab);
@@ -320,7 +334,7 @@ impl Window {
                 *c = Some(Box::new(move || {
                     DRAG.with_borrow_mut(|d| d.take());
                     if let Some(me) = me.upgrade() {
-                        me.open_tab(&title, &icon, Some(index), was_selected);
+                        me.put_back(&title, &icon, index, was_selected, &back);
                     }
                 }))
             });
@@ -346,11 +360,17 @@ impl Window {
         width.connect_value_changed(move |w| pic.set_size_request(w.round() as i32, -1));
         let icon_widget = gtk::DragIcon::for_drag(&drag);
         icon_widget.set_child(Some(&picture));
-        let hotspot = (x - rect.x, y - rect.y);
+        // Where the pointer holds it (the strip kept its drawn place on the row, so not the
+        // pointer minus that).
+        let hotspot = self.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
         // The picture has a margin for its shadow.
         drag.set_hotspot((hotspot.0 + DRAG_MARGIN) as i32, (hotspot.1 + DRAG_MARGIN) as i32);
+        // Follows the pointer over this window; on a cancel GTK's icon doesn't slide back,
+        // the tab itself flies back.
+        let back = DragReturn::new(&self.container, x, y, hotspot, (rect.w, rect.h));
+        back.track(&drag);
         DRAG.with_borrow_mut(|d| {
-            *d = Some(CurrentDrag { title: title.clone(), icon: icon.clone(), hotspot, width, source_width: rect.w })
+            *d = Some(CurrentDrag { title: title.clone(), icon: icon.clone(), hotspot, width, source_width: rect.w, back: Some(back.clone()) })
         });
         let index = self.container.layout_children().iter().position(|w| w == &tab).unwrap_or(0);
         let was_selected = item.is_selected();
@@ -367,15 +387,32 @@ impl Window {
                     w.open_tab(&t, &i, None, true);
                     w.window.present();
                 }
-                // Escape (or an error): back where it was.
-                _ => {
-                    me.open_tab(&t, &i, Some(index), was_selected);
-                }
+                // Escape (or an error, or a refused drop; on Wayland every cancel): back
+                // where it was, flying from where the pointer let it go.
+                _ => me.put_back(&t, &i, index, was_selected, &back),
             }
         });
-        drag.connect_drop_performed(|_| {
+        // Not on `drop-performed`: GTK emits that before a drop target in this process
+        // gets its `drop` (which needs the drag's state). A drop taken here clears it, a
+        // refused one ends in `cancel`; anything else (another app took it) ends here.
+        drag.connect_dnd_finished(|_| {
             DRAG.with_borrow_mut(|d| d.take());
         });
+    }
+
+    /// A tab dragged out and cancelled comes back at `index`, flying from where the
+    /// pointer let it go.
+    fn put_back(self: &Rc<Self>, title: &str, icon: &str, index: usize, select: bool, back: &DragReturn) {
+        match back.departure() {
+            Some(d) => {
+                self.container.arrive_with(d, || {
+                    self.open_tab(title, icon, Some(index), select);
+                });
+            }
+            None => {
+                self.open_tab(title, icon, Some(index), select);
+            }
+        }
     }
 
     /// A tab dragged over this strip (from here or another window): make room for it.
@@ -422,6 +459,8 @@ impl Window {
             None => self.tabs.finish_drop(),
         };
         let Some(item) = item else { return false };
+        // Taken: the drag is over (a refused drop leaves it for the source's `cancel`).
+        DRAG.with_borrow_mut(|d| d.take());
         let Some(tab) = item.child().and_downcast::<gtk::Box>() else { return false };
         self.adopt(&tab, &item, &title);
         self.container.select_child(&item);
@@ -673,7 +712,10 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
     view.add_top_bar(&bar);
     view.set_content(Some(&stack));
     view.add_bottom_bar(&state);
-    window.set_content(Some(&view));
+    // Above everything, so a tab flying back from below the strip isn't cut off by it.
+    let layer = TransitionLayer::new();
+    layer.set_child(Some(&view));
+    window.set_content(Some(&layer));
     let (w, m) = (windows.clone(), me.clone());
     window.connect_close_request(move |_| {
         w.borrow_mut().retain(|x| !Rc::ptr_eq(x, &m));
@@ -726,7 +768,7 @@ fn on_screen(w: &Window, n: usize) -> f64 {
 fn pretend_drag(title: &str, icon: &str, window: &adw::ApplicationWindow) {
     let width = TimedAnimation::new(window, 160.0);
     DRAG.with_borrow_mut(|d| {
-        *d = Some(CurrentDrag { title: title.into(), icon: icon.into(), hotspot: (60.0, 15.0), width, source_width: 160.0 })
+        *d = Some(CurrentDrag { title: title.into(), icon: icon.into(), hotspot: (60.0, 15.0), width, source_width: 160.0, back: None })
     });
 }
 
@@ -1044,7 +1086,17 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
             c.script_drag_begin((x, y));
             for step in 1..=12 {
                 let c = c.clone();
-                glib::timeout_add_local_once(Duration::from_millis(step * 25), move || c.script_drag_to((x + step as f64 * 2.0, y + step as f64 * 12.0)));
+                glib::timeout_add_local_once(Duration::from_millis(step * 25), move || {
+                    let p = (x + step as f64 * 2.0, y + step as f64 * 12.0);
+                    c.script_drag_to(p);
+                    // Once it is a drag and drop, where the window's pointer watch would
+                    // see it (no real pointer here).
+                    DRAG.with_borrow(|d| {
+                        if let Some(back) = d.as_ref().and_then(|d| d.back.as_ref()) {
+                            back.moved(&c, p.0, p.1);
+                        }
+                    });
+                });
             }
         });
     }));
@@ -1057,10 +1109,30 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
         half > 0.0 && (h.value() - (before - half).max(0.0)).abs() < 1.0
     }));
     check(15960, "the widths held while it is out", Box::new(|w| w.tabs.resize_frozen()));
-    at(16100, Box::new(|| {
+    // Escape: it flies back from where the pointer let it go (not grown in at its place).
+    let (ww, dt, t) = (w.clone(), dragged.clone(), tour.clone());
+    at(16100, Box::new(move || {
+        let held = DRAG.with_borrow(|d| d.as_ref().and_then(|d| d.back.as_ref()).map(|b| b.bounds()));
         if let Some(cancel) = CANCEL_DRAG.with_borrow_mut(|c| c.take()) {
             cancel();
         }
+        let title = dt.borrow().clone();
+        let tab = ww.container.layout_children().into_iter().find(|t| t.tooltip_text().is_some_and(|t| t == title));
+        let (Some(tab), Some(held), Some(clock)) = (tab, held, ww.window.frame_clock()) else {
+            t.report("cancelled: it flies back from where it was let go", false);
+            return;
+        };
+        let full = gtk_smth::motion::level(&ww.window) == gtk_smth::motion::MotionLevel::Full;
+        let id: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+        let (i, c, t) = (id.clone(), ww.container.clone(), t.clone());
+        *id.borrow_mut() = Some(clock.connect_after_paint(move |clock| {
+            let Some(r) = c.drawn_placement(&tab).map(|p| p.rect).filter(|r| r.w > 0.0) else { return };
+            if let Some(id) = i.borrow_mut().take() {
+                clock.disconnect(id);
+            }
+            let ok = if full { c.is_flying(&tab) && (r.x - held.x).abs() < 30.0 && (r.y - held.y).abs() < 30.0 } else { !c.is_flying(&tab) };
+            t.report(&format!("cancelled: it flies back from where it was let go ({:.0}, {:.0}; let go at {:.0}, {:.0})", r.x, r.y, held.x, held.y), ok);
+        }));
     }));
     shot(16200, "15-drag-cancelled.png");
     report(16700, "drag out cancelled");
