@@ -34,3 +34,7 @@ harness = false
 [[test]]
 name = "moves"
 harness = false
+
+[[test]]
+name = "raster_cache"
+harness = false

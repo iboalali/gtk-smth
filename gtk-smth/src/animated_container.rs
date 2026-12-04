@@ -86,6 +86,16 @@
 //! a texture is one image. The child stays in the tree for input and accessibility, but
 //! what changes inside it while it moves shows only when it settles.
 //!
+//! Software rendering (GTK's Cairo renderer): a child that only moves (its size has
+//! stopped animating, no scale or rotation) is drawn from an image of its drawing,
+//! rendered once it has drawn the same twice and is in view, and put on whole device
+//! pixels so it looks the same as the child drawn live. Blurred shadows, text and rounded
+//! corners cost Cairo far more each frame than copying the image. The child's own render
+//! node is the image's key: GTK keeps a widget's node until the widget draws again, so any
+//! change inside it (text, state, an animation of its own) gives a new node, and the child
+//! is drawn live from that frame on. It stays in the tree for input and accessibility; GPU
+//! renderers draw every child live.
+//!
 //! Only a child allocated bigger than it is drawn goes through the clip. A clip also cuts
 //! off what the child draws outside its bounds, like the `.card` shadow, which would then
 //! pop in on the settle frame. In `ReflowAll` a child is allocated at its drawn size, so it
@@ -409,6 +419,12 @@ struct Slot {
     /// at.
     picture_mode: bool,
     picture: RefCell<Option<Picture>>,
+    /// With software rendering: an image of its drawing while it moves (see
+    /// `draw_cached`).
+    raster: RefCell<Raster>,
+    /// Its allocated size is not animating any more (it may still move): only then is a
+    /// texture of it worth rendering.
+    size_steady: bool,
     /// Came from another container: where it left, until the first layout pass that can
     /// resolve it (mapped).
     arrival: Option<Departure>,
@@ -416,6 +432,37 @@ struct Slot {
     /// `TransitionLayer`, if there is one) until it settles, clipped to the box from where
     /// it left to the visible part of this container (container coordinates).
     flying: Option<Rect>,
+}
+
+/// With software rendering, a moving child is drawn from an image of its drawing while
+/// that drawing stays the same: rasterizing a card (its blurred shadows above all) every
+/// frame costs far more than copying it. The child's own render node is the key: GTK keeps
+/// a widget's node until the widget draws again, so a new node means new content (text,
+/// state, size) and the child is drawn live again.
+///
+/// The image is a Cairo image surface in a Cairo node, which the Cairo renderer paints
+/// as it is; a texture node would be copied into a new surface on every draw.
+#[derive(Default)]
+enum Raster {
+    #[default]
+    None,
+    /// The node drawn live last frame; rasterized if the next frame draws it again.
+    Seen(gsk::RenderNode),
+    Ready {
+        node: gsk::RenderNode,
+        /// The image, in the child's coordinates, on the device pixel grid.
+        image: gsk::RenderNode,
+        /// The surface scale it was rendered at.
+        scale: f64,
+    },
+}
+
+/// Whether moving children are cached as images with software rendering; off only for
+/// measuring.
+static RASTER_CACHE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn set_raster_cache(on: bool) {
+    RASTER_CACHE.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A texture of a moving child (`move-as-picture`).
@@ -463,6 +510,8 @@ impl Slot {
             alloc_transform: None,
             picture_mode: false,
             picture: RefCell::new(None),
+            raster: RefCell::new(Raster::None),
+            size_steady: true,
             arrival: None,
             flying: None,
         }
@@ -1007,6 +1056,12 @@ mod imp {
         pub(super) pending_move: RefCell<Option<(AnimatedContainerItem, usize)>>,
         /// Time spent building child render nodes (snapshot) while animating, and frames.
         pub(super) snapshot_us: Cell<(u64, u64)>,
+        /// For this frame's drawing with software rendering: the container's origin on
+        /// the surface and the surface scale, to put cached images on whole device
+        /// pixels. `None` with a GPU renderer.
+        pub(super) software: Cell<Option<(f64, f64, f64)>>,
+        /// Moving children drawn from a cached image, and images rendered.
+        pub(super) raster_counts: Cell<(u64, u64)>,
         /// `arrive_with` / `insert_from`: the departure for the next child that joins, and
         /// the child that took it.
         pub(super) arriving: RefCell<Option<Departure>>,
@@ -1088,6 +1143,8 @@ mod imp {
                 a11y_positions: RefCell::default(),
                 pending_move: RefCell::default(),
                 snapshot_us: Cell::new((0, 0)),
+                software: Cell::new(None),
+                raster_counts: Cell::new((0, 0)),
                 arriving: RefCell::default(),
                 arrived: RefCell::default(),
                 flight_layer: RefCell::default(),
@@ -2233,6 +2290,7 @@ mod imp {
 
         fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
+            self.software.set(self.software_origin());
             let layout = self.layout.borrow().clone();
             // The layout's decorations, under everything else; and its mask over the
             // children that scroll.
@@ -2405,7 +2463,114 @@ mod imp {
                     return;
                 }
             }
+            if !slot.settled
+                && let Some(origin) = self.software.get()
+                && self.draw_cached(slot, origin, snapshot)
+            {
+                return;
+            }
             obj.snapshot_child(&slot.item, snapshot);
+        }
+
+        /// With software rendering (and the cache on), the container's origin on the surface
+        /// and the surface scale.
+        fn software_origin(&self) -> Option<(f64, f64, f64)> {
+            if !RASTER_CACHE.load(std::sync::atomic::Ordering::Relaxed) {
+                return None;
+            }
+            let obj = self.obj();
+            let native = obj.native()?;
+            if !native.renderer()?.is::<gsk::CairoRenderer>() {
+                return None;
+            }
+            let p = obj.compute_point(&native, &graphene::Point::zero())?;
+            let (sx, sy) = native.surface_transform();
+            let scale = native.surface()?.scale();
+            Some((p.x() as f64 + sx, p.y() as f64 + sy, scale))
+        }
+
+        /// Draw a moving child from an image of its drawing (see [`Raster`]): when it only
+        /// moves (a plain translation), its size has stopped animating, its drawing is the
+        /// same as in the last frame and it is in view. The image goes on whole device
+        /// pixels, so it is drawn as a copy, as sharp as the child at rest. Returns false to
+        /// draw the child as usual.
+        fn draw_cached(&self, slot: &Slot, (ox, oy, scale): (f64, f64, f64), snapshot: &gtk::Snapshot) -> bool {
+            let Some(t) = &slot.alloc_transform else { return false };
+            if !matches!(t.category(), gsk::TransformCategory::Identity | gsk::TransformCategory::_2dTranslate) {
+                return false;
+            }
+            let (dx, dy) = t.to_translate();
+            // The child's drawing as GTK keeps it, under its allocation transform.
+            let own_snapshot = gtk::Snapshot::new();
+            self.obj().snapshot_child(&slot.item, &own_snapshot);
+            let Some(drawn) = own_snapshot.to_node() else { return true };
+            let Some(node) = drawn.downcast_ref::<gsk::TransformNode>().map(|n| n.child()) else {
+                snapshot.append_node(&drawn);
+                return true;
+            };
+            let mut raster = slot.raster.borrow_mut();
+            let ready = matches!(&*raster, Raster::Ready { node: n, scale: s, .. } if n.as_ptr() == node.as_ptr() && *s == scale);
+            if !ready {
+                let seen = matches!(&*raster, Raster::Seen(n) if n.as_ptr() == node.as_ptr());
+                // Out of view it costs next to nothing to draw: an image waits until it shows.
+                let in_view = {
+                    let b = node.bounds();
+                    let v = self.visible_rect();
+                    let (x, y) = (b.x() + dx, b.y() + dy);
+                    (x as f64) < v.x + v.w && ((x + b.width()) as f64) > v.x && (y as f64) < v.y + v.h && ((y + b.height()) as f64) > v.y
+                };
+                match (seen && in_view && slot.size_steady).then(|| self.rasterize(&node, scale)).flatten() {
+                    Some(r) => {
+                        *raster = r;
+                        let (hits, renders) = self.raster_counts.get();
+                        self.raster_counts.set((hits, renders + 1));
+                    }
+                    None => {
+                        *raster = Raster::Seen(node);
+                        snapshot.append_node(&drawn);
+                        return true;
+                    }
+                }
+            }
+            let Raster::Ready { image, .. } = &*raster else { return false };
+            let snap = |o: f64, d: f32| (((o + d as f64) * scale).round() / scale - o) as f32;
+            snapshot.save();
+            snapshot.translate(&graphene::Point::new(snap(ox, dx), snap(oy, dy)));
+            snapshot.append_node(image);
+            snapshot.restore();
+            let (hits, renders) = self.raster_counts.get();
+            self.raster_counts.set((hits + 1, renders));
+            true
+        }
+
+        /// An image of `node` at `scale` on the device pixel grid, drawn the way the Cairo
+        /// renderer draws it; `None` when it is bigger than the visible part of the
+        /// container (a long document is drawn live rather than kept whole).
+        fn rasterize(&self, node: &gsk::RenderNode, scale: f64) -> Option<Raster> {
+            let b = node.bounds();
+            let s = scale as f32;
+            let (x0, y0) = ((b.x() * s).floor(), (b.y() * s).floor());
+            let (x1, y1) = (((b.x() + b.width()) * s).ceil(), ((b.y() + b.height()) * s).ceil());
+            let (w, h) = (x1 - x0, y1 - y0);
+            let seen = self.visible_rect();
+            if w < 1.0 || h < 1.0 || (w * h) as f64 > seen.w * seen.h * scale * scale || w > 4096.0 || h > 4096.0 {
+                return None;
+            }
+            let surface = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, w as i32, h as i32).ok()?;
+            surface.set_device_scale(scale, scale);
+            surface.set_device_offset(-x0 as f64, -y0 as f64);
+            {
+                let cr = gtk::cairo::Context::new(&surface).ok()?;
+                node.draw(&cr);
+            }
+            surface.flush();
+            let bounds = graphene::Rect::new(x0 / s, y0 / s, w / s, h / s);
+            let image = gsk::CairoNode::new(&bounds);
+            let cr = image.draw_context();
+            cr.set_source_surface(&surface, 0.0, 0.0).ok()?;
+            cr.paint().ok()?;
+            drop(cr);
+            Some(Raster::Ready { node: node.clone(), image: image.upcast(), scale })
         }
 
         /// A texture of a child as it is laid out now (its drawing at its allocation, from
@@ -2985,6 +3150,10 @@ mod imp {
                 if !slot.picture_mode || slot.picture.borrow().as_ref().is_some_and(|p| p.size != (aw, ah)) {
                     slot.picture.take();
                 }
+                if slot.settled {
+                    slot.raster.take();
+                }
+                slot.size_steady = slot.settled || mode == SizeMode::Clip || (slot.w.is_settled(now) && slot.h.is_settled(now));
                 let mut transform = gsk::Transform::new().translate(&graphene::Point::new(cur.x as f32, cur.y as f32));
                 let mut plain = true;
                 if !layout_tf.is_identity() {
@@ -4869,6 +5038,14 @@ impl AnimatedContainer {
         })
     }
 
+    /// Whether `widget` is drawn from a cached image now (software rendering, while it
+    /// moves; for tests).
+    #[doc(hidden)]
+    pub fn is_drawn_from_cache(&self, widget: &impl IsA<gtk::Widget>) -> bool {
+        let imp = self.imp();
+        imp.index_of(widget.as_ref()).is_some_and(|n| matches!(*imp.slots.borrow()[n].raster.borrow(), Raster::Ready { .. }))
+    }
+
     /// Whether `widget` is drawn as a picture now (`move-as-picture`; for tests).
     #[doc(hidden)]
     pub fn is_drawn_as_picture(&self, widget: &impl IsA<gtk::Widget>) -> bool {
@@ -5375,6 +5552,13 @@ impl AnimatedContainer {
         if let Some(item) = self.item_for(widget) {
             self.imp().scroll_to_item(&item);
         }
+    }
+
+    /// Moving children drawn from a cached image with software rendering, and images
+    /// rendered for that, since the container was made.
+    #[doc(hidden)]
+    pub fn raster_cache_counts(&self) -> (u64, u64) {
+        self.imp().raster_counts.get()
     }
 
     /// Average time (ms) per animated frame spent snapshotting the children.

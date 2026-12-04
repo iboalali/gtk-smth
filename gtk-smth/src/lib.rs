@@ -237,4 +237,10 @@ pub mod __private {
     pub fn set_frame_pacing_guard(on: bool) {
         crate::motion::set_pacing_guard(on);
     }
+
+    /// Turns caching moving children as images with software rendering off (or on
+    /// again) in every [`AnimatedContainer`](crate::AnimatedContainer), for measuring.
+    pub fn set_raster_cache(on: bool) {
+        crate::animated_container::set_raster_cache(on);
+    }
 }
