@@ -1257,6 +1257,59 @@ this round, so not caused by it):
 - The first keysym the remote desktop sends to an Xwayland client is lost (a harness
   matter: the driver presses Shift once first).
 
+**The two X11 issues, looked into** (GTK 4.22, mutter 50.1, Xwayland 24.1; real
+`gdk::Drag`s in the headless shell's Xwayland, the remote desktop pointer and keyboard):
+- **The drag after an Escape: a key release mutter loses, not the library.** The driver
+  sent Escape's press and release back to back (about 2 ms apart). The press reaches the
+  app, `DragReturn` cancels, GDK ungrabs and gives up `XdndSelection`, and mutter ends
+  its own grab for the X11 drag (`meta_xwayland_end_dnd_grab`). mutter's log
+  (`MUTTER_DEBUG=input,wayland`) shows the release emitted and passed through its key
+  bindings but never handed to the Wayland keyboard ("Handling key release" is missing),
+  so Xwayland never sees it and repeats Escape on its own (`GDK_DEBUG=events`: 270
+  Escape presses from the server's autorepeat, no release). Each repeated Escape that
+  comes while the next drag is past the threshold hits the container's own Escape
+  handler, which cancels a drag to reorder (as `GtkFlowBox`'s rubber band does), so that
+  drag never gets out; the next key event from the driver ends the repeat, and the drag
+  after works. It doesn't depend on Escape or on the library: an `a` pressed just
+  before a plain release that ends a drag (no Escape, nothing of `DragReturn` involved)
+  lost its release the same way in 2 of 3 runs. With 5 ms or more between press and
+  release, Escape and the next drag worked every time (8 of 8 runs at 5, 20, 50 and
+  100 ms, 3 of 3 at 150 ms); a key on a real keyboard is held far longer. So nothing to
+  change in the library; the drivers hold keys for 60 ms.
+- **A drop on the torn-off window: GDK looks for the target only on motion.** The
+  window is fine (XdndAware, registered, in GDK's window cache in the right stacking
+  order; an Xlib mirror of `gdk_surface_cache_filter` agreed with the server's order).
+  What happens: the press on the first window raises and focuses it over the torn-off
+  window, and with GSK's GL renderer the app then sits about a second in a buffer swap
+  for the first window (strace: a blocking wait on the X connection until a Present
+  event, extension opcode 145; Xwayland completes a flip without a frame callback from
+  the compositor only on its 1 s fallback timer, `TIMER_LEN_FLIP`,
+  `hw/xwayland/xwayland-present.c`). The cairo and Vulkan renderers don't stall, and the
+  drop then works. Meanwhile the driver's whole glide and its release queue up; the app
+  sees the pointer leave the strip on the last motion, the drag begins there, and the
+  release is next. GDK's X11 drag looks for the window under the pointer only from its
+  motion handler (`gdk_dnd_handle_motion_event` → `gdk_drag_update` →
+  `gdk_x11_drag_find_surface`, `gdk/x11/gdkdrag-x11.c`), and a release is a drop only
+  with a target that has answered (`gdk_dnd_handle_button_event`: a selected action and
+  a `proxy_xid`), otherwise `gdk_drag_cancel (drag, GDK_DRAG_CANCEL_NO_TARGET)`. The
+  same thing made `drive-board.py`'s drop into another column flaky on X11 (the drag
+  begins as the pointer crosses into the other column, on the glide's last motion).
+  Nothing public in GDK starts that lookup without a motion (`gdk_drag_set_hotspot` only
+  moves the icon). The library's part: `DragReturn::track` checks on `NoTarget` whether
+  the pointer is over one of the app's windows (`gdk_device_get_surface_at_position`,
+  after the drag icon is gone), and `dropped_on_nothing` is true only when it isn't; the
+  tabs demo opens a window only then, and otherwise puts the tab back flying. The drop
+  into the strip under the pointer can't be completed (GDK never asked that window);
+  flying back is the honest fallback. `drive-board.py` keeps the pointer moving a little
+  before it lets go, as a hand does. Test: `no_target_over_a_window`. Verified: the
+  sequence that failed (a tab torn off onto the top bar, then one let go over the
+  first window where the torn-off window sat) is now `cancel NoTarget` then `put-back`
+  (2 of 2 runs), the top bar is still `cancel NoTarget on nothing` and a tear-off;
+  `drive-board.py` passes 4 of 4 checks on X11 (3 runs) and Wayland (2 runs).
+- Not looked into further: why the frame callback for the first window's buffer doesn't
+  come within that second after the raise (only with the torn-off window open), and why
+  mutter loses that key release. Both are outside the library.
+
 **For the owner to check by hand** (a real session, a real mouse):
 - [ ] GNOME Wayland: drag a card out of a column and press Escape, and drop one on the
       desktop: the compositor's fading copy and the card flying back should read as one
@@ -1287,8 +1340,13 @@ this round, so not caused by it):
 - [x] `DragReturn` followed the pointer over the window the drag started in only. Done
       (2026-12-04): every window of the app, the other window's place worked out from the
       crossing (see above)
-- [ ] X11: the drag after an Escape cancel doesn't start (see "Found on the way")
-- [ ] X11: a drop on a window opened just before is `NoTarget` (see "Found on the way")
+- [x] X11: the drag after an Escape cancel doesn't start. Done (2026-12-04): mutter lost
+      a key release sent within 2 ms of the press, a harness matter; the drivers hold
+      keys (see "The two X11 issues, looked into")
+- [x] X11: a drop on a window opened just before is `NoTarget`. Done (2026-12-04): GDK's
+      X11 drag only looks for a target on motion; `dropped_on_nothing` tells a `NoTarget`
+      over the app's own window apart, and the tabs demo puts the tab back there (see
+      "The two X11 issues, looked into")
 
 ## Animation features
 
