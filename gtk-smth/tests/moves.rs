@@ -11,7 +11,6 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk::{gio, glib, graphene, prelude::*, subclass::prelude::*};
-use gtk_smth::prelude::AnimatedLayoutManagerExt;
 use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ChildLayout, Departure, ListLayout, ScaleFit, SizeMode, TileLayout, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -481,7 +480,7 @@ fn drag_by(c: &AnimatedContainer, w: &impl IsA<gtk::Widget>, steps: usize, d: (f
     p
 }
 
-/// Every built-in layout that reorders can drag a child out (the base class's
+/// Every built-in layout that reorders can drag a child out (the container's
 /// `can-drag-out`, the default `drag_position`): only with the switch on, only well past
 /// the visible part, in both text directions; a child the handler takes away leaves no
 /// picture.
@@ -531,7 +530,7 @@ fn drag_out_of_every_layout() {
             let step = (side * 40.0, 0.0);
 
             // Off (the default): the drag stays a drag, however far it goes.
-            assert!(!c.layout().can_drag_out(), "{name}: off by default");
+            assert!(!c.can_drag_out(), "{name}: off by default");
             drag_by(&c, &cards[1], steps, step);
             assert!(out.borrow().is_empty(), "{name}: no drag-out with can-drag-out off");
             assert!(c.dragged_child().is_some(), "{name}: still dragging");
@@ -543,8 +542,8 @@ fn drag_out_of_every_layout() {
 
             // On: it leaves once the pointer is well past the visible part (4 × the drag
             // threshold), not before.
-            c.layout().set_can_drag_out(true);
-            assert!(c.layout().property::<bool>("can-drag-out"), "{name}: the GObject property");
+            c.set_can_drag_out(true);
+            assert!(c.property::<bool>("can-drag-out"), "{name}: the GObject property");
             let r = c.drawn_placement(&cards[1]).unwrap().rect;
             let (x0, y0) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             assert!(c.script_drag_begin((x0, y0)));
@@ -570,6 +569,65 @@ fn drag_out_of_every_layout() {
             window.destroy();
         }
     }
+}
+
+/// `can-drag-out` is the container's, like `reorderable`: it survives swapping the layout
+/// (and a layout's own `drag_position`, the tab strip's, follows it too), and turned off
+/// mid-way no child leaves, whatever the layout says.
+fn can_drag_out_survives_a_layout_swap() {
+    if !animations() {
+        return;
+    }
+    let c = AnimatedContainer::new();
+    c.set_layout(ListLayout::new().upcast_ref::<AnimatedLayoutManager>());
+    c.set_reorderable(true);
+    c.set_can_drag_out(true);
+    let cards: Vec<gtk::Widget> = (0..3).map(|k| card(&format!("s{k}"))).collect();
+    for w in &cards {
+        c.append(w, ChildLayout::default());
+    }
+    let frame = gtk::Box::builder().margin_start(200).margin_end(200).margin_top(100).margin_bottom(100).build();
+    c.set_hexpand(true);
+    frame.append(&c);
+    let window = gtk::Window::builder().child(&frame).default_width(1000).default_height(600).build();
+    window.present();
+    let out: Rc<std::cell::RefCell<Vec<gtk::Widget>>> = Rc::default();
+    let o = out.clone();
+    c.connect_drag_out(move |_, item, _, _| o.borrow_mut().push(item.child().unwrap()));
+    let drag_far = |c: &AnimatedContainer, w: &gtk::Widget| {
+        wait_for("settled", || c.is_mapped() && !c.is_animating());
+        frames(c, 2);
+        let r = c.drawn_placement(w).unwrap().rect;
+        let (x0, y0) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert!(c.script_drag_begin((x0, y0)));
+        for k in 1..=8 {
+            c.script_drag_to((x0 + 15.0 * k as f64, y0));
+            frames(c, 1);
+        }
+        c.script_drag_to((c.width() as f64 + 80.0, y0));
+        frames(c, 1);
+        if c.dragged_child().is_some() {
+            c.script_drag_end(false);
+        }
+    };
+    for (name, layout) in [
+        ("grid", gtk_smth::GridLayout::new().upcast::<AnimatedLayoutManager>()),
+        ("flow", gtk_smth::FlowLayout::new().upcast()),
+        ("tab strip", gtk_smth::TabStripLayout::new().upcast()),
+    ] {
+        out.borrow_mut().clear();
+        c.set_layout(&layout);
+        assert!(c.can_drag_out(), "{name}: kept across the swap");
+        drag_far(&c, &cards[1]);
+        assert_eq!(out.borrow().as_slice(), &cards[1..2], "{name}: the new layout drags out with the container's switch");
+    }
+    // Off: the same drag stays a drag.
+    out.borrow_mut().clear();
+    c.set_can_drag_out(false);
+    c.set_layout(ListLayout::new().upcast_ref::<AnimatedLayoutManager>());
+    drag_far(&c, &cards[1]);
+    assert!(out.borrow().is_empty(), "off: nothing leaves");
+    window.destroy();
 }
 
 /// A child dragged in from outside makes room (the others glide apart), follows the
@@ -649,7 +707,7 @@ fn drop_in_settles_from_the_pointer() {
     a2.bind_model(Some(&ma), make);
     b2.bind_model(Some(&mb), make);
     a2.set_reorderable(true);
-    a2.layout().set_can_drag_out(true);
+    a2.set_can_drag_out(true);
     let row = gtk::Box::builder().spacing(200).homogeneous(true).build();
     row.append(&a2);
     row.append(&b2);
@@ -943,13 +1001,14 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 12] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
         ("moves_between_containers", moves_between_containers),
         ("accept_arrivals_opt_out", accept_arrivals_opt_out),
         ("drag_out_of_every_layout", drag_out_of_every_layout),
+        ("can_drag_out_survives_a_layout_swap", can_drag_out_survives_a_layout_swap),
         ("drop_in_settles_from_the_pointer", drop_in_settles_from_the_pointer),
         ("retarget_mid_flight_keeps_speed", retarget_mid_flight_keeps_speed),
         ("from_a_plain_container_and_models", from_a_plain_container_and_models),

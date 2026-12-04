@@ -844,6 +844,11 @@ mod imp {
         /// A child can be dragged to a new place (through `reorder`).
         #[property(get, set = Self::set_reorderable, default = false, explicit_notify)]
         pub(super) reorderable: Cell<bool>,
+        /// A child dragged well out of the container (where the layout says "out") ends
+        /// the drag in `drag-out`, for the app to start a drag and drop. Kept across layout
+        /// swaps; the layout decides where "out" is and may refuse a child.
+        #[property(get, set = Self::set_can_drag_out, default = false, explicit_notify)]
+        pub(super) can_drag_out: Cell<bool>,
         /// Damping ratio of the spring for children moving while a child is dragged, and
         /// for the drop: by default SwiftUI's `spring(duration: 0.4, bounce: 0.05)`
         /// ([`Preset::Reorder`](crate::motion::Preset::Reorder)).
@@ -1011,6 +1016,7 @@ mod imp {
                 ghosts: RefCell::default(),
                 layout: RefCell::new(GridLayout::new().upcast()),
                 reorderable: Cell::new(false),
+                can_drag_out: Cell::new(false),
                 reorder_spring_damping_ratio: Cell::new(0.95),
                 reorder_spring_mass: Cell::new(1.0),
                 reorder_spring_stiffness: Cell::new(246.740_110_027_233_96),
@@ -1572,6 +1578,12 @@ mod imp {
                     self.reorder_drag_end(false);
                 }
                 self.obj().notify_reorderable();
+            }
+        }
+
+        fn set_can_drag_out(&self, on: bool) {
+            if self.can_drag_out.replace(on) != on {
+                self.obj().notify_can_drag_out();
             }
         }
 
@@ -4349,6 +4361,7 @@ mod imp {
                 rtl: self.obj().direction() == gtk::TextDirection::Rtl,
                 visible: self.visible_rect(),
                 scroll_area: self.visible_area(true),
+                can_drag_out: self.can_drag_out.get(),
             };
             f(&layout, &cx)
         }
@@ -4415,8 +4428,9 @@ mod imp {
             let position = match answer {
                 DragPosition::At(px, py) => (px, py),
                 DragPosition::Refuse => self.slots.borrow()[index].pinned.unwrap_or(proposed),
-                // A drag from outside leaves through the drop target's leave instead.
-                DragPosition::Out if external => self.slots.borrow()[index].pinned.unwrap_or(proposed),
+                // A drag from outside leaves through the drop target's leave instead, and
+                // nothing leaves while `can-drag-out` is off (whatever the layout says).
+                DragPosition::Out if external || !self.can_drag_out.get() => self.slots.borrow()[index].pinned.unwrap_or(proposed),
                 DragPosition::Out => {
                     // Out of the container: the drag ends here (the child settles in its
                     // place), and the app can take it from there. No rubber band from this
@@ -4645,12 +4659,12 @@ glib::wrapper! {
     /// to reorder (`reorderable`) and accessibility (the layout's roles, positions in the
     /// set) are built in. A removed child is unparented at once; a picture of it fades out.
     ///
-    /// Properties: `layout`, `reorderable`, `size-mode` ([`SizeMode`]), `spring-damping-ratio`,
+    /// Properties: `layout`, `reorderable`, `can-drag-out`, `size-mode` ([`SizeMode`]), `spring-damping-ratio`,
     /// `spring-mass`, `spring-stiffness`, `reorder-spring-damping-ratio`,
     /// `reorder-spring-mass`, `reorder-spring-stiffness`, `time-scale`, `selection-mode`,
     /// `activate-on-single-click`. Signals: `child-activated`, `selected-children-changed`,
     /// `reorder(item, position) -> bool` (return true when the app moved the child in its
-    /// own model), and `GtkFlowBox`'s keybinding signals `move-cursor`,
+    /// own model), `drag-out(item, x, y)`, and `GtkFlowBox`'s keybinding signals `move-cursor`,
     /// `toggle-cursor-child`, `activate-cursor-child`, `select-all`, `unselect-all`.
     ///
     /// CSS: the node is `animatedcontainer`, with the padding around the children
@@ -5345,10 +5359,10 @@ impl AnimatedContainer {
         )
     }
 
-    /// `drag-out`: a dragged child was dragged out of the container (where the layout's
-    /// `drag_position` says [`DragPosition::Out`](crate::DragPosition::Out); with any
-    /// layout's default, once its `can-drag-out` is on and the pointer is well past the
-    /// visible part); the drag has ended. The handler gets the item and the pointer
+    /// `drag-out`: a dragged child was dragged out of the container (with `can-drag-out`
+    /// on, where the layout's `drag_position` says
+    /// [`DragPosition::Out`](crate::DragPosition::Out); with any layout's default, once the
+    /// pointer is well past the visible part); the drag has ended. The handler gets the item and the pointer
     /// (container coordinates). It typically starts a drag and drop (`gdk::Drag::begin`,
     /// with a `GtkDragIcon` showing the child) and takes the child away (from the
     /// container or from its model): a child taken away here leaves no fading picture,

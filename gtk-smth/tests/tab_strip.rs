@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
-use gtk_smth::prelude::AnimatedLayoutManagerExt;
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -434,7 +433,7 @@ fn drag_on_the_row() {
     s.settle();
 
     // Dragged out: well below the strip it ends, and `drag-out` says which tab.
-    s.tabs.set_can_drag_out(true);
+    s.container.set_can_drag_out(true);
     let out: Rc<RefCell<Option<AnimatedContainerItem>>> = Rc::default();
     let o = out.clone();
     s.container.connect_drag_out(move |_, item, _, _| {
@@ -858,7 +857,7 @@ fn drop_into_a_model() {
 /// (the drag was cancelled), the tab opens and is scrolled into view.
 fn drag_out_source_side() {
     let s = strip(14, 500);
-    s.tabs.set_can_drag_out(true);
+    s.container.set_can_drag_out(true);
     let adjustment = s.scrolled.hadjustment();
     adjustment.set_value(300.0);
     iterate(30);

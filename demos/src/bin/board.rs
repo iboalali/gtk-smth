@@ -5,7 +5,7 @@
 //!
 //! Move a card with its ← → buttons, with Ctrl+← / Ctrl+→ on a focused card (focus goes
 //! with it), or drag it. The drag is the container's own (`reorderable`): within a column
-//! the others make room; dragged well out of its column (the layout's `can-drag-out`) it
+//! the others make room; dragged well out of its column (the container's `can-drag-out`) it
 //! becomes a drag and drop (the container's `drag-out` signal): its column closes the gap,
 //! and over a column, in this window or another one (**New window**), the cards there
 //! glide apart where it would land (`begin_drop`); dropped there it settles from where it
@@ -29,7 +29,6 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene};
-use gtk_smth::prelude::AnimatedLayoutManagerExt;
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, ListLayout, SizeMode, TransitionLayer};
 use gtk_smth_demos::tour::Tour;
 
@@ -382,10 +381,10 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
     for (k, name) in ["To do", "Doing", "Done"].into_iter().enumerate() {
         let container = AnimatedContainer::new();
         let layout = ListLayout::new();
-        // Dragged well out of the column, a card becomes a drag and drop.
-        layout.set_can_drag_out(true);
         container.set_layout(layout.upcast_ref::<AnimatedLayoutManager>());
         container.set_reorderable(true);
+        // Dragged well out of the column, a card becomes a drag and drop.
+        container.set_can_drag_out(true);
         container.set_selection_mode(gtk::SelectionMode::None);
         if let Some(t) = timed {
             container.set_timed(Some(t));

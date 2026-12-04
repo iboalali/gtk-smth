@@ -37,7 +37,6 @@ use adw::prelude::*;
 use gtk::{gdk, glib};
 use gtk_smth::timed::{Easing, TimedAnimation, TimedParams};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
-use gtk_smth::prelude::AnimatedLayoutManagerExt;
 
 const TITLES: [&str; 16] = [
     "Inbox", "Calendar", "Notes", "Recipes", "Weather", "Maps", "Music", "Photos", "Reading list", "Projects", "Travel", "Budget",
@@ -464,7 +463,7 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
     container.set_layout(tabs.upcast_ref::<AnimatedLayoutManager>());
     container.set_selection_mode(gtk::SelectionMode::Browse);
     container.set_reorderable(true);
-    tabs.set_can_drag_out(true);
+    container.set_can_drag_out(true);
     if let Some(timed) = gtk_smth_demos::toggles::timed_from_env() {
         container.set_timed(Some(timed));
     }

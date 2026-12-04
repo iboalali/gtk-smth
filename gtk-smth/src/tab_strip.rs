@@ -39,9 +39,8 @@
 //!   tab in a group is dragged within it, a tab outside one passes a group as a whole.
 //! - **Drag to reorder** (the container's `reorderable`): the tab stays on the row, inside
 //!   the visible part of the strip, and takes another's place once it covers that one's
-//!   middle; with `can-drag-out` (the base class's property, shared by every layout) a
-//!   drag well off the strip (four times the drag threshold) ends in the container's
-//!   `drag-out` signal, for the app to start a drag and drop or open a window. As in
+//!   middle; with the container's `can-drag-out` a drag well off the strip (four times
+//!   the drag threshold; never a pinned tab) ends in the container's `drag-out` signal, for the app to start a drag and drop or open a window. As in
 //!   `AdwTabBox`, the strip then scrolls back by half the tab and holds the widths, as for
 //!   a close under the pointer, when the app takes the tab away; put back (the drag was
 //!   cancelled), it opens again and is scrolled into view.
@@ -1319,7 +1318,7 @@ mod imp {
             let Some(slot) = cx.rects[cx.moving] else { return DragPosition::Refuse };
             let sp = self.spacing.get() as f64;
             // Well off the strip: dragged out (a tab that isn't pinned).
-            if self.obj().can_drag_out() && !info.pinned && cx.is_dragged_out() {
+            if !info.pinned && cx.is_dragged_out() {
                 return DragPosition::Out;
             }
             // On the row, inside the visible part (out from under the pinned tabs, unless it
