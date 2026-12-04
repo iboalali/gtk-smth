@@ -630,6 +630,80 @@ fn can_drag_out_survives_a_layout_swap() {
     window.destroy();
 }
 
+/// A drag out that is cancelled: put back with `DragReturn`'s departure, the child flies
+/// into its old place from where the pointer let it go (not growing in there), at full
+/// motion; at reduced motion it fades in at its place, with animations off it is just
+/// there.
+fn cancelled_drag_flies_back() {
+    let settings = gtk::Settings::default().unwrap();
+    if !settings.is_gtk_enable_animations() {
+        return;
+    }
+    let board = board(3, true);
+    let (a, window) = (&board.a, &board.window);
+    a.set_reorderable(true);
+    a.set_can_drag_out(true);
+    let back: Rc<std::cell::RefCell<Option<(gtk_smth::DragReturn, gtk::Widget, usize)>>> = Rc::default();
+    let bk = back.clone();
+    a.connect_drag_out(move |c, item, x, y| {
+        let w = item.child().unwrap();
+        let index = c.layout_children().iter().position(|x| x == &w).unwrap();
+        let r = c.drawn_placement(item).unwrap().rect;
+        let hotspot = c.drag_out_hotspot().expect("a hotspot in the handler");
+        bk.replace(Some((gtk_smth::DragReturn::new(c, x, y, hotspot, (r.w, r.h)), w.clone(), index)));
+        c.remove(&w);
+    });
+    let cancel = |level: &str| -> (gtk::Widget, gtk_smth::Rect) {
+        wait_for("calm", || !a.is_animating() && a.n_fading() == 0 && board.layer.as_ref().unwrap().n_flights() == 0);
+        frames(a, 2);
+        let w = a.layout_children()[1].clone();
+        drag_by(a, &w, 12, (40.0, 8.0));
+        let (ret, w2, index) = back.take().unwrap_or_else(|| panic!("{level}: dragged out"));
+        assert_eq!(w2, w);
+        // The pointer goes on (over the other column), then the drag is cancelled there.
+        ret.moved(a, a.width() as f64 + 150.0, 120.0);
+        let held = ret.bounds();
+        let d = ret.departure().expect("a departure");
+        a.insert_from(&w, index as i32, ChildLayout::default(), d);
+        frames(a, 1);
+        (w, held)
+    };
+
+    // Full motion: from the box under the pointer, flying, not fading or growing in.
+    let (w, held) = cancel("full");
+    let r = a.drawn_placement(&w).unwrap().rect;
+    assert!(a.is_flying(&w), "it flies back");
+    let home = a.final_rects()[1].unwrap();
+    assert!(held.x > home.x + 200.0, "let go far from its place: {held:?}, {home:?}");
+    assert!(dist((r.x, r.y), (held.x, held.y)) < 40.0, "from where the pointer let it go: {r:?}, held at {held:?}");
+    assert_eq!(a.shown_fraction(&w), Some(1.0), "not faded in");
+    assert!(r.w > 0.5 * a.final_rects()[1].unwrap().w, "not grown in from nothing: {r:?}");
+    wait_for("landed", || {
+        frames(a, 1);
+        !a.is_animating() && !a.is_flying(&w)
+    });
+    assert!(dist(in_window(a, &w, window), final_in_window(a, &w, window)) < 1.0, "in its old place");
+    assert_eq!(a.layout_children()[1], w, "at its old index");
+
+    // Reduced motion: it fades in at its place.
+    if let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") {
+        let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+        let before = settings.property_value("gtk-interface-reduced-motion");
+        settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+        let (w, _) = cancel("reduced");
+        assert!(!a.is_flying(&w), "reduced: nothing flies");
+        assert!(a.shown_fraction(&w).unwrap() < 1.0, "reduced: it fades in");
+        assert!(dist(in_window(a, &w, window), final_in_window(a, &w, window)) < 1.0, "reduced: in its place at once");
+        settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+    }
+    // Off: just there.
+    settings.set_gtk_enable_animations(false);
+    let (w, _) = cancel("off");
+    assert!(!a.is_flying(&w) && !a.is_animating(), "off: back at once");
+    settings.set_gtk_enable_animations(true);
+    window.destroy();
+}
+
 /// Whether GTK tells assistive technologies `accessible` is hidden (the AT-SPI backend then
 /// leaves it out of the tree, `gtk_accessible_should_present`).
 fn a11y_hidden(accessible: &impl IsA<gtk::Accessible>) -> bool {
@@ -1120,8 +1194,12 @@ fn main() {
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
     }
-    let mut complaints = gtk_complaints(reduced_motion_and_off);
-    complaints.retain(|c| !c.contains("Theme parser error"));
-    assert!(complaints.is_empty(), "reduced_motion_and_off: GTK complained: {complaints:?}");
-    println!("test reduced_motion_and_off ... ok");
+    // These two change the motion settings, which reloads the theme (a theme the test
+    // session can't find complains then).
+    for (name, test) in [("cancelled_drag_flies_back", cancelled_drag_flies_back as fn()), ("reduced_motion_and_off", reduced_motion_and_off)] {
+        let mut complaints = gtk_complaints(test);
+        complaints.retain(|c| !c.contains("Theme parser error"));
+        assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
+        println!("test {name} ... ok");
+    }
 }

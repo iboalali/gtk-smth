@@ -20,9 +20,10 @@
 //!   where it was, keeping its speed, drawn above both through a [`TransitionLayer`]; a
 //!   [`Departure`] carries where a widget was from any other parent. The receiving
 //!   container can turn that off (`accept-arrivals`). Dragged well past its container
-//!   (any layout's `can-drag-out`), a child becomes a drag and drop (the `drag-out`
-//!   signal); a container it is dragged over makes room for it live
-//!   ([`AnimatedContainer::begin_drop`]). Children with expensive layout can move laid
+//!   (the container's `can-drag-out`, with any layout), a child becomes a drag and drop
+//!   (the `drag-out` signal); a container it is dragged over makes room for it live
+//!   ([`AnimatedContainer::begin_drop`]), and a cancelled drag flies it back from where
+//!   the pointer let go ([`DragReturn`]). Children with expensive layout can move laid
 //!   out once and scaled ([`SizeMode::Scale`], Compose's `ScaleToBounds`), or as a picture
 //!   (`move-as-picture`).
 //! - [`ListAnimator`] animates a stock `GtkListView` or `GtkGridView` from outside, for
@@ -146,6 +147,7 @@ mod animated_container;
 mod animated_container_item;
 mod channel;
 mod departure;
+mod drag_return;
 mod driver;
 mod fast_label;
 mod flow;
@@ -166,6 +168,7 @@ mod transition_layer;
 pub use animated_container::{AnimatedContainer, ScaleFit, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
 pub use departure::Departure;
+pub use drag_return::DragReturn;
 pub use fast_label::FastLabel;
 pub use layout_manager::{
     AnimatedLayoutManager, AnimatedLayoutManagerClass, Arrangement, ChildPlacement, ChildTransform, LayoutChildren,

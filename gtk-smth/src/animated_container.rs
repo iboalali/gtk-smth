@@ -1007,6 +1007,9 @@ mod imp {
         /// The child whose `drag-out` is being emitted: taken away in the handler, it
         /// leaves no picture (the drag icon carries it on).
         pub(super) dragged_out: RefCell<Option<AnimatedContainerItem>>,
+        /// While `drag-out` is emitted: where the pointer held the child when the drag
+        /// started, from its top left corner.
+        pub(super) dragged_out_hotspot: Cell<Option<(f64, f64)>>,
         /// `begin_drop` is adding its stand-in: mark it before it joins, so screen
         /// readers never hear of it.
         pub(super) adding_stand_in: Cell<bool>,
@@ -1080,6 +1083,7 @@ mod imp {
                 arrived: RefCell::default(),
                 flight_layer: RefCell::default(),
                 dragged_out: RefCell::default(),
+                dragged_out_hotspot: Cell::new(None),
                 adding_stand_in: Cell::new(false),
             }
         }
@@ -4447,10 +4451,13 @@ mod imp {
                     // place), and the app can take it from there. No rubber band from this
                     // press either.
                     self.rubberband_cancelled.set(true);
+                    let hotspot = self.reorder_drag.borrow().as_ref().map(|d| (d.pointer_start.0 - d.item_start.0, d.pointer_start.1 - d.item_start.1));
                     self.reorder_drag_end(true);
                     let outer = self.dragged_out.replace(Some(item.clone()));
+                    let outer_hotspot = self.dragged_out_hotspot.replace(hotspot);
                     obj.emit_by_name::<()>("drag-out", &[&item, &x, &y]);
                     self.dragged_out.replace(outer);
+                    self.dragged_out_hotspot.set(outer_hotspot);
                     return true;
                 }
             };
@@ -5265,6 +5272,15 @@ impl AnimatedContainer {
     /// leaves the container (no picture of it fades, there was nothing to see).
     pub fn cancel_drop(&self) {
         self.imp().end_drop(false);
+    }
+
+    /// In a `drag-out` handler: where the pointer held the child when the drag started,
+    /// from the child's top left corner: the hotspot for the drag icon, and for
+    /// [`DragReturn`](crate::DragReturn). Not the pointer minus the child's drawn box,
+    /// which a layout may have kept on a row (a tab strip does). `None` outside the
+    /// handler.
+    pub fn drag_out_hotspot(&self) -> Option<(f64, f64)> {
+        self.imp().dragged_out_hotspot.get()
     }
 
     /// The child a drag from outside is making room for, if one is.

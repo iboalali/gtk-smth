@@ -435,17 +435,24 @@ fn drag_on_the_row() {
     // Dragged out: well below the strip it ends, and `drag-out` says which tab.
     s.container.set_can_drag_out(true);
     let out: Rc<RefCell<Option<AnimatedContainerItem>>> = Rc::default();
-    let o = out.clone();
-    s.container.connect_drag_out(move |_, item, _, _| {
+    let hotspot: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
+    let (o, h) = (out.clone(), hotspot.clone());
+    s.container.connect_drag_out(move |c, item, _, _| {
         o.replace(Some(item.clone()));
+        h.set(c.drag_out_hotspot());
     });
     let two = s.tab("2");
     let (x, y) = centre(&s, &two);
+    let r = s.container.drawn_placement(&two).unwrap().rect;
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x, y + 15.0));
     assert!(out.borrow().is_none(), "not yet");
     s.container.script_drag_to((x, y + 200.0));
     assert_eq!(out.borrow().as_ref(), Some(&two));
+    // Where it was held, though the strip kept it on the row while the pointer went down.
+    let (hx, hy) = hotspot.get().expect("a hotspot in the handler");
+    assert!((hx - (x - r.x)).abs() < 1.0 && (hy - (y - r.y)).abs() < 1.0, "held at ({hx}, {hy}), grabbed at ({}, {})", x - r.x, y - r.y);
+    assert_eq!(s.container.drag_out_hotspot(), None, "only in the handler");
     assert!(s.container.dragged_child().is_none(), "the drag ended");
     s.settle();
     s.window.destroy();
