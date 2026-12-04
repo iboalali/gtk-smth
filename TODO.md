@@ -967,6 +967,32 @@ to 15 s); the steps after it wait too. The board, tabs and tiles-model tours use
 step), and `long-list` looks at a change two frames after it, not 60 ms. Tours print
 `checks: N ok, M failed` and the board and tabs exit with 1 on a failure.
 
+**Stability** (headless GNOME Shell, `GSETTINGS_BACKEND=memory`; "loaded" = recording the
+video while a busy loop runs on each of the 8 hardware threads, with the VM running too):
+
+| Run | Board (27 checks) | Tabs (12 checks) |
+|---|---|---|
+| Idle, ×10 each | 10 of 10 pass (the checks waited 1.9–2.0 s in all) | 10 of 10 (0 s) |
+| Loaded, first round, ×10 each | 9 of 10: one real bug, see below | 10 of 10 (0–2.6 s) |
+| Loaded, after the fix: plain ×15, model, RTL, reduced, timed ×3 each | 27 of 27 runs pass (waited 6.6–15.5 s) | plain ×5, model ×2, reduced ×2: 9 of 9 (0–2.5 s) |
+| The old board (92b7025, fixed delays), loaded, ×10 | 0 of 10: `scaled: laid out at its final width` failed 9 times, `sent on mid-flight without a jump` 3, the drop check 1 | – |
+
+The checks waited up to 15.5 s in all per run under load, which shows how far fixed
+delays were from what a loaded machine needs.
+
+**A bug the load found:** a card sent on to a third column before the second column had
+laid it out once (no frame came between the two moves) had no drawn place there, so no
+departure, and jumped to the third column instead of flying. The old tour's "sent on
+mid-flight without a jump" failures were the same thing. Now a child whose arrival is
+still waiting hands that departure on (it is still where it left from); the test
+`moves_between_containers` moves a card twice with no frame between and fails without the
+fix.
+
+**AT-SPI** (pyatspi on the headless session's accessibility bus, during the board tour):
+after the drop into To do the dropped card reads "Water the plants 3/11" there, matching
+the tour's own check, and the list renumbers 1–11; after the drop into the second window
+the card is 1/1 in that window's Doing and the first window's To do counts 1–10.
+
 **Open:**
 - [ ] A cancelled drag and drop could fly back from where the pointer let go (a
       `Departure` from the last drop target position) instead of growing in at its old
