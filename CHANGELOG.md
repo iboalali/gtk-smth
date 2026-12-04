@@ -236,7 +236,8 @@ bumps the patch version.
   title.
 - The `board` and `tabs` demos: a card or tab dropped on another app that took the drop
   and then failed it (on X11 that ends in `dnd-finished`, not `cancel`) was gone for
-  good; now a card flies back and a tab opens in a window of its own. A `cancel` GDK
+  good; now it flies back. The `tabs` demo opens a tab dropped on no window in a window
+  of its own on GNOME's Wayland too (before, only X11 could tell that from Escape). A `cancel` GDK
   reports after the drag ended (on Wayland it follows `dnd-finished`) no longer puts a
   dropped tab back a second time. A touch drag starts from the touch
   (`drag_out_device`), so on Wayland it is a real drag and drop with its icon under the

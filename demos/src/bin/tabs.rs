@@ -10,9 +10,10 @@
 //!   in a new coloured group with a header; click a header to collapse or open its group.
 //! - Drag a tab: the others glide out of the way; it stays on the strip. Drag it well
 //!   off the strip and it becomes a drag and drop: drop it on another window's strip
-//!   (**New window**) to move it there, or anywhere else to open it in a new window;
-//!   Escape flies it back into its place from where the pointer let it go
-//!   (`DragReturn`).
+//!   (**New window**) to move it there, or on no window at all to open it in a new
+//!   window (X11, and GNOME on Wayland: `DragReturn::with_drop_on_nothing`); dropped on
+//!   any other window, or with Escape, it flies back into its place from where the
+//!   pointer let it go, over another window of the app too (`DragReturn`).
 //! - Keyboard, as in libadwaita: Ctrl+Page Up/Down, Ctrl+Tab, Alt+1…9 select;
 //!   Ctrl+Shift+Page Up/Down move the selected tab; in the strip, arrows move between
 //!   tabs and Shift+arrows move the focused one.
@@ -337,8 +338,8 @@ impl Window {
 
     /// The tab was dragged off the strip: a real drag and drop from here. Over a strip
     /// (this window's or another's) the others make room for it as it moves; dropped there,
-    /// that window takes it; dropped elsewhere, it opens in a new window; cancelled
-    /// (Escape), it comes back where it was.
+    /// that window takes it; dropped on no window, it opens in a new window; dropped on
+    /// another window or cancelled (Escape), it comes back where it was.
     fn drag_out(self: &Rc<Self>, item: &AnimatedContainerItem, x: f64, y: f64) {
         let Some(tab) = self.tab_widget(item) else { return };
         let (icon, title) = tab_parts(&tab);
@@ -374,12 +375,22 @@ impl Window {
         let (Some(surface), Some(device)) = (self.window.surface(), device) else { return };
         let Some(p) = self.container.compute_point(&self.window, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
         let (sx, sy) = self.window.surface_transform();
-        let content = gdk::ContentProvider::for_value(&TabDrag { title: title.clone() }.to_value());
+        let rect = self.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
+        // Where the pointer holds it (the strip kept its drawn place on the row, so not the
+        // pointer minus that).
+        let hotspot = self.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
+        // Follows the pointer over the app's windows; on a cancel GTK's icon doesn't slide
+        // back, the tab itself flies back.
+        let back = DragReturn::new(&self.container, x, y, hotspot, (rect.w, rect.h));
+        // The tab, and a way to tell a drop on no window at all (on GNOME's Wayland, where
+        // a cancel doesn't say why).
+        let content = back.with_drop_on_nothing(&gdk::ContentProvider::for_value(&TabDrag { title: title.clone() }.to_value()));
         let Some(drag) = gdk::Drag::begin(&surface, &device, &content, gdk::DragAction::MOVE, p.x() as f64 + sx, p.y() as f64 + sy) else {
+            probe(|| "drag-begin failed".into());
             return;
         };
+        probe(|| format!("drag-begin {title}"));
         // The picture under the pointer: a tab like this one, as wide.
-        let rect = self.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
         let picture = gtk::Box::builder().css_classes(["drag-tab"]).build();
         let inner = tab_widget(&title, &icon);
         inner.set_hexpand(true);
@@ -396,14 +407,8 @@ impl Window {
         width.connect_value_changed(move |w| pic.set_size_request(w.round() as i32, -1));
         let icon_widget = gtk::DragIcon::for_drag(&drag);
         icon_widget.set_child(Some(&picture));
-        // Where the pointer holds it (the strip kept its drawn place on the row, so not the
-        // pointer minus that).
-        let hotspot = self.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
         // The picture has a margin for its shadow.
         drag.set_hotspot((hotspot.0 + DRAG_MARGIN) as i32, (hotspot.1 + DRAG_MARGIN) as i32);
-        // Follows the pointer over this window; on a cancel GTK's icon doesn't slide back,
-        // the tab itself flies back.
-        let back = DragReturn::new(&self.container, x, y, hotspot, (rect.w, rect.h));
         back.track(&drag);
         let id = next_drag_id();
         DRAG.with_borrow_mut(|d| {
@@ -414,7 +419,7 @@ impl Window {
         self.close_tab(&tab);
         let me = Rc::downgrade(self);
         let (t, i) = (title.clone(), icon.clone());
-        let (me2, t2, i2) = (me.clone(), t.clone(), i.clone());
+        let (me2, t2, i2, back2) = (me.clone(), t.clone(), i.clone(), back.clone());
         drag.connect_cancel(move |_, reason| {
             // Already over (dropped, or a cancel reported twice): nothing to do.
             if take_drag(id).is_none() {
@@ -424,27 +429,32 @@ impl Window {
             probe(|| format!("cancel {reason:?}"));
             let Some(me) = me.upgrade() else { return };
             match reason {
-                // Dropped nowhere: a window of its own.
+                // Dropped nowhere (X11): a window of its own.
                 gdk::DragCancelReason::NoTarget => me.tear_off(&t, &i),
-                // Escape (or an error, or a refused drop; on Wayland every cancel): back
-                // where it was, flying from where the pointer let it go.
+                // Escape, dropped on a window that refused it, an error (on Wayland every
+                // cancel): back where it was, flying from where the pointer let it go.
                 _ => me.put_back(&t, &i, index, was_selected, &back),
             }
         });
         // Not on `drop-performed`: GTK emits that before a drop target in this process
         // gets its `drop` (which needs the drag's state). A drop taken here clears it, a
-        // refused one ends in `cancel`. Nothing else can take the tab (its type is this
-        // app's own), so a drag that ends here still holding it was dropped outside the
-        // app: on X11 a drop another app took and then failed (XdndFinished without
-        // success) ends like this, with no `cancel`. A window of its own, as for a drop
-        // on nothing.
+        // refused one ends in `cancel`. A drag that ends here still holding it wasn't
+        // taken by a strip: dropped on no window at all (GNOME's compositor took it,
+        // `dropped_on_nothing`) it opens in a window of its own; otherwise a GTK window
+        // took the drop-on-nothing format and did nothing with it (or, on X11, another app
+        // took the drop and failed it), and it comes back as from a cancel.
         drag.connect_dnd_finished(move |_| {
             let held = DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.id == id));
-            probe(|| format!("dnd-finished{}", if held { " not taken" } else { "" }));
+            let nothing = back2.dropped_on_nothing();
+            probe(|| format!("dnd-finished{}{}", if held { " not taken" } else { "" }, if nothing { " on nothing" } else { "" }));
             if take_drag(id).is_some()
                 && let Some(me) = me2.upgrade()
             {
-                me.tear_off(&t2, &i2);
+                if nothing {
+                    me.tear_off(&t2, &i2);
+                } else {
+                    me.put_back(&t2, &i2, index, was_selected, &back2);
+                }
             }
         });
     }
@@ -460,7 +470,11 @@ impl Window {
     /// A tab dragged out and cancelled comes back at `index`, flying from where the
     /// pointer let it go.
     fn put_back(self: &Rc<Self>, title: &str, icon: &str, index: usize, select: bool, back: &DragReturn) {
-        probe(|| format!("put-back {title} at {index}"));
+        probe(|| {
+            let b = back.bounds();
+            let p = self.container.compute_point(&self.window, &gtk::graphene::Point::new(b.x as f32, b.y as f32)).map_or((f64::NAN, f64::NAN), |p| (p.x() as f64, p.y() as f64));
+            format!("put-back {title} at {index} from {:.0} {:.0}", p.0, p.1)
+        });
         match back.departure() {
             Some(d) => {
                 self.container.arrive_with(d, || {
@@ -691,6 +705,7 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
     });
     let m = Rc::downgrade(&me);
     container.connect_drag_out(move |_, item, x, y| {
+        probe(|| "drag-out".into());
         if let Some(me) = m.upgrade() {
             me.drag_out(item, x, y);
         }
@@ -835,14 +850,22 @@ fn probe(line: impl FnOnce() -> String) {
 
 /// `SMTH_TABS_PROBE`: the first window maximized, where its tabs are (window coordinates),
 /// where the pointer goes and how many tabs every window has, printed as they change.
+/// `SMTH_TABS_PROBE=2` opens a second window over it, which reports the pointer as
+/// `pointer2` (and `drag-pointer2` during a drag and drop).
 fn probe_tabs(w: &Rc<Window>, windows: &Rc<RefCell<Vec<Rc<Window>>>>) {
-    if std::env::var_os("SMTH_TABS_PROBE").is_none() {
-        return;
-    }
+    let Some(mode) = std::env::var_os("SMTH_TABS_PROBE") else { return };
     w.window.maximize();
-    let motion = gtk::EventControllerMotion::new();
-    motion.connect_motion(|_, x, y| probe(|| format!("pointer {x:.0} {y:.0}")));
-    w.window.add_controller(motion);
+    probe_pointer(&w.window, "");
+    if mode == "2" {
+        // Once the first is up, so the window manager puts this one above it.
+        let (app, windows) = (w.app.clone(), windows.clone());
+        glib::timeout_add_local_once(Duration::from_millis(800), move || {
+            let second = new_window(&app, &windows, false);
+            second.window.set_default_size(560, 360);
+            probe_pointer(&second.window, "2");
+            second.window.present();
+        });
+    }
     let (first, windows) = (Rc::downgrade(w), Rc::downgrade(windows));
     let last = RefCell::new(String::new());
     glib::timeout_add_local(Duration::from_millis(200), move || {
@@ -864,6 +887,18 @@ fn probe_tabs(w: &Rc<Window>, windows: &Rc<RefCell<Vec<Rc<Window>>>>) {
         }
         glib::ControlFlow::Continue
     });
+}
+
+/// `SMTH_TABS_PROBE`: report where the pointer goes over `window`, also during a drag and
+/// drop (`pointer<suffix>`, `drag-pointer<suffix>`).
+fn probe_pointer(window: &adw::ApplicationWindow, suffix: &'static str) {
+    let motion = gtk::EventControllerMotion::new();
+    motion.connect_motion(move |_, x, y| probe(|| format!("pointer{suffix} {x:.0} {y:.0}")));
+    window.add_controller(motion);
+    let drop_motion = gtk::DropControllerMotion::new();
+    drop_motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+    drop_motion.connect_motion(move |_, x, y| probe(|| format!("drag-pointer{suffix} {x:.0} {y:.0}")));
+    window.add_controller(drop_motion);
 }
 
 /// Where tab `n` is drawn, in the scrolled window's coordinates (on screen).
