@@ -28,3 +28,7 @@ harness = false
 [[test]]
 name = "relm4_moves"
 harness = false
+
+[[test]]
+name = "shared_nav"
+harness = false
