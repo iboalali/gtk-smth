@@ -1597,12 +1597,24 @@ this round, so not caused by it):
         look at: scroll a frame before the pop where the app knows it is coming, or
         have the layer hold the flight at the page until the rows are there
   - [ ] `GtkColumnView` rows that aren't built aren't found (only list and grid views)
-  - [ ] A whole-page container transform with Cairo on a machine with no core to
+  - [x] A whole-page container transform with Cairo on a machine with no core to
         spare: 30–41 frames a second in `long-list` against 53–55 without, and the
-        first opening shows three or four frames (the `SMTH_LIST_TOUR` check for five
-        fails in three runs of four with `SMTH_OPEN=row GSK_RENDERER=cairo` under a
-        busy loop on every core). The shadow is 2 ms of it at rest (phase 3); what
-        the rest is under load isn't measured yet (`SMTH_RENDER_PROFILE`)
+        first opening shows three or four frames (2026-12-05: drawn the cheaper way
+        with software rendering, `software.rs`; see the design's as built). Findings:
+    - GSK's Cairo shadow blurs again in every frame (its corner cache is keyed by
+      the float radius); a scaled picture below 0.75 is a 4–15 ms convolution; a
+      texture is copied before every draw. Now: the same shadow bytes from a small
+      reference box, smaller copies of a picture, content at its size drawn live.
+    - Idle +1.2–2.4 ms → +0.2–0.6; with every core busy 33–39 → 42–48 frames a
+      second (still under the 47–58 without: **a miss**, smaller).
+    - The tour's check for five frames now takes the navigation's own frame count
+      when that is lower (the first frame, which maps the page, is 100–180 ms
+      under that load); the tour passes eight runs of eight.
+    - A flight that took up a new target between frames stood still for a frame and
+      overshot (a box's height below zero): fixed.
+  - [ ] With Cairo and every core busy the row as a container is still below the
+        frame rate without it (42–48 against 47–58): the scaled page picture (the
+        renderer's copy of it in every frame), the scrim and the opacity group
   - [x] Text in flight costs 0.2–0.5 ms a frame per label, and a picture costs a
         rendering: keep a taken picture for the way back while the content hasn't
         changed, and don't take it where it makes a frame late (2026-12-05:

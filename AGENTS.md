@@ -44,7 +44,8 @@ changes per version in `CHANGELOG.md`.
   `TypedListView` (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
   (`demos/tests/relm4_moves.rs`), and moving children drawn from cached images with the
-  Cairo renderer, live again when they change (`gtk-smth/tests/raster_cache.rs`), and
+  Cairo renderer, live again when they change, and shared element flights drawn the
+  cheaper way with it (`gtk-smth/tests/raster_cache.rs`), and
   shared element transitions across a `GtkStack` and a `GtkRevealer` (drawn in the
   source's box in the first frame, the hole at the source, no layout on the way,
   interruption with speed, seeking and cancelling, targets that are late, sizeless or

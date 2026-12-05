@@ -301,6 +301,12 @@ bumps the patch version.
 
 ### Changed
 
+- Shared element flights with GTK's Cairo renderer cost less, with the same look: the
+  container transform's shadow is the renderer's own pixels without blurring in every
+  frame, a picture drawn smaller comes from a smaller copy of it, and content drawn at
+  its size is drawn live on whole pixels. A row opening into a page: +1.2–2.4 ms a
+  frame → +0.2–0.6 (see the design's as built).
+
 - A navigation the layer follows is one transition from its first frame to the frame
   the view is on one page again: `transition-finished` (and `SharedTransition::finished`)
   now come then, also when nothing flies. Before, a navigation without shared elements
@@ -352,6 +358,11 @@ bumps the patch version.
   bound container is refused with a critical (use `finish_drop_with`).
 
 ### Fixed
+
+- A shared element flight that takes up a new target between two frames (a list
+  scrolled away under the way back) no longer stands still for a frame and then
+  rushes on: it goes on from where its way puts it then, with its speed there. A
+  closing container's box no longer overshoots to a height below zero.
 
 - The `board` demo's drag picture is the card as it was on screen (its size, line breaks
   and buttons) instead of a new card that the drag icon sized to its natural width (its

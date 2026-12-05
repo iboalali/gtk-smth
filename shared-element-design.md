@@ -499,7 +499,8 @@ once. Like the existing benchmarks, the numbers go into this document and the RE
 Measured (see [as built](#as-built) for each phase's numbers): one element and five
 are within the budget with the default picture policy; a container transform is within
 it with the GPU renderer by default (+0.0–0.3 ms; +0.2–0.5 with the `in` fade) and
-2 ms over with Cairo because of its shadow. The container transform is measured with
+was 2 ms over with Cairo because of its shadow (drawn the cheaper way since: +0.2–0.6
+for a row opening into a page). The container transform is measured with
 the `mail` demo's `SMTH_BENCH`, not the gallery's. List rows (phase 4, measured with
 `long-list`'s `SMTH_OPEN_BENCH`, which also ran the gallery and `mail` again): an
 element of a row is within the budget in most rounds (+0.1–0.4 ms; +0.1–0.5 over the
@@ -507,7 +508,8 @@ edge of the list to a row that isn't built), a row that opens as a container is 
 it as `mail`'s is on the same day (+0.3–0.6), scrolling the list to the row
 (`Resolve::Reveal`) is over (+0.2–0.7, and one long frame). With Cairo and every core
 busy a row's element keeps the frame rate; the container transform does not (30–41
-frames a second against 53–55).
+frames a second against 53–55; 42–48 since software rendering has its own way of
+drawing a flight, see as built).
 
 ## Risks
 
@@ -969,6 +971,64 @@ Where what was built differs from the sketch above, and why.
     also takes the two pictures, shows three or four frames in all); `elevation` off
     is still the switch for the shadow. Gallery: 9–10 frames a second with or without
     elements.
+- **After phase 4: a whole row as the container with software rendering.** GTK's
+  Cairo renderer is what made the row-as-container case expensive, in three ways
+  (measured on GTK 4.22 with `SMTH_RENDER_PROFILE`, now also in `long-list`):
+  - *The blurred shadow.* GSK caches its corner masks by the float radius, and the
+    radius changes in every frame of the flight, so it blurs again in every frame
+    (and its table grows). `software.rs` draws the same shadow from a small reference
+    box with the same pixel fractions, cut into four corners and four one-pixel strips
+    that are stretched: the same bytes as the renderer's (a unit test compares them at
+    scales 1, 2 and 4 over many sizes, radii, offsets and alphas). Scales where pixman's
+    16.16 steps aren't exact (3, fractional) keep GSK's shadow. 1–3 ms → 0.4 + 0.2.
+  - *Pictures drawn smaller.* Cairo's `GOOD` filter below a scale of 0.75 is a
+    convolution, 4–15 ms for a page. A picture taken with Cairo keeps smaller copies
+    (each 0.75 of the one before, made when first asked for) and is drawn from the
+    one that makes the scale 0.75–1, which is bilinear. Not the same filter as
+    Cairo's: on fine stripes a few pixels differ by up to 48 of 255 (the test below).
+  - *Content at its size.* The renderer copies a texture before it draws it, in every
+    frame, and draws it with a group for its opacity. Content drawn within half a
+    device pixel of its size is drawn live instead, on whole pixels (as the moving
+    children's image cache is), unless the element asks for a picture (`always`) or
+    the flight froze it. And an end that isn't seen yet (a fade that hasn't reached
+    it) gets its picture a little before it shows, not in the first frame.
+  All three only with the Cairo renderer, at whole-pixel positions and scales 1, 2
+  and 4; `__private::set_software_flights(false)` turns them off.
+  `gtk-smth/tests/raster_cache.rs` (`flights_same_as_plain`) compares a row opening
+  into a page at eight points of the way, drawn both ways: the same bytes with the
+  default picture policy, and with `always` every pixel within a pixel and 8 of 255,
+  but for at most 0.25% (the smaller copies), none off by more than 48.
+- **Found on the way: a flight that takes up a new target between two frames** (the
+  list scrolled away under the way back, a place over the edge answered) went on
+  from where the last frame had drawn it, with the speed it had then: in the frame
+  that took the new target it stood still, then rushed on, and a closing box's
+  height went below zero (−70 px) on its way to the row. It now goes on from where
+  its way puts it at that moment, with its speed there, and what it carries is
+  relative to its base, speed too (it was the absolute speed, counted twice). The
+  layer reads the frame's time before it answers requests, so that moment is this
+  frame's. With a busy loop on every core the tour's "without a jump" check failed in
+  about one run of three (the phase 4 build too); it no longer does.
+- **The frame-count checks** of the `long-list` tour want five frames of flight, or,
+  where the navigation itself had fewer (a machine so busy that its first frame, the
+  one that maps the page, takes 100–180 ms), every one of those and at least three.
+  That a flight was drawn in every frame of the navigation is the seamless check's,
+  as before. With a busy loop on every core the first opening of a row into the
+  page has four or five frames in all.
+- **Budget after the change** (Cairo, `long-list`, three interleaved rounds against
+  the phase 4 build, CPU per frame while the page is on its way):
+  - *Idle.* Without shared elements (the number) 5.76–6.19 ms before, 6.01–6.35
+    after (the same); the row as a container 7.30–8.30 before (+1.2–2.4) and
+    6.53–6.83 after: **+0.2–0.6**.
+  - *A busy loop on every core.* The number 7.1–8.1 ms, 47–58 frames a second; the
+    row as a container 13.9–16.0 ms and 33–39 frames a second before, 11.4–12.5 ms
+    and **42–48** after: better, and still **a miss** of "keeps the frame rate it
+    has". What is left is the page picture drawn scaled (the copy the renderer makes,
+    1.9 ms at rest, which rises with the load), the scrim and the opacity group.
+  - *GPU, idle* (three rounds, same day): number 1.60–1.92 before, 1.66–2.04 after;
+    the row 1.92–2.02 before, 1.43–2.10 after: no change.
+  - The `long-list` tour with rows as containers, Cairo, a busy loop on every core:
+    36 of 36 in eight runs of eight (it failed in three of four with one check, and
+    in about one of three with the jump).
 
 ## Spike results
 
