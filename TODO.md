@@ -1496,9 +1496,31 @@ this round, so not caused by it):
   - [ ] By hand on the ThinkPad (the headless shell has no touchpad or touchscreen):
         the touchpad swipe back in `gallery` (slowly, half way and back, a flick), the
         touchscreen edge swipe, and the same right to left (`SMTH_RTL=1`)
-  - [ ] Text in flight costs 0.2–0.5 ms a frame per label, and a picture costs a
-        download: keep a taken picture for the way back while the content hasn't
-        changed, or take it a frame ahead
+  - [x] Text in flight costs 0.2–0.5 ms a frame per label, and a picture costs a
+        rendering: keep a taken picture for the way back while the content hasn't
+        changed, and don't take it where it makes a frame late (2026-12-05:
+        `SharedElement:picture`, `auto` / `always` / `never`). Findings:
+    - What a picture costs was measured again: 1–2.5 ms each with GTK's GPU renderers
+      (a dmabuf texture, no download; the "20 ms" was five of them and a busy frame),
+      but 50–230 ms for the first one a renderer ever makes (Vulkan and GL: it builds
+      what it needs to render off screen). So the first is taken while nothing moves.
+    - "The content hasn't changed" is "the same render node": GTK keeps a widget's
+      node until something in it is drawn again, which covers content, size, state,
+      scale and theme. A recording of a widget isn't always that node itself (a
+      snapshot takes a container node apart, and wraps an offset widget in a new
+      transform node), so recordings are compared one level down.
+    - A page shown again is drawn again (GTK redraws on map), so a picture lasts
+      from take-off to the way back, not until the next time the page opens.
+    - The default (`auto`): live, and content with text from a picture when one is
+      there. It is taken after the element has landed (one per frame, 30 ms apart)
+      or on the way, 1.5 ms per frame at most and only of content that stayed the
+      same for a frame; an end whose page is gone already is rendered from its
+      recording. A change in flight shows live in the next frame.
+    - Cost against the budget (GPU renderer, four interleaved rounds, the navigation
+      without elements 2.5–3.0 ms): one photo 0–0.2 ms more (**within** 0.3); five
+      elements `auto` 0.4–0.6 ms more (**within** 1), `never` 0.7–1.3 (one round
+      over), `always` 0.2–0.4 (**within**; was 1.3–1.7); one photo `always` −0.1–0.4.
+      Cairo: 17.4–19.1 ms a frame with elements, 19.7 without.
   - [ ] Requirements found in real apps:
     - [ ] The target can be a row in a virtualized list that isn't built or mapped yet,
           or gets recycled mid-flight; fall back (rise and fade) when the target is lost

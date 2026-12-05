@@ -276,23 +276,27 @@ stack.set_visible_child_name("detail");                    // …and flies to wh
 ```
 
 The element is laid out once, at its final size, and scaled into the moving box (or
-clipped: `SharedResize::Clip`), drawn above both pages by the layer; `as-picture` flies a
-texture instead of the live widget. Beginning another transition mid-flight (or the
+clipped: `SharedResize::Clip`), drawn above both pages by the layer, live; content with
+text is drawn from a picture of it whenever the layer has one that is up to date, and
+`picture` set to `always` flies a picture from the start (`never`: always live). Beginning another transition mid-flight (or the
 navigation view turning around) turns the elements around from where they are, with
 their speed. `transition.seek(progress)` follows an app's own gesture,
 `finish(commit, velocity)` lets go of it. A target that isn't there yet, or is
 `postponed` (its picture still loading), is waited for. Keys can be names, model items
 (`key-item`, for list rows) or both. Reduced motion crossfades in place.
 
-What it costs (the `gallery` demo's benchmark on the reference laptop, GL renderer, CPU
-time per frame of a navigation, three interleaved rounds, the machine shared with a VM):
-2.5 ms without shared elements, 2.6–2.7 ms with the photo flying (scaled or clipped),
-and never a layout of the flying content. Text is what costs: each label scaled live is
-rasterized again at every size, 0.2–0.5 ms a frame, so all five of the gallery's elements
-(three labels) come to 3.5–4.1 ms. `as-picture` trades that for one texture per element
-at take-off, which with GTK's GPU renderers is a download (about 20 ms for the photo):
-worth it for a long document, not for a title. With the Cairo renderer the navigation
-costs the same with and without the elements (18–20 ms a frame).
+What it costs (the `gallery` demo's benchmark on the reference laptop, GTK's GPU
+renderer, CPU time per frame of a navigation, four interleaved rounds, the machine
+shared with a VM): 2.5–3.0 ms without shared elements, 0–0.2 ms more with the photo
+flying, and never a layout of the flying content. Text is what costs: each label scaled
+live is drawn again at every size, so all five of the gallery's elements (three labels)
+always live are 0.7–1.3 ms more. Pictures take that away: a picture of an element is one
+rendering (1–2.5 ms) and stays good until the element is drawn again, so the way back
+costs none. By default text flies from a picture only when one is there: taken after
+the element has landed, or on the way a little per frame, never in a frame that would
+wait for it (five elements: 0.4–0.6 ms more than no elements). With `picture` `always`
+five elements are 0.2–0.4 ms more. With the Cairo renderer the navigation costs the
+same with and without the elements (17–20 ms a frame).
 
 The `gallery` demo shows all of it; the design, and what is still to come (container
 transforms, lists, canvases, dialogs), is in

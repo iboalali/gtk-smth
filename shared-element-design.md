@@ -437,9 +437,9 @@ existing tests guard it.
 
 - **Live by default**: the target (and in `Bounds` mode also the source, while it is still
   mapped) is drawn from its live render node; GTK reuses a widget's node when only the
-  transform changes, so a still element costs one transform per frame. `as-picture`
-  draws a texture taken in the first frame (for text-heavy elements: scaling live text
-  redraws every glyph at each scale, see the `expensive` benchmark).
+  transform changes, so a still element costs one transform per frame. A picture
+  (`picture`: text by default when one is at hand, or always) draws a texture instead:
+  scaling live text redraws every glyph at each scale, see the `expensive` benchmark.
 - **One frame of overlap**: the source stays drawn in place until the frame the flight is
   drawn (no gap frame), as Android keeps the source visible two frames after the
   destination starts.
@@ -484,8 +484,10 @@ Budget, per frame of a transition, on top of the same navigation without shared 
   more than 1 ms for five, on the reference laptop.
 - **Zero** extra layouts of the element's content per frame in `Scale` and `Clip` modes
   (the `size_allocate` count, as in the `expensive` benchmark); `Reflow` is opt-in.
-- The first frame may render one picture per `as-picture` element (the frame-pacing
-  guard keeps it from causing a jump); everything else is reused render nodes.
+- A frame of a flight renders pictures for 1.5 ms at most (one at least), and the
+  first picture a renderer ever makes is rendered while nothing moves; everything else
+  is reused render nodes. (The draft allowed one picture per `as-picture` element in
+  the first frame.)
 - The low-end setup (Cairo, half a core) keeps the frame rate it has without the element.
 
 How: a `gallery` demo with `SMTH_BENCH`-style scripted runs (push and pop every 700 ms
@@ -508,7 +510,7 @@ once. Like the existing benchmarks, the numbers go into this document and the RE
 - **Lists**: `ListAnimator` already relies on allocating GTK's row widgets from outside;
   shared elements add reading which row shows which item. A recycled row mid-flight must
   never fly the wrong item (the key changes on `bind`, the flight is lost and falls back).
-- **Live text scaled** costs rendering; documented, with `as-picture`.
+- **Live text scaled** costs rendering; documented, with `picture`.
 - **Interaction of two systems**: an element inside an `AnimatedContainer` that is itself
   animating (the grid reflowing as the window changes) is measured where it is drawn; the
   container's own flight and the shared flight must not both move it (the shared flight
@@ -646,6 +648,32 @@ Where what was built differs from the sketch above, and why.
   against 26 ms without, over more frames (the flight outlasts the stack's crossfade),
   so 1.8 s against 1.9 s of CPU for eight switches. Phase 2 measures against the
   navigation view's own transition, which lasts as long as the flight.
+
+**Pictures and text** (2026-12-05, after phase 2):
+
+- **`as-picture` became `picture`**, an enum (`SharedPicture`): `Auto` (the default),
+  `Always` (what `as-picture` was), `Never`.
+- **A picture is kept on its element** for as long as the content's recording is the
+  same render node (GTK makes a new one whenever anything in the widget is drawn
+  again: content, size, state, scale, theme), checked in every frame it is used; a
+  system setting change and unrealizing drop it outright. The way back from a flight
+  renders nothing. A layer keeps 64 MiB of them at most. A page that is shown again is
+  drawn again by GTK, so the picture doesn't last to the next opening.
+- **Taking one costs 1–2.5 ms** with the GPU renderers (no download: a dmabuf texture),
+  and 50–230 ms the first time a renderer does it. So the first one is taken while
+  nothing moves (after the first flight landed; right away for an element that is
+  `Always`), a frame of a flight takes pictures for 1.5 ms at most (the others fly live
+  until their turn), and `Auto` takes them only of content with text that stayed the
+  same for a frame: after it landed (for the way back), or on the way.
+- **An end whose element is gone** (its page hidden at once) flies from the picture its
+  element had, or from one rendered from its last recording.
+- **Budget**, measured again (GPU renderer, four interleaved rounds, CPU per frame of a
+  navigation; without elements 2.51–3.02 ms): one photo +0.00–0.20 ms (**within**
+  0.3); five elements `Auto` +0.37–0.58 ms (**within** 1), `Never` +0.67–1.28 (one
+  round of four over), `Always` +0.24–0.38 (**within**); one photo `Always`
+  −0.09–+0.38. Zero layouts per frame. Cairo: 17.4–19.1 ms with elements, 19.7
+  without. The budget's "first frame may render one picture per element" became "a
+  frame renders pictures for 1.5 ms at most".
 
 **Phase 2** (2026-12-05):
 

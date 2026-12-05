@@ -18,7 +18,7 @@ bumps the patch version.
   by the layer, on one progress (`SharedTransition`, by default the new
   `Preset::Navigation` spring). Laid out once and scaled into the moving box
   (`SharedResize::Scale` with `scale-fit`, `scale-xalign`, `scale-yalign`) or clipped
-  (`Clip`); live, or as a picture (`as-picture`). A transition begun in the middle of
+  (`Clip`); live, or as a picture (`picture`, see below). A transition begun in the middle of
   another turns the elements around from where they are drawn, with their speed.
   `SharedTransition::seek` puts the progress in the app's hands (its own gesture),
   `finish(commit, velocity)` lets it run on or back, `skip` ends it; `finished`, and the
@@ -42,6 +42,16 @@ bumps the patch version.
   The library still doesn't link libadwaita (the view is found by its type name), and
   a view whose pages don't slide is noticed (the elements then run on their own curve).
   With reduced motion libadwaita crossfades its pages and the elements fade with them.
+- `SharedElement:picture` (`SharedPicture`): `auto` (the default) flies live, and draws
+  content with text from a picture whenever the layer has one of the content exactly as
+  it is drawn now; `always` flies a picture from the start; `never` is always live. A
+  picture is kept for as long as the element's content isn't drawn again (any change of
+  the content, its size, the scale or the theme makes a new drawing, and the picture is
+  out of date at once), so the way back after a flight renders nothing; at most 64 MiB
+  of them per layer, the ones used longest ago dropped first. Pictures are taken where
+  they can't make a frame late: after a flight has landed, or on the way for 1.5 ms per
+  frame at most (the rest fly live until their turn), and the first one a renderer
+  makes (tens of milliseconds) while nothing moves.
 - `Preset::Navigation`: libadwaita's page transition spring (damping 1, stiffness 1000).
 - The `gallery` demo: a photo grid whose tiles open into a detail page and back, five
   shared elements each, on an `AdwNavigationView` (or, `SMTH_GALLERY_STACK`, a

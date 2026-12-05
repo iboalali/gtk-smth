@@ -48,7 +48,8 @@ changes per version in `CHANGELOG.md`.
   shared element transitions across a `GtkStack` and a `GtkRevealer` (drawn in the
   source's box in the first frame, the hole at the source, no layout on the way,
   interruption with speed, seeking and cancelling, targets that are late, sizeless or
-  postponed, pictures, keys, reduced motion and off; `gtk-smth/tests/shared.rs`) and
+  postponed, pictures kept while the content is the same and text flown from a warm
+  picture only, keys, reduced motion and off; `gtk-smth/tests/shared.rs`) and
   following a real `AdwNavigationView` (the progress is the page's in every frame, a
   turn, a postponed target, a third page mid-flight, right to left, a collapsed split
   view, the self-check, and what the follower assumes about libadwaita;
