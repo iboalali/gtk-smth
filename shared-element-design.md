@@ -496,6 +496,12 @@ frame, fps, element layouts per frame, for no shared element, `Element`/`Scale` 
 `Element`/`Scale` as picture, `Bounds` with the container transform, and five elements at
 once. Like the existing benchmarks, the numbers go into this document and the README.
 
+Measured (see [as built](#as-built) for each phase's numbers): one element and five
+are within the budget with the default picture policy; a container transform is within
+it with the GPU renderer by default (+0.0–0.3 ms; +0.2–0.5 with the `in` fade) and
+2 ms over with Cairo because of its shadow. The container transform is measured with
+the `mail` demo's `SMTH_BENCH`, not the gallery's.
+
 ## Risks
 
 - **libadwaita internals**: following the view relies on the slide being an allocation
@@ -577,7 +583,7 @@ condition, clippy and docs clean, and a commit series.
    view check. Demo: the gallery on a navigation view; the tour drives push/pop, and the
    remote-desktop swipe script (grown out of the spike's) drives the swipe. Tests: progress from the
    offset, cancel ends at the source, a libadwaita-behaviour test.
-3. **Container transform.** `Bounds` mode, fade and fit modes, progress ranges, rounded
+3. **Container transform** (done, see [as built](#as-built)). `Bounds` mode, fade and fit modes, progress ranges, rounded
    mask, scrim, shadow, container colour. Demo: a mail list row → message page, a
    compose button → editor page. Tests: the pure functions (fade, fit, ranges) by value,
    the drawing by node inspection.
@@ -635,7 +641,7 @@ Where what was built differs from the sketch above, and why.
   phase or an idle, never from inside a snapshot; a handler that puts the old screen
   back after a cancelled gesture does it before that frame is laid out and drawn, so no
   frame is without the element (the gallery's tour checks this on every painted frame).
-- **Not yet**: `mode` / `ContainerTransform` (phase 3), `resolve`, `set_fallback`
+- **Not yet**: `resolve`, `set_fallback`
   (phase 4), `register_bounds`, `element-hidden` (phase 5), and the speed of a source
   that is mid-animation in an `AnimatedContainer` (its drawn place is used, its speed
   isn't).
@@ -724,6 +730,68 @@ Where what was built differs from the sketch above, and why.
   ms with elements, 19.4–19.7 without, 17.9–18.2 as pictures: the frame rate is kept.
   The gap for text is noted in the to-do list (reuse a picture for the way back, or
   take it a frame ahead).
+**Phase 3** (2026-12-05):
+
+- **Openness, not progress.** Every part of the look (the box, the corners, the two
+  opacities, the scrim, the shadow) is a pure function of how far open the box is: 0
+  at the smaller end, 1 at the larger. A push runs it forwards and a pop backwards, a
+  swipe scrubs it, and the same `ProgressRanges` serve both ways. Material's own
+  transform has a second set of thresholds for the return; not built (the mirror is
+  what a swipe needs anyway: the fingers go back the way the box came).
+- **A turn in the middle** carries the openness and its speed like the box's four
+  values, so the fade doesn't start again and nothing jumps; then it joins the new
+  progress.
+- **Whose look**: the open end's `container` if that end is in `Bounds` mode,
+  otherwise the closed end's. One end in `Bounds` mode is enough.
+- **API as built.** `SharedElement:mode` (`SharedMode`), `:container` (the boxed
+  `ContainerTransform`, `#[non_exhaustive]` with `with_*` builders) and its parts as
+  properties of their own for `.ui` files (`fade-mode`, `fit-mode`, `scrim`,
+  `elevation`, `container-color`); `FadeMode`, `FitMode`, `ProgressRange`,
+  `ProgressRanges`. Different from the sketch: **one `radius` per element** instead of
+  a start and an end radius on the transform (each end knows its own corners, and the
+  same element can be either end); the shadow is **on or off** (`elevation`), a fixed
+  pair of outset shadows that fades in and out near both ends, not a start and end
+  elevation; the container colour is `color` / `container-color`. `set_scrim(None)`
+  from Rust needs the type written out (`None::<gdk::RGBA>`): use
+  `container().with_scrim(None)`.
+- **Motion.** The transition's curve is the transition's: following a navigation view
+  it is the view's spring; for an app's own transition
+  `ContainerTransform::material_curve()` gives Material's 300 ms on the emphasized
+  curve to `SharedTransition::set_curve`. No arc motion.
+- **A whole page as the open end, following a navigation view.** The comparison table
+  above says the layer doesn't draw pages; here it does. A navigation page has no
+  background of its own and the view clips the lower page at the upper one's edge, so
+  the box opened over a blank page sliding in. While such a transform runs, the layer
+  draws the lower page whole (`snapshot_child` of the view, under the scrim) and takes
+  the view's shade and edge shadow out (children of the view with the CSS names
+  `dimming` and `shadow`, their opacity set to 0 in every frame, because the view sets
+  it in every frame too, and put back at the end). `libadwaita_behaves_as_assumed`
+  pins both names. An element that is only part of a page leaves the slide alone.
+- **An app's own transition** needs the old screen to stay mapped to be seen under the
+  scrim: an overlay above it, not a stack page that replaces it. (A stack's hidden
+  page is drawn from its last recording as an end, but not as the background.)
+- **Reduced motion**: as before (nothing flies on a navigation view; an app's own
+  transition crossfades the two ends in place), no box, scrim or shadow.
+- **Pictures.** `Auto` in a container transform takes each end's picture the first
+  time the flight draws it (an end that is still invisible gets it a frame before it
+  shows), instead of after a frame of looking whether the content is steady; and the
+  renderer's first picture, the slow one, is made at rest of a container that is on
+  screen, so the first opening doesn't fly live either. Content that is drawn anew in
+  every frame gets one picture too many, then flies live as before.
+- **Budget** (`mail`, GPU renderer, four interleaved rounds, CPU per frame of a
+  navigation, the machine shared with a VM; without shared elements 2.31–2.43 ms):
+  the transform (`Through`, `Auto`) +0.01–0.33 ms (**within** 0.3, one round of four
+  at 0.33); `In`, both contents drawn all the way, +0.17–0.51 (**over** by up to
+  0.2); `Always` +0.14–0.34; `Never` +2.67–3.54 (**over**: two screens of text scaled
+  live); without scrim and shadow +0.29–0.50 (no cheaper: the GPU doesn't mind
+  them). Before pictures were taken at first sight `Auto` was +0.57–1.57. An app's
+  own transition: 2.16–2.32 ms a frame. Zero layouts of either content. **Cairo**
+  (three rounds): 9.45–10.12 ms against 7.19–7.87 without, +2.0–2.3 ms and **over**
+  "keeps the frame rate it has" on a machine that has none to spare: it is the blurred
+  shadow, drawn at a new size in every frame (without scrim and shadow 6.96–7.47, no
+  more than the navigation alone). Not fixed here: a shadow that costs nothing in
+  Cairo would be a picture of one stretched in nine pieces, which is what the to-do
+  list's low-end item says belongs in GTK. `elevation` off is the switch for it.
 - **For the upstream note** (facts, not a draft): there is no public progress of a
   navigation transition, no way to hold a push until the next page is ready, and a pop
   during a push restarts from the end of the push rather than from where the page is.

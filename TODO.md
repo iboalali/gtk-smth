@@ -1496,6 +1496,68 @@ this round, so not caused by it):
   - [ ] By hand on the ThinkPad (the headless shell has no touchpad or touchscreen):
         the touchpad swipe back in `gallery` (slowly, half way and back, a flick), the
         touchscreen edge swipe, and the same right to left (`SMTH_RTL=1`)
+  - [x] The container transform (phase 3 of the design, 2026-12-05):
+        `SharedElement:mode` (`bounds`), `:container` (`ContainerTransform`: `FadeMode`,
+        `FitMode`, scrim, shadow, colour, `ProgressRanges`), `:radius`,
+        `ContainerTransform::material_curve()`; the `mail` demo with its tour,
+        `demos/scripts/drive-mail.py` for a real swipe; tests in
+        `gtk-smth/src/container_transform.rs` (by value), `gtk-smth/tests/shared.rs`
+        (the render nodes the layer draws) and `demos/tests/shared_nav.rs`. Findings:
+    - Everything is a function of how far **open** the box is (0: the smaller end's
+      box, 1: the larger end's), not of the transition's progress: closing is opening
+      backwards without a second set of rules (Material has thresholds of its own for
+      the return), a swipe scrubs it, and the fade doesn't start again at a turn.
+    - A turn in the middle: the look goes on from the openness it had with its speed
+      (one more carried value next to the box's four), then joins the new progress.
+    - A navigation page has no background of its own (the view draws under it) and the
+      view clips the lower page at the upper page's edge. So a transform that is the
+      whole page, on a page that slides, showed a blank page moving behind the box.
+      Built: while such a transform runs the layer draws the lower page itself, whole,
+      under the scrim, and the view's shade and edge shadow (found by their CSS names,
+      `dimming`, `shadow`; pinned by `libadwaita_behaves_as_assumed`) are not drawn.
+      The view sets the shade's opacity again in every frame, so it is taken out in
+      every frame.
+    - GTK leaves a rounded clip out when its radius is 0 and it covers everything: at
+      the open end there is no clip node to find in a test.
+    - Corners: one `radius` per element (what its CSS draws at rest), going from the
+      one to the other over the `shape_mask` range. The shadow is fixed (two outset
+      shadows) and fades in and out near both ends.
+    - Text: two whole screens of it scaled live cost 2.7–3.5 ms a frame. So in a
+      container transform `auto` takes each end's picture when the flight first draws
+      it (an end that isn't seen yet a frame ahead), and a container on screen is what
+      the renderer makes its first picture of, at rest: the first opening is from
+      pictures too.
+    - An app's own transition over a `GtkStack` has no old screen to show under the
+      scrim (the stack unmaps it): show the new screen above the old one (an overlay),
+      as `mail` does with `SMTH_MAIL_EXPLICIT=1`.
+    - Reduced motion: on a navigation view nothing flies (the pages crossfade); an
+      app's own transition crossfades the two ends in place, no box.
+    - Tours: all of `mail`'s (navigation view and the app's own transitions, right to
+      left, reduced motion, Cairo, `picture` `always` and `never`, every fade mode
+      between them) and four real swipes (plain, right to left, reduced motion,
+      Cairo) pass idle and with a busy loop on every core; Cairo under that load 24
+      of 24.
+    - Cost against the budget (`mail`, GPU renderer, four interleaved rounds, CPU per
+      frame; the navigation without shared elements 2.3–2.4 ms): the transform
+      0.0–0.3 ms more (**within** the 0.3 for one element; before the pictures were
+      taken at first sight: 0.6–1.6), with both contents drawn all the way (`in`)
+      0.2–0.5 (**over** by up to 0.2), `always` 0.1–0.3, `never` 2.7–3.5 (**over**).
+      The app's own transition: 2.2–2.3 ms a frame (nothing to compare with: without
+      the element that switch has no frames). Cairo (three rounds): 9.5–10.1 ms
+      against 7.2–7.9 without, **2 ms over**: the blurred shadow, drawn at a new size
+      in every frame; without scrim and shadow 7.0–7.5. Still above 60 a second on
+      the reference laptop; on a slow machine turn `elevation` off.
+    - Not built: Material's arc motion, different thresholds for the way back, a
+      start and end elevation (the shadow is on or off).
+  - [ ] By hand on the ThinkPad: `mail` (touchpad swipe back slowly, half way and
+        back, a flick; the touchscreen edge swipe; `SMTH_RTL=1`; opening and going
+        back quickly in turn; `SMTH_MAIL_EXPLICIT=1`), and how the turn in the middle
+        looks on Material's motion (it is fast at its start, so a turn early on goes
+        on opening for a moment: about 0.4 of the way in the tour)
+  - [ ] The "double interruption": a third page pushed and popped quickly while a
+        container transform runs, and what is under the scrim after a turn in the
+        middle (the layer draws the lower page for the run that began the transform).
+        Not hit in the tours or tests; to look at after the touchpad test
   - [x] Text in flight costs 0.2–0.5 ms a frame per label, and a picture costs a
         rendering: keep a taken picture for the way back while the content hasn't
         changed, and don't take it where it makes a frame late (2026-12-05:
@@ -1530,8 +1592,8 @@ this round, so not caused by it):
           on a layer above both
     - [ ] Re-measure the target every frame (it may still be moving or revealing), and
           never re-wrap the flying text
-    - [ ] Container transform: an element (thumbnail, button, row) grows into a card,
-          dialog or detail page and shrinks back
+    - [x] Container transform: an element (thumbnail, button, row) grows into a card
+          or detail page and shrinks back (below; into a dialog comes with dialogs)
   - [x] Build it into the demo (a tile opening into a detail view and back): `gallery`
 
 ## Performance

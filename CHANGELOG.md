@@ -52,6 +52,34 @@ bumps the patch version.
   they can't make a frame late: after a flight has landed, or on the way for 1.5 ms per
   frame at most (the rest fly live until their turn), and the first one a renderer
   makes (tens of milliseconds) while nothing moves.
+- The container transform (phase 3 of the design): `SharedElement:mode` (`SharedMode`:
+  `element`, the default, or `bounds`). Between two ends of which at least one is in
+  `bounds` mode (a list row and the page it opens, a button and the editor it becomes),
+  one rounded box goes from the smaller end's box to the larger end's with both contents
+  in it, each scaled to the box (`FitMode`: by `width`, by `height`, or `auto`) and cut
+  off by it, the one fading into the other (`FadeMode`: `in`, `out`, `cross`,
+  `through`), above a scrim that darkens everything else and with a shadow around it,
+  on a colour of its own if it is given one. The look is a `ContainerTransform`
+  (`SharedElement:container`, the boxed type `SmthContainerTransform`, Material's
+  defaults; its parts are properties as well: `fade-mode`, `fit-mode`, `scrim`,
+  `elevation`, `container-color`), with `ProgressRanges` for the part of the way the
+  fade, the size and the corners take; the corners go from the one element's `radius`
+  to the other's. All of it is a function of how far open the box is, so closing is
+  opening in reverse, a swipe scrubs it, and a transition turned around in the middle
+  goes on from the look it has. For an app's own transitions
+  `ContainerTransform::material_curve()` is Material's motion (300 ms, emphasized) for
+  `SharedTransition::set_curve`, next to the default navigation spring. Following a
+  navigation view, a transform that is the whole page takes the place of the view's
+  slide: the page it opens from stays whole under the scrim (the view's own shade and
+  edge shadow are left out meanwhile), on a push, a pop and a swipe. Text in either
+  content is drawn from a picture from the first frame on (`picture` `auto`). Reduced
+  motion crossfades the two ends in place.
+- The `mail` demo: a list whose rows open into the message's page and a Compose button
+  that opens into the editor, both container transforms, on an `AdwNavigationView` or
+  (`SMTH_MAIL_EXPLICIT`) above the list with the app's own transitions on Material's
+  motion; with a scripted tour (`SMTH_MAIL`), a benchmark (`SMTH_BENCH`) and
+  `demos/scripts/drive-mail.py`, which swipes a message back with the headless shell's
+  remote desktop.
 - `Preset::Navigation`: libadwaita's page transition spring (damping 1, stiffness 1000).
 - The `gallery` demo: a photo grid whose tiles open into a detail page and back, five
   shared elements each, on an `AdwNavigationView` (or, `SMTH_GALLERY_STACK`, a

@@ -15,10 +15,10 @@ A Cargo workspace:
 
 | Path | What |
 |---|---|
-| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, `TabStripLayout`); children that fly from one container to another (`Departure`, `move_child_to`, `TransitionLayer` to draw them above every clip); shared element transitions between screens (`SharedElement`, `SharedTransition`) and children with expensive layout moved laid out once and scaled (`SizeMode::Scale`, `move-as-picture`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
-| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, a board whose cards fly between columns, a photo gallery with shared element transitions, a page of expensive children (long documents) with a mode switch, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
+| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, `TabStripLayout`); children that fly from one container to another (`Departure`, `move_child_to`, `TransitionLayer` to draw them above every clip); shared element transitions between screens (`SharedElement`, `SharedTransition`), container transforms among them (a row or a button opening into a page: `SharedMode::Bounds`, `ContainerTransform`), and children with expensive layout moved laid out once and scaled (`SizeMode::Scale`, `move-as-picture`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
+| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, a board whose cards fly between columns, a photo gallery with shared element transitions, a mail list whose rows open into pages (container transforms), a page of expensive children (long documents) with a mode switch, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
-| [shared-elements.md](shared-elements.md), [shared-element-design.md](shared-element-design.md) | Research for shared element transitions, and the design (a draft for review, not implemented yet) |
+| [shared-elements.md](shared-elements.md), [shared-element-design.md](shared-element-design.md) | Research for shared element transitions, and the design, with what was built and how it differs (phases 0 to 3: explicit transitions, following a navigation view, the container transform) |
 
 ## Using it in an app
 
@@ -298,8 +298,47 @@ wait for it (five elements: 0.4–0.6 ms more than no elements). With `picture` 
 five elements are 0.2–0.4 ms more. With the Cairo renderer the navigation costs the
 same with and without the elements (17–20 ms a frame).
 
-The `gallery` demo shows all of it; the design, and what is still to come (container
-transforms, lists, canvases, dialogs), is in
+**Container transforms.** A list row that opens into its page, or a button that becomes
+an editor, isn't one thing in two places: the two ends look nothing alike. Put both in
+`Bounds` mode and one rounded box goes from the row's box to the page's with both
+contents in it, the one fading into the other, above a scrim and with a shadow around
+it:
+
+```rust
+use gtk_smth::{ContainerTransform, FadeMode, SharedElement, SharedMode};
+
+let row = SharedElement::new("message-42");     // the row's card, in the list
+row.set_mode(SharedMode::Bounds);
+row.set_radius(12.0);                           // its corners, as its CSS draws them
+
+let page = SharedElement::new("message-42");    // around the whole page it opens
+page.set_mode(SharedMode::Bounds);
+page.set_container(ContainerTransform::default().with_fade(FadeMode::Through));
+
+nav_view.push(&message_page);                   // the row opens into the page
+```
+
+The look is the larger end's `container`: the fade (`in`, `out`, `cross`, `through`),
+how the contents are fitted into the box (by `width`, by `height`, `auto`), the scrim,
+the shadow, a colour of its own behind the contents, and the part of the way each of
+them takes (`ProgressRanges`); the defaults are Material's. All of it is a function of
+how far open the box is: a pop is the push in reverse, a swipe back scrubs it, and a
+turn in the middle goes on from the look it has. Following a navigation view, a
+transform that is the whole page takes the place of the view's slide (the list stays
+where it is under the scrim). For an app's own transitions
+(`begin_transition_for`), `ContainerTransform::material_curve()` is Material's motion,
+300 ms on the emphasized curve; the screen that opens has to be shown above the one it
+opens from (an overlay, not a stack page that replaces it) for the list to be seen
+under the scrim. Text in the two contents is drawn from pictures taken in the first
+frame. What it costs (the `mail` demo's benchmark, same machine, four interleaved
+rounds; the navigation without shared elements 2.3–2.4 ms a frame): 0.0–0.3 ms more,
+0.2–0.5 with both contents drawn all the way (`in`), and 2.7–3.5 ms more with
+`picture` `never` (two screens of text scaled live). With the Cairo renderer the
+shadow costs: 9.5–10.1 ms a frame against 7.2–7.9 without the transform, and 7.0–7.5
+with the scrim and the shadow left out.
+
+The `gallery` and `mail` demos show all of it; the design, and what is still to come
+(lists, canvases, dialogs), is in
 [shared-element-design.md](shared-element-design.md).
 
 ## Research

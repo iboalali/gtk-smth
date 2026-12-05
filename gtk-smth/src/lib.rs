@@ -134,8 +134,9 @@
 //! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthTabStripLayout`,
 //! `SmthTabGroup`, `SmthFastLabel`, `SmthTransitionLayer`,
 //! `SmthSharedElement`, `SmthSharedTransition`,
-//! `SmthListAnimator`, `SmthListAnimatorModel`, and the
-//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthSharedPicture`, `SmthTileLayoutKind`,
+//! `SmthListAnimator`, `SmthListAnimatorModel`, the boxed `SmthContainerTransform`, and the
+//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthSharedPicture`,
+//! `SmthSharedMode`, `SmthFadeMode`, `SmthFitMode`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
 //! a `.ui` file that names them. The CSS nodes are `animatedcontainer`,
 //! `animatedcontaineritem`, `listanimator`, `transitionlayer` and `sharedelement`.
