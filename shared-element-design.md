@@ -4,8 +4,8 @@ Drafted 2026-12-04, decided by the owner 2026-12-05 (see [Decisions](#decisions)
 in phases, see the [plan](#phased-plan) for what is done. The research
 behind it is in [shared-elements.md](shared-elements.md) (Android Views, Jetpack Compose,
 GTK 4.22 / libadwaita 1.9); the to-do item is in [TODO.md](TODO.md#animation-features).
-Two throwaway spikes checked the riskiest assumptions; their results are in
-[the last section](#spike-results) and quoted where they matter.
+Two throwaway spikes checked the riskiest assumptions before anything was built; their
+results are in [the last section](#spike-results) and quoted where they matter.
 
 ## In short
 
@@ -575,7 +575,7 @@ condition, clippy and docs clean, and a commit series.
 2. **Following `AdwNavigationView`** (done, see [as built](#as-built)). Push, pop, swipe (seek and cancel), interruption,
    right to left, reduced motion (crossfade, self-check), postpone with catch-up, split
    view check. Demo: the gallery on a navigation view; the tour drives push/pop, and the
-   remote-desktop swipe script (from the spike) drives the swipe. Tests: progress from the
+   remote-desktop swipe script (grown out of the spike's) drives the swipe. Tests: progress from the
    offset, cancel ends at the source, a libadwaita-behaviour test.
 3. **Container transform.** `Bounds` mode, fade and fit modes, progress ranges, rounded
    mask, scrim, shadow, container colour. Demo: a mail list row → message page, a
@@ -730,11 +730,17 @@ Where what was built differs from the sketch above, and why.
 
 ## Spike results
 
-Two throwaway experiments, kept under `demos/` and marked as such:
-[`demos/examples/spike_nav_follow.rs`](demos/examples/spike_nav_follow.rs) with the
-driver [`demos/scripts/spike-nav-swipe.py`](demos/scripts/spike-nav-swipe.py), and
-[`demos/examples/spike_dialog_layer.rs`](demos/examples/spike_dialog_layer.rs). Run in a
-headless GNOME Shell (1280 × 800, `GSETTINGS_BACKEND=memory`), libadwaita 1.9, GTK 4.22.
+Two throwaway experiments, run in a headless GNOME Shell (1280 × 800,
+`GSETTINGS_BACKEND=memory`), libadwaita 1.9, GTK 4.22. The one that followed the
+navigation view is gone now that phase 2 is built: what it found is pinned by
+`libadwaita_behaves_as_assumed` and the other tests in
+[`demos/tests/shared_nav.rs`](demos/tests/shared_nav.rs) (the mapped pages, the offsets
+of a push and a pop, the jump when a pop interrupts a push, the crossfade at reduced
+motion), and its real swipe is
+[`demos/scripts/drive-gallery.py`](demos/scripts/drive-gallery.py) on the `gallery`
+demo (let go early, and all the way). The one for dialogs is still there until phase 6
+replaces it:
+[`demos/examples/spike_dialog_layer.rs`](demos/examples/spike_dialog_layer.rs).
 
 **Following the navigation view** (a wrapper around an `AdwNavigationView` reads, in its
 snapshot, the detail page's offset and the hero's and the tile's bounds, and draws an
@@ -755,7 +761,7 @@ outline lerped from the tile to the hero by the derived progress):
   go: the offset runs back to 0 and `shown` fires on the detail page again, with no
   `popped`: a cancel is distinguishable.
 - The outline lerped by the derived progress sits where the measurements say in captures
-  mid-push and mid-swipe (`captures/spikes/`, not committed).
+  mid-push and mid-swipe.
 - Reduced motion (`gtk-interface-reduced-motion` asked for in the process): push and pop
   crossfade with offset 0 throughout (about 225 ms from `showing` to `shown`), so the
   progress can't be read; the swipe still slides with the fingers and stays readable.
