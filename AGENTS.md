@@ -70,7 +70,8 @@ changes per version in `CHANGELOG.md`.
   a turn and the focus after the return compared with stock
   (`demos/tests/shared_nav_lists.rs`), and boxes of a canvas (`register_bounds`,
   `element-hidden`: source and target, moved mid-flight, a place without a drawing,
-  cut off and dropped, interrupted; `gtk-smth/tests/shared_canvas.rs`; on a real
+  cut off and dropped, interrupted, the boxes' accessible objects;
+  `gtk-smth/tests/shared_canvas.rs`; on a real
   navigation view, checked on the pixels, turned around, taken away;
   `demos/tests/shared_canvas_nav.rs`). The widget tests need a display (they
   skip themselves without one) and fail on any GTK warning or critical.
@@ -103,7 +104,8 @@ changes per version in `CHANGELOG.md`.
   `demos/scripts/drive-mail.py` does the same to a container transform in `mail`, and
   `demos/scripts/drive-long-list.py` to a row's page in `long-list` (back into a row,
   or over the list's edge), and `demos/scripts/drive-springs.py` to a box's page in
-  `springs` (back into a box of the canvas).
+  `springs` (back into a box of the canvas), and `demos/scripts/check-springs-a11y.py`
+  checks the canvas's boxes over AT-SPI (the focus on the box after the return).
 - The library doesn't link libadwaita: `TransitionLayer` follows an `AdwNavigationView`
   by type name and properties (and leaves out the view's shade and edge shadow, found
   by their CSS names, while a container transform takes the place of a slide). Keep it that way; tests that need libadwaita live in

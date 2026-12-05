@@ -1629,10 +1629,12 @@ this round, so not caused by it):
         five (the CPU per frame is within the budget, GTK draws every refresh; the
         build before 2026-12-05's round shows the same). `mail` and `long-list` are at
         58–60. Check on real hardware first, then the rendering of the scaled photo
-  - [ ] Canvas items aren't accessible objects of their own: a screen reader hears the
-        canvas, not the box that opens. Look at giving `register_bounds` boxes (or the
-        app's canvas items) a `GtkAccessible` of their own, so the page's return can
-        point at it
+  - [x] Canvas boxes are accessible objects of their own (2026-12-06):
+        `SharedBounds::accessible` (role, label, bounds; `set_accessible_role`), and
+        the box a page closes into has the focus for a screen reader on the way back
+        (`set_current`, by itself for a flight). Tests: `shared_canvas.rs`
+        `accessible_boxes`; over AT-SPI `demos/scripts/check-springs-a11y.py`. The focus
+        is announced only with GTK 4.18 or later (looked up at run time)
   - [ ] With Cairo, a whole-page container transform (a canvas box's, as `mail`'s) is
         over the budget idle (+0.7–1.6 ms) and a miss with every core busy (33–40
         frames a second against 45–52). 2026-12-05: `TransitionLayer:software-effects`

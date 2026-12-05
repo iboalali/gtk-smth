@@ -8,6 +8,15 @@ bumps the patch version.
 
 ### Added
 
+- Accessible boxes on a canvas: each `SharedBounds` has an accessible object of its
+  own (`accessible()`, a child of the canvas through a group the library adds and
+  never shows), with a role (`set_accessible_role`, a button by default), its box as
+  its bounds, and whatever the app sets with GTK's accessible API (a label). The box a
+  flight starts from or goes to becomes the canvas's current one (`set_current`,
+  `is_current`): while the canvas has the keyboard focus, a screen reader is on that
+  box, so it announces the box the page closed into, as it does a row. The focus is
+  announced with GTK 4.18 or later.
+
 - `TransitionLayer:software-effects` (`SharedEffects`, `Full` by default, or `Light`):
   with GTK's Cairo renderer, `Light` keeps a container transform's shadow from frame
   to frame (blurred once per corner radius, on whole device pixels) instead of

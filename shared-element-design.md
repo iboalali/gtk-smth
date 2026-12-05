@@ -1147,7 +1147,8 @@ Where what was built differs from the sketch above, and why.
   focus; `AdwNavigationView` gives it back to the canvas on the way back (the tour
   checks it after every return, turned around included). Canvas items aren't
   accessible objects of their own (that is the app's); the demo labels the canvas,
-  describes what a click does, and opens a box with its number key.
+  describes what a click does, and opens a box with its number key. (Since
+  2026-12-06 each box has one: see "accessible boxes", below.)
 - **Tests.** `gtk-smth/tests/shared_canvas.rs` (6: the canvas as source and as target
   with `element-hidden` in order and a box moved mid-flight; a box as a container; a
   box without a drawing as a place; cut off by a scrolled window and dropped
@@ -1275,6 +1276,66 @@ of the navigation):
   Making that cheaper without changing the look means drawing what is under the
   scrim from a picture while it doesn't change (see the open question in TODO.md);
   not built here.
+
+**After phase 5: accessible boxes on a canvas** (2026-12-06): a box registered with
+`register_bounds` isn't a widget, so a screen reader heard only the canvas, and on the
+way back from a page it announced the canvas, not the box the page closed into (a row
+is announced). Each `SharedBounds` now has an accessible object of its own.
+
+- **API** (on `SharedBounds`): `accessible()` (a `gtk::Accessible`: the app gives it a
+  label, a description or states with GTK's accessible API, as for a widget),
+  `set_accessible_role` / `accessible_role` (`Button` by default: a box that opens
+  into a page), `set_current` / `is_current` (the box that has the focus for
+  assistive technology while the canvas has the keyboard focus; one per canvas). A box
+  a flight starts from or goes to becomes current by itself; an app that opens a box
+  without a flight (reduced motion, animations off) or moves the keyboard over its
+  items says which with `set_current` (the `springs` demo does on every open).
+- **How.** The object implements `GtkAccessible` (GTK 4.10's interface for accessible
+  objects that aren't widgets, so within the crate's 4.14): its role, its box as its
+  bounds (whole pixels around it, following `update`), `Focusable`, and `Focused`
+  while it is current and the canvas has the focus. A widget's accessible children are
+  its child widgets, and the canvas is the app's, so the canvas gets one child widget
+  of the library's, a group (`SmthSharedBoundsGroup`, role `Group`) that is never
+  shown, laid out or hit (its child-visible flag is off), whose accessible children are
+  the boxes in the order they were registered. It is added with a canvas's first box
+  and taken away with its last, or when the canvas is destroyed. The tree reads
+  canvas → group → Box 1, Box 2, …
+- **Deviations and what GTK forced:**
+  - GTK marks an unmapped widget hidden for assistive technology (the `hidden` state
+    set at `unmap` and at creation, cleared at `map`), and the group is never mapped:
+    it follows the canvas's mapped state instead, set on the canvas's `map` and
+    `unmap`.
+  - A widget's role is set again on its context when it is rooted, which GTK refuses
+    once the context is realized; naming an object's parent (`set_accessible_parent`)
+    realizes the contexts up the chain. So a box names its parent and next sibling
+    only once the group is in a window (until then the group and the boxes answer for
+    their children and siblings through the interface). Without this, a canvas on a
+    page that wasn't in a window yet gave a critical on rooting.
+  - The focus is announced with `gtk_accessible_update_platform_state`, public only
+    since GTK 4.18; the crate builds against 4.14, so it is looked up at run time
+    (`dlsym`, after `gtk::check_version(4, 18, 0)`). On an older GTK the boxes are in
+    the tree with their names, roles and bounds, and only the focus change isn't
+    announced (the state is still answered when asked).
+  - Changing a box's role makes its context again (GTK fixes a context's role once
+    realized, as for `AnimatedContainer`'s items); what the app set on the old one
+    (a label) has to be set again. Documented.
+  - `GtkDrawingArea`'s role is `generic`, which may not have a name (GTK follows ARIA's
+    "name prohibited"): the demo makes its canvas a `Group` to be named. Apps with a
+    canvas should do the same (or use another named role); the docs say so.
+- **Tests.** `gtk-smth/tests/shared_canvas.rs` `accessible_boxes`: one group under the
+  canvas (never shown, focused or hit; its bounds all of the canvas), the boxes in
+  order with their parent, role (default and set, changed once in the tree), label
+  (`gtk_test_accessible_check_property`), bounds (whole pixels, following `update`),
+  the current box after a flight and one at a time, taken away box by box, the group
+  gone with the last and back with a new one. Over AT-SPI,
+  `demos/scripts/check-springs-a11y.py` (in the headless session): the canvas, its
+  group, six buttons "Box 1" to "Box 6" inside the canvas's extents, focusable, and,
+  after going back with Alt+Left and with the page's back button pressed through
+  AT-SPI's action interface, box 3 focused (and only it) with the canvas: 21 checks,
+  passing with GL and Cairo, right to left, reduced motion (also right to left) and
+  animations off. One thing the headless shell needs: it never activates a window by
+  itself, and GTK reports no focus in an inactive window, so the script clicks on the
+  page's text first.
 
 ## Spike results
 
