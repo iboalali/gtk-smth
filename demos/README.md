@@ -198,7 +198,7 @@ To compare the two parts of the Pango change separately, switch one off with
 | `SMTH_LIST_TOUR=<file.mp4>` (`long-list`) | The tour of the rows that open into a page (shared elements in a list): opens a row and goes back into it, to the row the page went on to, over the list's bottom edge to a row that isn't built (nothing scrolled), with the list scrolled to the row (`Resolve::Reveal`), with `Resolve::Lost`, after the row was removed, after a sort, with the list scrolled away in the middle of the way back (over the top edge), open-back-open in quick turn, then the same in the grid and with rows that open as containers. Every step is checked on every painted frame (it flew from the row, it is drawn exactly once, where it went, no jump, nothing left hidden); ends with `checks: N ok, M failed`, exit status 1 if any failed. `-` for no video. Works with `GSK_RENDERER=cairo`, `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` and `SMTH_ANIMATIONS=0` (nothing flies then, and the checks say so), `SMTH_ANIMATE=0` (the stock list view), `SMTH_GRID=1`, `SMTH_OPEN=row`. |
 | `SMTH_OPEN_BENCH=<seconds>` (`long-list`) | Opens a row and goes back every 700 ms for that long, prints the CPU time per frame (by phase) of the frames in which the page is on its way, and quits. `SMTH_OPEN=number\|row\|off` picks what is shared (`off`: the same navigation without shared elements), `SMTH_OPEN_FAR=1` has the page go on to the row 1000 further before it goes back (over the edge, or with `SMTH_RETURN=reveal` to the row the list is scrolled to; `SMTH_RETURN=fade`: nothing flies), `SMTH_GRID=1` and `SMTH_ANIMATE=0` as above. |
 | `SMTH_SPRINGS_TOUR=<file.mp4>` (`springs`) | Opens a box of the canvas into its page and closes the page into it: at rest, with the boxes sent elsewhere while the page is open, moving on the way back, opened while they move, zoomed in, and turned around mid-push; every step checked on every painted frame (the flight's closed end where the box is in that frame, its box the container transform's at its openness, the box drawn once: by the canvas or by the layer), and the focus back on the canvas. `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs of the first opening and closing. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1`, `SMTH_ANIMATIONS=0` and `GSK_RENDERER=cairo`. |
-| `SMTH_SPRINGS_PROBE=1` (`springs`) | For [scripts/drive-springs.py](scripts/drive-springs.py): maximized, opens box 3, prints `probe: ready`, then checks every frame of each navigation transition it sees and prints how it ended. |
+| `SMTH_SPRINGS_PROBE=1` (`springs`) | For [scripts/drive-springs.py](scripts/drive-springs.py) and [scripts/check-springs-a11y.py](scripts/check-springs-a11y.py): maximized, focuses the canvas and opens box 3, prints `probe: ready`, then checks every frame of each navigation transition it sees and prints how it ended. |
 | `SMTH_OPEN_BENCH=<seconds>` (`springs`) | Opens a box and goes back every 700 ms, prints the CPU time per frame of the frames in which the page is on its way. `SMTH_CANVAS_BENCH=<seconds>` sends the boxes around every 700 ms instead, for the frames in which they move. `SMTH_SPRINGS_SHARED=0`: either without shared elements (nothing registered). |
 | `SMTH_LIST_PROBE=1` (`long-list`) | For `scripts/drive-long-list.py`: opens a row (with `SMTH_OPEN_FAR=1` the page then goes on to a row that isn't built), prints `probe: ready`, and checks every frame of each navigation that follows. |
 | `SMTH_ANIMATIONS=0` (`long-list`) | Turns GTK's animations off in this process (no setting is written). |
@@ -269,6 +269,17 @@ when it is swiped all the way. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` 
 `register_bounds` box) with the fingers, opens again when let go early, and lands in
 the box when swiped all the way; the canvas leaves the box out in every frame the
 layer draws it. Works with `SMTH_RTL=1` and `GSK_RENDERER=cairo`.
+
+[scripts/check-springs-a11y.py](scripts/check-springs-a11y.py) checks what a screen
+reader sees of the boxes of `springs`' canvas, over AT-SPI: the canvas, a group under
+it, six buttons "Box 1" to "Box 6" inside it, and, after going back from box 3's page
+with Alt+Left and with the back button pressed through AT-SPI, box 3 focused with the
+canvas. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1`, `SMTH_ANIMATIONS=0` and
+`GSK_RENDERER=cairo`:
+
+```sh
+demos/scripts/headless.sh demos/scripts/check-springs-a11y.py target/release/springs
+```
 
 [scripts/drive-long-list.py](scripts/drive-long-list.py) swipes back the page of a row
 of `long-list` (`SMTH_LIST_PROBE`): half way and back (the element returns to the

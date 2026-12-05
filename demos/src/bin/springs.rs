@@ -158,6 +158,8 @@ impl Canvas {
                     // A box that opens into a page: a container transform.
                     handle.element().set_mode(SharedMode::Bounds);
                     handle.element().set_radius(BOX_RADIUS);
+                    // For a screen reader: a button that opens box N's page.
+                    handle.accessible().update_property(&[gtk::accessible::Property::Label(&format!("Box {}", k + 1))]);
                     handle
                 })
                 .collect()
@@ -674,6 +676,11 @@ impl Demo {
         if self.shared {
             self.hero.set_shared_key(Some(box_key(k)));
         }
+        // The box the user is on when they come back (a flight makes it so as well, but
+        // with reduced motion or animations off nothing flies).
+        if let Some(handle) = self.canvas.handles.get(k) {
+            handle.set_current(true);
+        }
         self.nav.push(&self.page);
     }
 
@@ -729,7 +736,8 @@ fn build(app: &adw::Application) {
     let layer = TransitionLayer::new();
     gtk_smth_demos::toggles::software_effects_from_env(&layer);
 
-    let area = gtk::DrawingArea::builder().hexpand(true).vexpand(true).focusable(true).build();
+    // (A group, not the drawing area's generic role, which can't have a name.)
+    let area = gtk::DrawingArea::builder().hexpand(true).vexpand(true).focusable(true).accessible_role(gtk::AccessibleRole::Group).build();
     let status = gtk::Label::builder().xalign(0.0).margin_start(12).margin_end(12).margin_top(6).margin_bottom(6).build();
     status.add_css_class("dim-label");
     status.add_css_class("caption");
@@ -1678,6 +1686,8 @@ fn probe(window: &adw::ApplicationWindow, demo: &Rc<Demo>) {
     });
     let d = demo.clone();
     glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+        // (As a click on it or its number key would: the canvas has the focus.)
+        d.canvas.area.grab_focus();
         d.open(K);
         let d = d.clone();
         glib::timeout_add_local(Duration::from_millis(20), move || {
