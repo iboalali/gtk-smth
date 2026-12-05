@@ -763,6 +763,11 @@ impl SharedElement {
         imp.in_flight.set(in_flight);
         if imp.hidden.replace(hidden) != hidden {
             if imp.stand_in.borrow().is_some() {
+                // (A box that a flight starts from or goes to is the one the user is on,
+                // as a row that opens a page keeps the focus there for the way back.)
+                if hidden && let Some(accessible) = imp.stand_in.borrow().as_ref().map(|s| s.accessible.clone()) {
+                    accessible.set_current(true);
+                }
                 if let (Some(layer), Some(key)) = (imp.layer.upgrade(), imp.registered.borrow().clone()) {
                     layer.emit_by_name::<()>("element-hidden", &[&key, &hidden]);
                 }
@@ -974,6 +979,8 @@ pub(crate) struct StandIn {
     pub(crate) rect: Rect,
     /// In the box's coordinates (its top left corner at 0, 0).
     pub(crate) drawing: Option<gsk::RenderNode>,
+    /// What assistive technology sees of it.
+    pub(crate) accessible: crate::bounds_a11y::BoundsAccessible,
 }
 
 /// A box of a widget that draws itself (an item on a canvas, a bar of a chart) as one end
@@ -992,6 +999,32 @@ pub(crate) struct StandIn {
 ///
 /// Its look (`mode`, `radius`, the container transform, `resize` and the rest) is set on
 /// [`element`](Self::element), as on any element. Dropping the handle takes the box away.
+///
+/// **Accessibility.** A box isn't a widget, so it has an accessible object of its own
+/// ([`accessible`](Self::accessible)): a child of the widget for assistive technology,
+/// with its box as its bounds and a [role](Self::set_accessible_role) (a button unless
+/// the app says otherwise). Give it a label with GTK's accessible API, as for a widget:
+///
+/// ```no_run
+/// # fn f(shape: &gtk_smth::SharedBounds) {
+/// use gtk::prelude::*;
+/// shape.accessible().update_property(&[gtk::accessible::Property::Label("Shape 7")]);
+/// # }
+/// ```
+///
+/// While the widget has the keyboard focus, its [current](Self::set_current) box has it
+/// for assistive technology: what a screen reader announces when the focus comes back to
+/// the canvas from the page a box opened, as it announces the row a page opened from.
+/// A box that a flight starts from or goes to becomes the current one by itself; an app
+/// that moves the keyboard over its items (or opens one without a flight: reduced
+/// motion, animations off) says which one with `set_current`. For this the widget gets
+/// a child of the library's, which is never shown, laid out or drawn (it is the boxes'
+/// parent in the accessibility tree, in the order they were registered); it is there
+/// from the widget's first box to its last. Give the canvas a role that can have a
+/// name, if it has one: a `GtkDrawingArea`'s is generic, which assistive technology
+/// isn't told the name of (`accessible-role` `Group` when it is built, as in the
+/// `springs` demo). The focus is announced with GTK 4.18 or later; with an older GTK
+/// the boxes are there with their roles, names and bounds.
 #[must_use = "dropping it takes the box away"]
 pub struct SharedBounds {
     element: SharedElement,
@@ -1010,7 +1043,8 @@ impl SharedBounds {
         let element = SharedElement::unkeyed();
         // (Its drawing is the app's own picture of it: nothing to take one of.)
         element.set_picture(SharedPicture::Never);
-        element.imp().stand_in.replace(Some(StandIn { layer: layer.downgrade(), widget: widget.downgrade(), rect, drawing: drawing.cloned() }));
+        let accessible = crate::bounds_a11y::BoundsAccessible::new(widget, rect);
+        element.imp().stand_in.replace(Some(StandIn { layer: layer.downgrade(), widget: widget.downgrade(), rect, drawing: drawing.cloned(), accessible }));
         element.set_shared_key(Some(key));
         SharedBounds { element }
     }
@@ -1026,6 +1060,7 @@ impl SharedBounds {
         if let Some(stand_in) = self.element.imp().stand_in.borrow_mut().as_mut() {
             stand_in.rect = rect;
             stand_in.drawing = drawing.cloned();
+            stand_in.accessible.set_rect(rect);
         }
         // (A flight to or from it is drawn by the layer: it draws again. Otherwise the
         // canvas draws the box itself.)
@@ -1054,12 +1089,52 @@ impl SharedBounds {
     pub fn element(&self) -> &SharedElement {
         &self.element
     }
+
+    fn with_accessible<T>(&self, f: impl FnOnce(&crate::bounds_a11y::BoundsAccessible) -> T) -> T {
+        f(&self.element.imp().stand_in.borrow().as_ref().expect("a box stands in for its box").accessible)
+    }
+
+    /// Its accessible object: give it a label (and anything else assistive technology
+    /// should know) with GTK's accessible API (`update_property`, `update_state`,
+    /// `update_relation`), as for a widget. A child of the widget in the accessibility
+    /// tree, with the box as its bounds.
+    pub fn accessible(&self) -> gtk::Accessible {
+        self.with_accessible(|a| a.clone().upcast())
+    }
+
+    /// Its accessible role: [`gtk::AccessibleRole::Button`] unless set (a box that opens
+    /// into a page when it is activated). Set it before giving the box a label: GTK
+    /// fixes the role of an accessible object once it is on the bus, so a new role makes
+    /// a new one, and what was set on the old one is to be set again.
+    pub fn set_accessible_role(&self, role: gtk::AccessibleRole) {
+        self.with_accessible(|a| a.set_role(role));
+    }
+
+    /// See [`set_accessible_role`](Self::set_accessible_role).
+    pub fn accessible_role(&self) -> gtk::AccessibleRole {
+        self.with_accessible(|a| a.role())
+    }
+
+    /// Whether it is the widget's current box: the one that has the keyboard focus for
+    /// assistive technology while the widget has it (one box of a widget at a time; the
+    /// others stop being current). A box a flight starts from or goes to becomes current
+    /// by itself.
+    pub fn set_current(&self, current: bool) {
+        self.with_accessible(|a| a.set_current(current));
+    }
+
+    /// See [`set_current`](Self::set_current).
+    pub fn is_current(&self) -> bool {
+        self.with_accessible(|a| a.is_current())
+    }
 }
 
 impl Drop for SharedBounds {
     fn drop(&mut self) {
         self.element.imp().unregister();
-        self.element.imp().stand_in.take();
+        if let Some(stand_in) = self.element.imp().stand_in.take() {
+            stand_in.accessible.remove();
+        }
     }
 }
 

@@ -3,7 +3,9 @@
 //! and from a `SharedElement` on another `GtkStack` page), as one content and as a
 //! container transform; `element-hidden` while it flies and after; moved on the canvas
 //! in the middle of a flight; without a drawing (a place); in a scrolled window (cut
-//! off); interrupted; the handle dropped mid-flight; reduced motion and animations off.
+//! off); interrupted; the handle dropped mid-flight; reduced motion and animations off;
+//! the boxes' accessible objects (the tree under the canvas, role, label, bounds, the
+//! current box after a flight).
 //! GTK runs on the main thread, so this test has its own `main` (`harness = false`).
 //! Without a display it is skipped; it fails on any GTK warning or critical.
 
@@ -12,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gtk::{gdk, glib, graphene, gsk, prelude::*};
+use gtk::{gdk, glib, glib::translate::*, graphene, gsk, prelude::*};
 use gtk_smth::__private::FlightInfo;
 use gtk_smth::{Rect, SharedBounds, SharedElement, SharedKey, SharedMode, TransitionLayer};
 
@@ -323,6 +325,95 @@ fn reduced_motion_and_off() {
     s.window.destroy();
 }
 
+/// What GTK's test API says of `property` on `accessible` against `want` (`None`: as wanted).
+fn check_label(accessible: &gtk::Accessible, want: &str) -> Option<String> {
+    let want = std::ffi::CString::new(want).unwrap();
+    // SAFETY: a label property takes one string; the result is ours to free.
+    unsafe {
+        let message = gtk::ffi::gtk_test_accessible_check_property(accessible.to_glib_none().0, gtk::ffi::GTK_ACCESSIBLE_PROPERTY_LABEL, want.as_ptr());
+        (!message.is_null()).then(|| glib::GString::from_glib_full(message).to_string())
+    }
+}
+
+/// The accessible children of `accessible`, in order.
+fn children(accessible: &gtk::Accessible) -> Vec<gtk::Accessible> {
+    let mut out = Vec::new();
+    let mut next = accessible.first_accessible_child();
+    while let Some(child) = next {
+        next = child.next_accessible_sibling();
+        out.push(child);
+    }
+    out
+}
+
+/// The boxes of a canvas for assistive technology: one group under the canvas, a child
+/// per box in the order they were registered, a role, the label the app gave, its box as
+/// its bounds (following it when it moves), the current box after a flight, and all of
+/// it gone with the last box.
+fn accessible_boxes() {
+    let s = Scene::new();
+    let item = s.register(true);
+    let other = s.layer.register_bounds("other", &s.canvas, Rect::new(300.0, 40.0, 50.0, 30.5), None);
+    item.accessible().update_property(&[gtk::accessible::Property::Label("Red square")]);
+    other.set_accessible_role(gtk::AccessibleRole::Img);
+    assert_eq!(item.accessible_role(), gtk::AccessibleRole::Button, "a button unless told");
+    assert_eq!(other.accessible_role(), gtk::AccessibleRole::Img);
+
+    let canvas: gtk::Accessible = s.canvas.clone().upcast();
+    let groups = children(&canvas);
+    assert_eq!(groups.len(), 1, "one child of the canvas: {groups:?}");
+    let group = &groups[0];
+    assert_eq!(group.accessible_role(), gtk::AccessibleRole::Group);
+    let group_widget = group.downcast_ref::<gtk::Widget>().expect("a widget");
+    assert!(!group_widget.is_child_visible() && !group_widget.can_focus() && !group_widget.can_target(), "never shown, focused or hit");
+    assert_eq!(group.bounds(), Some((0, 0, s.canvas.width(), s.canvas.height())), "all of the canvas");
+    assert_eq!(children(group), [item.accessible(), other.accessible()], "the boxes, in order");
+    assert_eq!(item.accessible().accessible_parent().as_ref(), Some(group));
+    assert_eq!(item.accessible().accessible_role(), gtk::AccessibleRole::Button);
+    assert_eq!(other.accessible().accessible_role(), gtk::AccessibleRole::Img);
+    assert_eq!(check_label(&item.accessible(), "Red square"), None);
+    assert_eq!(item.accessible().bounds(), Some((80, 100, 64, 64)));
+    assert_eq!(other.accessible().bounds(), Some((300, 40, 50, 31)), "whole pixels around it");
+    // (The canvas draws nothing more for it.)
+    assert!(s.canvas.first_child().is_some_and(|c| c.upcast_ref::<gtk::Accessible>() == group) && s.canvas.first_child() == s.canvas.last_child());
+
+    // It follows the box.
+    let moved = Rect::new(120.0, 90.0, 64.0, 64.0);
+    s.item.set(moved);
+    item.update(moved, Some(&drawing(64.0)));
+    assert_eq!(item.accessible().bounds(), Some((120, 90, 64, 64)));
+
+    // The role can change once it is in the tree (its context is made again).
+    other.set_accessible_role(gtk::AccessibleRole::Button);
+    assert_eq!(other.accessible().accessible_role(), gtk::AccessibleRole::Button);
+    assert_eq!(children(group), [item.accessible(), other.accessible()]);
+
+    // A flight from a box makes it the current one; one at a time.
+    other.set_current(true);
+    assert!(other.is_current() && !item.is_current());
+    s.canvas.set_focusable(true);
+    s.canvas.grab_focus();
+    s.go("detail");
+    assert!(item.is_current() && !other.is_current(), "the box it opened from");
+    s.landed();
+    s.go("canvas");
+    s.landed();
+    s.canvas.grab_focus();
+    assert!(item.is_current(), "still the one the user is on");
+    assert!(s.canvas.is_focus(), "the canvas has the focus");
+
+    // Taken away: the box goes, then the group with the last one.
+    drop(item);
+    assert_eq!(children(group), [other.accessible()]);
+    drop(other);
+    assert!(s.canvas.first_child().is_none() && children(&canvas).is_empty(), "nothing left under the canvas");
+    // And back with a new box.
+    let again = s.register(false);
+    assert_eq!(children(&children(&canvas)[0]), [again.accessible()]);
+    drop(again);
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     LOGGED.lock().unwrap().clear();
     f();
@@ -347,12 +438,13 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 5] = [
+    let tests: [(&str, fn()); 6] = [
         ("the_canvas_as_source_and_target", the_canvas_as_source_and_target),
         ("a_canvas_box_as_a_container", a_canvas_box_as_a_container),
         ("a_box_without_a_drawing_is_a_place", a_box_without_a_drawing_is_a_place),
         ("scrolled_cut_off_and_dropped", scrolled_cut_off_and_dropped),
         ("interrupted", interrupted),
+        ("accessible_boxes", accessible_boxes),
     ];
     for (name, test) in tests {
         if only.as_ref().is_some_and(|o| o != name) {

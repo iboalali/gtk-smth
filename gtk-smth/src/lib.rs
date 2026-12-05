@@ -155,6 +155,7 @@
 mod a11y;
 mod animated_container;
 mod animated_container_item;
+mod bounds_a11y;
 mod channel;
 mod container_transform;
 mod departure;
