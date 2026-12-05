@@ -38,3 +38,7 @@ harness = false
 [[test]]
 name = "raster_cache"
 harness = false
+
+[[test]]
+name = "shared"
+harness = false
