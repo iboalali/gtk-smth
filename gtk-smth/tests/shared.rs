@@ -12,7 +12,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk::{glib, graphene, prelude::*, subclass::prelude::*};
-use gtk_smth::{Rect, ScaleFit, SharedElement, SharedKey, SharedResize, SharedTransition, TransitionLayer};
+use gtk_smth::{Rect, ScaleFit, SharedElement, SharedKey, SharedPicture, SharedResize, SharedTransition, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -639,10 +639,13 @@ fn clip_and_pictures() {
     s.stack.set_visible_child_name("grid");
     frames(&s.layer, 2);
 
-    // As a picture: a texture taken when it takes off.
-    s.hero.set_as_picture(true);
+    // Always a picture: a texture taken when it takes off.
+    s.hero.set_picture(SharedPicture::Always);
+    assert_eq!(s.hero.property::<SharedPicture>("picture"), SharedPicture::Always);
+    let (takes, _) = s.layer.shared_picture_counts();
     s.go("detail");
     assert!(s.flight().as_picture);
+    assert_eq!(s.layer.shared_picture_counts().0, takes + 1, "taken in the first frame");
     let before = s.hero_draws.get();
     for _ in 0..3 {
         area.queue_draw();
@@ -650,10 +653,204 @@ fn clip_and_pictures() {
     }
     let f = s.flight();
     assert_eq!(s.hero_draws.get(), before, "a picture: the content isn't drawn while it flies");
+    assert_eq!(s.layer.shared_picture_counts().0, takes + 1, "one picture for the flight");
     let shot = Shot::of(&s.layer);
     assert!(close(shot.bbox(is_red).expect("the picture"), f.rect, 3.0));
     s.landed();
     assert!(s.hero_draws.get() > before, "drawn live again when it has landed");
+    s.window.destroy();
+}
+
+/// A label with enough text to tell it from an empty box, at a fixed size.
+fn text_block(lines: usize) -> gtk::Label {
+    let text = vec!["The quick brown fox jumps over the lazy dog"; lines].join("\n");
+    gtk::Label::builder().label(text).xalign(0.0).build()
+}
+
+/// A stack with a small text tile and a large text hero under the key `text`.
+struct TextScene {
+    window: gtk::Window,
+    layer: TransitionLayer,
+    stack: gtk::Stack,
+    hero: SharedElement,
+    label: gtk::Label,
+}
+
+impl TextScene {
+    fn new(picture: SharedPicture) -> TextScene {
+        let layer = TransitionLayer::new();
+        let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::None).hexpand(true).vexpand(true).build();
+        let tile = SharedElement::new("text");
+        tile.set_child(Some(text_block(1)));
+        tile.set_halign(gtk::Align::Start);
+        tile.set_valign(gtk::Align::Start);
+        tile.set_picture(picture);
+        stack.add_named(&tile, Some("grid"));
+        let hero = SharedElement::new("text");
+        let label = text_block(6);
+        label.add_css_class("title-1");
+        hero.set_child(Some(label.clone()));
+        hero.set_halign(gtk::Align::Start);
+        hero.set_valign(gtk::Align::End);
+        hero.set_picture(picture);
+        stack.add_named(&hero, Some("detail"));
+        layer.set_child(Some(&stack));
+        let window = gtk::Window::builder().child(&layer).default_width(900).default_height(500).build();
+        window.present();
+        wait_for("shown", || tile.is_mapped() && tile.width() > 0);
+        frames(&layer, 2);
+        TextScene { window, layer, stack, hero, label }
+    }
+
+    fn go(&self, page: &str) {
+        self.layer.begin_transition();
+        self.stack.set_visible_child_name(page);
+        frames(&self.layer, 1);
+    }
+
+    fn flight(&self) -> gtk_smth::__private::FlightInfo {
+        let flights = self.layer.shared_flights();
+        assert_eq!(flights.len(), 1, "one flight: {flights:?}");
+        flights[0].clone()
+    }
+
+    /// Fly to `page` until it has landed; in how many frames it was a picture, of how many.
+    fn fly(&self, page: &str) -> (u32, u32) {
+        self.go(page);
+        let (mut pictures, mut all) = (0, 0);
+        while let Some(f) = self.layer.shared_flights().first() {
+            all += 1;
+            pictures += f.as_picture as u32;
+            frames(&self.layer, 1);
+        }
+        frames(&self.layer, 2);
+        (pictures, all)
+    }
+
+    fn takes(&self) -> u64 {
+        self.layer.shared_picture_counts().0
+    }
+}
+
+fn pictures_are_kept_while_the_content_is_the_same() {
+    // Always a picture: taken once, and kept for the way back and the next time, as
+    // long as the content isn't drawn again.
+    let s = TextScene::new(SharedPicture::Always);
+    // (An element that is always a picture gets the renderer ready while nothing moves.)
+    wait_for("the renderer's first picture", || s.takes() >= 1);
+    let (pictures, all) = s.fly("detail");
+    assert!(all >= 4 && pictures == all, "a picture from the first frame: {pictures} of {all}");
+    let takes = s.takes();
+    assert!(s.hero.has_picture());
+    let (pictures, all) = s.fly("grid");
+    assert_eq!(pictures, all, "and on the way back");
+    assert_eq!(s.takes(), takes, "the same picture: none taken for the way back");
+    let (_, hits) = s.layer.shared_picture_counts();
+    assert!(hits >= 1, "drawn from the one that was there");
+    // Shown again, the page is drawn again (GTK draws a widget anew when it is mapped):
+    // one picture for that, and again none for the way back.
+    s.fly("detail");
+    assert_eq!(s.takes(), takes + 1, "one for the page shown again");
+    s.fly("grid");
+    assert_eq!(s.takes(), takes + 1);
+
+    // The content changes: the picture is out of date, the next flight takes another.
+    s.fly("detail");
+    let takes = s.takes();
+    s.label.set_label("Something else altogether\nin two lines");
+    frames(&s.layer, 2);
+    s.fly("grid");
+    assert_eq!(s.takes(), takes + 1, "another picture after the content changed");
+    // Another size (the same text in a narrower box wraps): out of date too.
+    s.fly("detail");
+    let takes = s.takes();
+    s.label.set_wrap(true);
+    s.label.set_max_width_chars(12);
+    frames(&s.layer, 2);
+    s.fly("grid");
+    assert_eq!(s.takes(), takes + 1, "another picture at another size");
+    // A change in flight doesn't show before it lands (that is what `Always` asks for),
+    // and doesn't cost a picture either.
+    s.go("detail");
+    frames(&s.layer, 1);
+    let takes = s.takes();
+    s.label.set_label("Changed on the way");
+    frames(&s.layer, 2);
+    assert!(s.flight().as_picture);
+    assert_eq!(s.takes(), takes);
+    wait_for("landed", || s.layer.shared_flights().is_empty());
+    s.window.destroy();
+}
+
+fn text_flies_from_a_warm_picture_only() {
+    let s = TextScene::new(SharedPicture::Auto);
+    assert_eq!(s.hero.property::<SharedPicture>("picture"), SharedPicture::Auto);
+    // The first flight: no picture is there, and none is taken for it (the first one a
+    // renderer makes takes long). Live all the way.
+    let (pictures, all) = s.fly("detail");
+    assert!(all >= 4 && pictures == 0, "live: {pictures} of {all} frames from a picture");
+    // Landed: now, with nothing moving, the picture for the way back is taken.
+    wait_for("a picture of the landed text", || s.hero.has_picture());
+    let takes = s.takes();
+    assert!(takes >= 1);
+    let (pictures, all) = s.fly("grid");
+    assert_eq!(pictures, all, "the way back is drawn from it");
+    assert_eq!(s.takes(), takes, "and costs none");
+    // Shown again, the page is drawn again: no old picture of it. Live at first, and,
+    // now that the renderer has made pictures before, from a new one taken on the way
+    // once the content has stayed the same for a frame.
+    s.go("detail");
+    assert!(!s.flight().as_picture, "live in the first frame");
+    frames(&s.layer, 3);
+    assert!(s.flight().as_picture, "a picture taken on the way");
+    assert_eq!(s.takes(), takes + 1);
+    // It changes in the middle of the flight: live at once (never an old picture),
+    // then from a new one.
+    s.label.set_label("Changed on the way\nand still text");
+    frames(&s.layer, 1);
+    assert!(!s.flight().as_picture, "the change shows in the next frame, live");
+    frames(&s.layer, 3);
+    assert!(s.flight().as_picture, "a new picture once it is steady");
+    assert_eq!(s.takes(), takes + 2);
+    wait_for("landed", || s.layer.shared_flights().is_empty());
+    frames(&s.layer, 2);
+    s.fly("grid");
+
+    // Content that is drawn again in every frame is never worth one.
+    let takes = s.takes();
+    s.go("detail");
+    for _ in 0..4 {
+        s.label.queue_draw();
+        frames(&s.layer, 1);
+        assert!(!s.flight().as_picture);
+    }
+    assert_eq!(s.takes(), takes, "nothing taken of content that keeps changing");
+    wait_for("landed", || s.layer.shared_flights().is_empty());
+    frames(&s.layer, 2);
+    s.fly("grid");
+
+    // `Never`: live, whatever is there.
+    s.hero.set_picture(SharedPicture::Never);
+    assert!(!s.hero.has_picture());
+    let takes = s.takes();
+    let (pictures, _) = s.fly("detail");
+    assert_eq!(pictures, 0);
+    std::thread::sleep(Duration::from_millis(80));
+    frames(&s.layer, 2);
+    assert!(!s.hero.has_picture() && s.takes() == takes);
+    s.window.destroy();
+
+    // Content without text stays live with `Auto`: scaling a photo costs nothing.
+    let s = Scene::new(gtk::StackTransitionType::None);
+    let takes = s.layer.shared_picture_counts().0;
+    s.go("detail");
+    frames(&s.layer, 2);
+    assert!(!s.flight().as_picture);
+    s.landed();
+    std::thread::sleep(Duration::from_millis(80));
+    frames(&s.layer, 3);
+    assert!(!s.hero.has_picture());
+    assert_eq!(s.layer.shared_picture_counts().0, takes);
     s.window.destroy();
 }
 
@@ -777,6 +974,25 @@ fn reduced_motion_and_off() {
     settings.set_gtk_enable_animations(true);
 }
 
+fn a_picture_goes_with_the_theme() {
+    let s = TextScene::new(SharedPicture::Always);
+    s.fly("detail");
+    assert!(s.hero.has_picture());
+    // Another theme: the content is drawn again in its colours, so the picture of it
+    // is out of date and the way back takes a new one.
+    let settings = settings();
+    let dark = settings.is_gtk_application_prefer_dark_theme();
+    settings.set_gtk_application_prefer_dark_theme(!dark);
+    frames(&s.layer, 2);
+    let takes = s.takes();
+    let (pictures, all) = s.fly("grid");
+    assert_eq!(pictures, all);
+    assert_eq!(s.takes(), takes + 1, "a new one in the new theme");
+    settings.set_gtk_application_prefer_dark_theme(dark);
+    frames(&s.layer, 2);
+    s.window.destroy();
+}
+
 fn the_layer_going_away_lands_everything() {
     let s = Scene::new(gtk::StackTransitionType::None);
     let t = s.go("detail");
@@ -810,7 +1026,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 10] = [
+    let tests: [(&str, fn()); 12] = [
         ("flies_from_the_source_and_lands", flies_from_the_source_and_lands),
         ("back_through_a_stack_transition", back_through_a_stack_transition),
         ("scale_never_lays_out_on_the_way", scale_never_lays_out_on_the_way),
@@ -819,6 +1035,8 @@ fn main() {
         ("waits_for_targets", waits_for_targets),
         ("holes_and_sources_that_stay", holes_and_sources_that_stay),
         ("clip_and_pictures", clip_and_pictures),
+        ("pictures_are_kept_while_the_content_is_the_same", pictures_are_kept_while_the_content_is_the_same),
+        ("text_flies_from_a_warm_picture_only", text_flies_from_a_warm_picture_only),
         ("keys_and_opting_out", keys_and_opting_out),
         ("slow_first_frame_does_not_skip_the_start", slow_first_frame_does_not_skip_the_start),
     ];
@@ -832,7 +1050,11 @@ fn main() {
     }
     // These change the motion settings, which reloads the theme (a theme the test
     // session can't find complains then).
-    for (name, test) in [("the_layer_going_away_lands_everything", the_layer_going_away_lands_everything as fn()), ("reduced_motion_and_off", reduced_motion_and_off)] {
+    for (name, test) in [
+        ("the_layer_going_away_lands_everything", the_layer_going_away_lands_everything as fn()),
+        ("a_picture_goes_with_the_theme", a_picture_goes_with_the_theme),
+        ("reduced_motion_and_off", reduced_motion_and_off),
+    ] {
         if only.as_ref().is_some_and(|o| o != name) {
             continue;
         }
