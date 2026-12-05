@@ -3,8 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 
-use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
+use crate::container_transform::{ContainerTransform, FadeMode, FitMode, SharedMode};
 use crate::fit::ScaleFit;
 use crate::layout_manager::Rect;
 use crate::transition_layer::TransitionLayer;
@@ -172,6 +173,33 @@ mod imp {
         /// shows; in a list item template, bound to the list item's `item`).
         #[property(get, set = Self::set_key_item, nullable, explicit_notify)]
         pub(super) key_item: RefCell<Option<glib::Object>>,
+        /// How it flies: `element` (the default: one content moves and is scaled) or
+        /// `bounds` (the container transform: both ends' contents fade into each other
+        /// in one moving rounded box).
+        #[property(get, set = Self::set_mode, explicit_notify, builder(SharedMode::Element))]
+        pub(super) mode: Cell<SharedMode>,
+        /// The look of the container transform (`mode` `bounds`), as one value; its
+        /// common parts are properties of their own: `fade-mode`, `fit-mode`, `scrim`,
+        /// `elevation` and `container-color`.
+        #[property(get, set = Self::set_container, explicit_notify)]
+        /// How the two contents of the container transform fade into each other.
+        #[property(name = "fade-mode", get = |imp: &Self| imp.container.get().fade, set = Self::set_fade_mode, type = FadeMode, explicit_notify, builder(FadeMode::In))]
+        /// How the two contents of the container transform are scaled into the box.
+        #[property(name = "fit-mode", get = |imp: &Self| imp.container.get().fit, set = Self::set_fit_mode, type = FitMode, explicit_notify, builder(FitMode::Auto))]
+        /// What darkens everything behind the box of the container transform (32 %
+        /// black by default); unset for no scrim.
+        #[property(name = "scrim", get = |imp: &Self| imp.container.get().scrim, set = Self::set_scrim, type = Option<gdk::RGBA>, nullable, explicit_notify)]
+        /// Whether the box of the container transform has a shadow on the way (it has by
+        /// default).
+        #[property(name = "elevation", get = |imp: &Self| imp.container.get().elevation, set = Self::set_elevation, type = bool, default = true, explicit_notify)]
+        /// The background of the box of the container transform, under both contents
+        /// (none by default).
+        #[property(name = "container-color", get = |imp: &Self| imp.container.get().color, set = Self::set_container_color, type = Option<gdk::RGBA>, nullable, explicit_notify)]
+        pub(super) container: Cell<ContainerTransform>,
+        /// The corner radius of the element's box, in pixels: what the container
+        /// transform's box starts from, or ends with, at this end (0 by default).
+        #[property(get, set = Self::set_radius, minimum = 0.0, default = 0.0, explicit_notify)]
+        pub(super) radius: Cell<f64>,
         /// How the content is drawn in a box of another size while it flies.
         #[property(get, set = Self::set_resize, explicit_notify, builder(SharedResize::Scale))]
         pub(super) resize: Cell<SharedResize>,
@@ -227,6 +255,9 @@ mod imp {
                 child: RefCell::default(),
                 key: RefCell::default(),
                 key_item: RefCell::default(),
+                mode: Cell::new(SharedMode::Element),
+                container: Cell::new(ContainerTransform::default()),
+                radius: Cell::new(0.0),
                 resize: Cell::new(SharedResize::Scale),
                 scale_fit: Cell::new(ScaleFit::FillWidth),
                 scale_xalign: Cell::new(0.0),
@@ -365,6 +396,64 @@ mod imp {
             self.obj().notify_key_item();
         }
 
+        fn set_mode(&self, mode: SharedMode) {
+            if self.mode.replace(mode) != mode {
+                self.obj().notify_mode();
+            }
+        }
+
+        fn set_container(&self, container: ContainerTransform) {
+            let old = self.container.replace(container);
+            if old == container {
+                return;
+            }
+            let obj = self.obj();
+            let _freeze = obj.freeze_notify();
+            obj.notify_container();
+            if old.fade != container.fade {
+                obj.notify_fade_mode();
+            }
+            if old.fit != container.fit {
+                obj.notify_fit_mode();
+            }
+            if old.scrim != container.scrim {
+                obj.notify_scrim();
+            }
+            if old.elevation != container.elevation {
+                obj.notify_elevation();
+            }
+            if old.color != container.color {
+                obj.notify_container_color();
+            }
+        }
+
+        fn set_fade_mode(&self, fade: FadeMode) {
+            self.set_container(self.container.get().with_fade(fade));
+        }
+
+        fn set_fit_mode(&self, fit: FitMode) {
+            self.set_container(self.container.get().with_fit(fit));
+        }
+
+        fn set_scrim(&self, scrim: Option<gdk::RGBA>) {
+            self.set_container(self.container.get().with_scrim(scrim));
+        }
+
+        fn set_elevation(&self, elevation: bool) {
+            self.set_container(self.container.get().with_elevation(elevation));
+        }
+
+        fn set_container_color(&self, color: Option<gdk::RGBA>) {
+            self.set_container(self.container.get().with_color(color));
+        }
+
+        fn set_radius(&self, radius: f64) {
+            let radius = radius.max(0.0);
+            if self.radius.replace(radius) != radius {
+                self.obj().notify_radius();
+            }
+        }
+
         fn set_resize(&self, resize: SharedResize) {
             if self.resize.replace(resize) != resize {
                 self.obj().notify_resize();
@@ -484,6 +573,41 @@ glib::wrapper! {
     /// reduced motion nothing moves: the source fades out where it is while the target
     /// fades in where it is.
     ///
+    /// **The container transform.** Two ends that look different (a list row and the
+    /// page it opens, a button and the editor it becomes) set
+    /// [`mode`](Self::set_mode) to [`SharedMode::Bounds`]: one rounded box grows from
+    /// the smaller end's box to the larger end's with both contents in it, each scaled
+    /// to the box and cut off by it, the one fading into the other, above a scrim that
+    /// darkens the rest and with a shadow around it. One end in `Bounds` mode is
+    /// enough. The look is a [`ContainerTransform`] ([`container`](Self::set_container),
+    /// or its parts: [`fade-mode`](Self::set_fade_mode),
+    /// [`fit-mode`](Self::set_fit_mode), [`scrim`](Self::set_scrim),
+    /// [`elevation`](Self::set_elevation),
+    /// [`container-color`](Self::set_container_color)), taken from the larger end if
+    /// that is in `Bounds` mode and from the smaller one otherwise; the box's corners
+    /// go from the one element's [`radius`](Self::set_radius) to the other's. The
+    /// element's `resize` and `scale-fit` aren't used then. The way back is the way
+    /// there in reverse. Give the larger end a background of its own (or the transform
+    /// a colour): it covers the smaller one's content as it fades in.
+    ///
+    /// ```no_run
+    /// # use gtk::prelude::*;
+    /// # fn f(row_content: gtk::Box, page_content: gtk::Box) {
+    /// use gtk_smth::{FadeMode, SharedElement, SharedMode};
+    ///
+    /// // A row in the list…
+    /// let row = SharedElement::new("message-7");
+    /// row.set_child(Some(row_content));
+    /// row.set_mode(SharedMode::Bounds);
+    /// row.set_radius(12.0);
+    /// // …and the page it opens into.
+    /// let page = SharedElement::new("message-7");
+    /// page.set_child(Some(page_content));
+    /// page.set_mode(SharedMode::Bounds);
+    /// page.set_fade_mode(FadeMode::Through);
+    /// # }
+    /// ```
+    ///
     /// The content flies live: what changes in it on the way shows at once. Text is the
     /// exception that costs (every glyph is drawn again at each size), so content with
     /// text is drawn from a picture of it whenever the layer has one that is exactly up
@@ -571,6 +695,11 @@ impl SharedElement {
         let x = imp.scale_xalign.get();
         let x = if self.direction() == gtk::TextDirection::Rtl { 1.0 - x } else { x };
         ResizeSpec { resize: imp.resize.get(), fit: imp.scale_fit.get(), align: (x, imp.scale_yalign.get()) }
+    }
+
+    /// The look of its container transform, if it is in `bounds` mode.
+    pub(crate) fn container_look(&self) -> Option<ContainerTransform> {
+        (self.imp().mode.get() == SharedMode::Bounds).then(|| self.imp().container.get())
     }
 
     /// Start or stop being part of a flight: `hidden` draws nothing in place.

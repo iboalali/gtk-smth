@@ -155,6 +155,7 @@ mod a11y;
 mod animated_container;
 mod animated_container_item;
 mod channel;
+mod container_transform;
 mod departure;
 mod drag_return;
 mod driver;
@@ -181,6 +182,7 @@ mod transition_layer;
 
 pub use animated_container::{AnimatedContainer, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
+pub use container_transform::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, SharedMode};
 pub use departure::Departure;
 pub use drag_return::DragReturn;
 pub use fast_label::FastLabel;
@@ -224,6 +226,10 @@ pub fn init() {
     SharedTransition::static_type();
     SharedResize::static_type();
     SharedPicture::static_type();
+    SharedMode::static_type();
+    FadeMode::static_type();
+    FitMode::static_type();
+    ContainerTransform::static_type();
     SizeMode::static_type();
     ScaleFit::static_type();
     TileLayoutKind::static_type();

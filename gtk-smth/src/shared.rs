@@ -33,15 +33,23 @@
 //! it, and with its speed, and springs that difference away on the transition's curve.
 //! With the same spring as the progress that is exactly a spring from the drawn box to
 //! the target with the old velocity.
+//!
+//! **The container transform.** A flight between ends in `Bounds` mode draws both ends'
+//! contents in one rounded box, with a scrim under it and a shadow around it
+//! ([`ContainerTransform`], which has the maths). Its box is the transform's instead of
+//! the plain one between the two ends, plus the same carry. Its look is a function of
+//! the flight's *mix*: how much it looks like its target, which is the progress plus a
+//! carry of its own, so a flight that takes over a key half open starts half open.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use glib::subclass::Signal;
-use gtk::{gdk, glib, graphene, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use crate::channel::Channel;
+use crate::container_transform::ContainerTransform;
 use crate::flight::BoxChannels;
 use crate::layout_manager::Rect;
 use crate::motion::{self, AnimationClock, Curve, MotionLevel, Preset};
@@ -114,6 +122,9 @@ struct Capture {
     /// A picture of that content, if the element had one, and its `picture`.
     picture: Option<Content>,
     policy: SharedPicture,
+    /// The look of its container transform (`Bounds` mode) and its corner radius.
+    container: Option<ContainerTransform>,
+    radius: f64,
 }
 
 /// A key that was in flight when the transition began: where it was drawn, how fast it
@@ -126,6 +137,12 @@ struct Interrupted {
     spec: ResizeSpec,
     target: glib::WeakRef<SharedElement>,
     target_rect: Rect,
+    /// The look and the corner radius of the end it was flying to.
+    container: Option<ContainerTransform>,
+    radius: f64,
+    /// How much it looked like that end, and how fast that changed.
+    mix: f64,
+    mix_velocity: f64,
 }
 
 mod imp {
@@ -355,6 +372,10 @@ struct End {
     picture: Option<Content>,
     /// Its element's `picture` as of when it was last there.
     policy: SharedPicture,
+    /// The look of its container transform if it is in `Bounds` mode, and its corner
+    /// radius.
+    container: Option<ContainerTransform>,
+    radius: f64,
     /// The navigation page it is on and that page's view: its box is its resting place,
     /// with the page's slide taken out (unless the element rides its page).
     page: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>,
@@ -368,7 +389,18 @@ fn page_offset(page: &gtk::Widget, view: &gtk::Widget) -> (f64, f64) {
 
 impl End {
     fn of(element: &SharedElement, rect: Rect) -> Self {
-        End { element: element.downgrade(), rect, content: None, spec: element.resize_spec(), live: true, picture: None, policy: element.picture(), page: None }
+        End {
+            element: element.downgrade(),
+            rect,
+            content: None,
+            spec: element.resize_spec(),
+            live: true,
+            picture: None,
+            policy: element.picture(),
+            container: element.container_look(),
+            radius: element.radius(),
+            page: None,
+        }
     }
 
     /// An element on a navigation page, measured now.
@@ -399,6 +431,8 @@ impl End {
             Some((element, rect)) => {
                 self.rect = self.at_rest(&element, rect);
                 self.spec = element.resize_spec();
+                self.container = element.container_look();
+                self.radius = element.radius();
             }
             None => self.live = false,
         }
@@ -433,9 +467,18 @@ struct Flight {
     stage: Stage,
     /// Reduced motion: both ends fade in place instead of one content moving.
     crossfade: bool,
-    /// Taken over from another flight: where the element was drawn and its speed.
-    adopt: Option<(Rect, [f64; 4])>,
+    /// Taken over from another flight (or from itself, when what drives it changed):
+    /// what it goes on from.
+    adopt: Option<Adopt>,
     carry: Option<BoxChannels>,
+    /// The container transform it draws (the ends are in `Bounds` mode); `None`: one
+    /// content, moved and scaled.
+    container: Option<ContainerTransform>,
+    /// How much it looks like its target (0: all source, 1: all target), in this frame
+    /// and in the one before (with the clock's time): the progress, plus a carry.
+    mix: Option<(f64, f64)>,
+    mix_before: Option<(f64, f64)>,
+    mix_carry: Option<Channel>,
     /// Where it is drawn in this frame and was in the one before (with the clock's time).
     drawn: Option<(Rect, f64)>,
     before: Option<(Rect, f64)>,
@@ -443,14 +486,89 @@ struct Flight {
     /// Which end's content is drawn while it moves.
     content_from_target: bool,
     /// The picture it flies as (`SharedPicture::Always`): the same one all the way.
-    frozen: Option<Content>,
+    /// (The source's and the target's: a container transform draws both.)
+    frozen: [Option<Content>; 2],
     /// Whether the last frame drew it from a picture.
     from_picture: bool,
     /// What it drew last (for a flight that takes over).
     last_content: Option<(Content, ResizeSpec)>,
 }
 
+/// What a flight goes on from: where it was drawn and how fast it moved, how much it
+/// looked like its target and how fast that changed.
+#[derive(Clone, Copy, Debug)]
+struct Adopt {
+    rect: Rect,
+    velocity: [f64; 4],
+    mix: f64,
+    mix_velocity: f64,
+}
+
 impl Flight {
+    fn new(key: SharedKey, transition: SharedTransition, source: End, target: Option<End>, adopt: Option<Adopt>) -> Flight {
+        Flight {
+            key,
+            transition,
+            source,
+            target,
+            stage: Stage::Waiting,
+            crossfade: false,
+            adopt,
+            carry: None,
+            container: None,
+            mix: None,
+            mix_before: None,
+            mix_carry: None,
+            drawn: None,
+            before: None,
+            progress: 0.0,
+            content_from_target: true,
+            frozen: [None, None],
+            from_picture: false,
+            last_content: None,
+        }
+    }
+
+    /// Where it is drawn (before its first frame: at its source).
+    fn drawn_rect(&self) -> Rect {
+        self.drawn.map_or(self.source.rect, |(r, _)| r)
+    }
+
+    fn mix_now(&self) -> f64 {
+        self.mix.map_or(0.0, |(m, _)| m)
+    }
+
+    fn mix_velocity(&self) -> f64 {
+        match (self.mix, self.mix_before) {
+            (Some((a, ta)), Some((b, tb))) if ta - tb > 1e-4 => (a - b) / (ta - tb),
+            _ => 0.0,
+        }
+    }
+
+    /// What it would go on from now.
+    fn adoption(&self) -> Adopt {
+        Adopt { rect: self.drawn_rect(), velocity: self.velocity(), mix: self.mix_now(), mix_velocity: self.mix_velocity() }
+    }
+
+    /// How far open a container transform is when it looks `mix` like its target: the
+    /// larger end is the open one.
+    fn openness(&self, mix: f64) -> f64 {
+        if self.content_from_target { mix } else { 1.0 - mix }
+    }
+
+    /// Where `progress` alone puts it: between its two ends, on the container
+    /// transform's way if it draws one.
+    fn base(&self, progress: f64) -> Rect {
+        let Some(target) = self.target.as_ref() else { return self.source.rect };
+        match &self.container {
+            Some(look) => {
+                let (closed, open) = if self.content_from_target { (self.source.rect, target.rect) } else { (target.rect, self.source.rect) };
+                look.bounds(closed, open, self.openness(progress))
+            }
+            None => lerp(self.source.rect, target.rect, progress),
+        }
+    }
+
     fn velocity(&self) -> [f64; 4] {
         match (self.drawn, self.before) {
             (Some((a, ta)), Some((b, tb))) if ta - tb > 1e-4 => {
@@ -502,6 +620,10 @@ pub struct FlightInfo {
     pub crossfade: bool,
     /// Drawn from a picture in the last frame.
     pub as_picture: bool,
+    /// A container transform (`Bounds` mode), and how far open it is (0: the smaller
+    /// end, 1: the larger).
+    pub bounds: bool,
+    pub openness: f64,
 }
 
 /// The shared element state of one layer.
@@ -856,8 +978,8 @@ impl Shared {
     /// drives its progress changed).
     fn rebase(&mut self, transition: &SharedTransition) {
         for flight in self.flights.iter_mut().filter(|f| &f.transition == transition && f.stage == Stage::Flying) {
-            if let Some((drawn, _)) = flight.drawn {
-                flight.adopt = Some((drawn, flight.velocity()));
+            if flight.drawn.is_some() {
+                flight.adopt = Some(flight.adoption());
             }
         }
     }
@@ -865,6 +987,7 @@ impl Shared {
     fn drop_carries(&mut self, transition: &SharedTransition) {
         for flight in self.flights.iter_mut().filter(|f| &f.transition == transition) {
             flight.carry = None;
+            flight.mix_carry = None;
             flight.adopt = None;
         }
     }
@@ -874,7 +997,7 @@ impl Shared {
             .iter()
             .map(|f| FlightInfo {
                 key: f.key.clone(),
-                rect: f.drawn.map_or(f.source.rect, |(r, _)| r),
+                rect: f.drawn_rect(),
                 source: f.source.rect,
                 target: f.target.as_ref().map(|t| t.rect),
                 progress: f.progress,
@@ -885,6 +1008,8 @@ impl Shared {
                 },
                 crossfade: f.crossfade,
                 as_picture: f.from_picture,
+                bounds: f.container.is_some() && !f.crossfade,
+                openness: f.openness(f.mix_now().clamp(0.0, 1.0)),
             })
             .collect()
     }
@@ -1039,7 +1164,17 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
                     let content = element.record();
                     let policy = element.picture();
                     let picture = content.as_ref().filter(|_| policy != SharedPicture::Never).and_then(|c| element.warm_picture(c));
-                    captured.push(Capture { key: key.clone(), element: element.downgrade(), rect, content, spec: element.resize_spec(), picture, policy });
+                    captured.push(Capture {
+                        key: key.clone(),
+                        element: element.downgrade(),
+                        rect,
+                        content,
+                        spec: element.resize_spec(),
+                        picture,
+                        policy,
+                        container: element.container_look(),
+                        radius: element.radius(),
+                    });
                 }
             }
         }
@@ -1055,12 +1190,16 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
                 };
                 Some(Interrupted {
                     key: f.key.clone(),
-                    drawn: f.drawn.map_or(f.source.rect, |(r, _)| r),
+                    drawn: f.drawn_rect(),
                     velocity: f.velocity(),
                     content,
                     spec,
                     target: target.element.clone(),
                     target_rect: target.rect,
+                    container: target.container,
+                    radius: target.radius,
+                    mix: f.mix_now(),
+                    mix_velocity: f.mix_velocity(),
                 })
             })
             .collect();
@@ -1101,8 +1240,22 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             let target = there.iter().filter(incoming).find(|e| Some(*e) != leaving.as_ref()).cloned();
             let rect = before.iter().find(|c| c.element.upgrade() == leaving && leaving.is_some()).map_or(old.target_rect, |c| c.rect);
             // (What it drew last is what it goes on with, picture or not.)
-            let source = End { element: old.target.clone(), rect, content: old.content.clone(), spec: old.spec, live: false, picture: None, policy: SharedPicture::Never, page: None };
-            (Some(source), Some((old.drawn, old.velocity)), target)
+            let source = End {
+                element: old.target.clone(),
+                rect,
+                content: old.content.clone(),
+                spec: old.spec,
+                live: false,
+                picture: None,
+                policy: SharedPicture::Never,
+                container: old.container,
+                radius: old.radius,
+                page: None,
+            };
+            // (Its new source is what it was flying to: it looks like its new target
+            // as much as it didn't look like the old one.)
+            let adopt = Adopt { rect: old.drawn, velocity: old.velocity, mix: 1.0 - old.mix, mix_velocity: -old.mix_velocity };
+            (Some(source), Some(adopt), target)
         } else {
             let gone = |c: &&&Capture| c.element.upgrade().is_none_or(|e| !there.contains(&e) || is_outgoing(&e, layer));
             let new_target = there.iter().filter(incoming).find(|e| !was_captured(e)).cloned();
@@ -1123,7 +1276,18 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                 // Still shown (a stack's own transition keeps the old page mapped):
                 // measured on. What was captured is its content from then on otherwise.
                 let live = c.element.upgrade().is_some_and(|e| e.is_placed());
-                End { element: c.element.clone(), rect: c.rect, content: c.content.clone(), spec: c.spec, live, picture: c.picture.clone(), policy: c.policy, page: None }
+                End {
+                    element: c.element.clone(),
+                    rect: c.rect,
+                    content: c.content.clone(),
+                    spec: c.spec,
+                    live,
+                    picture: c.picture.clone(),
+                    policy: c.policy,
+                    container: c.container,
+                    radius: c.radius,
+                    page: None,
+                }
             });
             (source, None, target)
         };
@@ -1143,23 +1307,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             let rect = e.bounds_in(layer).unwrap_or(source.rect);
             End::of(&e, rect)
         });
-        let flight = Flight {
-            key: key.clone(),
-            transition: transition.clone(),
-            source,
-            target,
-            stage: Stage::Waiting,
-            crossfade: false,
-            adopt,
-            carry: None,
-            drawn: None,
-            before: None,
-            progress: 0.0,
-            content_from_target: true,
-            frozen: None,
-            from_picture: false,
-            last_content: None,
-        };
+        let flight = Flight::new(key.clone(), transition.clone(), source, target, adopt);
         flight.hold();
         shared.flights.push(flight);
         flying.push(key);
@@ -1251,24 +1399,28 @@ pub(crate) fn frame(layer: &TransitionLayer) {
         }
         let progress = flight.transition.progress_at(now);
         flight.progress = progress;
-        let rect = match (flight.stage, flight.target.as_ref()) {
-            (Stage::Flying, Some(target)) => {
-                let base = lerp(flight.source.rect, target.rect, progress);
-                if let Some((drawn, velocity)) = flight.adopt.take() {
-                    let curve = flight.transition.curve();
-                    flight.carry = Some(BoxChannels::moving(curve, now, Rect::default(), minus(drawn, base), velocity));
-                }
-                match &flight.carry {
-                    Some(carry) => plus(base, carry.rect_at(now)),
-                    None => base,
-                }
+        let (rect, mix) = if flight.stage == Stage::Flying && flight.target.is_some() {
+            let base = flight.base(progress);
+            if let Some(adopt) = flight.adopt.take() {
+                let curve = flight.transition.curve();
+                flight.carry = Some(BoxChannels::moving(curve, now, Rect::default(), minus(adopt.rect, base), adopt.velocity));
+                // (The look never overshoots: a fade has nowhere to go beyond its end.)
+                flight.mix_carry = Some(Channel::moving(curve.for_fading(), now, 0.0, (adopt.mix - progress) * UNITS, adopt.mix_velocity * UNITS));
             }
-            _ => flight.adopt.map_or(flight.source.rect, |(drawn, _)| drawn),
+            let rect = match &flight.carry {
+                Some(carry) => plus(base, carry.rect_at(now)),
+                None => base,
+            };
+            (rect, progress + flight.mix_carry.as_ref().map_or(0.0, |c| c.value(now) / UNITS))
+        } else {
+            flight.adopt.map_or((flight.source.rect, 0.0), |a| (a.rect, a.mix))
         };
         if flight.drawn.is_none_or(|(_, t)| t != now) {
             flight.before = flight.drawn;
+            flight.mix_before = flight.mix;
         }
         flight.drawn = Some((rect, now));
+        flight.mix = Some((mix, now));
     }
 }
 
@@ -1347,15 +1499,16 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
         // that isn't where the page's progress would put it now goes on from where it
         // was, with its speed.
         for flight in shared.flights.iter_mut().filter(|f| f.transition == run.transition && f.stage == Stage::Flying) {
-            let (Some((drawn, at)), Some(target)) = (flight.drawn, flight.target.as_ref()) else { continue };
+            let (Some((drawn, at)), Some(_)) = (flight.drawn, flight.target.as_ref()) else { continue };
             let velocity = flight.velocity();
             let dt = (now - at).max(0.0);
             let step = Rect::new(velocity[0] * dt, velocity[1] * dt, velocity[2] * dt, velocity[3] * dt);
             let expected = plus(drawn, step);
-            let jump = minus(lerp(flight.source.rect, target.rect, progress), expected);
+            let jump = minus(flight.base(progress), expected);
             let largest = |r: Rect| r.x.abs().max(r.y.abs()).max(r.w.abs()).max(r.h.abs());
             if largest(jump) > 6.0 + 0.5 * largest(step) {
-                flight.adopt = Some((expected, velocity));
+                let mix_velocity = flight.mix_velocity();
+                flight.adopt = Some(Adopt { rect: expected, velocity, mix: flight.mix_now() + mix_velocity * dt, mix_velocity });
             }
         }
     }
@@ -1396,8 +1549,8 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &NavRun, view: &g
         }
     }
     for (key, low, up) in pairs {
-        let ((source, source_page), (target, target_page)) = if run.to_upper { ((low, &run.lower), (up, &run.upper)) } else { ((up, &run.upper), (low, &run.lower)) };
-        let Some(source) = End::on_page(&source, layer, source_page, view) else { continue };
+        let ((from, source_page), (target, target_page)) = if run.to_upper { ((low, &run.lower), (up, &run.upper)) } else { ((up, &run.upper), (low, &run.lower)) };
+        let Some(source) = End::on_page(&from, layer, source_page, view) else { continue };
         // A target that isn't laid out yet is waited for (measured when it takes off).
         let mut target_end = End::of(&target, source.rect);
         target_end.page = Some((target_page.downgrade(), view.downgrade()));
@@ -1406,25 +1559,19 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &NavRun, view: &g
         let adopt = shared.take_flight(&key).map(|old| {
             // (The transition it is taken from didn't get this element to its target.)
             old.transition.imp().committed.set(false);
-            (old.drawn.map_or(old.source.rect, |(r, _)| r), old.velocity())
+            // How much it looks like its new target: what it flew to before is where it
+            // comes from now (the view turned around), or it goes on the same way.
+            let mut adopt = old.adoption();
+            if old.target.as_ref().is_some_and(|t| t.element.upgrade().as_ref() == Some(&from)) {
+                adopt.mix = 1.0 - adopt.mix;
+                adopt.mix_velocity = -adopt.mix_velocity;
+            } else if old.source.element.upgrade().as_ref() != Some(&from) {
+                adopt.mix = 0.0;
+                adopt.mix_velocity = 0.0;
+            }
+            adopt
         });
-        let flight = Flight {
-            key: key.clone(),
-            transition: run.transition.clone(),
-            source,
-            target: Some(target_end),
-            stage: Stage::Waiting,
-            crossfade: false,
-            adopt,
-            carry: None,
-            drawn: None,
-            before: None,
-            progress: 0.0,
-            content_from_target: true,
-            frozen: None,
-            from_picture: false,
-            last_content: None,
-        };
+        let flight = Flight::new(key.clone(), run.transition.clone(), source, Some(target_end), adopt);
         flight.hold();
         shared.flights.push(flight);
         run.transition.imp().keys.borrow_mut().push(key);
@@ -1498,11 +1645,15 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
     // One content is drawn on the way: the larger end's, so nothing is scaled up.
     let area = |r: Rect| r.w * r.h;
     flight.content_from_target = area(target.rect) >= area(flight.source.rect);
+    // A container transform if either end asks for one; the look is the open (larger)
+    // end's if it has one.
+    let (open, closed) = if flight.content_from_target { (&*target, &flight.source) } else { (&flight.source, &*target) };
+    flight.container = open.container.or(closed.container);
     // Held at the source until now: it catches up from there. (Not when it follows a
     // navigation view and takes off in the first frame: the view's first frame is
     // already a step in, and the element is in step with the page from the start.)
     if flight.adopt.is_none() && (flight.drawn.is_some() || !flight.transition.imp().followed.get()) {
-        flight.adopt = Some((flight.drawn.map_or(flight.source.rect, |(r, _)| r), [0.0; 4]));
+        flight.adopt = Some(Adopt { rect: flight.drawn_rect(), velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0 });
     }
     flight.hold();
 }
@@ -1579,6 +1730,11 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
     pictures.new_frame();
     for flight in flights.iter_mut() {
         let Some((rect, _)) = flight.drawn else { continue };
+        let look = flight.container.filter(|_| flight.stage == Stage::Flying && !flight.crossfade && flight.target.is_some());
+        if let Some(look) = look {
+            draw_container(snapshot, flight, &look, rect, &bounds, pictures, layer);
+            continue;
+        }
         match flight.stage {
             Stage::Waiting | Stage::Fading(_) => {
                 // Held at the source, drawn by the layer only when the element doesn't
@@ -1616,7 +1772,8 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
                 let end = if flight.content_from_target { flight.target.as_mut() } else { Some(&mut flight.source) };
                 let Some(end) = end else { continue };
                 let spec = end.spec;
-                if let Some((content, picture)) = flown(end, &mut flight.frozen, pictures, layer) {
+                let frozen = &mut flight.frozen[flight.content_from_target as usize];
+                if let Some((content, picture)) = flown(end, frozen, pictures, layer) {
                     draw_content(snapshot, &content, spec, rect);
                     flight.last_content = Some((content, spec));
                     flight.from_picture = picture;
@@ -1625,6 +1782,78 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
         }
     }
     snapshot.pop();
+}
+
+/// The shadow under a container transform's box: a soft wide one and a tight one
+/// (offset down, blur radius, opacity), like the ones libadwaita lifts its cards and
+/// dialogs with.
+const SHADOWS: [(f32, f32, f32); 2] = [(6.0, 24.0, 0.18), (1.0, 4.0, 0.14)];
+
+/// One flight in `Bounds` mode: the container transform (see [`ContainerTransform`]).
+/// From below: the scrim over the whole layer, the box's shadow, and in the box's
+/// rounded outline its colour and the two ends' contents, each scaled to the box.
+fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &ContainerTransform, rect: Rect, layer_bounds: &graphene::Rect, pictures: &mut Pictures, layer: &TransitionLayer) {
+    let opens = flight.content_from_target;
+    let openness = flight.openness(flight.mix_now()).clamp(0.0, 1.0);
+    let Flight { source, target: Some(target), frozen, .. } = flight else { return };
+    let [frozen_source, frozen_target] = frozen;
+    let (closed, open) = if opens { ((source, frozen_source), (&mut *target, frozen_target)) } else { ((&mut *target, frozen_target), (source, frozen_source)) };
+    if let Some(scrim) = look.scrim_at(openness) {
+        snapshot.append_color(&scrim, layer_bounds);
+    }
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return;
+    }
+    let radius = look.radius(closed.0.radius, open.0.radius, openness).min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+    let outline = gsk::RoundedRect::from_rect(to_graphene(rect), radius as f32);
+    let lift = look.lift(openness) as f32;
+    if lift > 0.0 {
+        for (down, blur, opacity) in SHADOWS {
+            snapshot.append_outset_shadow(&outline, &gdk::RGBA::new(0.0, 0.0, 0.0, opacity * lift), 0.0, down, 0.0, blur);
+        }
+    }
+    let fit = look.fit.resolve((closed.0.rect.w, closed.0.rect.h), (open.0.rect.w, open.0.rect.h));
+    let (closed_opacity, open_opacity) = look.opacities(openness);
+    snapshot.push_rounded_clip(&outline);
+    if let Some(color) = look.color {
+        snapshot.append_color(&color, &to_graphene(rect));
+    }
+    let mut from_picture = false;
+    let mut one = |(end, frozen): (&mut End, &mut Option<Content>), opacity: f64| {
+        if opacity <= 0.0 {
+            // Not seen now; recorded all the same, for a flight that takes over.
+            end.record();
+            return;
+        }
+        let Some((content, picture)) = flown(end, frozen, pictures, layer) else { return };
+        from_picture |= picture;
+        let (node, size) = &content;
+        let (scale, x, y) = fit.place(*size, rect);
+        if opacity < 1.0 {
+            snapshot.push_opacity(opacity);
+        }
+        snapshot.save();
+        snapshot.translate(&graphene::Point::new(x as f32, y as f32));
+        if (scale - 1.0).abs() > 1e-6 {
+            snapshot.scale(scale as f32, scale as f32);
+        }
+        snapshot.append_node(node);
+        snapshot.restore();
+        if opacity < 1.0 {
+            snapshot.pop();
+        }
+    };
+    if look.fade.open_on_top() {
+        one(closed, closed_opacity);
+        one(open, open_opacity);
+    } else {
+        one(open, open_opacity);
+        one(closed, closed_opacity);
+    }
+    snapshot.pop();
+    flight.from_picture = from_picture;
+    // A flight that takes over comes from this one's target, with that end's content.
+    flight.last_content = flight.target.as_ref().and_then(|t| Some((t.content.clone()?, t.spec)));
 }
 
 /// Once per frame while anything shared is going on: time moves, what has landed is
@@ -1640,20 +1869,26 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
             let done = match f.stage {
                 Stage::Waiting => false,
                 Stage::Fading(since) => now - since >= LOST_FADE,
-                Stage::Flying => f.transition.settled_at(now) && f.carry.as_ref().is_none_or(|c| c.is_settled(now)) && f.adopt.is_none(),
+                Stage::Flying => {
+                    f.transition.settled_at(now) && f.carry.as_ref().is_none_or(|c| c.is_settled(now)) && f.mix_carry.as_ref().is_none_or(|c| c.is_settled(now)) && f.adopt.is_none()
+                }
             };
             if done {
                 f.release();
                 // Content with text that flew live and is still shown: a picture of it,
                 // taken now that it has landed, is there for the way back.
-                let end = if f.content_from_target { f.target.as_ref() } else { Some(&f.source) };
-                if f.stage == Stage::Flying
-                    && !f.crossfade
-                    && let Some(element) = end.filter(|e| e.live).and_then(|e| e.element.upgrade())
-                    && element.picture() == SharedPicture::Auto
-                    && element.is_mapped()
-                {
-                    pictures.warm_later(&element);
+                // (A container transform drew both ends.)
+                let larger = if f.content_from_target { f.target.as_ref() } else { Some(&f.source) };
+                let smaller = if f.content_from_target { Some(&f.source) } else { f.target.as_ref() };
+                for end in [larger, smaller.filter(|_| f.container.is_some())] {
+                    if f.stage == Stage::Flying
+                        && !f.crossfade
+                        && let Some(element) = end.filter(|e| e.live).and_then(|e| e.element.upgrade())
+                        && element.picture() == SharedPicture::Auto
+                        && element.is_mapped()
+                    {
+                        pictures.warm_later(&element);
+                    }
                 }
             }
             !done
