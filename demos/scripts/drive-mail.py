@@ -19,6 +19,14 @@ import gi
 gi.require_version('Gio', '2.0')
 from gi.repository import Gio, GLib
 
+# This moves the pointer of the session it runs in, so it runs in the test session only
+# (demos/scripts/headless.sh sets SMTH_TEST_SESSION to its own Wayland display), never on
+# the desktop.
+session = os.environ.get('SMTH_TEST_SESSION')
+if not session or os.environ.get('WAYLAND_DISPLAY') != session:
+    sys.exit('drive-mail.py: not in the test session; run it as\n'
+             '  demos/scripts/headless.sh demos/scripts/drive-mail.py ...')
+
 binary = sys.argv[1]
 rtl = bool(os.environ.get('SMTH_RTL'))
 env = dict(os.environ, SMTH_MAIL_PROBE='1')
