@@ -69,6 +69,10 @@ const LOST_FADE: f64 = 0.15;
 /// it the ones used longest ago are dropped (64 MiB: a dozen full-window pictures).
 const PICTURES_MAX: usize = 64 << 20;
 
+/// How much further open (or closed) a container transform's end is looked at for a
+/// picture before it shows: a few frames of a navigation.
+const SOON: f64 = 0.12;
+
 /// How long one frame of a flight may spend taking pictures before the rest wait for
 /// the next frame (seconds; one is always taken).
 const TAKE_BUDGET: f64 = 0.0015;
@@ -848,7 +852,7 @@ impl Pictures {
 
     /// A picture of a recording whose element is gone, rendered with `layer`'s renderer.
     fn take_of(&mut self, layer: &TransitionLayer, content: &Content) -> Option<Content> {
-        let (node, size) = content;
+        let (node, size) = (&content.node, &content.size);
         let scale = layer.native()?.surface()?.scale();
         if size.0 * scale > PICTURE_MAX || size.1 * scale > PICTURE_MAX {
             return None;
@@ -860,9 +864,7 @@ impl Pictures {
         let picture = picture?;
         self.takes += 1;
         self.primed = true;
-        let snapshot = gtk::Snapshot::new();
-        picture.snapshot(&snapshot);
-        Some((snapshot.to_node()?, *size))
+        Some(Content::of_picture(picture, *size))
     }
 
     /// `element` is one to make the renderer's first picture of, when nothing moves.
@@ -901,7 +903,7 @@ fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, l
     let always = policy == SharedPicture::Always;
     let picture = match &element {
         Some(element) => {
-            let steady = element.steady(&live.0);
+            let steady = element.steady(&live.node);
             match element.warm_picture(&live) {
                 Some(picture) => {
                     pictures.hits += 1;
@@ -912,7 +914,7 @@ fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, l
                 // on the way only if that can't make a frame late (the renderer has done
                 // it before, this frame has time left) and the content isn't drawn anew
                 // every frame.
-                None if (always || (pictures.primed && (steady || eager) && element.has_text(&live.0))) && pictures.may_take() => pictures.take(element, &live),
+                None if (always || (pictures.primed && (steady || eager) && element.has_text(&live.node))) && pictures.may_take() => pictures.take(element, &live),
                 None => None,
             }
         }
@@ -924,7 +926,7 @@ fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, l
                     pictures.hits += 1;
                     Some(picture)
                 }
-                None if (always || (pictures.primed && draws_text(&live.0, 0))) && pictures.may_take() => pictures.take_of(layer, &live),
+                None if (always || (pictures.primed && draws_text(&live.node, 0))) && pictures.may_take() => pictures.take_of(layer, &live),
                 None => None,
             };
             // (Asked once: a recording that doesn't change has nothing new to say.)
@@ -1980,9 +1982,67 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
     flight.hold();
 }
 
-/// Content of size `content.1` drawn into `rect` by `spec`.
-fn draw_content(snapshot: &gtk::Snapshot, content: &Content, spec: ResizeSpec, rect: Rect) {
-    let (node, size) = content;
+/// Whether content of `size` scaled by `(sx, sy)` is drawn within half a device pixel
+/// of its own size, on a grid of `device` pixels per unit.
+fn at_its_size(sx: f64, sy: f64, size: (f64, f64), device: f64) -> bool {
+    (sx - 1.0).abs() * size.0 * device < 0.5 && (sy - 1.0).abs() * size.1 * device < 0.5
+}
+
+/// Append `content` with its top left corner at `(x, y)`, scaled by `(sx, sy)`, at
+/// `opacity`. With software rendering (`grid`: device pixels per unit), content drawn
+/// at its size (within half a device pixel) is drawn at its size on whole pixels (as a
+/// moving child's cached image is), and a picture drawn smaller from its copy of the
+/// right size (see [`Raster`](crate::picture::Raster)).
+#[allow(clippy::too_many_arguments)]
+fn append_scaled(snapshot: &gtk::Snapshot, content: &Content, x: f64, y: f64, sx: f64, sy: f64, opacity: f64, grid: Option<f64>) {
+    if opacity <= 0.0 {
+        return;
+    }
+    let whole = grid.filter(|&device| at_its_size(sx, sy, content.size, device));
+    let (x, y, sx, sy) = match whole {
+        Some(device) => ((x * device).round() / device, (y * device).round() / device, 1.0, 1.0),
+        None => (x, y, sx, sy),
+    };
+    let scaled = (sx - 1.0).abs() > 1e-6 || (sy - 1.0).abs() > 1e-6;
+    let smaller = content.raster.as_ref().zip(grid).filter(|_| scaled).and_then(|(raster, device)| raster.scaled_node(sx * device, sy * device));
+    if opacity < 1.0 {
+        snapshot.push_opacity(opacity);
+    }
+    snapshot.save();
+    snapshot.translate(&graphene::Point::new(x as f32, y as f32));
+    if scaled {
+        snapshot.scale(sx as f32, sy as f32);
+    }
+    snapshot.append_node(smaller.as_ref().unwrap_or(&content.node));
+    snapshot.restore();
+    if opacity < 1.0 {
+        snapshot.pop();
+    }
+}
+
+/// With software rendering (`grid`), an end whose content is drawn at its size
+/// (`scale` says how much content of a size is scaled) is drawn live, on whole pixels:
+/// that is what GTK draws of it when nothing moves, it costs what drawing it in place
+/// costs, and no picture is rendered for it, nor copied in every frame (the Cairo
+/// renderer copies a texture before it draws it). Not an end that flies as a picture
+/// (`always`, or one that is frozen already). Its content then, else `None`.
+fn drawn_live(end: &mut End, frozen: &Option<Content>, grid: Option<f64>, scale: impl Fn((f64, f64)) -> (f64, f64)) -> Option<Content> {
+    let device = grid?;
+    if frozen.is_some() {
+        return None;
+    }
+    let policy = end.element.upgrade().filter(|_| end.live).map_or(end.policy, |e| e.picture());
+    if policy == SharedPicture::Always {
+        return None;
+    }
+    let live = end.record()?;
+    let (sx, sy) = scale(live.size);
+    at_its_size(sx, sy, live.size, device).then_some(live)
+}
+
+/// Content of size `content.size` drawn into `rect` by `spec`, at `opacity`.
+fn draw_content(snapshot: &gtk::Snapshot, content: &Content, spec: ResizeSpec, rect: Rect, opacity: f64, grid: Option<f64>) {
+    let size = &content.size;
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
     }
@@ -1994,10 +2054,7 @@ fn draw_content(snapshot: &gtk::Snapshot, content: &Content, spec: ResizeSpec, r
             if clip {
                 snapshot.push_clip(&to_graphene(rect));
             }
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(x as f32, y as f32));
-            snapshot.append_node(node);
-            snapshot.restore();
+            append_scaled(snapshot, content, x, y, 1.0, 1.0, opacity, grid);
             if clip {
                 snapshot.pop();
             }
@@ -2008,13 +2065,8 @@ fn draw_content(snapshot: &gtk::Snapshot, content: &Content, spec: ResizeSpec, r
             if clip {
                 snapshot.push_clip(&to_graphene(rect));
             }
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new((rect.x + fitted.dx) as f32, (rect.y + fitted.dy) as f32));
-            if !fitted.is_identity() {
-                snapshot.scale(fitted.sx as f32, fitted.sy as f32);
-            }
-            snapshot.append_node(node);
-            snapshot.restore();
+            let (sx, sy) = if fitted.is_identity() { (1.0, 1.0) } else { (fitted.sx, fitted.sy) };
+            append_scaled(snapshot, content, rect.x + fitted.dx, rect.y + fitted.dy, sx, sy, opacity, grid);
             if clip {
                 snapshot.pop();
             }
@@ -2023,18 +2075,9 @@ fn draw_content(snapshot: &gtk::Snapshot, content: &Content, spec: ResizeSpec, r
 }
 
 /// Content drawn where its element is (stretched if a transform above it scales it).
-fn draw_in_place(snapshot: &gtk::Snapshot, content: &Content, rect: Rect, opacity: f64) {
-    if opacity <= 0.0 {
-        return;
-    }
+fn draw_in_place(snapshot: &gtk::Snapshot, content: &Content, rect: Rect, opacity: f64, grid: Option<f64>) {
     let spec = ResizeSpec { resize: SharedResize::Scale, fit: crate::fit::ScaleFit::Fill, align: (0.0, 0.0) };
-    if opacity < 1.0 {
-        snapshot.push_opacity(opacity);
-    }
-    draw_content(snapshot, content, spec, rect);
-    if opacity < 1.0 {
-        snapshot.pop();
-    }
+    draw_content(snapshot, content, spec, rect, opacity, grid);
 }
 
 /// The last step of the layer's snapshot: the flights, above the content.
@@ -2060,6 +2103,8 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
     }
     let layer_rect = Rect::new(0.0, 0.0, layer.width() as f64, layer.height() as f64);
     let rise = imp.fallback.get().rise();
+    // (Software rendering on whole device pixels: shadows the cheaper way.)
+    let grid = crate::software::grid(layer.upcast_ref());
     for flight in flights.iter_mut() {
         let Some((rect, _)) = flight.drawn else { continue };
         // One that has nothing to fly to any more goes on, a little larger and fainter
@@ -2082,12 +2127,12 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
             snapshot.push_opacity(1.0 - gone);
         }
         if let Some(look) = look {
-            draw_container(snapshot, flight, &look, rect, &bounds, clip, pictures, layer);
+            draw_container(snapshot, flight, &look, rect, &bounds, clip, pictures, layer, grid);
         } else {
             if let Some(clip) = clip {
                 snapshot.push_clip(&to_graphene(clip));
             }
-            draw_plain(snapshot, flight, rect, pictures, layer);
+            draw_plain(snapshot, flight, rect, pictures, layer, grid);
             if clip.is_some() {
                 snapshot.pop();
             }
@@ -2101,7 +2146,7 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
 
 /// One flight that isn't a container transform: held at its source, crossfading in
 /// place, or one content moved and scaled.
-fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, pictures: &mut Pictures, layer: &TransitionLayer) {
+fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, pictures: &mut Pictures, layer: &TransitionLayer, grid: Option<f64>) {
     match flight.stage {
         Stage::Waiting | Stage::Fading(_) => {
             // Held at the source, drawn by the layer only when the element doesn't
@@ -2112,7 +2157,7 @@ fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, picture
             }
             let spec = flight.source.spec;
             if let Some(content) = flight.source.record() {
-                draw_in_place(snapshot, &content, rect, 1.0);
+                draw_in_place(snapshot, &content, rect, 1.0, grid);
                 flight.last_content = Some((content, spec));
             }
         }
@@ -2120,13 +2165,13 @@ fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, picture
             let p = flight.progress.clamp(0.0, 1.0);
             let source_rect = flight.source.rect;
             if let Some(content) = flight.source.record() {
-                draw_in_place(snapshot, &content, source_rect, 1.0 - p);
+                draw_in_place(snapshot, &content, source_rect, 1.0 - p, grid);
             }
             if let Some(target) = flight.target.as_mut() {
                 let target_rect = target.rect;
                 let spec = target.spec;
                 if let Some(content) = target.record() {
-                    draw_in_place(snapshot, &content, target_rect, p);
+                    draw_in_place(snapshot, &content, target_rect, p, grid);
                     flight.last_content = Some((content, spec));
                 }
             }
@@ -2136,8 +2181,15 @@ fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, picture
             let Some(end) = end else { return };
             let spec = end.spec;
             let frozen = &mut flight.frozen[flight.content_from_target as usize];
-            if let Some((content, picture)) = flown(end, frozen, pictures, layer, false) {
-                draw_content(snapshot, &content, spec, rect);
+            let live = drawn_live(end, frozen, grid, |size| match spec.resize {
+                SharedResize::Clip => (1.0, 1.0),
+                _ => {
+                    let fitted = spec.fit.place(size, (rect.w, rect.h), spec.align);
+                    (fitted.sx, fitted.sy)
+                }
+            });
+            if let Some((content, picture)) = live.map(|live| (live, false)).or_else(|| flown(end, frozen, pictures, layer, false)) {
+                draw_content(snapshot, &content, spec, rect, 1.0, grid);
                 flight.last_content = Some((content, spec));
                 flight.from_picture = picture;
             }
@@ -2187,8 +2239,20 @@ const SHADOWS: [(f32, f32, f32); 2] = [(6.0, 24.0, 0.18), (1.0, 4.0, 0.14)];
 /// One flight in `Bounds` mode: the container transform (see [`ContainerTransform`]).
 /// From below: the scrim over the whole layer, the box's shadow, and in the box's
 /// rounded outline its colour and the two ends' contents, each scaled to the box.
+/// `grid`: the layer is drawn by the Cairo renderer on whole device pixels, this many
+/// per unit.
 #[allow(clippy::too_many_arguments)]
-fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &ContainerTransform, rect: Rect, layer_bounds: &graphene::Rect, clip: Option<Rect>, pictures: &mut Pictures, layer: &TransitionLayer) {
+fn draw_container(
+    snapshot: &gtk::Snapshot,
+    flight: &mut Flight,
+    look: &ContainerTransform,
+    rect: Rect,
+    layer_bounds: &graphene::Rect,
+    clip: Option<Rect>,
+    pictures: &mut Pictures,
+    layer: &TransitionLayer,
+    grid: Option<f64>,
+) {
     let opens = flight.content_from_target;
     let openness = flight.openness(flight.mix_now()).clamp(0.0, 1.0);
     let Flight { source, target: Some(target), frozen, looked, .. } = flight else { return };
@@ -2214,49 +2278,63 @@ fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &Containe
     let lift = look.lift(openness) as f32;
     if lift > 0.0 {
         for (down, blur, opacity) in SHADOWS {
-            snapshot.append_outset_shadow(&outline, &gdk::RGBA::new(0.0, 0.0, 0.0, opacity * lift), 0.0, down, 0.0, blur);
+            let color = gdk::RGBA::new(0.0, 0.0, 0.0, opacity * lift);
+            // (With software rendering, the same pixels without blurring the whole
+            // outline in every frame; see `software`.)
+            if !grid.is_some_and(|scale| crate::software::shadow(snapshot, &outline, &color, down, blur, scale)) {
+                snapshot.append_outset_shadow(&outline, &color, 0.0, down, 0.0, blur);
+            }
         }
     }
     let fit = look.fit.resolve((closed.0.rect.w, closed.0.rect.h), (open.0.rect.w, open.0.rect.h));
     let (closed_opacity, open_opacity) = look.opacities(openness);
+    // (Which ends show a little further on, either way: an end that isn't seen yet gets
+    // its picture a few frames before it shows, not all in the first frame.)
+    let (closed_soon, open_soon) = {
+        let (a, b) = look.opacities((openness - SOON).max(0.0));
+        let (c, d) = look.opacities((openness + SOON).min(1.0));
+        (a.max(c) > 0.0, b.max(d) > 0.0)
+    };
     snapshot.push_rounded_clip(&outline);
     if let Some(color) = look.color {
         snapshot.append_color(&color, &to_graphene(rect));
     }
     let mut from_picture = false;
     // Two whole screens of content, scaled and faded: text in them is worth a picture
-    // from the first frame (a frame of scaled text costs more than taking one), and an
-    // end that isn't seen yet gets its picture ahead of the frame that shows it. (An end
-    // that is drawn anew in every frame gets one picture too many, then flies live.)
-    let mut one = |(end, frozen, looked): (&mut End, &mut Option<Content>, &mut bool), opacity: f64| {
-        let eager = !std::mem::replace(looked, true);
-        let Some((content, picture)) = flown(end, frozen, pictures, layer, eager) else { return };
+    // from the first frame it is seen in (a frame of scaled text costs more than taking
+    // one), and an end that isn't seen yet gets its picture a little ahead of the frame
+    // that shows it. (An end that is drawn anew in every frame gets one picture too
+    // many, then flies live.)
+    let mut one = |(end, frozen, looked): (&mut End, &mut Option<Content>, &mut bool), opacity: f64, soon: bool| {
+        if opacity <= 0.0 && !soon {
+            return;
+        }
+        let live = drawn_live(end, frozen, grid, |size| {
+            let (scale, _, _) = fit.place(size, rect);
+            (scale, scale)
+        });
+        let (content, picture) = match live {
+            Some(live) => (live, false),
+            None => {
+                let eager = !std::mem::replace(looked, true);
+                let Some(drawn) = flown(end, frozen, pictures, layer, eager) else { return };
+                drawn
+            }
+        };
+
         if opacity <= 0.0 {
             return;
         }
         from_picture |= picture;
-        let (node, size) = &content;
-        let (scale, x, y) = fit.place(*size, rect);
-        if opacity < 1.0 {
-            snapshot.push_opacity(opacity);
-        }
-        snapshot.save();
-        snapshot.translate(&graphene::Point::new(x as f32, y as f32));
-        if (scale - 1.0).abs() > 1e-6 {
-            snapshot.scale(scale as f32, scale as f32);
-        }
-        snapshot.append_node(node);
-        snapshot.restore();
-        if opacity < 1.0 {
-            snapshot.pop();
-        }
+        let (scale, x, y) = fit.place(content.size, rect);
+        append_scaled(snapshot, &content, x, y, scale, scale, opacity, grid);
     };
     if look.fade.open_on_top() {
-        one(closed, closed_opacity);
-        one(open, open_opacity);
+        one(closed, closed_opacity, closed_soon);
+        one(open, open_opacity, open_soon);
     } else {
-        one(open, open_opacity);
-        one(closed, closed_opacity);
+        one(open, open_opacity, open_soon);
+        one(closed, closed_opacity, closed_soon);
     }
     snapshot.pop();
     if clip.is_some() {
@@ -2406,7 +2484,7 @@ fn warm(layer: &TransitionLayer) {
         if let Some(element) = element.filter(|e| e.is_mapped() && e.picture() != SharedPicture::Never)
             && let Some(now) = element.record()
             && element.warm_picture(&now).is_none()
-            && (priming || (element.picture() == SharedPicture::Auto && element.has_text(&now.0)))
+            && (priming || (element.picture() == SharedPicture::Auto && element.has_text(&now.node)))
         {
             shared.pictures.new_frame();
             shared.pictures.take(&element, &now);

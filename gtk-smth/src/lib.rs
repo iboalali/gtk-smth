@@ -176,6 +176,7 @@ mod relm4_support;
 mod resolve;
 mod shared;
 mod shared_element;
+mod software;
 pub mod spring;
 mod tab_strip;
 mod tile_layouts;
@@ -275,5 +276,12 @@ pub mod __private {
     /// again) in every [`AnimatedContainer`](crate::AnimatedContainer), for measuring.
     pub fn set_raster_cache(on: bool) {
         crate::animated_container::set_raster_cache(on);
+    }
+
+    /// Turns drawing shared element flights the cheaper way with software rendering
+    /// off (or on again): the container transform's shadow put together from a small
+    /// one. The same pixels either way; for measuring and comparing.
+    pub fn set_software_flights(on: bool) {
+        crate::software::set_on(on);
     }
 }

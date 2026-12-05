@@ -1,6 +1,8 @@
 //! Moving children drawn from cached images with software rendering (GTK's Cairo
 //! renderer): used while a child only moves, dropped as soon as its drawing changes (live
 //! content stays live), the same picture as drawing it live, and gone once it settles.
+//! And shared element flights drawn the cheaper way with software rendering: the same
+//! pixels as drawing them the plain way.
 //! GTK runs on the main thread, so this test has its own `main` (`harness = false`); it
 //! picks the Cairo renderer for its windows. Without a display it is skipped.
 
@@ -10,7 +12,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk::{gsk, glib, prelude::*};
-use gtk_smth::{AnimatedContainer, ChildLayout, TileLayout};
+use gtk_smth::{AnimatedContainer, ChildLayout, SharedElement, SharedMode, SharedPicture, TileLayout, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -208,6 +210,124 @@ fn off_switch() {
     g.window.destroy();
 }
 
+/// Stripes and a line of text, `width` by `height` (or as large as it is given).
+fn striped(width: i32, height: i32, k: f64) -> gtk::Overlay {
+    let area = gtk::DrawingArea::builder().content_width(width).content_height(height).hexpand(true).vexpand(true).build();
+    area.set_draw_func(move |_, cr, w, h| {
+        cr.set_source_rgb(0.2 + 0.3 * k, 0.4, 0.8 - 0.3 * k);
+        cr.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = cr.fill();
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+        for x in (6..w).step_by(17) {
+            cr.rectangle(x as f64, 4.0, 5.0, h as f64 - 8.0);
+        }
+        let _ = cr.fill();
+    });
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&area));
+    let label = gtk::Label::new(Some("Words on the way"));
+    label.set_halign(gtk::Align::Start);
+    label.set_valign(gtk::Align::Start);
+    label.set_margin_start(8);
+    overlay.add_overlay(&label);
+    overlay
+}
+
+/// The layer drawn now, as pixels (premultiplied BGRA rows).
+fn render_layer(window: &gtk::Window, layer: &TransitionLayer) -> (Vec<u8>, usize) {
+    layer.queue_draw();
+    let snapshot = gtk::Snapshot::new();
+    window.snapshot_child(layer, &snapshot);
+    let node = snapshot.to_node().expect("drawn");
+    let bounds = gtk::graphene::Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32);
+    let texture = window.renderer().expect("renderer").render_texture(node, Some(&bounds));
+    let stride = texture.width() as usize * 4;
+    let mut data = vec![0; stride * texture.height() as usize];
+    texture.download(&mut data, stride);
+    (data, stride)
+}
+
+/// A row that opens into a page (a container transform, with its shadow and pictures):
+/// at every point of the way, what the layer draws the cheaper way is what it draws the
+/// plain way, within a pixel (content drawn at its size sits on whole pixels).
+fn flights_same_as_plain() {
+    for picture in [SharedPicture::Auto, SharedPicture::Always] {
+        flights_same_as_plain_with(picture);
+    }
+}
+
+fn flights_same_as_plain_with(picture: SharedPicture) {
+    let layer = TransitionLayer::new();
+    let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::None).hexpand(true).vexpand(true).build();
+    let row = SharedElement::new("row");
+    row.set_mode(SharedMode::Bounds);
+    row.set_radius(10.0);
+    row.set_picture(picture);
+    row.set_child(Some(&striped(300, 50, 0.0).upcast::<gtk::Widget>()));
+    row.set_halign(gtk::Align::Start);
+    row.set_valign(gtk::Align::Start);
+    row.set_margin_start(40);
+    row.set_margin_top(200);
+    let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    list.append(&row);
+    stack.add_named(&list, Some("list"));
+    let page = SharedElement::new("row");
+    page.set_mode(SharedMode::Bounds);
+    page.set_picture(picture);
+    page.set_child(Some(&striped(200, 200, 1.0).upcast::<gtk::Widget>()));
+    stack.add_named(&page, Some("page"));
+    layer.set_child(Some(&stack));
+    let window = gtk::Window::builder().child(&layer).default_width(600).default_height(500).build();
+    window.present();
+    wait_for("shown", || row.is_mapped() && row.width() > 0);
+    next_frame(&layer);
+    if !window.renderer().is_some_and(|r| r.is::<gsk::CairoRenderer>()) {
+        println!("not drawn with the Cairo renderer: skipping");
+        window.destroy();
+        return;
+    }
+    let t = layer.begin_transition();
+    t.seek(0.0);
+    stack.set_visible_child_name("page");
+    next_frame(&layer);
+    next_frame(&layer);
+    for progress in [0.0, 0.05, 0.2, 0.4, 0.6, 0.8, 0.95, 0.999] {
+        t.seek(progress);
+        next_frame(&layer);
+        next_frame(&layer);
+        assert_eq!(layer.shared_flights().len(), 1, "flying at {progress}");
+        let (cheaper, stride) = render_layer(&window, &layer);
+        gtk_smth::__private::set_software_flights(false);
+        let (plain, _) = render_layer(&window, &layer);
+        gtk_smth::__private::set_software_flights(true);
+        let pixels = plain.len() / 4;
+        let raw = cheaper.chunks(4).zip(plain.chunks(4)).filter(|(x, y)| x != y).count();
+        let (stale, missing) = (strangers(&cheaper, &plain, stride, 8), strangers(&plain, &cheaper, stride, 8));
+        if picture == SharedPicture::Auto && progress < 0.99 {
+            // Content scaled on the way is drawn live either way (no picture of text is
+            // taken before the renderer has made one), and the shadow is the same to
+            // the byte.
+            assert_eq!(raw, 0, "at {progress}: {raw} of {pixels} pixels differ");
+        }
+        // Content drawn at its size sits on whole pixels: within a pixel. A picture
+        // drawn smaller than 0.75 comes from its smaller copy (a filter close to
+        // Cairo's, not the same one): on fine stripes a few pixels differ, never by much.
+        let few = pixels / 400;
+        assert!(stale <= few && missing <= few, "at {progress} ({picture:?}): {stale} and {missing} of {pixels} pixels not within a pixel");
+        // (At its size, content on whole pixels and the box's edge where the flight is
+        // may meet a pixel apart: there, a pixel of either may be the other's.)
+        let far = strangers(&plain, &cheaper, stride, 48) + strangers(&cheaper, &plain, stride, 48);
+        let edge = if progress > 0.99 { few } else { 0 };
+        assert!(far <= edge, "at {progress} ({picture:?}): {far} pixels far off");
+        if progress == 0.2 && picture == SharedPicture::Always {
+            assert!(raw > 0, "the cheaper way is taken");
+        }
+    }
+    t.finish(true, 0.0);
+    wait_for("landed", || layer.shared_flights().is_empty());
+    window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     LOGGED.lock().unwrap().clear();
     f();
@@ -232,11 +352,12 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 4] = [
+    let tests: [(&str, fn()); 5] = [
         ("cached_while_moving", cached_while_moving),
         ("live_content_stays_live", live_content_stays_live),
         ("same_as_live", same_as_live),
         ("off_switch", off_switch),
+        ("flights_same_as_plain", flights_same_as_plain),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

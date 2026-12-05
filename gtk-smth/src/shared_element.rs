@@ -778,7 +778,7 @@ impl SharedElement {
         let child = self.imp().child.borrow().clone()?;
         let snapshot = gtk::Snapshot::new();
         self.snapshot_child(&child, &snapshot);
-        Some((snapshot.to_node()?, (self.width() as f64, self.height() as f64)))
+        Some(Content { node: snapshot.to_node()?, size: (self.width() as f64, self.height() as f64), raster: None })
     }
 
     /// Whether `node` (its content's drawing now) is what it was when this was last
@@ -806,7 +806,7 @@ impl SharedElement {
         let scale = self.native()?.surface()?.scale();
         let taken = self.imp().taken.borrow();
         let taken = taken.as_ref()?;
-        (taken.scale == scale && taken.content.1 == now.1 && same_drawing(&taken.of, &now.0)).then(|| taken.content.clone())
+        (taken.scale == scale && taken.content.size == now.size && same_drawing(&taken.of, &now.node)).then(|| taken.content.clone())
     }
 
     /// Take a picture of its content as it is laid out and drawn now (`now` is its
@@ -823,11 +823,9 @@ impl SharedElement {
             return None;
         }
         let picture = crate::picture::take(self.upcast_ref(), &child, None, 1.0, Some(picture_seen(size)))?;
-        let bytes = picture.texture.width() as usize * picture.texture.height() as usize * 4;
-        let snapshot = gtk::Snapshot::new();
-        picture.snapshot(&snapshot);
-        let content = (snapshot.to_node()?, size);
-        self.imp().taken.replace(Some(Taken { of: now.0.clone(), content: content.clone(), scale, bytes }));
+        let bytes = picture.bytes;
+        let content = Content::of_picture(picture, size);
+        self.imp().taken.replace(Some(Taken { of: now.node.clone(), content: content.clone(), scale, bytes }));
         Some(content)
     }
 
@@ -839,7 +837,7 @@ impl SharedElement {
 
     /// How much memory its picture takes (0 without one).
     pub(crate) fn picture_bytes(&self) -> usize {
-        self.imp().taken.borrow().as_ref().map_or(0, |t| t.bytes)
+        self.imp().taken.borrow().as_ref().map_or(0, |t| t.content.raster.as_ref().map_or(t.bytes, |r| r.bytes()))
     }
 
     /// Whether the layer keeps a picture of its content (for tests and the demos'
@@ -850,8 +848,25 @@ impl SharedElement {
     }
 }
 
-/// A render node and the size its widget was laid out at.
-pub(crate) type Content = (gsk::RenderNode, (f64, f64));
+/// A drawing of an element's content: a render node (its recording, or a picture of it)
+/// and the size its widget was laid out at.
+#[derive(Clone)]
+pub(crate) struct Content {
+    pub(crate) node: gsk::RenderNode,
+    pub(crate) size: (f64, f64),
+    /// A picture's pixels with the Cairo renderer (see [`Raster`](crate::picture::Raster)).
+    pub(crate) raster: Option<std::rc::Rc<crate::picture::Raster>>,
+}
+
+impl Content {
+    /// A picture of content laid out at `size`.
+    pub(crate) fn of_picture(picture: crate::picture::Picture, size: (f64, f64)) -> Content {
+        let snapshot = gtk::Snapshot::new();
+        picture.snapshot(&snapshot);
+        let node = snapshot.to_node().unwrap_or_else(|| gsk::ContainerNode::new(&[]).upcast());
+        Content { node, size, raster: picture.raster }
+    }
+}
 
 /// The largest side a picture may have (device pixels): larger content flies live.
 pub(crate) const PICTURE_MAX: f64 = 4096.0;
