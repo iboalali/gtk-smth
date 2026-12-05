@@ -1235,10 +1235,13 @@ impl Shared {
     /// Transitions that have nothing left to fly are over.
     fn finish_empty(&mut self) {
         let flights = &self.flights;
+        // (A navigation's is over when the navigation is: an element may join it late,
+        // when the list has been scrolled to its row.)
+        let followed = self.nav.run.as_ref().map(|run| &run.transition);
         let mut done = Vec::new();
         self.transitions.retain(|t| {
             let imp = t.imp();
-            if imp.phase.get() != Phase::Running || flights.iter().any(|f| &f.transition == t) {
+            if imp.phase.get() != Phase::Running || flights.iter().any(|f| &f.transition == t) || followed == Some(t) {
                 return true;
             }
             // Still in the app's hands with nothing to move: it ends when the app says.

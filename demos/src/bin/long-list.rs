@@ -17,6 +17,18 @@
 //! - **Animate** off shows the stock list view without the animator, to compare;
 //! - **Slow** runs the animations at 20%.
 //!
+//! A row opens into a page of an `AdwNavigationView` (its arrow button, Enter, or a
+//! double click), as a shared element transition of the `TransitionLayer` around the
+//! view: the row's number flies to the page's large one, or (**Open: row**) the row
+//! itself opens into the whole page as a container transform. Each row's element has
+//! its item for a key, set when the factory binds the row and cleared when it unbinds
+//! it, so it is the item that is followed, never the row widget. On the page,
+//! **Previous**, **Next** and **+1000** go on to another row, **Remove** takes the row
+//! out of the list and **Shuffle** moves it; then go back (the button, Escape, a swipe)
+//! and the element flies to where its row is now: into it, over the edge of the list
+//! its row is beyond (nothing is scrolled), into the row the list was scrolled to
+//! (**Back: scroll to the row**), or nowhere when the row is gone.
+//!
 //! Scripted runs (`SMTH_SEED` fixes the random choices, `SMTH_ITEMS=<n>` the size):
 //!
 //! - `SMTH_BENCH=<seconds>`: scrolls up and down continuously while inserting, removing,
@@ -25,6 +37,19 @@
 //!   tree), `SMTH_GRID=1` on a grid view.
 //! - `SMTH_DEMO=<file.mp4>` records a tour (`-` for none; `SMTH_CAPTURE=<dir>` saves PNGs
 //!   mid-animation) and prints checks after each step.
+//! - `SMTH_LIST_TOUR=<file.mp4>` (`-` for none) is the tour of the rows that open: it
+//!   opens rows and goes back in each of the cases above, in the list and the grid, as
+//!   a number and as a row, checks every frame, prints `check ...: ok` or `FAILED` and
+//!   ends with `checks: N ok, M failed` (exit status 1 if any failed).
+//! - `SMTH_OPEN_BENCH=<seconds>` opens a row and goes back every 700 ms for that long
+//!   and prints the CPU time per frame. `SMTH_OPEN=number|row|off` picks what is shared
+//!   (`off`: the same navigation without shared elements), `SMTH_OPEN_FAR=1` has the
+//!   page go on to the row 1000 further before it goes back (so the way back is over
+//!   the edge, or with `SMTH_RETURN=reveal` to the row the list is scrolled to;
+//!   `SMTH_RETURN=fade` fades).
+//! - `SMTH_LIST_PROBE=1` is for swiping back with real (simulated) fingers from outside
+//!   (`demos/scripts/drive-long-list.py`).
+//! - `SMTH_ANIMATIONS=0` turns GTK's animations off (in this process only).
 //! - `SMTH_TIMED=<ms>[,<easing>]` runs the animator on a timed curve, and
 //!   `SMTH_SLOW_FIRST_FRAME=<ms>` makes the first frame of each animation slow
 //!   (`SMTH_PACING_GUARD=0` turns the frame-pacing guard off): see
@@ -37,8 +62,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib, subclass::prelude::*};
 
-use gtk_smth::ListAnimator;
+use gtk_smth::__private::FlightInfo;
+use gtk_smth::motion::{MotionLevel, level};
+use gtk_smth::{ListAnimator, Rect, Resolve, SharedElement, SharedMode, TransitionLayer};
 use gtk_smth_demos::stats::FrameStats;
+
+thread_local! {
+    /// A check of the tour failed: the exit status says so.
+    static FAILED: Cell<bool> = const { Cell::new(false) };
+}
 
 const WORDS: [&str; 12] =
     ["apple", "river", "cloud", "stone", "lamp", "garden", "window", "paper", "orbit", "maple", "harbor", "violet"];
@@ -47,6 +79,7 @@ const CSS: &str = "
 .row-number { font-weight: bold; font-feature-settings: 'tnum'; min-width: 4em; }
 .cell { padding: 10px; border-radius: 10px; background-color: alpha(currentColor, 0.06); }
 gridview > child { padding: 4px; }
+.detail-number { font-size: 72px; font-weight: 800; font-feature-settings: 'tnum'; }
 ";
 
 mod imp {
@@ -109,7 +142,43 @@ enum Sort {
     Down,
 }
 
+/// What of a row opens into its page (`SMTH_OPEN`, the **Open** drop-down).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpenAs {
+    /// The row's number flies to the page's large one.
+    Number,
+    /// The row is a container that opens into the whole page.
+    Row,
+    /// Nothing is shared: the navigation as it is without.
+    Nothing,
+}
+
+/// Where an element goes on the way back when its row has no widget (`SMTH_RETURN`, the
+/// **Back** drop-down on the page).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WayBack {
+    /// Over the edge of the list its row is beyond (the layer's default).
+    Edge,
+    /// The list is scrolled to the row (`Resolve::Reveal`).
+    Reveal,
+    /// It fades out where it is (`Resolve::Lost`).
+    Fade,
+}
+
 struct Demo {
+    layer: TransitionLayer,
+    nav: adw::NavigationView,
+    root: adw::NavigationPage,
+    detail: adw::NavigationPage,
+    /// The page as a shared element: the open end of a row that opens whole.
+    page: SharedElement,
+    /// The page's large number.
+    hero: SharedElement,
+    hero_text: gtk::Label,
+    /// The row the page shows.
+    opened: RefCell<Option<RowObject>>,
+    open_as: Cell<OpenAs>,
+    way_back: Cell<WayBack>,
     store: gio::ListStore,
     sorted: gtk::SortListModel,
     sort: Cell<Sort>,
@@ -235,15 +304,159 @@ impl Demo {
         }
     }
 
+    /// Where `row` is in what the list shows (sorted and filtered).
+    fn position_of(&self, row: &RowObject) -> Option<u32> {
+        (0..self.selection.n_items()).find(|&i| self.selection.item(i).is_some_and(|o| o == *row))
+    }
+
+    /// Show `row` on the page: its texts, and its item as the key of what is shared.
+    fn show(&self, row: &RowObject) {
+        if let Some(number) = self.hero.child().and_downcast::<gtk::Label>() {
+            number.set_label(&format!("#{}", row.number()));
+        }
+        self.hero_text.set_label(&row.text());
+        self.detail.set_title(&format!("Row {}", row.number()));
+        let item = row.upcast_ref::<glib::Object>();
+        match self.open_as.get() {
+            OpenAs::Number => {
+                self.page.clear_shared_key();
+                self.hero.set_key_item(Some(item));
+            }
+            OpenAs::Row => {
+                self.hero.clear_shared_key();
+                self.page.set_key_item(Some(item));
+            }
+            OpenAs::Nothing => {
+                self.hero.clear_shared_key();
+                self.page.clear_shared_key();
+            }
+        }
+        self.opened.replace(Some(row.clone()));
+    }
+
+    fn on_page(&self) -> bool {
+        self.nav.visible_page().as_ref() == Some(&self.detail)
+    }
+
+    /// Open `row`'s page.
+    fn open(&self, row: &RowObject) {
+        self.show(row);
+        if !self.on_page() {
+            self.nav.push(&self.detail);
+        }
+    }
+
+    /// Open the page of the row at `position` of what the list shows.
+    fn open_at(&self, position: u32) {
+        if let Some(row) = self.selection.item(position).and_downcast::<RowObject>() {
+            self.open(&row);
+        }
+    }
+
+    fn open_number(&self, number: u32) {
+        let row = (0..self.store.n_items()).filter_map(|i| self.store.item(i)).find(|o| number_of(o) == number);
+        if let Some(row) = row.and_downcast::<RowObject>() {
+            self.open(&row);
+        }
+    }
+
+    fn back(&self) {
+        if self.on_page() {
+            self.nav.pop();
+        }
+    }
+
+    /// The page goes on to the row `by` further on in the list.
+    fn step(&self, by: i64) {
+        let Some(row) = self.opened.borrow().clone() else { return };
+        let n = self.selection.n_items() as i64;
+        if n == 0 {
+            return;
+        }
+        let at = self.position_of(&row).map_or(0, |p| p as i64);
+        if let Some(next) = self.selection.item((at + by).clamp(0, n - 1) as u32).and_downcast::<RowObject>() {
+            self.show(&next);
+        }
+    }
+
+    /// Take the row the page shows out of the list.
+    fn remove_opened(&self) {
+        let row = self.opened.borrow().clone();
+        if let Some(i) = row.and_then(|row| self.store.find(&row)) {
+            self.store.remove(i);
+        }
+    }
+
+    /// Scroll the list by the least it takes to show the row at `position`.
+    fn scroll_to(&self, position: u32) {
+        let list = self.list.borrow().clone();
+        if let Some(l) = list.downcast_ref::<gtk::ListView>() {
+            l.scroll_to(position, gtk::ListScrollFlags::NONE, None);
+        } else if let Some(g) = list.downcast_ref::<gtk::GridView>() {
+            g.scroll_to(position, gtk::ListScrollFlags::NONE, None);
+        }
+    }
+
+    /// The elements of the rows that are built.
+    fn row_elements(&self) -> Vec<SharedElement> {
+        let mut found = Vec::new();
+        let mut row = self.list.borrow().first_child();
+        while let Some(r) = row {
+            row = r.next_sibling();
+            if let Some(element) = r.first_child().and_then(|c| parts(&c).1) {
+                found.push(element);
+            }
+        }
+        found
+    }
+
+    /// The element of the row that shows `row` now, if that is built and shown.
+    fn row_element(&self, row: &RowObject) -> Option<SharedElement> {
+        self.row_elements().into_iter().find(|e| e.is_mapped() && e.key_item().is_some_and(|i| i == *row))
+    }
+
+    /// `widget`'s box in the layer.
+    fn rect(&self, widget: &impl IsA<gtk::Widget>) -> Option<Rect> {
+        let b = widget.as_ref().compute_bounds(&self.layer)?;
+        Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))
+    }
+
+    /// The flight of what is open, if it flies.
+    fn flight(&self) -> Option<FlightInfo> {
+        self.layer.shared_flights().into_iter().next()
+    }
+
+    /// Whether the navigation view is between its two pages.
+    fn pages_busy(&self) -> bool {
+        self.root.is_mapped() && self.detail.is_mapped()
+    }
+
+    /// How much of the page the navigation view shows (1: all of it).
+    fn page_shown(&self) -> Option<f64> {
+        if !self.detail.is_mapped() {
+            return None;
+        }
+        let offset = self.detail.compute_point(&self.nav, &gtk::graphene::Point::zero())?.x() as f64;
+        Some((1.0 - offset.abs() / self.nav.width().max(1) as f64).clamp(0.0, 1.0))
+    }
+
+    /// Nothing flies and the view is on one page.
+    fn calm(&self) -> bool {
+        self.layer.shared_flights().is_empty() && !self.pages_busy()
+    }
+
     /// A list view or a grid view over the same selection.
     fn make_list(&self, grid: bool) -> gtk::Widget {
+        let open_as = self.open_as.get();
         let list: gtk::Widget = if grid {
-            let g = gtk::GridView::new(Some(self.selection.clone()), Some(row_factory(true)));
+            let g = gtk::GridView::new(Some(self.selection.clone()), Some(row_factory(true, open_as)));
             g.set_max_columns(12);
             g.set_enable_rubberband(true);
+            g.connect_activate(|g, position| activate_row(g.upcast_ref(), g.model(), position));
             g.upcast()
         } else {
-            let l = gtk::ListView::new(Some(self.selection.clone()), Some(row_factory(false)));
+            let l = gtk::ListView::new(Some(self.selection.clone()), Some(row_factory(false, open_as)));
+            l.connect_activate(|l, position| activate_row(l.upcast_ref(), l.model(), position));
             l.set_enable_rubberband(true);
             l.set_show_separators(true);
             if self.sections.get() {
@@ -254,11 +467,25 @@ impl Demo {
         list
     }
 
+    fn is_grid(&self) -> bool {
+        self.list.borrow().is::<gtk::GridView>()
+    }
+
     fn set_grid(&self, grid: bool) {
-        let old = self.list.borrow().clone();
-        if old.is::<gtk::GridView>() == grid {
-            return;
+        if self.is_grid() != grid {
+            self.rebuild(grid);
         }
+    }
+
+    /// What of a row opens into its page: the rows are built anew for it.
+    fn set_open_as(&self, open_as: OpenAs) {
+        if self.open_as.replace(open_as) != open_as {
+            self.rebuild(self.is_grid());
+        }
+    }
+
+    /// A new list view (or grid view) in place of the one there is.
+    fn rebuild(&self, grid: bool) {
         if let Some(a) = &self.animator {
             a.set_list(None::<&gtk::Widget>);
         }
@@ -282,7 +509,34 @@ impl Demo {
 
 /// A row: number, words, and a button that removes it (clicks keep working while rows
 /// move).
-fn row_factory(grid: bool) -> gtk::SignalListItemFactory {
+/// A row was activated (Enter, a double click): its page opens.
+fn activate_row(list: &gtk::Widget, model: Option<gtk::SelectionModel>, position: u32) {
+    if let Some(object) = model.and_then(|m| m.item(position)) {
+        let _ = list.activate_action("win.open", Some(&number_of(&object).to_variant()));
+    }
+}
+
+/// The labels in a row, first to last, and its shared element (if it has one).
+fn parts(row: &gtk::Widget) -> (Vec<gtk::Label>, Option<SharedElement>) {
+    let (mut labels, mut element) = (Vec::new(), None);
+    let mut stack = vec![row.clone()];
+    while let Some(w) = stack.pop() {
+        if let Some(l) = w.downcast_ref::<gtk::Label>() {
+            labels.push(l.clone());
+        }
+        if let Some(e) = w.downcast_ref::<SharedElement>() {
+            element = Some(e.clone());
+        }
+        let mut c = w.last_child();
+        while let Some(child) = c {
+            stack.push(child.clone());
+            c = child.prev_sibling();
+        }
+    }
+    (labels, element)
+}
+
+fn row_factory(grid: bool, open_as: OpenAs) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
@@ -290,9 +544,21 @@ fn row_factory(grid: bool) -> gtk::SignalListItemFactory {
         let text = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
         let remove = gtk::Button::builder().icon_name("window-close-symbolic").css_classes(["flat", "circular"]).valign(gtk::Align::Center).build();
         remove.update_property(&[gtk::accessible::Property::Label("Remove")]);
+        let open = gtk::Button::builder().icon_name("go-next-symbolic").css_classes(["flat", "circular"]).valign(gtk::Align::Center).tooltip_text("Open").build();
+        open.update_property(&[gtk::accessible::Property::Label("Open")]);
+        // What flies: the number, as a shared element of its own. Its key is the item
+        // the row shows, set when the row is bound (below).
+        let number: gtk::Widget = if open_as == OpenAs::Number {
+            let element = SharedElement::unkeyed();
+            element.set_child(Some(number));
+            element.upcast()
+        } else {
+            number.upcast()
+        };
         let row = if grid {
             let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             header.append(&number);
+            header.append(&open);
             header.append(&remove);
             let b = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).width_request(140).css_classes(["cell"]).build();
             b.append(&header);
@@ -304,10 +570,25 @@ fn row_factory(grid: bool) -> gtk::SignalListItemFactory {
             let b = gtk::Box::builder().spacing(12).margin_start(12).margin_end(6).margin_top(6).margin_bottom(6).build();
             b.append(&number);
             b.append(&text);
+            b.append(&open);
             b.append(&remove);
             b
         };
-        item.set_child(Some(&row));
+        // Or the row itself, as a container that opens into the page.
+        if open_as == OpenAs::Row {
+            let element = SharedElement::unkeyed();
+            element.set_mode(SharedMode::Bounds);
+            element.set_radius(if grid { 10.0 } else { 0.0 });
+            element.set_child(Some(row));
+            item.set_child(Some(&element));
+        } else {
+            item.set_child(Some(&row));
+        }
+        let it = item.downgrade();
+        open.connect_clicked(move |button| {
+            let Some(object) = it.upgrade().and_then(|i| i.item()) else { return };
+            let _ = button.activate_action("win.open", Some(&number_of(&object).to_variant()));
+        });
         let item = item.downgrade();
         remove.connect_clicked(move |button| {
             let Some(item) = item.upgrade() else { return };
@@ -326,21 +607,21 @@ fn row_factory(grid: bool) -> gtk::SignalListItemFactory {
         let object = item.item().and_downcast::<RowObject>().unwrap();
         let row = item.child().unwrap();
         unsafe { row.set_data("row-number", object.number()) };
-        let mut labels = Vec::new();
-        let mut stack = vec![row.clone()];
-        while let Some(w) = stack.pop() {
-            if let Some(l) = w.downcast_ref::<gtk::Label>() {
-                labels.push(l.clone());
-            }
-            let mut c = w.last_child();
-            while let Some(child) = c {
-                stack.push(child.clone());
-                c = child.prev_sibling();
-            }
-        }
+        let (labels, element) = parts(&row);
         labels[0].set_label(&format!("#{}", object.number()));
         labels[1].set_label(&object.text());
         item.set_accessible_label(&format!("Row {}: {}", object.number(), object.text()));
+        // The key is the item, not the row: the list view uses this widget for
+        // another item as soon as this one is scrolled away.
+        if let Some(element) = element {
+            element.set_key_item(Some(object.upcast_ref::<glib::Object>()));
+        }
+    });
+    factory.connect_unbind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        if let Some(element) = item.child().and_then(|row| parts(&row).1) {
+            element.clear_shared_key();
+        }
     });
     factory
 }
@@ -369,7 +650,44 @@ fn build_ui(app: &adw::Application) {
     let selection = gtk::MultiSelection::new(Some(filtered));
     let scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
     let status = gtk::Label::builder().xalign(0.0).css_classes(["caption", "numeric"]).margin_start(12).margin_end(12).margin_top(6).margin_bottom(6).build();
+    let open_as = match std::env::var("SMTH_OPEN").as_deref() {
+        Ok("row") => OpenAs::Row,
+        Ok("off") => OpenAs::Nothing,
+        _ => OpenAs::Number,
+    };
+    let way_back = match std::env::var("SMTH_RETURN").as_deref() {
+        Ok("reveal") => WayBack::Reveal,
+        Ok("fade") => WayBack::Fade,
+        _ => WayBack::Edge,
+    };
+    if std::env::var("SMTH_ANIMATIONS").is_ok_and(|v| v == "0")
+        && let Some(settings) = gtk::Settings::default()
+    {
+        settings.set_gtk_enable_animations(false);
+    }
+    // The page a row opens into: a large number (what the row's number flies to), the
+    // row's words, and ways to go on to another row or change the list under the page.
+    let hero = SharedElement::unkeyed();
+    hero.set_child(Some(gtk::Label::builder().css_classes(["detail-number"]).build()));
+    hero.set_halign(gtk::Align::Start);
+    let hero_text = gtk::Label::builder().xalign(0.0).wrap(true).css_classes(["title-2"]).build();
+    let page = SharedElement::unkeyed();
+    page.set_mode(SharedMode::Bounds);
+    let detail = adw::NavigationPage::builder().title("Row").tag("row").child(&page).build();
+    let root = adw::NavigationPage::builder().title("Long list").tag("list").build();
+    let nav = adw::NavigationView::new();
+    let layer = TransitionLayer::new();
     let demo = Rc::new(Demo {
+        layer: layer.clone(),
+        nav: nav.clone(),
+        root: root.clone(),
+        detail,
+        page: page.clone(),
+        hero: hero.clone(),
+        hero_text: hero_text.clone(),
+        opened: RefCell::default(),
+        open_as: Cell::new(open_as),
+        way_back: Cell::new(way_back),
         store: store.clone(),
         sorted,
         sort: Cell::new(Sort::Store),
@@ -441,7 +759,13 @@ fn build_ui(app: &adw::Application) {
     let sections = gtk::ToggleButton::with_label("Sections");
     let anim = gtk::ToggleButton::builder().label("Animate").active(animate).sensitive(animate).build();
     let slow = gtk::ToggleButton::with_label("Slow");
-    for w in [slow.upcast_ref::<gtk::Widget>(), anim.upcast_ref(), sections.upcast_ref(), view.upcast_ref(), sort.upcast_ref()] {
+    let opens = gtk::DropDown::from_strings(&["Open: number", "Open: row"]);
+    opens.set_tooltip_text(Some("What of a row opens into its page"));
+    opens.set_selected((open_as == OpenAs::Row) as u32);
+    opens.set_sensitive(open_as != OpenAs::Nothing);
+    let d = demo.clone();
+    opens.connect_selected_notify(move |dd| d.set_open_as(if dd.selected() == 1 { OpenAs::Row } else { OpenAs::Number }));
+    for w in [slow.upcast_ref::<gtk::Widget>(), anim.upcast_ref(), sections.upcast_ref(), opens.upcast_ref(), view.upcast_ref(), sort.upcast_ref()] {
         header.pack_end(w);
     }
 
@@ -481,14 +805,85 @@ fn build_ui(app: &adw::Application) {
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&body));
+    // The page.
+    let button = |label: &str, tip: &str| gtk::Button::builder().label(label).tooltip_text(tip).build();
+    let previous = button("Previous", "The page goes on to the row before");
+    let next = button("Next", "The page goes on to the next row");
+    let far = button("+1000", "The page goes on to the row 1000 further: one that isn't built");
+    let take_out = button("Remove", "Take this row out of the list");
+    let mix = button("Shuffle", "Shuffle the list under the page");
+    let back = gtk::DropDown::from_strings(&["Back: over the edge", "Back: scroll to the row", "Back: fade"]);
+    back.set_tooltip_text(Some("Where the way back goes when the row isn't built"));
+    back.set_selected(match way_back {
+        WayBack::Edge => 0,
+        WayBack::Reveal => 1,
+        WayBack::Fade => 2,
+    });
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    for b in [&previous, &next, &far, &take_out, &mix] {
+        buttons.append(b);
+    }
+    buttons.append(&back);
+    let hint = gtk::Label::builder()
+        .label("Go on to another row, or change the list, then go back: the number flies to where its row is now.")
+        .xalign(0.0)
+        .wrap(true)
+        .css_classes(["dim-label"])
+        .build();
+    let detail_body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(18).margin_start(24).margin_end(24).margin_top(24).margin_bottom(24).build();
+    detail_body.append(&hero);
+    detail_body.append(&hero_text);
+    detail_body.append(&buttons);
+    detail_body.append(&hint);
+    let detail_toolbar = adw::ToolbarView::new();
+    detail_toolbar.add_top_bar(&adw::HeaderBar::new());
+    detail_toolbar.set_content(Some(&detail_body));
+    detail_toolbar.add_css_class("background");
+    page.set_child(Some(detail_toolbar));
+    let d = demo.clone();
+    previous.connect_clicked(move |_| d.step(-1));
+    let d = demo.clone();
+    next.connect_clicked(move |_| d.step(1));
+    let d = demo.clone();
+    far.connect_clicked(move |_| d.step(1000));
+    let d = demo.clone();
+    take_out.connect_clicked(move |_| d.remove_opened());
+    let d = demo.clone();
+    mix.connect_clicked(move |_| d.shuffle());
+    let d = demo.clone();
+    back.connect_selected_notify(move |dd| d.way_back.set([WayBack::Edge, WayBack::Reveal, WayBack::Fade][dd.selected() as usize]));
+
+    // The navigation view in a transition layer: the layer follows the view's pushes,
+    // pops and swipes, and flies what the two pages share. A key that has nowhere to
+    // go on the way back (its row isn't built) is asked about.
+    root.set_child(Some(&toolbar));
+    nav.add(&root);
+    layer.set_child(Some(&nav));
+    if open_as != OpenAs::Nothing {
+        layer.set_navigation_view(Some(&nav));
+    }
+    let d = Rc::downgrade(&demo);
+    layer.connect_resolve(move |_, _| match d.upgrade().map(|d| d.way_back.get()) {
+        Some(WayBack::Reveal) => Resolve::Reveal,
+        Some(WayBack::Fade) => Resolve::Lost,
+        _ => Resolve::Auto,
+    });
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Long list")
         .default_width(720)
         .default_height(820)
-        .content(&toolbar)
+        .content(&layer)
         .build();
     unsafe { window.set_data("store", store.clone()) };
+    let action = gio::SimpleAction::new("open", Some(glib::VariantTy::UINT32));
+    let d = Rc::downgrade(&demo);
+    action.connect_activate(move |_, number| {
+        if let (Some(d), Some(number)) = (d.upgrade(), number.and_then(|v| v.get::<u32>())) {
+            d.open_number(number);
+        }
+    });
+    window.add_action(&action);
 
     let bench = std::env::var("SMTH_BENCH").ok().and_then(|s| s.parse::<f64>().ok());
     let running = Rc::new(Cell::new(bench.is_none()));
@@ -506,6 +901,12 @@ fn build_ui(app: &adw::Application) {
         run_bench(app, &window, &demo, seconds, running, stats);
     } else if let Some(path) = std::env::var_os("SMTH_DEMO") {
         run_tour(app, &window, &demo, path.into());
+    } else if let Some(seconds) = std::env::var("SMTH_OPEN_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
+        open_bench(app, &demo, &stats, seconds);
+    } else if let Some(path) = std::env::var_os("SMTH_LIST_TOUR") {
+        open_tour(app, &window, &demo, path.into());
+    } else if std::env::var_os("SMTH_LIST_PROBE").is_some() {
+        probe(&window, &demo);
     }
     window.present();
 }
@@ -684,8 +1085,485 @@ fn run_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<D
     tour.start();
 }
 
+/// `SMTH_OPEN_BENCH`: open a row and go back, every 700 ms.
+fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, seconds: u64) {
+    let far = std::env::var_os("SMTH_OPEN_FAR").is_some();
+    let (d, s, a) = (demo.clone(), stats.clone(), app.clone());
+    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+        s.reset();
+        let switches = Rc::new(Cell::new(0_u32));
+        let (d2, n) = (d.clone(), switches.clone());
+        // (With the list scrolled to the row on the way back, the next row to open is
+        // the one it was scrolled to: 3 and 1003 in turn.)
+        let base = Cell::new(3_i64);
+        glib::timeout_add_local(Duration::from_millis(700), move || {
+            if d2.on_page() {
+                if far {
+                    let by = if d2.way_back.get() == WayBack::Reveal && base.get() != 3 { -1000 } else { 1000 };
+                    d2.step(by);
+                    if d2.way_back.get() == WayBack::Reveal {
+                        base.set(base.get() + by);
+                    }
+                }
+                d2.back();
+            } else {
+                d2.open_at(base.get() as u32);
+            }
+            n.set(n.get() + 1);
+            glib::ControlFlow::Continue
+        });
+        glib::timeout_add_local_once(Duration::from_secs(seconds), move || {
+            let st = s.get();
+            println!(
+                "rows that open ({:?}, back {:?}{}, {}, {}): {} · {} page switches",
+                d.open_as.get(),
+                d.way_back.get(),
+                if far { " from 1000 rows on" } else { "" },
+                if d.is_grid() { "grid" } else { "list" },
+                if d.animator.is_some() { "animator" } else { "stock list" },
+                st.summary(),
+                switches.get(),
+            );
+            println!("{}", st.phases_summary());
+            println!("{}", st.presented_summary());
+            a.quit();
+        });
+    });
+}
+
+/// What one painted frame showed of what is open.
+#[derive(Clone, Debug)]
+struct Sample {
+    flight: Option<FlightInfo>,
+    /// How much of the page the navigation view showed.
+    shown: Option<f64>,
+    /// The page's end draws itself in its place.
+    in_place: bool,
+    /// The view was between its two pages.
+    busy: bool,
+    /// The frame's time (seconds).
+    time: f64,
+}
+
+/// Note every painted frame (see [`Sample`]).
+fn sampler(window: &adw::ApplicationWindow, demo: &Rc<Demo>) -> Rc<RefCell<Vec<Sample>>> {
+    let samples: Rc<RefCell<Vec<Sample>>> = Rc::default();
+    let (d, s) = (demo.clone(), samples.clone());
+    window.connect_realize(move |window| {
+        let Some(clock) = window.frame_clock() else { return };
+        let (d, s) = (d.clone(), s.clone());
+        clock.connect_after_paint(move |clock| {
+            let end = if d.open_as.get() == OpenAs::Row { &d.page } else { &d.hero };
+            let time = clock.frame_time() as f64 / 1e6;
+            s.borrow_mut().push(Sample { flight: d.flight(), shown: d.page_shown(), in_place: end.is_mapped() && !end.is_hidden_in_place(), busy: d.pages_busy(), time });
+        });
+    });
+    samples
+}
+
+fn flown(samples: &[Sample]) -> Vec<&FlightInfo> {
+    samples.iter().filter_map(|s| s.flight.as_ref()).collect()
+}
+
+/// No frame showed what is open nowhere, or twice.
+fn seamless(samples: &[Sample]) -> Result<(), String> {
+    let gaps = samples.iter().filter(|s| s.busy && s.flight.is_none() && !s.in_place).count();
+    let twice = samples.iter().filter(|s| s.flight.is_some() && s.in_place).count();
+    if gaps + twice == 0 { Ok(()) } else { Err(format!("{} frames: {gaps} without it, {twice} with it twice", samples.len())) }
+}
+
+fn near(a: Rect, b: Rect, by: f64) -> bool {
+    (a.x - b.x).abs() <= by && (a.y - b.y).abs() <= by && (a.w - b.w).abs() <= by && (a.h - b.h).abs() <= by
+}
+
+/// A jump of the flight's box: a frame in which it moved much faster (px per second,
+/// so a late frame isn't one) than in the frames before and after it. `Err` says how
+/// fast.
+fn no_jump(samples: &[Sample]) -> Result<(), String> {
+    let boxes: Vec<(Rect, f64)> = samples.iter().filter_map(|s| Some((s.flight.as_ref()?.rect, s.time))).collect();
+    let speeds: Vec<f64> = boxes
+        .windows(2)
+        .filter(|w| w[1].1 > w[0].1)
+        .map(|w| {
+            let (a, b) = (w[0].0, w[1].0);
+            (b.x - a.x).abs().max((b.y - a.y).abs()).max((b.w - a.w).abs()).max((b.h - a.h).abs()) / (w[1].1 - w[0].1)
+        })
+        .collect();
+    for n in 1..speeds.len().saturating_sub(1) {
+        let around = speeds[n - 1].max(speeds[n + 1]);
+        if speeds[n] > 3.0 * around + 1500.0 {
+            return Err(format!("a jump: {:.0} px/s between {:.0} and {:.0}", speeds[n], speeds[n - 1], speeds[n + 1]));
+        }
+    }
+    Ok(())
+}
+
+/// What a step of the tour looks at once it is over: the demo, and the frames since
+/// the step began.
+type Judge = Box<dyn Fn(&Rc<Demo>, &[Sample]) -> Result<(), String>>;
+
+/// `SMTH_LIST_TOUR`: rows that open into the page and go back, in every case.
+fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, path: std::path::PathBuf) {
+    use gtk_smth_demos::record::Recorder;
+    let tour = gtk_smth_demos::tour::Tour::new(1000);
+    let samples = sampler(window, demo);
+    // With reduced motion the pages crossfade and nothing flies; with animations off
+    // nothing moves at all.
+    let moving = level(&demo.layer) == MotionLevel::Full;
+    let flies = moving && demo.open_as.get() != OpenAs::Nothing;
+    println!("tour: {:?}, motion {:?}, {}", demo.open_as.get(), level(&demo.layer), if demo.animator.is_some() { "list animator" } else { "stock list view" });
+    let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
+    if path.as_os_str() != "-" {
+        let (r, w) = (recorder.clone(), window.clone());
+        tour.at(0, move || match Recorder::start(&w, &path) {
+            Ok(rec) => *r.borrow_mut() = Some(rec),
+            Err(err) => eprintln!("can't start ffmpeg: {err}"),
+        });
+    }
+    let clock = Cell::new(200_u64);
+    let after = |ms: u64| {
+        clock.set(clock.get() + ms);
+        clock.get()
+    };
+    // A step: the frames are noted from here on.
+    let act = |ms: u64, f: Step| {
+        let (d, s) = (demo.clone(), samples.clone());
+        tour.at(ms, move || {
+            s.borrow_mut().clear();
+            f(&d);
+        });
+    };
+    // Something to do in the middle of a transition (at once when nothing moves).
+    let midway = |ms: u64, what: &'static str, when: Box<dyn Fn(f64) -> bool>, f: Step| {
+        let (d, d2) = (demo.clone(), demo.clone());
+        tour.wait_then(ms, what, move || !moving || (d.pages_busy() && d.page_shown().is_some_and(&when)), move || f(&d2));
+    };
+    let landed = |ms: u64, what: &'static str, on_page: bool| {
+        let d = demo.clone();
+        tour.check(ms, what, move || d.calm() && d.on_page() == on_page);
+    };
+    let judge = |ms: u64, what: &'static str, f: Judge| {
+        let (d, s, t) = (demo.clone(), samples.clone(), tour.clone());
+        tour.at(ms, move || {
+            let samples = s.borrow();
+            let mut result = if flies {
+                f(&d, &samples)
+            } else if flown(&samples).is_empty() {
+                Ok(())
+            } else {
+                Err("something flew".into())
+            };
+            let left = d.row_elements().iter().chain([&d.hero, &d.page]).filter(|e| e.is_hidden_in_place() || e.is_in_flight()).count();
+            if left > 0 {
+                result = Err(format!("{left} elements left out of their place"));
+            }
+            if let Err(why) = &result {
+                println!("  {why}");
+            }
+            t.report(what, result.is_ok());
+        });
+    };
+    // Where the row that is about to open is, and how far the list is scrolled.
+    let from: Rc<Cell<Option<Rect>>> = Rc::default();
+    let scrolled_to = Rc::new(Cell::new(0.0));
+    let open = |ms: u64, position: u32| {
+        let (from, at) = (from.clone(), scrolled_to.clone());
+        act(ms, Box::new(move |d| {
+            let row = d.selection.item(position).and_downcast::<RowObject>();
+            from.set(row.as_ref().and_then(|row| d.row_element(row)).and_then(|e| d.rect(&e)));
+            at.set(d.vadjustment().value());
+            d.open_at(position);
+        }));
+    };
+    let back = |ms: u64| act(ms, Box::new(|d| d.back()));
+    // Opening, in the frames of a judge: from the row, all the way.
+    let opened_from_row = {
+        let from = from.clone();
+        move || -> Judge {
+            let from = from.clone();
+            Box::new(move |d, samples| {
+                let flown = flown(samples);
+                let from = from.get().ok_or("the row wasn't there")?;
+                let first = flown.first().ok_or("nothing flew")?;
+                if flown.len() < 5 || !near(first.source, from, 2.0) || flown.iter().any(|f| f.to_place || f.lost) {
+                    return Err(format!("{} frames, from {:?} (the row: {from:?})", flown.len(), first.source));
+                }
+                if d.open_as.get() == OpenAs::Row && !flown.iter().all(|f| f.bounds) {
+                    return Err("not a container transform".into());
+                }
+                seamless(samples)
+            })
+        }
+    };
+    // Back into the row that shows what the page showed, wherever that is now.
+    let back_into_its_row = || -> Judge {
+        Box::new(|d, samples| {
+            let flown = flown(samples);
+            let row = d.opened.borrow().clone().and_then(|row| d.row_element(&row)).and_then(|e| d.rect(&e)).ok_or("its row isn't built")?;
+            let last = flown.last().ok_or("nothing flew")?;
+            if flown.len() < 5 || last.to_place || !last.target.is_some_and(|t| near(t, row, 2.0)) {
+                return Err(format!("{} frames, to {:?} (the row: {row:?})", flown.len(), last.target));
+            }
+            seamless(samples)
+        })
+    };
+    // Back over an edge of the list: `below` it or above; nothing was scrolled.
+    let over_the_edge = |below: bool, still: bool| -> Judge {
+        let at = scrolled_to.clone();
+        Box::new(move |d, samples| {
+            let flown = flown(samples);
+            let list = d.rect(&d.scrolled).ok_or("no list")?;
+            let last = flown.last().ok_or("nothing flew")?;
+            let to = last.target.ok_or("no target")?;
+            let edge = if below { (to.y - (list.y + list.h)).abs() } else { (to.y + to.h - list.y).abs() };
+            if flown.len() < 5 || !last.to_place || edge > 1.0 || last.clip.is_none() {
+                return Err(format!("{} frames, to {to:?} (a place: {}, cut off: {}), the list: {list:?}", flown.len(), last.to_place, last.clip.is_some()));
+            }
+            if still && d.vadjustment().value() != at.get() {
+                return Err(format!("the list was scrolled: {} → {}", at.get(), d.vadjustment().value()));
+            }
+            if d.open_as.get() == OpenAs::Row && !flown.iter().all(|f| f.bounds) {
+                return Err("not a container transform".into());
+            }
+            seamless(samples)
+        })
+    };
+
+    // A row opens into its page, and the page closes into it.
+    open(after(300), 3);
+    landed(after(150), "a row's page is shown", true);
+    judge(after(20), "it opened from its row, in every frame", opened_from_row());
+    back(after(350));
+    landed(after(150), "back on the list", false);
+    judge(after(20), "and closed into its row", back_into_its_row());
+
+    // The page goes on to the next row: back into that one.
+    open(after(350), 3);
+    landed(after(150), "open again", true);
+    act(after(200), Box::new(|d| d.step(1)));
+    back(after(250));
+    landed(after(150), "back on the list", false);
+    judge(after(20), "back into the row the page went on to", back_into_its_row());
+
+    // On to a row far down, which has no widget: over the bottom edge of the list.
+    open(after(350), 3);
+    landed(after(150), "open again", true);
+    act(after(200), Box::new(|d| d.step(1000)));
+    back(after(250));
+    landed(after(150), "back on the list", false);
+    judge(after(20), "to a row that isn't built: over the list's bottom edge, nothing scrolled", over_the_edge(true, true));
+
+    // The same with the list scrolled to the row (`Resolve::Reveal`).
+    act(after(350), Box::new(|d| d.way_back.set(WayBack::Reveal)));
+    open(after(50), 3);
+    landed(after(150), "open again", true);
+    act(after(200), Box::new(|d| d.step(1000)));
+    back(after(250));
+    landed(after(150), "back on the list", false);
+    judge(after(20), "Reveal: the list is scrolled to the row, and it lands there", Box::new(|d, samples| {
+        let list = d.rect(&d.scrolled).ok_or("no list")?;
+        let row = d.opened.borrow().clone().and_then(|row| d.row_element(&row)).and_then(|e| d.rect(&e)).ok_or("the list wasn't scrolled to the row")?;
+        let flown = flown(samples);
+        let last = flown.last().ok_or("nothing flew")?;
+        if row.y < list.y - 1.0 || row.y + row.h > list.y + list.h + 1.0 || last.to_place || !last.target.is_some_and(|t| near(t, row, 2.0)) {
+            return Err(format!("to {:?}, the row {row:?} in {list:?}", last.target));
+        }
+        seamless(samples)
+    }));
+
+    // And faded (`Resolve::Lost`): nothing flies, the page takes it along.
+    act(after(350), Box::new(|d| {
+        d.way_back.set(WayBack::Fade);
+        d.scroll_to(0);
+    }));
+    open(after(300), 3);
+    landed(after(150), "open again", true);
+    act(after(200), Box::new(|d| d.step(1000)));
+    back(after(250));
+    landed(after(150), "back on the list", false);
+    let nothing_flew = || -> Judge {
+        Box::new(|_, samples| {
+            let n = flown(samples).len();
+            if n == 0 && samples.iter().filter(|s| s.busy).all(|s| s.in_place) { Ok(()) } else { Err(format!("{n} frames with a flight")) }
+        })
+    };
+    judge(after(20), "Lost: nothing flies, the page slides away with it", nothing_flew());
+
+    // The row is removed while its page is open.
+    act(after(350), Box::new(|d| d.way_back.set(WayBack::Edge)));
+    open(after(50), 3);
+    landed(after(150), "open again", true);
+    act(after(200), Box::new(|d| d.remove_opened()));
+    back(after(250));
+    landed(after(150), "back on the list", false);
+    judge(after(20), "its row was removed: nothing flies", nothing_flew());
+
+    // The list is sorted the other way round under the page. (A stock list view stays
+    // with the rows it showed, so the row is usually still there, somewhere else.)
+    open(after(350), 3);
+    landed(after(150), "open again", true);
+    act(after(200), Box::new(|d| d.set_sort(Sort::Down)));
+    back(after(600));
+    landed(after(150), "back on the list", false);
+    judge(after(20), "sorted the other way round: to where its row is now (in it, or over the edge it is beyond)", {
+        let (into, over) = (back_into_its_row(), over_the_edge(true, false));
+        Box::new(move |d, samples| {
+            let built = d.opened.borrow().clone().is_some_and(|row| d.row_element(&row).is_some());
+            if built { into(d, samples) } else { over(d, samples) }
+        })
+    });
+    act(after(350), Box::new(|d| {
+        d.set_sort(Sort::Store);
+        d.scroll_to(0);
+    }));
+
+    // The list is scrolled far away in the middle of the way back: the row widgets are
+    // other items' then.
+    open(after(700), 3);
+    landed(after(150), "open again", true);
+    back(after(300));
+    midway(after(1), "the page is part of the way out", Box::new(|shown| shown < 0.75), Box::new(|d| d.scroll_to(1600)));
+    landed(after(150), "back on the list", false);
+    judge(after(20), "scrolled away mid-way: on over the top edge, without a jump", {
+        let over = over_the_edge(false, false);
+        Box::new(move |d, samples| {
+            no_jump(samples)?;
+            over(d, samples)
+        })
+    });
+
+    // Open, back at once, and open again before that has settled.
+    act(after(350), Box::new(|d| d.scroll_to(0)));
+    open(after(400), 3);
+    midway(after(1), "the page is half in", Box::new(|shown| shown > 0.5), Box::new(|d| d.back()));
+    midway(after(1), "and half out again", Box::new(|shown| shown < 0.5), Box::new(|d| d.open_at(3)));
+    landed(after(150), "it ends on the page", true);
+    judge(after(20), "open, back and open again: all the way without a jump", Box::new(|_, samples| {
+        if flown(samples).len() < 5 {
+            return Err(format!("{} frames", flown(samples).len()));
+        }
+        no_jump(samples)
+    }));
+    back(after(350));
+    landed(after(150), "back on the list", false);
+    judge(after(20), "and back into its row", back_into_its_row());
+
+    // The grid view.
+    act(after(350), Box::new(|d| d.set_grid(true)));
+    open(after(500), 4);
+    landed(after(150), "grid: a cell's page is shown", true);
+    judge(after(20), "grid: it opened from its cell", opened_from_row());
+    back(after(350));
+    landed(after(150), "back on the grid", false);
+    judge(after(20), "grid: and closed into its cell", back_into_its_row());
+    open(after(350), 4);
+    landed(after(150), "open again", true);
+    act(after(200), Box::new(|d| d.step(1000)));
+    back(after(250));
+    landed(after(150), "back on the grid", false);
+    judge(after(20), "grid: to a cell that isn't built: over the bottom edge", over_the_edge(true, true));
+
+    // The whole row as a container that opens into the page (unless the run is about
+    // one of the two only).
+    if demo.open_as.get() == OpenAs::Number && std::env::var_os("SMTH_OPEN").is_none() {
+        act(after(350), Box::new(|d| {
+            d.set_grid(false);
+            d.set_open_as(OpenAs::Row);
+        }));
+        open(after(500), 3);
+        landed(after(150), "row: its page is shown", true);
+        judge(after(20), "row: it opened into the page as a container", opened_from_row());
+        back(after(350));
+        landed(after(150), "back on the list", false);
+        judge(after(20), "row: and closed into its row", back_into_its_row());
+        open(after(350), 3);
+        landed(after(150), "open again", true);
+        act(after(200), Box::new(|d| d.step(1000)));
+        back(after(250));
+        landed(after(150), "back on the list", false);
+        judge(after(20), "row: to a row that isn't built: the container closes over the bottom edge", over_the_edge(true, true));
+    }
+
+    let (r, app, w, t) = (recorder, app.clone(), window.clone(), tour.clone());
+    tour.at(after(600), move || {
+        if let Some(rec) = r.take() {
+            rec.finish(w.frame_clock().map_or(0, |c| c.frame_time()));
+        }
+        t.summary();
+        FAILED.set(t.results().1 > 0);
+        w.close();
+        app.quit();
+    });
+    tour.start();
+}
+
+/// `SMTH_LIST_PROBE`: for swiping back with real (simulated) fingers from outside
+/// (`demos/scripts/drive-long-list.py`). Maximized, it opens a row (with
+/// `SMTH_OPEN_FAR=1` the page then goes on to the row 1000 further, which isn't built)
+/// and prints `probe: ready` when that is shown; from then on it checks every
+/// transition the layer follows, frame by frame, and prints how it ended. After a swipe
+/// that went all the way it opens the row again.
+fn probe(window: &adw::ApplicationWindow, demo: &Rc<Demo>) {
+    let far = std::env::var_os("SMTH_OPEN_FAR").is_some();
+    window.maximize();
+    let samples = sampler(window, demo);
+    let ready = Rc::new(Cell::new(false));
+    let (s, r) = (samples.clone(), ready.clone());
+    demo.layer.connect_transition_started(move |_, transition| {
+        if r.get() && transition.follows_navigation() {
+            s.borrow_mut().clear();
+            println!("probe: started");
+        }
+    });
+    let (d, s, r) = (demo.clone(), samples.clone(), ready.clone());
+    demo.layer.connect_transition_finished(move |_, transition, committed| {
+        if !r.get() || !transition.follows_navigation() {
+            return;
+        }
+        let samples = s.borrow();
+        let check = |what: &str, ok: bool| println!("check swipe: {what}: {}", if ok { "ok" } else { "FAILED" });
+        let flown = flown(&samples);
+        let busy = samples.iter().filter(|s| s.busy).count();
+        // (To a row that isn't built, the first frame is the page's: the layer asks
+        // where the element goes before the next.)
+        check("it flew in every frame of the swipe", flown.len() >= 5 && flown.len() + 2 >= busy);
+        let in_step = samples.iter().filter_map(|s| Some((s.flight.as_ref()?.progress, s.shown?))).all(|(progress, shown)| (progress - (1.0 - shown)).abs() < 1e-6);
+        check("as far on its way as the page is out, in every frame", in_step);
+        check("no frame without it, none with two", seamless(&samples).is_ok());
+        if far && d.way_back.get() == WayBack::Reveal {
+            check("to the row the list was scrolled to", flown.last().is_some_and(|f| !f.to_place && f.target.is_some()));
+        } else if far {
+            check("to a place over the list's edge, cut off by it", flown.iter().all(|f| f.to_place) && flown.last().is_some_and(|f| f.clip.is_some()));
+        } else {
+            check("to its row", flown.iter().all(|f| !f.to_place && f.target.is_some()));
+        }
+        let mut between: Vec<i64> = flown.iter().filter(|f| f.progress > 0.02 && f.progress < 0.98).map(|f| (f.progress * 1000.0) as i64).collect();
+        between.dedup();
+        check("it moved with the page", between.len() >= 5);
+        let furthest = flown.iter().map(|f| f.progress).fold(0.0, f64::max);
+        println!("probe: finished committed={committed} on_page={} frames={} furthest={furthest:.2}", d.on_page(), samples.len());
+    });
+    let d = demo.clone();
+    glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+        d.open_at(3);
+        let stepped = Cell::new(false);
+        glib::timeout_add_local(Duration::from_millis(20), move || {
+            if d.on_page() && d.calm() {
+                if far && !stepped.replace(true) {
+                    d.step(1000);
+                    return glib::ControlFlow::Continue;
+                }
+                ready.set(true);
+                println!("probe: ready");
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    });
+}
+
 fn main() -> glib::ExitCode {
-    let scripted = std::env::var_os("SMTH_BENCH").is_some() || std::env::var_os("SMTH_DEMO").is_some();
+    let scripted = ["SMTH_BENCH", "SMTH_DEMO", "SMTH_OPEN_BENCH", "SMTH_LIST_TOUR", "SMTH_LIST_PROBE"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.LongList").flags(flags).build();
     app.connect_startup(|_| {
@@ -699,5 +1577,6 @@ fn main() -> glib::ExitCode {
         }
     });
     app.connect_activate(build_ui);
-    app.run_with_args::<&str>(&[])
+    let code = app.run_with_args::<&str>(&[]);
+    if FAILED.get() { glib::ExitCode::FAILURE } else { code }
 }

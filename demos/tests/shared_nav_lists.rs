@@ -483,6 +483,9 @@ fn reveal_scrolls_to_the_row() {
         let mut boxes = Vec::new();
         let mut targets = Vec::new();
         s.each_frame(|f, _| {
+            // (The navigation's transition isn't over while the element waits for the
+            // row: only the push's has finished.)
+            assert_eq!(s.finished.get(), (1, 0), "{what}: not finished before the pages are");
             if let Some(f) = f {
                 assert!(!f.to_place && !f.lost, "{what}: {f:?}");
                 boxes.push(f.rect);
@@ -501,6 +504,7 @@ fn reveal_scrolls_to_the_row() {
         s.settled();
         assert!(s.scroll() > 1000.0, "{what}");
         assert_eq!(*s.asked.borrow(), [SharedKey::item(&other)], "{what}");
+        wait_for("told", || s.finished.get() == (2, 0));
         s.window.destroy();
     }
 }
@@ -516,6 +520,7 @@ fn removed_while_the_page_is_open() {
     // Nothing flies: the element stays part of its page, which slides out as it does
     // without a layer.
     let n = s.each_frame(|f, _| {
+        assert_eq!(s.finished.get(), (1, 0), "the navigation's transition lasts as long as the navigation");
         assert!(f.is_none(), "nothing to fly to: {f:?}");
         assert!(!s.hero.is_hidden_in_place() && !s.hero.is_in_flight());
     });
@@ -525,6 +530,7 @@ fn removed_while_the_page_is_open() {
     // (The navigation is a transition all the same, as it is on any page without
     // shared elements: it has no keys.)
     assert_eq!(s.started.get(), started + 1);
+    wait_for("told", || s.finished.get() == (2, 0));
     s.window.destroy();
 }
 
