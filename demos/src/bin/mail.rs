@@ -32,7 +32,8 @@
 //! (default: `through` for a message, `in` for the editor), `SMTH_MAIL_PICTURE=always`
 //! flies both ends as pictures and `never` live (the default, `auto`: text from a
 //! picture taken in the first frame), `SMTH_MAIL_PLAIN=1` leaves out the scrim and
-//! the shadow.
+//! the shadow (`scrim` or `shadow`: only that one). `SMTH_RENDER_PROFILE=1` splits the Cairo rendering of the bench by node
+//! type (see `gtk_smth_demos::render_profile`).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -323,8 +324,12 @@ fn page_end(title: &str, content: &impl IsA<gtk::Widget>, back: Option<&gtk::But
     element.set_child(Some(view));
     element.set_mode(SharedMode::Bounds);
     element.set_picture(picture_policy());
-    if std::env::var_os("SMTH_MAIL_PLAIN").is_some() {
-        element.set_container(element.container().with_scrim(None).with_elevation(false));
+    // (`1`: neither; `scrim` or `shadow`: without that one.)
+    match std::env::var("SMTH_MAIL_PLAIN").as_deref() {
+        Ok("scrim") => element.set_container(element.container().with_scrim(None)),
+        Ok("shadow") => element.set_container(element.container().with_elevation(false)),
+        Ok(_) => element.set_container(element.container().with_scrim(None).with_elevation(false)),
+        Err(_) => {}
     }
     element
 }
@@ -501,6 +506,12 @@ fn build(app: &adw::Application) {
     if let Some(path) = std::env::var_os("SMTH_MAIL") {
         script(app, &mail, path.into());
     } else if let Some(seconds) = std::env::var("SMTH_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
+        if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+            // (Measured from the layer down: the frames' render nodes are kept for the
+            // render profile.)
+            window.set_content(None::<&gtk::Widget>);
+            window.set_content(Some(&stats.meter(&layer)));
+        }
         bench(app, &mail, &stats, seconds);
     } else if std::env::var_os("SMTH_MAIL_PROBE").is_some() {
         probe(&mail);
@@ -512,6 +523,10 @@ fn bench(app: &adw::Application, mail: &Rc<Mail>, stats: &Rc<FrameStats>, second
     let (m, s, a) = (mail.clone(), stats.clone(), app.clone());
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
         s.reset();
+        if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+            let m = m.clone();
+            s.sample_nodes_when(3, 12, move || !m.calm());
+        }
         let switches = Rc::new(Cell::new(0_u32));
         let (m2, n) = (m.clone(), switches.clone());
         let pictures = m.layer.shared_picture_counts();
@@ -547,6 +562,9 @@ fn bench(app: &adw::Application, mail: &Rc<Mail>, stats: &Rc<FrameStats>, second
             );
             println!("{}", st.phases_summary());
             println!("{}", st.presented_summary());
+            if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+                println!("{}", gtk_smth_demos::render_profile::report(&s.take_samples(), None));
+            }
             a.quit();
         });
     });

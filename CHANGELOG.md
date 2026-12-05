@@ -8,6 +8,14 @@ bumps the patch version.
 
 ### Added
 
+- `TransitionLayer:software-effects` (`SharedEffects`, `Full` by default, or `Light`):
+  with GTK's Cairo renderer, `Light` keeps a container transform's shadow from frame
+  to frame (blurred once per corner radius, on whole device pixels) instead of
+  blurring it again in every frame; with a GPU renderer nothing changes. And with
+  software rendering the scrim isn't drawn under an opaque box (the same pixels).
+  The demos take `SMTH_SOFTWARE_EFFECTS=light`; `mail` and `springs` take
+  `SMTH_RENDER_PROFILE=1`, `springs` `SMTH_OPEN_BENCH_AB=1` (both ways in one run).
+
 - Shared elements on a canvas: `TransitionLayer::register_bounds(key, widget, rect,
   drawing)` makes a box a widget draws itself (an item on a canvas, a bar of a chart)
   one end of a key and gives a `SharedBounds` handle (`update` when the item moves or

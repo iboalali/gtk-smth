@@ -1212,6 +1212,70 @@ of the navigation):
   software rasterizer there) or the compositor. Not looked into further; to check on
   real hardware first (the TODO has it).
 
+**After phase 5: a lighter scrim and shadow with software rendering** (2026-12-05):
+
+- **What was asked.** With Cairo a whole-page container transform was over the budget
+  idle (`springs` +0.7–1.6 ms) and a miss with every core busy, and the cost was put on
+  the scrim and the blurred shadow. The owner's decision: an option for a cheaper scrim
+  and shadow with software rendering, the full look staying the default.
+- **API.** `TransitionLayer:software-effects` (`SharedEffects`, `SmthSharedEffects`):
+  `Full` (the default, the look as designed, pixel for pixel what the renderer draws)
+  or `Light`. It only changes anything when the layer is drawn by GTK's Cairo renderer
+  at a whole scale; with a GPU renderer the nodes are the same (tested), so an app can
+  set it once without looking at the renderer, which is the "automatic when software
+  rendered" the brief suggested: no third value is needed. On the layer, not on
+  `ContainerTransform`: how much a machine can draw is the app's (or the user's)
+  choice for all its transitions, not a part of one element's look.
+- **`Light`, the shadow.** The full look's cheaper way (`software.rs`, after phase 4)
+  draws the renderer's own bytes, which depend on where the box's edges fall between
+  device pixels and on the exact corner radius and strength, all new in every frame,
+  so its small reference box is blurred again in every frame: 0.42–0.69 ms a frame for
+  the two shadows, about what GSK's own shadow costs (0.32–0.49). `Light` keeps the
+  reference: the box's shadow is put on whole device pixels (up to half a pixel from
+  the box), its corner radius on quarter pixels, its strength applied to the kept
+  pixels (made fainter, not blurred again), so a flight blurs once per quarter pixel
+  of radius the first time it is seen and never after (kept up to 16 MiB). Building a
+  frame's shadow: 0.006 ms. Against the renderer's own shadow: within one step of 255
+  on whole units, within 6 between units at scale 2, and in a whole flight a few
+  pixels under the box's corners up to 16 (`raster_cache.rs`,
+  `light_effects_close_to_full`; `software.rs` unit tests).
+- **The scrim, both ways.** With software rendering the scrim isn't drawn under an
+  opaque box (its colour opaque, the box not fading): four parts around the inside of
+  the box's corners, on whole device pixels. The same pixels to the byte
+  (`flights_same_as_plain` with a box colour), so this is in the full look too.
+  Nothing else about the scrim is cheaper: it is one colour node.
+- **Measured** (Cairo, idle, four interleaved rounds, CPU per frame; `before` is the
+  build this started from):
+
+  | | Without shared elements | Before | `Full` | `Light` |
+  |---|---|---|---|---|
+  | `springs`, a box into its page | 6.37–6.52 ms | 6.79–7.75 | 7.37–7.76 | 6.87–7.53 |
+  | `mail`, a message | 7.21–8.28 | 10.85–11.09 | 10.59–11.01 | 10.32–10.66 |
+
+  Inside one run (`springs`' `SMTH_OPEN_BENCH_AB`, the two ways in turn, three runs)
+  the layer's snapshot is 0.66–0.79 ms a frame `Full` and 0.13–0.18 `Light`; rendering
+  the shadow's pieces costs the same both ways (a real Cairo renderer, 60 frames of a
+  box opening: 0.65 and 0.63 ms). With a busy loop on every core (two rounds) nothing
+  changes: `springs` 52–54 frames a second without, 36 before, 34–35 `Full`, 32–37
+  `Light`; `mail` 40–41 without, 27–30 before, 29–31 `Full`, 27–29 `Light`. **Both
+  still miss** "keeps the frame rate it has", and both are over the idle budget.
+- **Why the rest isn't the scrim's or the shadow's drawing.** `mail` without either
+  (`SMTH_MAIL_PLAIN=1`) is 7.4–8.7 ms, with only one of them 8.1–10.1, with both
+  8.6–11.0. With every frame drawn whole (`GSK_DEBUG=full-redraw`) the same runs are
+  10.8–11.2 without them, 11.8–12.0 `Full`, 11.6–11.9 `Light`: drawing the scrim and
+  the shadow costs 0.7–1.1 ms of a whole frame (0.3 less `Light`), and the other 1–2
+  ms is that a scrim that darkens step by step, and a shadow that grows with the box,
+  change pixels all over the window in every frame, so the renderer draws the whole
+  window again in every frame instead of the part that moved. The render profile of
+  `mail` (`SMTH_RENDER_PROFILE=1`, now in `mail` and `springs` too) shows what that
+  is: the list the message opens from, its rows' own shadows first (2.1 → 3.9 ms of
+  a whole frame), drawn whole under the scrim in every frame, where the slide without
+  shared elements shows less of it each frame. The phase 5 trial without scrim and
+  shadow (+0.0–0.1) measured the frames being drawn in part, not the two being cheap.
+  Making that cheaper without changing the look means drawing what is under the
+  scrim from a picture while it doesn't change (see the open question in TODO.md);
+  not built here.
+
 ## Spike results
 
 Two throwaway experiments, run in a headless GNOME Shell (1280 × 800,

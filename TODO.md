@@ -1634,8 +1634,21 @@ this round, so not caused by it):
         app's canvas items) a `GtkAccessible` of their own, so the page's return can
         point at it
   - [ ] With Cairo, a whole-page container transform (a canvas box's, as `mail`'s) is
-        over the budget idle (+0.7–1.6 ms, all of it the scrim and the shadow) and a
-        miss with every core busy (33–40 frames a second against 45–52)
+        over the budget idle (+0.7–1.6 ms) and a miss with every core busy (33–40
+        frames a second against 45–52). 2026-12-05: `TransitionLayer:software-effects`
+        (`SharedEffects::Light`) keeps the shadow from frame to frame (the layer's
+        snapshot 0.7 → 0.15 ms), and the scrim isn't drawn under an opaque box; still
+        over and still a miss. Findings:
+    - Most of what is left isn't drawing the scrim and the shadow (0.7–1.1 ms of a
+      whole frame) but that they change pixels all over the window in every frame, so
+      the renderer draws the whole window again each frame instead of what moved
+      (`mail`: 7.4–8.7 ms without them, 8.6–11.0 with; 10.8–11.2 and 11.8–12.0 with
+      every frame drawn whole).
+    - [ ] Next step if wanted: draw what is under the scrim (the page it opens from,
+          which doesn't change during the flight) from a picture taken at the start,
+          kept while its render node is the same, with software rendering; the view
+          still draws its own part of it, so this needs the layer to draw the view's
+          area itself during such a transform
   - [x] `mail` with the GPU renderer over the 0.3 ms budget after phase 4 (+0.43–0.65)
         (2026-12-05). Findings:
     - Phase 4 added nothing measurable: the phase 3 build and today's, each timed

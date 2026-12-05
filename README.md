@@ -415,6 +415,13 @@ container transform costs (within the budget with the GPU renderer; over with Ca
 the scrim and the shadow); keeping the handles up to date as the items move costs
 nothing measurable.
 
+With software rendering (GTK's Cairo renderer) a container transform that opens into
+a whole page costs more than with a GPU: its scrim and shadow change pixels all over
+the window in every frame, so the whole window is drawn again each frame.
+`layer.set_software_effects(SharedEffects::Light)` keeps the shadow from frame to frame
+instead of blurring it again (a few pixels differ by a few steps of 255); it changes
+nothing with a GPU renderer, and the full look is the default.
+
 The `gallery`, `mail`, `long-list`, `columns` and `springs` demos show all of it; the
 design, what was built and measured, and what is still to come (dialogs), is in
 [shared-element-design.md](shared-element-design.md).

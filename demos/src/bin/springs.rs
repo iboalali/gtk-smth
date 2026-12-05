@@ -54,6 +54,10 @@
 //! 700 ms, prints the CPU time per frame of the navigation and quits;
 //! `SMTH_CANVAS_BENCH=<seconds>`: sends the boxes around every 700 ms, the same for the
 //! frames in which they move. `SMTH_SPRINGS_SHARED=0` is either without shared elements.
+//! With `SMTH_OPEN_BENCH`, `SMTH_OPEN_BENCH_AB=1` measures the full look and the lighter
+//! software effects in turn in one run (`SMTH_SOFTWARE_EFFECTS`, see
+//! `gtk_smth_demos::toggles`), and `SMTH_RENDER_PROFILE=1` splits the Cairo rendering by
+//! node type.
 //!
 //! `SMTH_CURVES=<file.mp4>` (or `-`) switches to the curves page, plays every curve,
 //! sends the emphasized one back at 40%, prints the progress of each curve after the first
@@ -995,7 +999,13 @@ fn build(app: &adw::Application) {
             window.set_content(Some(&full.meter(&light.meter(&layer))));
             open_bench(app, &demo, &full, seconds, Some(&light));
         } else {
-            open_bench(app, &demo, &measured(None), seconds, None);
+            let stats = measured(None);
+            if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+                // (Measured from the layer down: the frames' render nodes are kept.)
+                window.set_content(None::<&gtk::Widget>);
+                window.set_content(Some(&stats.meter(&layer)));
+            }
+            open_bench(app, &demo, &stats, seconds, None);
         }
     } else if let Some(seconds) = std::env::var("SMTH_CANVAS_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
         let c = canvas.clone();
