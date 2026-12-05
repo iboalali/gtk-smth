@@ -2,7 +2,9 @@
 //! explicit transitions (`begin_transition`) across a `GtkStack` and a `GtkRevealer`:
 //! where the flight is drawn (checked on the pixels the layer draws), the hole at the
 //! source, no relayout on the way, interruption with speed, seeking, waiting for targets
-//! that aren't ready, reduced motion and animations off, the frame-pacing guard. GTK
+//! that aren't ready, reduced motion and animations off, the frame-pacing guard; and
+//! the container transform (`Bounds` mode), checked on the render nodes the layer draws
+//! (the scrim, the shadow, the rounded box, the two contents and their opacities). GTK
 //! runs on the main thread, so this test has its own `main` (`harness = false`). Without
 //! a display it is skipped.
 
@@ -11,8 +13,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gtk::{glib, graphene, prelude::*, subclass::prelude::*};
-use gtk_smth::{Rect, ScaleFit, SharedElement, SharedKey, SharedPicture, SharedResize, SharedTransition, TransitionLayer};
+use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use gtk_smth::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, Rect, ScaleFit, SharedMode, SharedElement, SharedKey, SharedPicture, SharedResize, SharedTransition, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -74,7 +76,7 @@ impl Counted {
     }
 }
 
-fn wait_for(what: &str, done: impl Fn() -> bool) {
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         glib::MainContext::default().iteration(false);
@@ -1006,6 +1008,579 @@ fn the_layer_going_away_lands_everything() {
     let _ = graphene::Rect::zero();
 }
 
+/// A window with a layer around a stack: a "list" page with a low blue row and a "page"
+/// page that is one red element, both with the key `mail` and in `Bounds` mode (the
+/// row's corners are round, the page's aren't).
+struct BoundsScene {
+    window: gtk::Window,
+    layer: TransitionLayer,
+    stack: gtk::Stack,
+    row: SharedElement,
+    page: SharedElement,
+    row_rect: Rect,
+    page_rect: Rect,
+}
+
+impl BoundsScene {
+    fn new() -> BoundsScene {
+        let layer = TransitionLayer::new();
+        let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::None).hexpand(true).vexpand(true).build();
+        let row = SharedElement::new("mail");
+        row.set_mode(SharedMode::Bounds);
+        row.set_radius(12.0);
+        row.set_child(Some(swatch(BLUE, 300, 50).0));
+        row.set_halign(gtk::Align::Start);
+        row.set_valign(gtk::Align::Start);
+        row.set_margin_start(40);
+        row.set_margin_top(200);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list.append(&row);
+        stack.add_named(&list, Some("list"));
+
+        let page = SharedElement::new("mail");
+        page.set_mode(SharedMode::Bounds);
+        let (area, _) = swatch(RED, 200, 200);
+        area.set_hexpand(true);
+        area.set_vexpand(true);
+        page.set_child(Some(area));
+        stack.add_named(&page, Some("page"));
+
+        layer.set_child(Some(&stack));
+        let window = gtk::Window::builder().child(&layer).default_width(600).default_height(500).build();
+        window.present();
+        wait_for("shown", || row.is_mapped() && row.width() > 0);
+        frames(&layer, 2);
+        let row_rect = bounds(&row, &layer);
+        stack.set_visible_child_name("page");
+        frames(&layer, 2);
+        let page_rect = bounds(&page, &layer);
+        stack.set_visible_child_name("list");
+        frames(&layer, 2);
+        assert!(close(page_rect, Rect::new(0.0, 0.0, layer.width() as f64, layer.height() as f64), 0.5), "the page fills the layer: {page_rect:?}");
+        BoundsScene { window, layer, stack, row, page, row_rect, page_rect }
+    }
+
+    /// Begin a transition to `page` that the test seeks: nothing moves by itself.
+    fn seek_to(&self, page: &str) -> SharedTransition {
+        let t = self.layer.begin_transition();
+        t.seek(0.0);
+        self.stack.set_visible_child_name(page);
+        frames(&self.layer, 2);
+        t
+    }
+
+    fn flight(&self) -> gtk_smth::__private::FlightInfo {
+        let flights = self.layer.shared_flights();
+        assert_eq!(flights.len(), 1, "one flight: {flights:?}");
+        flights[0].clone()
+    }
+
+    fn landed(&self) {
+        wait_for("landed", || self.layer.shared_flights().is_empty());
+        frames(&self.layer, 2);
+    }
+}
+
+/// One of the things drawn in a container transform's box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Inside {
+    Color(gdk::RGBA),
+    /// An end's content: how opaque, how much scaled, and where its top left corner is.
+    Content { opacity: f32, scale: f32, x: f32, y: f32 },
+}
+
+/// What the layer draws of a container transform, read from its render nodes.
+#[derive(Debug)]
+struct Drawn {
+    /// The scrim: its colour and what it covers.
+    scrim: Option<(gdk::RGBA, graphene::Rect)>,
+    /// The shadows: outline, corner radius, colour, offset down, blur.
+    shadows: Vec<(graphene::Rect, f32, gdk::RGBA, f32, f32)>,
+    /// The box: its outline and corner radius.
+    outline: graphene::Rect,
+    radius: f32,
+    inside: Vec<Inside>,
+}
+
+impl Drawn {
+    /// The container transform in what `layer` draws now; `None` if there is none.
+    fn of(layer: &TransitionLayer) -> Option<Drawn> {
+        let parent = layer.parent().expect("in a window");
+        let snapshot = gtk::Snapshot::new();
+        parent.snapshot_child(layer, &snapshot);
+        let node = snapshot.to_node()?;
+        // (The layer is drawn at its place in the window, under the title bar: what it
+        // draws, in its own coordinates, is under that one transform.)
+        let node = match node.downcast_ref::<gsk::TransformNode>() {
+            Some(t) if t.transform().category() == gsk::TransformCategory::_2dTranslate => t.child(),
+            _ => node,
+        };
+        // In drawing order, through the nodes that only group, place or clip.
+        fn flat(node: &gsk::RenderNode, out: &mut Vec<gsk::RenderNode>) {
+            if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+                for n in 0..c.n_children() {
+                    flat(&c.child(n), out);
+                }
+            } else if let Some(c) = node.downcast_ref::<gsk::ClipNode>() {
+                flat(&c.child(), out);
+            } else if let Some(t) = node.downcast_ref::<gsk::TransformNode>().filter(|t| t.transform().category() == gsk::TransformCategory::Identity) {
+                flat(&t.child(), out);
+            } else if let Some(d) = node.downcast_ref::<gsk::DebugNode>() {
+                flat(&d.child(), out);
+            } else {
+                out.push(node.clone());
+            }
+        }
+        let mut nodes = Vec::new();
+        flat(&node, &mut nodes);
+        let at = nodes.iter().position(|n| n.node_type() == gsk::RenderNodeType::RoundedClipNode)?;
+        let clip = nodes[at].downcast_ref::<gsk::RoundedClipNode>().expect("a rounded clip");
+        assert!(!nodes[at + 1..].iter().any(|n| n.node_type() == gsk::RenderNodeType::RoundedClipNode), "one box");
+        let mut shadows = Vec::new();
+        let mut scrim = None;
+        for node in nodes[..at].iter().rev() {
+            if let Some(shadow) = node.downcast_ref::<gsk::OutsetShadowNode>() {
+                assert_eq!((shadow.dx(), shadow.spread()), (0.0, 0.0));
+                shadows.insert(0, (*shadow.outline().bounds(), shadow.outline().corner()[0].width(), shadow.color(), shadow.dy(), shadow.blur_radius()));
+            } else if let Some(color) = node.downcast_ref::<gsk::ColorNode>() {
+                scrim = Some((color.color(), node.bounds()));
+                break;
+            } else {
+                break;
+            }
+        }
+        let mut children = Vec::new();
+        flat(&clip.child(), &mut children);
+        let inside = children
+            .iter()
+            .map(|child| {
+                if let Some(color) = child.downcast_ref::<gsk::ColorNode>() {
+                    return Inside::Color(color.color());
+                }
+                let (opacity, child) = match child.downcast_ref::<gsk::OpacityNode>() {
+                    Some(o) => (o.opacity(), o.child()),
+                    None => (1.0, child.clone()),
+                };
+                let (scale, x, y) = match child.downcast_ref::<gsk::TransformNode>() {
+                    Some(t) => {
+                        let (sx, sy, dx, dy) = t.transform().to_affine();
+                        assert!((sx - sy).abs() < 1e-4, "scaled evenly");
+                        (sx, dx, dy)
+                    }
+                    None => (1.0, 0.0, 0.0),
+                };
+                Inside::Content { opacity, scale, x, y }
+            })
+            .collect();
+        let corner = clip.clip().corner()[0].width();
+        for n in 1..4 {
+            assert_eq!(clip.clip().corner()[n].width(), corner, "four equal corners");
+            assert_eq!(clip.clip().corner()[n].height(), corner);
+        }
+        Some(Drawn { scrim, shadows, outline: *clip.clip().bounds(), radius: corner, inside })
+    }
+
+    fn outline(&self) -> Rect {
+        Rect::new(self.outline.x() as f64, self.outline.y() as f64, self.outline.width() as f64, self.outline.height() as f64)
+    }
+
+    /// The contents drawn, without the box's colour.
+    fn contents(&self) -> Vec<(f32, f32, f32, f32)> {
+        self.inside
+            .iter()
+            .filter_map(|i| match *i {
+                Inside::Content { opacity, scale, x, y } => Some((opacity, scale, x, y)),
+                Inside::Color(_) => None,
+            })
+            .collect()
+    }
+}
+
+fn near(a: f64, b: f64, by: f64) -> bool {
+    (a - b).abs() <= by
+}
+
+fn container_transform_draws_its_parts() {
+    let s = BoundsScene::new();
+    let look = ContainerTransform::default();
+    assert!(Drawn::of(&s.layer).is_none(), "nothing of it while nothing flies");
+    let t = s.seek_to("page");
+    // Closed: the row's box and corners, the row's content alone in it; no scrim, no
+    // shadow yet.
+    let f = s.flight();
+    assert!(f.bounds && f.openness == 0.0 && f.stage == "flying", "{f:?}");
+    assert!(close(f.rect, s.row_rect, 0.01));
+    assert!(s.row.is_hidden_in_place() && s.page.is_hidden_in_place(), "both ends are drawn by the layer");
+    let d = Drawn::of(&s.layer).expect("drawn");
+    assert!(close(d.outline(), s.row_rect, 0.01) && d.radius == 12.0, "{d:?}");
+    assert!(d.scrim.is_none() && d.shadows.is_empty(), "{d:?}");
+    assert_eq!(d.contents().len(), 1, "the open end isn't seen yet: {d:?}");
+    let (opacity, scale, x, y) = d.contents()[0];
+    assert!(opacity == 1.0 && near(scale as f64, 1.0, 1e-4) && near(x as f64, s.row_rect.x, 0.01) && near(y as f64, s.row_rect.y, 0.01), "{d:?}");
+    let shot = Shot::of(&s.layer);
+    assert!(shot.bbox(is_red).is_none());
+    // (Its corners are cut off.)
+    let blue = shot.bbox(is_blue).expect("the row");
+    assert!(close(blue, s.row_rect, 1.0));
+    assert!(!is_blue(shot.pixel(s.row_rect.x as usize + 1, s.row_rect.y as usize + 1)), "a round corner");
+
+    // An eighth open: the page's content half faded in above the row's, both as wide
+    // as the box; the scrim an eighth of its strength over the whole layer; most of the
+    // shadow.
+    t.seek(0.125);
+    frames(&s.layer, 2);
+    let f = s.flight();
+    let expected = look.bounds(s.row_rect, s.page_rect, 0.125);
+    assert!(near(f.openness, 0.125, 1e-9) && close(f.rect, expected, 0.01), "{f:?} vs {expected:?}");
+    let d = Drawn::of(&s.layer).expect("drawn");
+    assert!(close(d.outline(), expected, 0.01), "{d:?}");
+    assert!(near(d.radius as f64, 12.0 * (1.0 - 0.125 / 0.75), 1e-3), "{d:?}");
+    let (scrim, covers) = d.scrim.expect("a scrim");
+    assert!(near(scrim.alpha() as f64, 0.32 * 0.125, 1e-4) && scrim.red() == 0.0, "{scrim:?}");
+    assert!(covers.width() == s.layer.width() as f32 && covers.height() == s.layer.height() as f32, "over everything: {covers:?}");
+    assert_eq!(d.shadows.len(), 2, "{d:?}");
+    for (outline, radius, colour, down, blur) in &d.shadows {
+        assert!(outline == &d.outline && *radius == d.radius, "around the box");
+        assert!(colour.alpha() > 0.05 && colour.alpha() < 0.18 && *down > 0.0 && *blur > 0.0, "{d:?}");
+    }
+    let contents = d.contents();
+    assert_eq!(contents.len(), 2, "{d:?}");
+    let (closed, open) = (contents[0], contents[1]);
+    assert!(closed.0 == 1.0 && near(open.0 as f64, 0.5, 1e-4), "the open end fades in on top: {d:?}");
+    assert!(near(closed.1 as f64, expected.w / s.row_rect.w, 1e-3) && near(open.1 as f64, expected.w / s.page_rect.w, 1e-3), "{d:?}");
+    for c in [closed, open] {
+        assert!(near(c.2 as f64, expected.x, 0.01) && near(c.3 as f64, expected.y, 0.01), "from the box's top left: {d:?}");
+    }
+
+    // Half open: the page's content covers the row's; the corners are a third of what
+    // they were; the whole shadow.
+    t.seek(0.5);
+    frames(&s.layer, 2);
+    let expected = look.bounds(s.row_rect, s.page_rect, 0.5);
+    let d = Drawn::of(&s.layer).expect("drawn");
+    assert!(close(d.outline(), expected, 0.01) && near(d.radius as f64, 4.0, 1e-3), "{d:?}");
+    assert!(near(d.scrim.expect("a scrim").0.alpha() as f64, 0.16, 1e-4));
+    assert!(near(d.shadows[0].2.alpha() as f64 + d.shadows[1].2.alpha() as f64, 0.32, 1e-4), "{d:?}");
+    assert_eq!(d.contents().iter().map(|c| c.0).collect::<Vec<_>>(), vec![1.0, 1.0]);
+    let shot = Shot::of(&s.layer);
+    let red = shot.bbox(is_red).expect("the page's content");
+    assert!(close(red, expected, 1.5), "the pixels are in the box: {red:?} vs {expected:?}");
+    assert!(shot.bbox(is_blue).is_none(), "the row is under it");
+    // (The box is by width: the page's content is cut off below.)
+    assert!(expected.h < s.page_rect.h * expected.w / s.page_rect.w - 10.0);
+
+    // Open: the page's box, square corners, the whole scrim, no shadow; then it lands
+    // and the page draws itself.
+    t.seek(1.0);
+    frames(&s.layer, 2);
+    let f = s.flight();
+    assert!(f.bounds && f.openness == 1.0 && close(f.rect, s.page_rect, 0.01), "{f:?}");
+    // (A box with square corners that is the whole layer cuts nothing off: GTK draws
+    // it without a clip.)
+    assert!(Drawn::of(&s.layer).is_none());
+    assert!(close(Shot::of(&s.layer).bbox(is_red).expect("the page's content"), s.page_rect, 1.0));
+    t.finish(true, 0.0);
+    s.landed();
+    assert!(Drawn::of(&s.layer).is_none());
+    assert!(!s.page.is_hidden_in_place() && !s.page.is_in_flight());
+    assert!(close(Shot::of(&s.layer).bbox(is_red).expect("the page"), s.page_rect, 1.0));
+
+    // The way back is the way there in reverse: half way back is the same box, as far
+    // open, the page's content still above the row's.
+    let t = s.seek_to("list");
+    let f = s.flight();
+    assert!(f.bounds && near(f.openness, 1.0, 1e-9) && close(f.rect, s.page_rect, 0.01), "{f:?}");
+    assert!(close(f.source, s.page_rect, 0.01) && close(f.target.unwrap(), s.row_rect, 0.01));
+    t.seek(0.5);
+    frames(&s.layer, 2);
+    let back = Drawn::of(&s.layer).expect("drawn");
+    assert!(near(s.flight().openness, 0.5, 1e-9));
+    assert!(close(back.outline(), expected, 0.01) && near(back.radius as f64, 4.0, 1e-3), "{back:?}");
+    assert_eq!(back.contents().len(), 2);
+    assert!(near(back.contents()[0].1 as f64, expected.w / s.row_rect.w, 1e-3), "the row's content is the lower one: {back:?}");
+    t.seek(0.875);
+    frames(&s.layer, 2);
+    let back = Drawn::of(&s.layer).expect("drawn");
+    assert!(near(back.contents()[1].0 as f64, 0.5, 1e-4), "the page's content fades out again: {back:?}");
+    t.finish(true, 0.0);
+    s.landed();
+    assert!(close(Shot::of(&s.layer).bbox(is_blue).expect("the row"), s.row_rect, 1.0));
+    s.window.destroy();
+}
+
+fn container_transform_looks() {
+    let s = BoundsScene::new();
+    let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+    // The open end says what it looks like: one content after the other, on white, no
+    // shadow, a red scrim, the fade over the first half.
+    let ranges = ProgressRanges { fade: ProgressRange::new(0.0, 0.5), ..Default::default() };
+    s.page.set_container(ContainerTransform::default().with_fade(FadeMode::Through).with_color(Some(white)).with_elevation(false).with_ranges(ranges));
+    s.page.set_scrim(Some(gdk::RGBA::new(1.0, 0.0, 0.0, 0.5)));
+    // (What the closed end says doesn't count then.)
+    s.row.set_fade_mode(FadeMode::Out);
+    let t = s.seek_to("page");
+    t.seek(0.0875);
+    frames(&s.layer, 2);
+    let d = Drawn::of(&s.layer).expect("drawn");
+    assert_eq!(d.inside[0], Inside::Color(white), "{d:?}");
+    assert_eq!(d.contents().len(), 1, "{d:?}");
+    assert!(near(d.contents()[0].0 as f64, 0.5, 1e-4) && d.contents()[0].1 > 1.0, "the row's content, half gone: {d:?}");
+    assert!(d.shadows.is_empty());
+    let (scrim, _) = d.scrim.expect("a scrim");
+    assert!(scrim.red() == 1.0 && near(scrim.alpha() as f64, 0.5 * 0.0875, 1e-4), "{scrim:?}");
+    // Between the two: the colour alone.
+    t.seek(0.175);
+    frames(&s.layer, 2);
+    let d = Drawn::of(&s.layer).expect("drawn");
+    assert_eq!(d.inside, vec![Inside::Color(white)], "{d:?}");
+    let shot = Shot::of(&s.layer);
+    assert!(shot.bbox(is_red).is_none() && shot.bbox(is_blue).is_none());
+    t.seek(0.3375);
+    frames(&s.layer, 2);
+    let d = Drawn::of(&s.layer).expect("drawn");
+    assert_eq!(d.contents().len(), 1, "{d:?}");
+    assert!(near(d.contents()[0].0 as f64, 0.5, 1e-4) && d.contents()[0].1 < 1.0, "the page's content, half there: {d:?}");
+    t.finish(false, 0.0);
+    s.landed();
+    s.stack.set_visible_child_name("list");
+    frames(&s.layer, 2);
+
+    // `Out`: the closed end's content fades out above the open end's. No scrim.
+    s.page.set_container(ContainerTransform::default().with_fade(FadeMode::Out).with_scrim(None));
+    let t = s.seek_to("page");
+    t.seek(0.125);
+    frames(&s.layer, 2);
+    let d = Drawn::of(&s.layer).expect("drawn");
+    let contents = d.contents();
+    assert_eq!(contents.len(), 2, "{d:?}");
+    assert!(contents[0].0 == 1.0 && contents[0].1 < 1.0, "the page's content below: {d:?}");
+    assert!(near(contents[1].0 as f64, 0.5, 1e-4) && contents[1].1 > 1.0, "the row's above, fading out: {d:?}");
+    assert!(d.scrim.is_none(), "{d:?}");
+    t.finish(false, 0.0);
+    s.landed();
+    s.stack.set_visible_child_name("list");
+    frames(&s.layer, 2);
+
+    // By height: both contents as tall as the box, centred across.
+    s.page.set_container(ContainerTransform::default().with_fit(FitMode::Height));
+    let look = s.page.container();
+    let t = s.seek_to("page");
+    t.seek(0.5);
+    frames(&s.layer, 2);
+    let expected = look.bounds(s.row_rect, s.page_rect, 0.5);
+    let d = Drawn::of(&s.layer).expect("drawn");
+    assert!(close(d.outline(), expected, 0.01), "{d:?} vs {expected:?}");
+    assert!(near(expected.h, (s.row_rect.h + s.page_rect.h) / 2.0, 1e-6));
+    let contents = d.contents();
+    assert!(near(contents[0].1 as f64, expected.h / s.row_rect.h, 1e-3) && near(contents[1].1 as f64, expected.h / s.page_rect.h, 1e-3), "{d:?}");
+    let row_width = s.row_rect.w * expected.h / s.row_rect.h;
+    assert!(near(contents[0].2 as f64, expected.x + (expected.w - row_width) / 2.0, 0.05), "centred: {d:?}");
+    t.finish(false, 0.0);
+    s.landed();
+    s.stack.set_visible_child_name("list");
+    frames(&s.layer, 2);
+
+    // An open end that isn't in `Bounds` mode: the closed end's look.
+    s.page.set_mode(SharedMode::Element);
+    s.row.set_container(ContainerTransform::default().with_elevation(false));
+    let t = s.seek_to("page");
+    t.seek(0.5);
+    frames(&s.layer, 2);
+    assert!(s.flight().bounds);
+    let d = Drawn::of(&s.layer).expect("drawn");
+    assert!(d.shadows.is_empty() && d.scrim.is_some() && d.contents().len() == 2, "{d:?}");
+    t.finish(false, 0.0);
+    s.landed();
+    s.stack.set_visible_child_name("list");
+    frames(&s.layer, 2);
+    // Neither: one content, moved and scaled.
+    s.row.set_mode(SharedMode::Element);
+    let t = s.seek_to("page");
+    t.seek(0.5);
+    frames(&s.layer, 2);
+    assert!(!s.flight().bounds);
+    assert!(Drawn::of(&s.layer).is_none());
+    t.skip();
+    s.landed();
+    s.window.destroy();
+}
+
+fn container_transform_properties() {
+    let element = SharedElement::unkeyed();
+    assert_eq!(element.mode(), SharedMode::Element);
+    assert_eq!(element.container(), ContainerTransform::default());
+    assert_eq!(element.radius(), 0.0);
+    assert_eq!(element.property::<Option<gdk::RGBA>>("scrim"), Some(ContainerTransform::SCRIM));
+    assert_eq!(element.property::<Option<gdk::RGBA>>("container-color"), None);
+    assert!(element.property::<bool>("elevation"));
+    let notified = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let n = notified.clone();
+    element.connect_notify_local(None, move |_, pspec| n.borrow_mut().push(pspec.name().to_string()));
+    // The parts are properties of their own, and the whole is one.
+    element.set_property("mode", SharedMode::Bounds);
+    element.set_property("fade-mode", FadeMode::Through);
+    element.set_property("fit-mode", FitMode::Height);
+    element.set_property("scrim", None::<gdk::RGBA>);
+    element.set_property("elevation", false);
+    let grey = gdk::RGBA::new(0.5, 0.5, 0.5, 1.0);
+    element.set_property("container-color", Some(grey));
+    element.set_property("radius", 9.0);
+    let look = element.property::<ContainerTransform>("container");
+    assert_eq!(look, ContainerTransform::default().with_fade(FadeMode::Through).with_fit(FitMode::Height).with_scrim(None).with_elevation(false).with_color(Some(grey)));
+    assert_eq!((element.mode(), element.radius()), (SharedMode::Bounds, 9.0));
+    let mut names = std::mem::take(&mut *notified.borrow_mut());
+    assert_eq!(names.iter().filter(|n| *n == "container").count(), 5, "{names:?}");
+    names.retain(|n| n != "container");
+    assert_eq!(names, ["mode", "fade-mode", "fit-mode", "scrim", "elevation", "container-color", "radius"]);
+    // Setting what is there already tells nobody.
+    element.set_fade_mode(FadeMode::Through);
+    element.set_container(look);
+    element.set_radius(9.0);
+    assert!(notified.borrow().is_empty());
+    // The whole at once: its parts are told.
+    element.set_container(ContainerTransform::default());
+    let mut names = std::mem::take(&mut *notified.borrow_mut());
+    names.sort();
+    assert_eq!(names, ["container", "container-color", "elevation", "fade-mode", "fit-mode", "scrim"]);
+    assert_eq!(element.fade_mode(), FadeMode::In);
+    // In a `.ui` file.
+    let ui = r#"<interface><object class="SmthSharedElement" id="e">
+        <property name="key">mail</property>
+        <property name="mode">bounds</property>
+        <property name="fade-mode">through</property>
+        <property name="fit-mode">width</property>
+        <property name="radius">12</property>
+        <property name="elevation">false</property>
+        <property name="container-color">#ffffff</property>
+    </object></interface>"#;
+    let built: SharedElement = gtk::Builder::from_string(ui).object("e").expect("built");
+    assert_eq!((built.mode(), built.fade_mode(), built.fit_mode(), built.radius()), (SharedMode::Bounds, FadeMode::Through, FitMode::Width, 12.0));
+    assert_eq!(built.container().color, Some(gdk::RGBA::new(1.0, 1.0, 1.0, 1.0)));
+    assert!(!built.container().elevation);
+}
+
+fn container_transform_turned_around() {
+    let s = BoundsScene::new();
+    let first = s.layer.begin_transition();
+    s.stack.set_visible_child_name("page");
+    // Until it is well open (and its contents have faded into each other).
+    let mut opened = Vec::new();
+    wait_for("half open", || {
+        frames(&s.layer, 1);
+        let f = s.flight();
+        opened.push(f.openness);
+        f.openness > 0.4
+    });
+    assert!(opened.windows(2).all(|w| w[1] >= w[0]), "opening: {opened:?}");
+    let before = s.flight();
+    let step = opened[opened.len() - 1] - opened[opened.len() - 2];
+    assert!(before.openness < 0.95, "still on the way: {opened:?}");
+    let drawn = Drawn::of(&s.layer).expect("drawn");
+
+    // Back, in the middle: it goes on from the box and the look it has (no jump to
+    // fully open), then closes.
+    let second = s.layer.begin_transition();
+    s.stack.set_visible_child_name("list");
+    frames(&s.layer, 1);
+    let f = s.flight();
+    assert!(f.bounds && close(f.source, s.page_rect, 1.0) && close(f.target.unwrap(), s.row_rect, 1.0), "now page to row: {f:?}");
+    assert!(f.openness >= before.openness - 0.02 && f.openness < before.openness + 2.5 * step + 0.02, "goes on from {} (step {step}): {}", before.openness, f.openness);
+    assert!(f.rect.w >= before.rect.w - 0.5 && f.rect.w < s.page_rect.w - 5.0, "{:?} after {:?}", f.rect, before.rect);
+    let now = Drawn::of(&s.layer).expect("drawn");
+    assert_eq!(now.contents().len(), 2, "both contents still: {now:?}");
+    assert!(now.contents()[0].1 > 1.0 && now.contents()[1].1 < 1.0, "the row's below the page's, as before: {now:?}");
+    assert!((now.scrim.expect("a scrim").0.alpha() - drawn.scrim.expect("a scrim").0.alpha()).abs() < 0.32 * (2.5 * step as f32 + 0.02));
+    let mut openness = vec![f.openness];
+    let mut widths = vec![f.rect.w];
+    for _ in 0..80 {
+        frames(&s.layer, 1);
+        match s.layer.shared_flights().first() {
+            Some(f) => {
+                openness.push(f.openness);
+                widths.push(f.rect.w);
+            }
+            None => break,
+        }
+    }
+    let jumps = openness.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+    assert!(jumps < 4.0 * step + 0.04, "no jump in the look on the way back: {jumps} (step {step}), {openness:?}");
+    assert!(openness.iter().all(|o| (0.0..=1.0).contains(o)) && *openness.last().unwrap() < 0.05, "{openness:?}");
+    let biggest = widths.iter().cloned().fold(0.0, f64::max);
+    assert!(biggest < s.page_rect.w - 5.0, "it never jumped open: {biggest}");
+    s.landed();
+    assert!(first.is_finished() && second.is_finished());
+    assert!(Drawn::of(&s.layer).is_none());
+    assert!(close(Shot::of(&s.layer).bbox(is_blue).expect("back in the row"), s.row_rect, 1.0));
+    s.window.destroy();
+}
+
+fn container_transform_on_material_motion() {
+    let s = BoundsScene::new();
+    let t = s.layer.begin_transition();
+    t.set_curve(ContainerTransform::material_curve());
+    s.stack.set_visible_child_name("page");
+    frames(&s.layer, 1);
+    let clock = s.layer.frame_clock().expect("a frame clock");
+    let begun = clock.frame_time();
+    let mut seen = Vec::new();
+    wait_for("landed", || {
+        frames(&s.layer, 1);
+        match s.layer.shared_flights().first() {
+            Some(f) => {
+                seen.push(((clock.frame_time() - begun) as f64 / 1e6, f.progress));
+                false
+            }
+            None => true,
+        }
+    });
+    // 300 ms on the emphasized curve: off quickly, most of the way by a third of the
+    // time, a long way to slow down in, and never beyond its end.
+    let (last, _) = *seen.last().expect("frames on the way");
+    assert!(last > 0.2 && last < 0.6, "about 300 ms: {seen:?}");
+    assert!(seen.iter().all(|&(_, p)| (0.0..=1.0).contains(&p)), "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[1].1 >= w[0].1), "{seen:?}");
+    for &(at, p) in &seen {
+        // (What the curve says, give or take a frame.)
+        let on_curve = |t: f64| gtk_smth::timed::Easing::EMPHASIZED.transform((t / 0.3).clamp(0.0, 1.0));
+        assert!(p >= on_curve(at - 0.035) - 0.01 && p <= on_curve(at + 0.035) + 0.01, "on the curve at {at}: {seen:?}");
+        if at > 0.12 {
+            assert!(p > 0.8, "most of the way early: {seen:?}");
+        }
+    }
+    assert!(t.is_finished());
+    s.window.destroy();
+}
+
+fn container_transform_at_reduced_motion() {
+    let settings = settings();
+    let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") else { return };
+    let before = settings.property_value("gtk-interface-reduced-motion");
+    let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+    settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+    let s = BoundsScene::new();
+    let t = s.layer.begin_transition();
+    s.stack.set_visible_child_name("page");
+    frames(&s.layer, 2);
+    // Nothing moves and nothing grows: the two ends fade in their places, without a
+    // box, a scrim or a shadow.
+    let f = s.flight();
+    assert!(f.crossfade && !f.bounds, "{f:?}");
+    assert!(Drawn::of(&s.layer).is_none());
+    s.landed();
+    assert!(t.is_finished());
+    assert!(close(Shot::of(&s.layer).bbox(is_red).expect("the page"), s.page_rect, 1.0));
+    // An app's own gesture moves it, as a container transform.
+    let t = s.seek_to("list");
+    t.seek(0.5);
+    frames(&s.layer, 2);
+    assert!(s.flight().bounds && near(s.flight().openness, 0.5, 1e-9));
+    assert!(Drawn::of(&s.layer).is_some());
+    t.finish(true, 0.0);
+    s.landed();
+    s.window.destroy();
+    settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     LOGGED.lock().unwrap().clear();
     f();
@@ -1026,7 +1601,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 17] = [
         ("flies_from_the_source_and_lands", flies_from_the_source_and_lands),
         ("back_through_a_stack_transition", back_through_a_stack_transition),
         ("scale_never_lays_out_on_the_way", scale_never_lays_out_on_the_way),
@@ -1039,6 +1614,11 @@ fn main() {
         ("text_flies_from_a_warm_picture_only", text_flies_from_a_warm_picture_only),
         ("keys_and_opting_out", keys_and_opting_out),
         ("slow_first_frame_does_not_skip_the_start", slow_first_frame_does_not_skip_the_start),
+        ("container_transform_draws_its_parts", container_transform_draws_its_parts),
+        ("container_transform_looks", container_transform_looks),
+        ("container_transform_properties", container_transform_properties),
+        ("container_transform_turned_around", container_transform_turned_around),
+        ("container_transform_on_material_motion", container_transform_on_material_motion),
     ];
     for (name, test) in tests {
         if only.as_ref().is_some_and(|o| o != name) {
@@ -1054,6 +1634,7 @@ fn main() {
         ("the_layer_going_away_lands_everything", the_layer_going_away_lands_everything as fn()),
         ("a_picture_goes_with_the_theme", a_picture_goes_with_the_theme),
         ("reduced_motion_and_off", reduced_motion_and_off),
+        ("container_transform_at_reduced_motion", container_transform_at_reduced_motion),
     ] {
         if only.as_ref().is_some_and(|o| o != name) {
             continue;
