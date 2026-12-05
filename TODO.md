@@ -1615,6 +1615,30 @@ this round, so not caused by it):
   - [ ] With Cairo and every core busy the row as a container is still below the
         frame rate without it (42–48 against 47–58): the scaled page picture (the
         renderer's copy of it in every frame), the scrim and the opacity group
+  - [x] `mail` with the GPU renderer over the 0.3 ms budget after phase 4 (+0.43–0.65)
+        (2026-12-05). Findings:
+    - Phase 4 added nothing measurable: the phase 3 build and today's, each timed
+      inside the layer (three rounds), spend the same in the layer's frame (0.08 ms),
+      its drawing (0.06–0.08) and in all (2.85–2.90 against 2.77–2.87 ms a frame).
+    - What the transform costs over the same navigation without it: the update phase
+      +0.08–0.13 ms (the layer's tick is 0.008 of it; the rest is GTK's and
+      libadwaita's and could not be told apart without a profiler: `perf` is closed to
+      users here, sysprof and bpftrace need root), the layer's frame +0.045 and drawing
+      +0.06, the rendering of two pictures, the scrim and the shadow, and **pictures
+      taken in every opening**: the row (1–2.5 ms) and the page (2.2–2.6 ms), about
+      0.11 ms a frame. Without scrim and shadow it costs no less.
+    - The pictures were taken again because a picture was kept only while its
+      content's recording was the same render node, and the row (styled again when the
+      focus comes back) and the page (unrealized when it is popped) draw anew to new
+      nodes with the same values. Render nodes are now compared by value (the kinds
+      widgets are made of; any other kind only as the same node), and a picture
+      outlives its element being unrealized, for the renderer that made it: 9 pictures
+      in a run → 3.
+    - After (four interleaved rounds against the phase 4 build): +0.23–0.42 ms, the
+      phase 4 build +0.23–0.63 in the same rounds. **At the budget, over it in two
+      rounds of four by up to 0.12**; what is left is not the layer's own code (0.1 ms)
+      but GTK's work for the frames of the transform. Not done: anything that draws
+      less than the design asks (scrim, shadow, both contents).
   - [x] Text in flight costs 0.2–0.5 ms a frame per label, and a picture costs a
         rendering: keep a taken picture for the way back while the content hasn't
         changed, and don't take it where it makes a frame late (2026-12-05:

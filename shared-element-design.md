@@ -952,7 +952,8 @@ Where what was built differs from the sketch above, and why.
     +0.12–0.26 (**within**), five elements +0.31–0.65 (**within** 1). The phase 3
     build, run in the same rounds, measures the same (+0.05–0.35, +0.43–0.57).
   - *`mail` again*: 2.16–2.28 without, the transform +0.43–0.65: **over** the 0.3 it
-    was within after phase 3. The phase 3 build in the same rounds is at +0.28–0.51,
+    was within after phase 3 (looked into below: +0.23–0.42 since pictures are kept
+    by value). The phase 3 build in the same rounds is at +0.28–0.51,
     so most of the difference is the day, and about 0.1 ms may be phase 4's (each
     end's clip is measured in every frame); it is inside the spread of three rounds.
   - *GPU, a busy loop on every core, two rounds.* 1.18–1.45 without; the number
@@ -1014,6 +1015,27 @@ Where what was built differs from the sketch above, and why.
   That a flight was drawn in every frame of the navigation is the seamless check's,
   as before. With a busy loop on every core the first opening of a row into the
   page has four or five frames in all.
+- **`mail` with the GPU renderer, again.** After phase 4 it measured +0.43–0.65 ms
+  (over the 0.3). Phase 4 added nothing measurable: the phase 3 build and today's,
+  timed inside the layer, spend the same (the layer's frame 0.08 ms, its drawing
+  0.06–0.08, 2.85–2.90 against 2.77–2.87 ms a frame in all). Over the same navigation
+  without the transform: the update phase +0.08–0.13 (the layer's tick is 0.008 of
+  it), the layer's frame +0.045 and drawing +0.06, rendering two pictures, the scrim
+  and the shadow, and **two pictures taken in every opening** (the row 1–2.5 ms, the
+  page 2.2–2.6 ms; about 0.11 ms a frame). Those were taken again because a picture
+  was kept only while the content's recording was the same render node, and the row
+  (styled again when the focus comes back) and the page (unrealized when popped) draw
+  anew to new nodes with the same values. **Deviation from "kept for as long as the
+  recording is the same render node":** nodes are compared by value (container,
+  transform, clip, rounded clip, opacity, debug, shadow, mask, colour, border, outset
+  and inset shadow, texture by its texture, text by font, colour, offset and glyphs;
+  any other kind only as the same node, so the worst case is another picture), and a
+  picture outlives its element being unrealized, for the renderer that made it (another
+  or a gone renderer drops it). A page shown again is now drawn from its picture
+  from the first frame. 9 pictures in a run → 3. After, four interleaved rounds:
+  +0.23–0.42 ms, the phase 4 build +0.23–0.63 in the same rounds: **at the budget,
+  over in two rounds of four by up to 0.12**. What is left is GTK's work for the
+  transform's frames more than the layer's own code (0.1 ms).
 - **Budget after the change** (Cairo, `long-list`, three interleaved rounds against
   the phase 4 build, CPU per frame while the page is on its way):
   - *Idle.* Without shared elements (the number) 5.76–6.19 ms before, 6.01–6.35

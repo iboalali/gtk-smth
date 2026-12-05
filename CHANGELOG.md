@@ -301,6 +301,12 @@ bumps the patch version.
 
 ### Changed
 
+- A shared element's picture is kept while its content draws the same, not only while
+  it is the same render node: a widget drawn anew to the same values (styled again,
+  shown again) keeps it, and so does an element that is unrealized (a page a
+  navigation view pops) as long as its window's renderer is the one that made it. In
+  `mail` a run takes 3 pictures instead of 9.
+
 - Shared element flights with GTK's Cairo renderer cost less, with the same look: the
   container transform's shadow is the renderer's own pixels without blurring in every
   frame, a picture drawn smaller comes from a smaller copy of it, and content drawn at
