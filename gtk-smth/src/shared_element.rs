@@ -398,6 +398,10 @@ mod imp {
 
         fn set_mode(&self, mode: SharedMode) {
             if self.mode.replace(mode) != mode {
+                // (A container gets the renderer ready for its pictures.)
+                if let Some(layer) = self.layer.upgrade() {
+                    crate::shared::picture_policy_changed(&layer, &self.obj());
+                }
                 self.obj().notify_mode();
             }
         }

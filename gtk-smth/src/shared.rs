@@ -488,6 +488,9 @@ struct Flight {
     /// The picture it flies as (`SharedPicture::Always`): the same one all the way.
     /// (The source's and the target's: a container transform draws both.)
     frozen: [Option<Content>; 2],
+    /// The source's and the target's content have been looked at for a picture in this
+    /// flight (a container transform takes one at first sight).
+    looked: [bool; 2],
     /// Whether the last frame drew it from a picture.
     from_picture: bool,
     /// What it drew last (for a flight that takes over).
@@ -524,6 +527,7 @@ impl Flight {
             progress: 0.0,
             content_from_target: true,
             frozen: [None, None],
+            looked: [false, false],
             from_picture: false,
             last_content: None,
         }
@@ -653,7 +657,7 @@ pub(crate) struct Shared {
 /// builds what it needs to render off screen then). So:
 ///
 /// - the first is taken when nothing moves (after the first flight has landed, or when
-///   an element that always flies as a picture shows up): `primed`;
+///   an element that always flies as a picture, or a container, shows up): `primed`;
 /// - content with text that flew live is taken after it has landed, one picture per
 ///   frame with a pause between, for the way back (`warm`);
 /// - on the way, a frame takes pictures for [`TAKE_BUDGET`] at most; elements whose
@@ -670,6 +674,8 @@ pub(crate) struct Pictures {
     /// Elements to take one of when nothing moves.
     warm: Vec<glib::WeakRef<SharedElement>>,
     warm_scheduled: bool,
+    /// Elements to make the renderer's first picture of (one of them) when nothing moves.
+    prime: Vec<glib::WeakRef<SharedElement>>,
     /// What this frame has spent taking them (seconds), and how many it took.
     spent: f64,
     taken_now: u32,
@@ -731,6 +737,18 @@ impl Pictures {
         Some((snapshot.to_node()?, *size))
     }
 
+    /// `element` is one to make the renderer's first picture of, when nothing moves.
+    fn prime_later(&mut self, element: &SharedElement) {
+        if !self.prime.iter().any(|e| e.upgrade().as_ref() == Some(element)) {
+            self.prime.push(element.downgrade());
+        }
+    }
+
+    /// Whether pictures wait to be taken when nothing moves.
+    fn waiting(&self) -> bool {
+        !self.warm.is_empty() || (!self.primed && !self.prime.is_empty())
+    }
+
     /// `element` gets a picture when nothing moves.
     fn warm_later(&mut self, element: &SharedElement) {
         if !self.warm.iter().any(|e| e.upgrade().as_ref() == Some(element)) {
@@ -740,8 +758,9 @@ impl Pictures {
 }
 
 /// What a flying end draws in this frame: its content live, or a picture of it (and
-/// whether it is one).
-fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, layer: &TransitionLayer) -> Option<(Content, bool)> {
+/// whether it is one). `eager`: content with text gets its picture now, without a frame
+/// of looking whether it stays the same first.
+fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, layer: &TransitionLayer, eager: bool) -> Option<(Content, bool)> {
     if let Some(picture) = frozen {
         return Some((picture.clone(), true));
     }
@@ -765,7 +784,7 @@ fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, l
                 // on the way only if that can't make a frame late (the renderer has done
                 // it before, this frame has time left) and the content isn't drawn anew
                 // every frame.
-                None if (always || (pictures.primed && steady && element.has_text(&live.0))) && pictures.may_take() => pictures.take(element, &live),
+                None if (always || (pictures.primed && (steady || eager) && element.has_text(&live.0))) && pictures.may_take() => pictures.take(element, &live),
                 None => None,
             }
         }
@@ -996,8 +1015,8 @@ impl Shared {
         list.retain(|e| e.upgrade().is_some_and(|e| &e != element));
         list.push(element.downgrade());
         self.generation += 1;
-        if element.picture() == SharedPicture::Always && !self.pictures.primed {
-            self.pictures.warm_later(element);
+        if primes(element) && !self.pictures.primed {
+            self.pictures.prime_later(element);
         }
     }
 
@@ -1831,7 +1850,7 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
                 let Some(end) = end else { continue };
                 let spec = end.spec;
                 let frozen = &mut flight.frozen[flight.content_from_target as usize];
-                if let Some((content, picture)) = flown(end, frozen, pictures, layer) {
+                if let Some((content, picture)) = flown(end, frozen, pictures, layer, false) {
                     draw_content(snapshot, &content, spec, rect);
                     flight.last_content = Some((content, spec));
                     flight.from_picture = picture;
@@ -1887,9 +1906,14 @@ const SHADOWS: [(f32, f32, f32); 2] = [(6.0, 24.0, 0.18), (1.0, 4.0, 0.14)];
 fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &ContainerTransform, rect: Rect, layer_bounds: &graphene::Rect, pictures: &mut Pictures, layer: &TransitionLayer) {
     let opens = flight.content_from_target;
     let openness = flight.openness(flight.mix_now()).clamp(0.0, 1.0);
-    let Flight { source, target: Some(target), frozen, .. } = flight else { return };
+    let Flight { source, target: Some(target), frozen, looked, .. } = flight else { return };
     let [frozen_source, frozen_target] = frozen;
-    let (closed, open) = if opens { ((source, frozen_source), (&mut *target, frozen_target)) } else { ((&mut *target, frozen_target), (source, frozen_source)) };
+    let [looked_source, looked_target] = looked;
+    let (closed, open) = if opens {
+        ((source, frozen_source, looked_source), (&mut *target, frozen_target, looked_target))
+    } else {
+        ((&mut *target, frozen_target, looked_target), (source, frozen_source, looked_source))
+    };
     if let Some(scrim) = look.scrim_at(openness) {
         snapshot.append_color(&scrim, layer_bounds);
     }
@@ -1911,13 +1935,16 @@ fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &Containe
         snapshot.append_color(&color, &to_graphene(rect));
     }
     let mut from_picture = false;
-    let mut one = |(end, frozen): (&mut End, &mut Option<Content>), opacity: f64| {
+    // Two whole screens of content, scaled and faded: text in them is worth a picture
+    // from the first frame (a frame of scaled text costs more than taking one), and an
+    // end that isn't seen yet gets its picture ahead of the frame that shows it. (An end
+    // that is drawn anew in every frame gets one picture too many, then flies live.)
+    let mut one = |(end, frozen, looked): (&mut End, &mut Option<Content>, &mut bool), opacity: f64| {
+        let eager = !std::mem::replace(looked, true);
+        let Some((content, picture)) = flown(end, frozen, pictures, layer, eager) else { return };
         if opacity <= 0.0 {
-            // Not seen now; recorded all the same, for a flight that takes over.
-            end.record();
             return;
         }
-        let Some((content, picture)) = flown(end, frozen, pictures, layer) else { return };
         from_picture |= picture;
         let (node, size) = &content;
         let (scale, x, y) = fit.place(*size, rect);
@@ -2010,7 +2037,7 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
 /// An element's `picture` changed: one that always flies as a picture gets the renderer
 /// ready for it while nothing moves (the first picture a renderer makes takes long).
 pub(crate) fn picture_policy_changed(layer: &TransitionLayer, element: &SharedElement) {
-    if element.picture() != SharedPicture::Always {
+    if !primes(element) {
         return;
     }
     {
@@ -2018,16 +2045,26 @@ pub(crate) fn picture_policy_changed(layer: &TransitionLayer, element: &SharedEl
         if shared.pictures.primed {
             return;
         }
-        shared.pictures.warm_later(element);
+        shared.pictures.prime_later(element);
     }
     schedule_warm(layer);
+}
+
+/// Whether `element` is one to get the renderer ready with: it will fly as a picture
+/// from its first frame (always one, or a container, whose text is).
+fn primes(element: &SharedElement) -> bool {
+    match element.picture() {
+        SharedPicture::Always => true,
+        SharedPicture::Auto => element.mode() == crate::SharedMode::Bounds,
+        SharedPicture::Never => false,
+    }
 }
 
 /// Ask for a frame in which to take a picture, if any are waiting and nothing moves.
 fn schedule_warm(layer: &TransitionLayer) {
     {
         let mut shared = layer.imp().shared.borrow_mut();
-        if shared.pictures.warm.is_empty() || shared.pictures.warm_scheduled || !shared.is_idle() {
+        if !shared.pictures.waiting() || shared.pictures.warm_scheduled || !shared.is_idle() {
             return;
         }
         shared.pictures.warm_scheduled = true;
@@ -2053,20 +2090,37 @@ fn warm(layer: &TransitionLayer) {
     let more = {
         let mut guard = layer.imp().shared.borrow_mut();
         let shared = &mut *guard;
-        if shared.pictures.warm.is_empty() || shared.pictures.warm_scheduled || !shared.is_idle() || shared.nav.run.is_some() {
+        if !shared.pictures.waiting() || shared.pictures.warm_scheduled || !shared.is_idle() || shared.nav.run.is_some() {
             return;
         }
-        let element = shared.pictures.warm.remove(0).upgrade();
+        // The renderer's first picture first: of the first of them that is on screen
+        // (the others are there for nothing else).
+        let priming = !shared.pictures.primed && !shared.pictures.prime.is_empty();
+        let element = if priming {
+            let at = shared.pictures.prime.iter().position(|e| e.upgrade().is_some_and(|e| e.is_mapped() && primes(&e)));
+            let element = at.and_then(|at| shared.pictures.prime[at].upgrade());
+            shared.pictures.prime.retain(|e| e.upgrade().is_some_and(|e| Some(&e) != element.as_ref()));
+            if element.is_none() {
+                // None of them is on screen yet: they ask again when they are.
+                shared.pictures.prime.clear();
+            }
+            element
+        } else {
+            shared.pictures.prime.clear();
+            (!shared.pictures.warm.is_empty()).then(|| shared.pictures.warm.remove(0).upgrade()).flatten()
+        };
         if let Some(element) = element.filter(|e| e.is_mapped() && e.picture() != SharedPicture::Never)
             && let Some(now) = element.record()
             && element.warm_picture(&now).is_none()
-            // (One that is always a picture is here to get the renderer ready: once.)
-            && if element.picture() == SharedPicture::Always { !shared.pictures.primed } else { element.has_text(&now.0) }
+            && (priming || (element.picture() == SharedPicture::Auto && element.has_text(&now.0)))
         {
             shared.pictures.new_frame();
             shared.pictures.take(&element, &now);
+            if shared.pictures.primed {
+                shared.pictures.prime.clear();
+            }
         }
-        !shared.pictures.warm.is_empty()
+        shared.pictures.waiting()
     };
     if more {
         schedule_warm(layer);
@@ -2085,6 +2139,7 @@ pub(crate) fn stop(layer: &TransitionLayer) {
         shared.nav.run = None;
         shared.nav.hush(false);
         shared.pictures.warm.clear();
+        shared.pictures.prime.clear();
         let transitions = std::mem::take(&mut shared.transitions);
         for t in &transitions {
             shared.finished(t, None);

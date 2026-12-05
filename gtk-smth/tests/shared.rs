@@ -1587,6 +1587,76 @@ fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     std::mem::take(&mut *LOGGED.lock().unwrap())
 }
 
+/// Text in a container transform is drawn from pictures from the first frame on: the
+/// renderer's first picture is made while nothing moves, of a container on screen, and
+/// each end's is taken when the flight first looks at it.
+fn container_transform_text_from_pictures() {
+    let layer = TransitionLayer::new();
+    let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::None).hexpand(true).vexpand(true).build();
+    let row = SharedElement::new("mail");
+    row.set_mode(SharedMode::Bounds);
+    row.set_child(Some(gtk::Label::new(Some("A subject line\nand a line of the message")).upcast::<gtk::Widget>()));
+    row.set_halign(gtk::Align::Start);
+    row.set_valign(gtk::Align::Start);
+    stack.add_named(&row, Some("list"));
+    let page = SharedElement::new("mail");
+    page.set_mode(SharedMode::Bounds);
+    let text = gtk::Label::builder().label("The whole message.\n\nSeveral lines of it,\nas a page has.").hexpand(true).vexpand(true).build();
+    page.set_child(Some(text.upcast::<gtk::Widget>()));
+    stack.add_named(&page, Some("page"));
+    layer.set_child(Some(&stack));
+    let window = gtk::Window::builder().child(&layer).default_width(500).default_height(400).build();
+    window.present();
+    wait_for("shown", || row.is_mapped() && row.width() > 0);
+    // At rest: the renderer's first picture, of the container that is there.
+    wait_for("a picture of the row at rest", || row.has_picture());
+    assert_eq!(layer.shared_picture_counts().0, 1);
+
+    let go = |name: &str| {
+        layer.begin_transition();
+        stack.set_visible_child_name(name);
+        let (mut pictures, mut all) = (0, 0);
+        loop {
+            frames(&layer, 1);
+            let flights = layer.shared_flights();
+            let Some(f) = flights.first() else { break };
+            assert!(f.bounds);
+            all += 1;
+            pictures += f.as_picture as u32;
+        }
+        (pictures, all)
+    };
+    // The first opening: the row's picture is there, the page's is taken in the first
+    // frame, not after a frame of looking at it.
+    let (pictures, all) = go("page");
+    assert!(all >= 4 && pictures == all, "{pictures} of {all} frames from pictures");
+    assert!(page.has_picture());
+    // (The row was hidden with its page; it is drawn from what was recorded of it.)
+    let takes = layer.shared_picture_counts().0;
+    assert!((2..=3).contains(&takes), "{takes}");
+    // And back: the row is drawn again when its page is shown again, so its picture is
+    // taken again, at first sight too; the page's is the one from before.
+    let (pictures, all) = go("list");
+    assert!(all >= 4 && pictures == all, "{pictures} of {all} frames from pictures");
+    assert!(layer.shared_picture_counts().0 <= takes + 2);
+
+    // `Never` stays live, and such a container isn't what the renderer is got ready with.
+    window.destroy();
+    let layer = TransitionLayer::new();
+    let row = SharedElement::new("mail");
+    row.set_mode(SharedMode::Bounds);
+    row.set_picture(SharedPicture::Never);
+    row.set_child(Some(gtk::Label::new(Some("A subject line")).upcast::<gtk::Widget>()));
+    layer.set_child(Some(&row));
+    let window = gtk::Window::builder().child(&layer).default_width(300).default_height(200).build();
+    window.present();
+    wait_for("shown", || row.is_mapped() && row.width() > 0);
+    std::thread::sleep(Duration::from_millis(80));
+    frames(&layer, 3);
+    assert!(!row.has_picture() && layer.shared_picture_counts().0 == 0);
+    window.destroy();
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the shared element tests");
@@ -1635,6 +1705,7 @@ fn main() {
         ("a_picture_goes_with_the_theme", a_picture_goes_with_the_theme),
         ("reduced_motion_and_off", reduced_motion_and_off),
         ("container_transform_at_reduced_motion", container_transform_at_reduced_motion),
+        ("container_transform_text_from_pictures", container_transform_text_from_pictures),
     ] {
         if only.as_ref().is_some_and(|o| o != name) {
             continue;
