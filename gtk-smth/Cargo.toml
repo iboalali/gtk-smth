@@ -42,3 +42,7 @@ harness = false
 [[test]]
 name = "shared"
 harness = false
+
+[[test]]
+name = "shared_lists"
+harness = false

@@ -173,6 +173,7 @@ mod pane_layout;
 mod picture;
 #[cfg(feature = "relm4")]
 mod relm4_support;
+mod resolve;
 mod shared;
 mod shared_element;
 pub mod spring;
@@ -197,6 +198,7 @@ pub use layouts::{ChildLayout, TileLayoutKind};
 pub use list_animator::ListAnimator;
 pub use list_animator_model::ListAnimatorModel;
 pub use pane_layout::PaneLayout;
+pub use resolve::{Resolve, SharedFallback};
 pub use shared::SharedTransition;
 pub use shared_element::{SharedElement, SharedKey, SharedPicture, SharedResize};
 pub use tab_strip::{TabGroup, TabStripLayout};
@@ -228,6 +230,9 @@ pub fn init() {
     SharedResize::static_type();
     SharedPicture::static_type();
     SharedMode::static_type();
+    SharedFallback::static_type();
+    Resolve::static_type();
+    SharedKey::static_type();
     FadeMode::static_type();
     FitMode::static_type();
     ContainerTransform::static_type();

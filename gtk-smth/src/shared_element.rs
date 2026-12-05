@@ -17,7 +17,10 @@ use crate::transition_layer::TransitionLayer;
 /// A name (for `.ui` files and fixed elements: `"hero"`, `"photo-42"`), an object (a
 /// model item, for rows and tiles made from a list model; compared by identity), or
 /// both (`("thumbnail", item)`, when one item has several shared parts).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// GObject type: `SmthSharedKey` (boxed).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, glib::Boxed)]
+#[boxed_type(name = "SmthSharedKey")]
 pub enum SharedKey {
     /// A name.
     Name(glib::GString),
@@ -545,11 +548,21 @@ mod imp {
             }
         }
 
-        /// A recycled row shows another item: whatever flew to the old one is lost.
+        /// A recycled row shows another item: it is another element now. A flight to or
+        /// from what it was under its old key goes on without it (the layer looks for
+        /// the key again), and it draws in place again, as what it is now.
         fn key_changed(&self) {
-            if self.obj().is_mapped() {
+            let obj = self.obj();
+            let layer = self.layer.upgrade();
+            if self.in_flight.get() {
+                obj.set_flight(false, false);
+            }
+            if obj.is_mapped() {
                 self.unregister();
                 self.register();
+            }
+            if let Some(layer) = layer.or_else(|| self.layer.upgrade()) {
+                layer.queue_draw();
             }
         }
     }

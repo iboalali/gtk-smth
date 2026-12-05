@@ -53,6 +53,7 @@ use crate::container_transform::ContainerTransform;
 use crate::flight::BoxChannels;
 use crate::layout_manager::Rect;
 use crate::motion::{self, AnimationClock, Curve, MotionLevel, Preset};
+use crate::resolve::{self, Resolve};
 use crate::shared_element::{Content, PICTURE_MAX, ResizeSpec, SharedElement, SharedKey, SharedPicture, SharedResize, draws_text, picture_seen};
 use crate::transition_layer::TransitionLayer;
 
@@ -379,6 +380,21 @@ struct End {
     /// The navigation page it is on and that page's view: its box is its resting place,
     /// with the page's slide taken out (unless the element rides its page).
     page: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>,
+    /// The scrolled window it is in, and what that shows (its box, at rest): what cuts
+    /// the element off where it is, and the flight on its way there.
+    scroller: Option<glib::WeakRef<gtk::Widget>>,
+    clip: Option<Rect>,
+    /// A place without an element (see [`Resolve`]): a box, or where a widget is.
+    place_only: bool,
+    anchor: Option<glib::WeakRef<gtk::Widget>>,
+    /// It lost its element on the way (a list row that shows another item now, or is
+    /// gone): another element with the key is looked for, until (µs, monotonic).
+    searching: Option<i64>,
+}
+
+/// The scrolled window `element` is in, if any: what cuts it off where it is.
+fn scroller_of(element: &SharedElement) -> Option<glib::WeakRef<gtk::Widget>> {
+    element.ancestor(gtk::ScrolledWindow::static_type()).map(|s| s.downgrade())
 }
 
 /// How far `page` is drawn from its resting place in `view` (a navigation view slides
@@ -400,6 +416,11 @@ impl End {
             container: element.container_look(),
             radius: element.radius(),
             page: None,
+            scroller: scroller_of(element),
+            clip: None,
+            place_only: false,
+            anchor: None,
+            searching: None,
         }
     }
 
@@ -407,14 +428,38 @@ impl End {
     fn on_page(element: &SharedElement, layer: &TransitionLayer, page: &gtk::Widget, view: &gtk::Widget) -> Option<Self> {
         let mut end = End::of(element, element.bounds_in(layer)?);
         end.page = Some((page.downgrade(), view.downgrade()));
-        end.rect = end.at_rest(element, end.rect);
+        end.rect = end.at_rest(element.ride_page(), end.rect);
+        end.measure_clip(element.ride_page(), layer);
         Some(end)
     }
 
+    /// A place to fly to that isn't an element: `rect` (layer coordinates, at rest), or
+    /// where `anchor` is from now on. What it shows is `like`'s (the other end's): it
+    /// has no content of its own.
+    fn place(rect: Rect, anchor: Option<&gtk::Widget>, like: &End) -> Self {
+        End {
+            element: glib::WeakRef::new(),
+            rect,
+            content: None,
+            spec: like.spec,
+            live: false,
+            picture: None,
+            policy: SharedPicture::Never,
+            container: None,
+            radius: like.radius,
+            page: None,
+            scroller: None,
+            clip: None,
+            place_only: true,
+            anchor: anchor.map(|a| a.downgrade()),
+            searching: None,
+        }
+    }
+
     /// `rect` (measured now) without its page's slide.
-    fn at_rest(&self, element: &SharedElement, rect: Rect) -> Rect {
+    fn at_rest(&self, rides: bool, rect: Rect) -> Rect {
         match self.page.as_ref().and_then(|(page, view)| Some((page.upgrade()?, view.upgrade()?))) {
-            Some((page, view)) if !element.ride_page() => {
+            Some((page, view)) if !rides => {
                 let (dx, dy) = page_offset(&page, &view);
                 Rect::new(rect.x - dx, rect.y - dy, rect.w, rect.h)
             }
@@ -422,20 +467,52 @@ impl End {
         }
     }
 
+    /// What the scrolled window it is in shows, as of now.
+    fn measure_clip(&mut self, rides: bool, layer: &TransitionLayer) {
+        if let Some(scroller) = &self.scroller {
+            self.clip = scroller.upgrade().filter(|s| s.is_mapped()).and_then(|s| s.compute_bounds(layer)).map(|b| self.at_rest(rides, Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64)));
+        }
+    }
+
+    /// Whether the scrolled window it is in cuts some of it off.
+    fn is_cut(&self) -> bool {
+        self.clip.is_some_and(|c| self.rect.x < c.x - 0.5 || self.rect.y < c.y - 0.5 || self.rect.x + self.rect.w > c.x + c.w + 0.5 || self.rect.y + self.rect.h > c.y + c.h + 0.5)
+    }
+
     /// Measure it again if its element is still there with this key.
     fn measure(&mut self, key: &SharedKey, layer: &TransitionLayer) {
+        if let Some(anchor) = &self.anchor {
+            // (A widget that goes away leaves the place where it was.)
+            if let Some(bounds) = anchor.upgrade().filter(|w| w.is_mapped() && w.width() > 0 && w.height() > 0).and_then(|w| w.compute_bounds(layer)) {
+                self.rect = self.at_rest(false, Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64));
+            }
+            return;
+        }
         if !self.live {
             return;
         }
         match self.element.upgrade().filter(|e| e.shared_key().as_ref() == Some(key)).and_then(|e| e.bounds_in(layer).map(|r| (e, r))) {
             Some((element, rect)) => {
-                self.rect = self.at_rest(&element, rect);
+                self.rect = self.at_rest(element.ride_page(), rect);
+                self.measure_clip(element.ride_page(), layer);
                 self.spec = element.resize_spec();
                 self.container = element.container_look();
                 self.radius = element.radius();
             }
             None => self.live = false,
         }
+    }
+
+    /// Its element, if that still has `key` (a list row that shows another item now is
+    /// another element).
+    fn element_with(&self, key: &SharedKey) -> Option<SharedElement> {
+        self.element.upgrade().filter(|e| e.shared_key().as_ref() == Some(key))
+    }
+
+    /// Whether the screen it is on is still shown: its navigation page (an end that
+    /// isn't on one: always).
+    fn side_shown(&self) -> bool {
+        self.page.as_ref().is_none_or(|(page, _)| page.upgrade().is_some_and(|p| p.is_mapped()))
     }
 
     /// Its content now: recorded from the element while it is there, else what was last
@@ -495,6 +572,11 @@ struct Flight {
     from_picture: bool,
     /// What it drew last (for a flight that takes over).
     last_content: Option<(Content, ResizeSpec)>,
+    /// Its target went away on the way and nothing took its place: it fades out, going
+    /// on to where it was going (since; the clock's time).
+    lost: Option<f64>,
+    /// The layer has been asked where it goes without a target ([`Resolve`]).
+    asked: bool,
 }
 
 /// What a flight goes on from: where it was drawn and how fast it moved, how much it
@@ -530,7 +612,26 @@ impl Flight {
             looked: [false, false],
             from_picture: false,
             last_content: None,
+            lost: None,
+            asked: false,
         }
+    }
+
+    /// What cuts it off in this frame, if anything: an end that its scrolled window
+    /// shows only a part of (or nothing: a row beyond the edge of its list) is cut off
+    /// there, the other end by nothing, and the flight by what lies between the two, so
+    /// it slides in under the list's edge and out from under it.
+    fn clip(&self, layer_bounds: Rect) -> Option<Rect> {
+        let cut = |end: &End| end.clip.filter(|_| end.is_cut());
+        let source = cut(&self.source);
+        let target = self.target.as_ref().and_then(cut);
+        if source.is_none() && target.is_none() {
+            return None;
+        }
+        if self.stage != Stage::Flying || self.target.is_none() || self.crossfade {
+            return source;
+        }
+        Some(lerp(source.unwrap_or(layer_bounds), target.unwrap_or(layer_bounds), self.mix_now().clamp(0.0, 1.0)))
     }
 
     /// Where it is drawn (before its first frame: at its source).
@@ -583,10 +684,12 @@ impl Flight {
         }
     }
 
-    /// Elements stop being part of it: they draw in place again.
+    /// Elements stop being part of it: they draw in place again. (An element that has
+    /// another key by now, a list row that shows another item, let go of it when its
+    /// key changed, and may be part of another flight.)
     fn release(&self) {
         for end in std::iter::once(&self.source).chain(self.target.as_ref()) {
-            if let Some(element) = end.element.upgrade() {
+            if let Some(element) = end.element_with(&self.key) {
                 element.set_flight(false, false);
             }
         }
@@ -594,11 +697,11 @@ impl Flight {
 
     /// The source (and a known target) draw nothing in place: the layer draws for them.
     fn hold(&self) {
-        if let Some(element) = self.source.element.upgrade() {
+        if let Some(element) = self.source.element_with(&self.key) {
             let keep = element.keep_source_visible() && self.stage != Stage::Waiting;
             element.set_flight(true, !keep);
         }
-        if let Some(element) = self.target.as_ref().and_then(|t| t.element.upgrade()) {
+        if let Some(element) = self.target.as_ref().and_then(|t| t.element_with(&self.key)) {
             element.set_flight(true, true);
         }
     }
@@ -628,6 +731,27 @@ pub struct FlightInfo {
     /// end, 1: the larger).
     pub bounds: bool,
     pub openness: f64,
+    /// Its target is a place without an element (a box, a widget, beyond a list's edge).
+    pub to_place: bool,
+    /// It lost its target on the way and fades out.
+    pub lost: bool,
+    /// What it is cut off by in this frame (layer coordinates), if anything.
+    pub clip: Option<Rect>,
+}
+
+/// A key with nowhere to fly to: in its next update the layer asks where it goes (its
+/// `resolve` signal) and does what the answer says (see [`answer`]).
+struct Request {
+    key: SharedKey,
+    transition: SharedTransition,
+    /// Following a navigation view: the page its target would be on, and the view.
+    page: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>,
+    /// With no flight yet (a navigation's key that is on the page it leaves only): the
+    /// element it would fly from, and that element's page.
+    source: Option<(glib::WeakRef<SharedElement>, glib::WeakRef<gtk::Widget>)>,
+    /// The app has been asked and said to wait, and nothing came: what the layer does
+    /// by itself now.
+    quiet: bool,
 }
 
 /// The shared element state of one layer.
@@ -644,6 +768,10 @@ pub(crate) struct Shared {
     generation: u64,
     pub(crate) nav: Nav,
     pub(crate) pictures: Pictures,
+    /// Keys to ask about in the next update, and keys of a navigation whose target was
+    /// said to come (until when it is waited for, µs).
+    requests: Vec<Request>,
+    expecting: Vec<(Request, i64)>,
 }
 
 /// The pictures kept for the elements of one layer (each element holds its own; see
@@ -881,6 +1009,10 @@ struct NavRun {
     generation: Option<u64>,
     /// The view's visible page as last seen.
     visible: Option<gtk::Widget>,
+    /// Frames it has been followed for.
+    frames: u32,
+    /// Keys on the page it leaves only, that the layer has asked about.
+    asked: std::collections::HashSet<SharedKey>,
 }
 
 thread_local! {
@@ -1075,6 +1207,9 @@ impl Shared {
                 as_picture: f.from_picture,
                 bounds: f.container.is_some() && !f.crossfade,
                 openness: f.openness(f.mix_now().clamp(0.0, 1.0)),
+                to_place: f.target.as_ref().is_some_and(|t| t.place_only),
+                lost: f.lost.is_some(),
+                clip: f.clip(Rect::new(0.0, 0.0, f64::MAX / 4.0, f64::MAX / 4.0)),
             })
             .collect()
     }
@@ -1316,6 +1451,11 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                 container: old.container,
                 radius: old.radius,
                 page: None,
+                scroller: None,
+                clip: None,
+                place_only: false,
+                anchor: None,
+                searching: None,
             };
             // (Its new source is what it was flying to: it looks like its new target
             // as much as it didn't look like the old one.)
@@ -1352,6 +1492,11 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                     container: c.container,
                     radius: c.radius,
                     page: None,
+                    scroller: c.element.upgrade().as_ref().and_then(scroller_of),
+                    clip: None,
+                    place_only: false,
+                    anchor: None,
+                    searching: None,
                 }
             });
             (source, None, target)
@@ -1372,7 +1517,11 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             let rect = e.bounds_in(layer).unwrap_or(source.rect);
             End::of(&e, rect)
         });
-        let flight = Flight::new(key.clone(), transition.clone(), source, target, adopt);
+        let mut flight = Flight::new(key.clone(), transition.clone(), source, target, adopt);
+        if flight.target.is_none() {
+            flight.asked = true;
+            shared.requests.push(Request { key: key.clone(), transition: transition.clone(), page: None, source: None, quiet: false });
+        }
         flight.hold();
         shared.flights.push(flight);
         flying.push(key);
@@ -1444,7 +1593,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
         let flight = &mut shared.flights[n];
         let waited = wall - flight.transition.imp().begun.get() >= timeout;
         let target = flight.target.as_ref().and_then(|t| t.element.upgrade());
-        let ready = target.as_ref().is_some_and(|e| e.is_placed() && e.shared_key().as_ref() == Some(&key));
+        let ready = flight.target.as_ref().is_some_and(|t| t.place_only) || target.as_ref().is_some_and(|e| e.is_placed() && e.shared_key().as_ref() == Some(&key));
         let postponed = target.as_ref().is_some_and(|e| e.postponed());
         if ready && (!postponed || waited) {
             take_off(flight, layer);
@@ -1453,16 +1602,91 @@ pub(crate) fn frame(layer: &TransitionLayer) {
             flight.stage = Stage::Fading(now);
         }
     }
-    for flight in shared.flights.iter_mut() {
-        let key = flight.key.clone();
-        flight.source.measure(&key, layer);
-        // A target that is waited for may not be laid out yet: it is measured when the
-        // flight takes off.
-        if flight.stage != Stage::Waiting
-            && let Some(target) = flight.target.as_mut()
+    // Both ends are measured. An end that had its element until now and whose screen is
+    // still shown lost it to the list it is in (its row shows another item now, or is
+    // gone): the key is looked for again, by name and item, never by widget. Found in
+    // another element, the flight goes on to that one from where it is drawn. A target
+    // that isn't found is asked about ([`answer`]).
+    let mut requests = Vec::new();
+    for n in 0..shared.flights.len() {
+        let key = shared.flights[n].key.clone();
         {
-            target.measure(&key, layer);
+            let flight = &mut shared.flights[n];
+            let source_was = flight.source.live;
+            flight.source.measure(&key, layer);
+            if source_was && !flight.source.live && flight.source.page.is_some() && flight.source.side_shown() {
+                flight.source.searching = Some(wall + timeout);
+            }
+            // A target that is waited for may not be laid out yet: it is measured when
+            // the flight takes off.
+            if flight.stage != Stage::Waiting
+                && let Some(target) = flight.target.as_mut()
+            {
+                let was = target.live;
+                target.measure(&key, layer);
+                if was && !target.live && target.side_shown() {
+                    target.searching = Some(wall + timeout);
+                }
+            }
         }
+        for is_target in [false, true] {
+            let flight = &shared.flights[n];
+            let (end, other) = if is_target { (flight.target.as_ref(), Some(&flight.source)) } else { (Some(&flight.source), flight.target.as_ref()) };
+            let Some(end) = end else { continue };
+            let Some(until) = end.searching else { continue };
+            let shown = end.side_shown();
+            let other = other.and_then(|e| e.element.upgrade());
+            let page = end.page.as_ref().and_then(|(page, _)| page.upgrade());
+            let found = shown
+                .then(|| {
+                    shared.elements(&key).into_iter().find(|e| {
+                        Some(e) != other.as_ref()
+                            && e.is_placed()
+                            && match &page {
+                                Some(page) => e.is_ancestor(page),
+                                None => !is_outgoing(e, layer),
+                            }
+                    })
+                })
+                .flatten();
+            let flight = &mut shared.flights[n];
+            let flying = flight.stage == Stage::Flying && flight.drawn.is_some();
+            let from = flight.adoption();
+            let Some(end) = (if is_target { flight.target.as_mut() } else { Some(&mut flight.source) }) else { continue };
+            match found {
+                Some(element) => {
+                    end.element = element.downgrade();
+                    end.live = true;
+                    end.searching = None;
+                    end.place_only = false;
+                    end.anchor = None;
+                    end.scroller = scroller_of(&element);
+                    end.clip = None;
+                    end.measure(&key, layer);
+                    flight.lost = None;
+                    if flying {
+                        flight.adopt = Some(from);
+                    }
+                    flight.hold();
+                }
+                None if !shown => end.searching = None,
+                None if is_target => {
+                    let waited = wall >= until;
+                    if waited {
+                        end.searching = None;
+                    }
+                    if waited || !std::mem::replace(&mut flight.asked, true) {
+                        let page = flight.target.as_ref().and_then(|t| t.page.clone());
+                        requests.push(Request { key: key.clone(), transition: flight.transition.clone(), page, source: None, quiet: waited });
+                    }
+                }
+                None if wall >= until => end.searching = None,
+                None => {}
+            }
+        }
+    }
+    shared.requests.append(&mut requests);
+    for flight in shared.flights.iter_mut() {
         let progress = flight.transition.progress_at(now);
         flight.progress = progress;
         let (rect, mix) = if flight.stage == Stage::Flying && flight.target.is_some() {
@@ -1549,7 +1773,7 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
         shared.transitions.push(transition.clone());
         shared.events.push(Event::Started(transition.clone()));
         shared.clock.started();
-        run = Some(NavRun { view: view.clone(), lower, upper, to_upper, transition, since: now, seen_offset: false, own: false, generation: None, visible: visible.clone() });
+        run = Some(NavRun { view: view.clone(), lower, upper, to_upper, transition, since: now, seen_offset: false, own: false, generation: None, visible: visible.clone(), frames: 0, asked: Default::default() });
     }
     let mut run = run.expect("a run");
     // (A page that hasn't been seen anywhere but in its place says nothing yet: a push
@@ -1597,26 +1821,52 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
     if !run.own {
         run.transition.imp().driver.replace(Driver::Followed(progress));
     }
+    run.frames += 1;
     if run.generation != Some(shared.generation) {
         run.generation = Some(shared.generation);
-        nav_pair(shared, layer, &run, &view);
+        nav_pair(shared, layer, &mut run, &view);
     }
     shared.nav.run = Some(run);
 }
 
-/// Pair the keys that have an element on both pages of `run` and don't fly yet.
-fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &NavRun, view: &gtk::Widget) {
+/// Pair the keys that have an element on both pages of `run` and don't fly yet. Keys on
+/// the page that is left only (the row a page was opened from has no widget any more)
+/// are asked about in the next update ([`answer`]).
+fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &mut NavRun, view: &gtk::Widget) {
     let mut pairs = Vec::new();
+    let mut orphans = Vec::new();
     for (key, list) in &shared.elements {
         // Keys of an app's own transition are its own; keys this run flies stay.
         if shared.flights.iter().any(|f| &f.key == key && (!f.transition.imp().followed.get() || f.transition == run.transition)) {
             continue;
         }
         let on = |page: &gtk::Widget| list.iter().filter_map(|e| e.upgrade()).find(|e| e.is_mapped() && e.is_ancestor(page));
-        if let (Some(low), Some(up)) = (on(&run.lower), on(&run.upper)) {
-            pairs.push((key.clone(), low, up));
+        match (on(&run.lower), on(&run.upper)) {
+            (Some(low), Some(up)) => pairs.push((key.clone(), low, up)),
+            (low, up) => {
+                if let Some(from) = if run.to_upper { low } else { up }
+                    && !run.asked.contains(key)
+                {
+                    orphans.push((key.clone(), from));
+                }
+            }
         }
     }
+    let (leaves, comes) = if run.to_upper { (&run.lower, &run.upper) } else { (&run.upper, &run.lower) };
+    for (key, from) in orphans {
+        run.asked.insert(key.clone());
+        shared.requests.push(Request {
+            key,
+            transition: run.transition.clone(),
+            page: Some((comes.downgrade(), view.downgrade())),
+            source: Some((from.downgrade(), leaves.downgrade())),
+            quiet: false,
+        });
+    }
+    // A pair that turns up when the navigation is under way (a row the list was
+    // scrolled to): the element starts where it is drawn now, on its page, and catches
+    // up from there.
+    let late = run.frames > 1;
     for (key, low, up) in pairs {
         let ((from, source_page), (target, target_page)) = if run.to_upper { ((low, &run.lower), (up, &run.upper)) } else { ((up, &run.upper), (low, &run.lower)) };
         let Some(source) = End::on_page(&from, layer, source_page, view) else { continue };
@@ -1640,6 +1890,7 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &NavRun, view: &g
             }
             adopt
         });
+        let adopt = adopt.or_else(|| late.then(|| from.bounds_in(layer)).flatten().map(|rect| Adopt { rect, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0 }));
         let flight = Flight::new(key.clone(), run.transition.clone(), source, Some(target_end), adopt);
         flight.hold();
         shared.flights.push(flight);
@@ -1713,7 +1964,8 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
     flight.crossfade = !flight.transition.moves();
     // One content is drawn on the way: the larger end's, so nothing is scaled up.
     let area = |r: Rect| r.w * r.h;
-    flight.content_from_target = area(target.rect) >= area(flight.source.rect);
+    // (A place that isn't an element has no content of its own.)
+    flight.content_from_target = area(target.rect) >= area(flight.source.rect) && !(target.place_only && target.content.is_none());
     // A container transform if either end asks for one; the look is the open (larger)
     // end's if it has one.
     let (open, closed) = if flight.content_from_target { (&*target, &flight.source) } else { (&flight.source, &*target) };
@@ -1805,60 +2057,91 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
         snapshot.restore();
         snapshot.pop();
     }
+    let layer_rect = Rect::new(0.0, 0.0, layer.width() as f64, layer.height() as f64);
+    let rise = imp.fallback.get().rise();
     for flight in flights.iter_mut() {
         let Some((rect, _)) = flight.drawn else { continue };
-        let look = flight.container.filter(|_| flight.stage == Stage::Flying && !flight.crossfade && flight.target.is_some());
-        if let Some(look) = look {
-            draw_container(snapshot, flight, &look, rect, &bounds, pictures, layer);
+        // One that has nothing to fly to any more goes on, a little larger and fainter
+        // in every frame, until it is gone (it stays out of sight then: its source has
+        // a hole until the transition is over).
+        let gone = match (flight.lost, flight.stage) {
+            (Some(since), _) | (None, Stage::Fading(since)) => Some(((now - since) / LOST_FADE).clamp(0.0, 1.0)),
+            _ => None,
+        };
+        if gone == Some(1.0) {
             continue;
         }
-        match flight.stage {
-            Stage::Waiting | Stage::Fading(_) => {
-                // Held at the source, drawn by the layer only when the element doesn't
-                // draw itself there (it is gone, or hidden for the flight).
-                let shows_itself = flight.source.element.upgrade().is_some_and(|e| e.is_mapped() && !e.is_hidden_in_place());
-                if shows_itself {
-                    continue;
-                }
-                let opacity = match flight.stage {
-                    Stage::Fading(since) => 1.0 - ((now - since) / LOST_FADE).clamp(0.0, 1.0),
-                    _ => 1.0,
-                };
-                let spec = flight.source.spec;
-                if let Some(content) = flight.source.record() {
-                    draw_in_place(snapshot, &content, rect, opacity);
-                    flight.last_content = Some((content, spec));
-                }
+        let rect = gone.map_or(rect, |gone| {
+            let more = rise * gone;
+            Rect::new(rect.x - rect.w * more / 2.0, rect.y - rect.h * more / 2.0, rect.w * (1.0 + more), rect.h * (1.0 + more))
+        });
+        let clip = flight.clip(layer_rect);
+        let look = flight.container.filter(|_| flight.stage == Stage::Flying && !flight.crossfade && flight.target.is_some());
+        if let Some(gone) = gone {
+            snapshot.push_opacity(1.0 - gone);
+        }
+        if let Some(look) = look {
+            draw_container(snapshot, flight, &look, rect, &bounds, clip, pictures, layer);
+        } else {
+            if let Some(clip) = clip {
+                snapshot.push_clip(&to_graphene(clip));
             }
-            Stage::Flying if flight.crossfade => {
-                let p = flight.progress.clamp(0.0, 1.0);
-                let source_rect = flight.source.rect;
-                if let Some(content) = flight.source.record() {
-                    draw_in_place(snapshot, &content, source_rect, 1.0 - p);
-                }
-                if let Some(target) = flight.target.as_mut() {
-                    let target_rect = target.rect;
-                    let spec = target.spec;
-                    if let Some(content) = target.record() {
-                        draw_in_place(snapshot, &content, target_rect, p);
-                        flight.last_content = Some((content, spec));
-                    }
-                }
+            draw_plain(snapshot, flight, rect, pictures, layer);
+            if clip.is_some() {
+                snapshot.pop();
             }
-            Stage::Flying => {
-                let end = if flight.content_from_target { flight.target.as_mut() } else { Some(&mut flight.source) };
-                let Some(end) = end else { continue };
-                let spec = end.spec;
-                let frozen = &mut flight.frozen[flight.content_from_target as usize];
-                if let Some((content, picture)) = flown(end, frozen, pictures, layer, false) {
-                    draw_content(snapshot, &content, spec, rect);
-                    flight.last_content = Some((content, spec));
-                    flight.from_picture = picture;
-                }
-            }
+        }
+        if gone.is_some() {
+            snapshot.pop();
         }
     }
     snapshot.pop();
+}
+
+/// One flight that isn't a container transform: held at its source, crossfading in
+/// place, or one content moved and scaled.
+fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, pictures: &mut Pictures, layer: &TransitionLayer) {
+    match flight.stage {
+        Stage::Waiting | Stage::Fading(_) => {
+            // Held at the source, drawn by the layer only when the element doesn't
+            // draw itself there (it is gone, or hidden for the flight).
+            let shows_itself = flight.source.element_with(&flight.key).is_some_and(|e| e.is_mapped() && !e.is_hidden_in_place());
+            if shows_itself {
+                return;
+            }
+            let spec = flight.source.spec;
+            if let Some(content) = flight.source.record() {
+                draw_in_place(snapshot, &content, rect, 1.0);
+                flight.last_content = Some((content, spec));
+            }
+        }
+        Stage::Flying if flight.crossfade => {
+            let p = flight.progress.clamp(0.0, 1.0);
+            let source_rect = flight.source.rect;
+            if let Some(content) = flight.source.record() {
+                draw_in_place(snapshot, &content, source_rect, 1.0 - p);
+            }
+            if let Some(target) = flight.target.as_mut() {
+                let target_rect = target.rect;
+                let spec = target.spec;
+                if let Some(content) = target.record() {
+                    draw_in_place(snapshot, &content, target_rect, p);
+                    flight.last_content = Some((content, spec));
+                }
+            }
+        }
+        Stage::Flying => {
+            let end = if flight.content_from_target { flight.target.as_mut() } else { Some(&mut flight.source) };
+            let Some(end) = end else { return };
+            let spec = end.spec;
+            let frozen = &mut flight.frozen[flight.content_from_target as usize];
+            if let Some((content, picture)) = flown(end, frozen, pictures, layer, false) {
+                draw_content(snapshot, &content, spec, rect);
+                flight.last_content = Some((content, spec));
+                flight.from_picture = picture;
+            }
+        }
+    }
 }
 
 /// What to draw under the container transforms of the navigation that is followed, if
@@ -1903,7 +2186,8 @@ const SHADOWS: [(f32, f32, f32); 2] = [(6.0, 24.0, 0.18), (1.0, 4.0, 0.14)];
 /// One flight in `Bounds` mode: the container transform (see [`ContainerTransform`]).
 /// From below: the scrim over the whole layer, the box's shadow, and in the box's
 /// rounded outline its colour and the two ends' contents, each scaled to the box.
-fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &ContainerTransform, rect: Rect, layer_bounds: &graphene::Rect, pictures: &mut Pictures, layer: &TransitionLayer) {
+#[allow(clippy::too_many_arguments)]
+fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &ContainerTransform, rect: Rect, layer_bounds: &graphene::Rect, clip: Option<Rect>, pictures: &mut Pictures, layer: &TransitionLayer) {
     let opens = flight.content_from_target;
     let openness = flight.openness(flight.mix_now()).clamp(0.0, 1.0);
     let Flight { source, target: Some(target), frozen, looked, .. } = flight else { return };
@@ -1919,6 +2203,10 @@ fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &Containe
     }
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
+    }
+    // (The scrim is over everything; the box is cut off where its ends are.)
+    if let Some(clip) = clip {
+        snapshot.push_clip(&to_graphene(clip));
     }
     let radius = look.radius(closed.0.radius, open.0.radius, openness).min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
     let outline = gsk::RoundedRect::from_rect(to_graphene(rect), radius as f32);
@@ -1970,6 +2258,9 @@ fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &Containe
         one(closed, closed_opacity);
     }
     snapshot.pop();
+    if clip.is_some() {
+        snapshot.pop();
+    }
     flight.from_picture = from_picture;
     // A flight that takes over comes from this one's target, with that end's content.
     flight.last_content = flight.target.as_ref().and_then(|t| Some((t.content.clone()?, t.spec)));
@@ -1979,6 +2270,8 @@ fn draw_container(snapshot: &gtk::Snapshot, flight: &mut Flight, look: &Containe
 /// drawn in place again, what ended is told.
 fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
     let imp = layer.imp();
+    // Before this frame is laid out: a list that is scrolled now has its row in it.
+    answer(layer);
     let idle = {
         let mut guard = imp.shared.borrow_mut();
         let shared = &mut *guard;
@@ -2127,6 +2420,244 @@ fn warm(layer: &TransitionLayer) {
     }
 }
 
+/// What a [`Request`] is about, as of now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    /// A navigation's key that has no flight (its element is on the page that leaves).
+    Unpaired,
+    /// A flight held at its source, waiting for a target (an app's own transition).
+    Waiting,
+    /// A flight whose target went away on the way.
+    Midway,
+}
+
+/// Ask where the keys that have nowhere to fly to go, and do what the answers say. From
+/// the frame clock's update phase, never from a snapshot: a handler scrolls a list.
+fn answer(layer: &TransitionLayer) {
+    let imp = layer.imp();
+    let requests = {
+        let mut guard = imp.shared.borrow_mut();
+        let shared = &mut *guard;
+        let mut requests = std::mem::take(&mut shared.requests);
+        // What was said to come and hasn't: the layer does what it can by itself.
+        let wall = glib::monotonic_time();
+        let flights = &shared.flights;
+        let mut late = Vec::new();
+        for (request, until) in std::mem::take(&mut shared.expecting) {
+            if request.transition.is_finished() || flights.iter().any(|f| f.key == request.key) {
+                continue;
+            }
+            if wall >= until {
+                late.push(request);
+            } else {
+                shared.expecting.push((request, until));
+            }
+        }
+        requests.append(&mut late);
+        requests
+    };
+    if requests.is_empty() {
+        return;
+    }
+    let asks = glib::subclass::SignalId::lookup("resolve", TransitionLayer::static_type()).is_some_and(|id| glib::signal::signal_has_handler_pending(layer, id, None, false));
+    for request in requests {
+        if request.transition.is_finished() {
+            continue;
+        }
+        let Some(case) = case_of(layer, &request) else { continue };
+        let said = if asks && !request.quiet { layer.emit_by_name::<Option<Resolve>>("resolve", &[&request.key]).unwrap_or_default() } else { Resolve::Auto };
+        // (A handler may have changed anything.)
+        if case_of(layer, &request) != Some(case) {
+            continue;
+        }
+        carry_out(layer, request, case, said);
+    }
+    layer.queue_draw();
+}
+
+fn case_of(layer: &TransitionLayer, request: &Request) -> Option<Case> {
+    let shared = layer.imp().shared.borrow();
+    match shared.flights.iter().find(|f| f.key == request.key) {
+        Some(flight) if flight.transition != request.transition => None,
+        Some(flight) => match &flight.target {
+            None if flight.stage == Stage::Waiting => Some(Case::Waiting),
+            Some(target) if !target.live && !target.place_only && flight.lost.is_none() && flight.stage == Stage::Flying => Some(Case::Midway),
+            _ => None,
+        },
+        None => (request.source.is_some() && shared.nav.run.as_ref().is_some_and(|run| run.transition == request.transition)).then_some(Case::Unpaired),
+    }
+}
+
+/// A list view that has a key's item: where, and where the item's element is beyond
+/// the list's edge (with what the list shows of itself).
+struct Found {
+    list: gtk::Widget,
+    position: u32,
+    edge: Option<(Rect, Rect)>,
+}
+
+/// Look for `request`'s item in the list views on the screen its target would be on.
+fn find(layer: &TransitionLayer, request: &Request) -> Option<Found> {
+    let item = request.key.as_item()?;
+    let pages = request.page.as_ref().map(|(page, view)| (page.upgrade(), view.upgrade()));
+    let root = match &pages {
+        Some((page, _)) => page.clone()?,
+        None => layer.child()?,
+    };
+    let lists = resolve::lists_under(&root);
+    if lists.is_empty() {
+        return None;
+    }
+    // The elements that are there with an item for a key (and the same name): their
+    // rows say where the others are.
+    let keyed: Vec<(SharedElement, usize)> = {
+        let shared = layer.imp().shared.borrow();
+        shared
+            .elements
+            .iter()
+            .filter(|(key, _)| key.as_name() == request.key.as_name())
+            .filter_map(|(key, list)| Some((resolve::ptr(key.as_item()?), list)))
+            .flat_map(|(item, list)| list.iter().filter_map(|e| e.upgrade()).filter(|e| e.is_placed()).map(move |e| (e, item)))
+            .collect()
+    };
+    // (Everything at rest: without the slide of the page it is on.)
+    let (dx, dy) = match &pages {
+        Some((Some(page), Some(view))) => page_offset(page, view),
+        _ => (0.0, 0.0),
+    };
+    let at_rest = |b: graphene::Rect| Rect::new(b.x() as f64 - dx, b.y() as f64 - dy, b.width() as f64, b.height() as f64);
+    for list in lists {
+        let Some(model) = resolve::model_of(&list) else { continue };
+        let here: Vec<&(SharedElement, usize)> = keyed.iter().filter(|(element, _)| element.is_ancestor(&list)).collect();
+        let mut wanted: std::collections::HashSet<usize> = here.iter().map(|(_, item)| *item).collect();
+        wanted.insert(resolve::ptr(item));
+        let positions = resolve::positions(&model, &wanted);
+        let Some(&position) = positions.get(&resolve::ptr(item)) else { continue };
+        let rows: Vec<(u32, Rect)> = here.iter().filter_map(|(element, item)| Some((*positions.get(item)?, at_rest(element.compute_bounds(layer)?)))).collect();
+        let edge = list.compute_bounds(layer).map(at_rest).and_then(|view| {
+            let rtl = list.direction() == gtk::TextDirection::Rtl;
+            Some((resolve::edge_place(view, &rows, position, resolve::is_vertical(&list), rtl)?, view))
+        });
+        return Some(Found { list, position, edge });
+    }
+    None
+}
+
+/// Do what `said` says about `request`.
+fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolve) {
+    let imp = layer.imp();
+    let until = glib::monotonic_time() + imp.postpone_timeout.get() as i64 * 1000;
+    // Where it flies: a box, maybe a widget's from now on, maybe cut off by a list's
+    // edge. Or the other end is on its way; or there is none.
+    let place = match said {
+        Resolve::Bounds(rect) => Some((rect, None, None)),
+        Resolve::Widget(widget) => Some((Rect::default(), Some(widget), None)),
+        Resolve::Lost => return lose(layer, &request, case),
+        Resolve::Wait => return expect(layer, request, case, until),
+        Resolve::ScrollTo { list, position } if resolve::reveal(&list, position) => return expect(layer, request, case, until),
+        Resolve::Reveal => {
+            return match find(layer, &request) {
+                Some(found) if resolve::reveal(&found.list, found.position) => expect(layer, request, case, until),
+                _ => lose(layer, &request, case),
+            };
+        }
+        Resolve::Auto | Resolve::ScrollTo { .. } => None,
+    };
+    let place = place.or_else(|| find(layer, &request).and_then(|found| found.edge).map(|(rect, view)| (rect, None, Some(view))));
+    let Some((rect, anchor, clip)) = place else {
+        // (A key that an app's own transition named is waited for, as ever.)
+        if case != Case::Waiting {
+            lose(layer, &request, case);
+        }
+        return;
+    };
+    let mut guard = imp.shared.borrow_mut();
+    let shared = &mut *guard;
+    let place = |like: &End, page: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>| {
+        let mut end = End::place(rect, anchor.as_ref(), like);
+        end.page = page;
+        end.clip = clip;
+        // (Where the widget is now.)
+        end.measure(&request.key, layer);
+        end
+    };
+    match case {
+        Case::Unpaired => {
+            let Some((from, leaves)) = request.source.as_ref().and_then(|(from, page)| Some((from.upgrade()?, page.upgrade()?))) else { return };
+            let Some(view) = request.page.as_ref().and_then(|(_, view)| view.upgrade()) else { return };
+            if from.shared_key().as_ref() != Some(&request.key) {
+                return;
+            }
+            let Some(drawn) = from.bounds_in(layer) else { return };
+            let Some(source) = End::on_page(&from, layer, &leaves, &view) else { return };
+            let target = place(&source, request.page.clone());
+            // It is on its page until now, wherever that has slid to: from there.
+            let adopt = Adopt { rect: drawn, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0 };
+            let mut flight = Flight::new(request.key.clone(), request.transition.clone(), source, Some(target), Some(adopt));
+            flight.asked = true;
+            flight.hold();
+            shared.flights.push(flight);
+            request.transition.imp().keys.borrow_mut().push(request.key.clone());
+        }
+        Case::Waiting | Case::Midway => {
+            let Some(flight) = shared.flights.iter_mut().find(|f| f.key == request.key) else { return };
+            let from = flight.adoption();
+            let mut end = place(&flight.source, request.page.clone());
+            if let Some(old) = flight.target.take() {
+                // What it was flying to is what it looks like on the rest of the way.
+                end.content = old.content;
+                end.picture = old.picture;
+                end.spec = old.spec;
+                end.container = old.container;
+                end.radius = old.radius;
+                end.page = old.page;
+                flight.adopt = Some(from);
+            }
+            flight.target = Some(end);
+        }
+    }
+}
+
+/// The other end of `request`'s key is on its way (a list was scrolled to it): it is
+/// waited for until `until`.
+fn expect(layer: &TransitionLayer, mut request: Request, case: Case, until: i64) {
+    let mut shared = layer.imp().shared.borrow_mut();
+    match case {
+        // (The pairing of the navigation's keys finds it when it is there.)
+        Case::Unpaired => {
+            request.quiet = true;
+            shared.expecting.push((request, until));
+        }
+        // (A flight held at its source looks for its target in every frame, and gives
+        // up by itself.)
+        Case::Waiting => {}
+        Case::Midway => {
+            if let Some(target) = shared.flights.iter_mut().find(|f| f.key == request.key).and_then(|f| f.target.as_mut()) {
+                target.searching = Some(until);
+            }
+        }
+    }
+}
+
+/// There is nothing for `request`'s key to fly to.
+fn lose(layer: &TransitionLayer, request: &Request, case: Case) {
+    let mut guard = layer.imp().shared.borrow_mut();
+    let shared = &mut *guard;
+    let now = shared.clock.now();
+    let Some(flight) = shared.flights.iter_mut().find(|f| f.key == request.key) else { return };
+    match case {
+        // (Its element stays part of its page.)
+        Case::Unpaired => {}
+        Case::Waiting => flight.stage = Stage::Fading(now),
+        Case::Midway => {
+            flight.lost = Some(now);
+            if let Some(target) = flight.target.as_mut() {
+                target.searching = None;
+            }
+        }
+    }
+}
+
 /// The layer goes away (unmapped, disposed): every element lands where it is.
 pub(crate) fn stop(layer: &TransitionLayer) {
     let imp = layer.imp();
@@ -2138,6 +2669,8 @@ pub(crate) fn stop(layer: &TransitionLayer) {
         }
         shared.nav.run = None;
         shared.nav.hush(false);
+        shared.requests.clear();
+        shared.expecting.clear();
         shared.pictures.warm.clear();
         shared.pictures.prime.clear();
         let transitions = std::mem::take(&mut shared.transitions);

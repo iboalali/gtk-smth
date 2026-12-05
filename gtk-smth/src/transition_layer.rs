@@ -19,6 +19,7 @@ use std::cell::{Cell, RefCell};
 
 use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
+use crate::resolve::{Resolve, SharedFallback};
 use crate::shared::{self, SharedTransition};
 use crate::shared_element::SharedKey;
 
@@ -37,6 +38,8 @@ mod imp {
         pub(crate) shared: RefCell<shared::Shared>,
         /// How long a transition waits for a target that isn't ready (ms).
         pub(crate) postpone_timeout: Cell<u32>,
+        /// What an element with nothing to fly to looks like as it fades out.
+        pub(crate) fallback: Cell<SharedFallback>,
     }
 
     impl Default for TransitionLayer {
@@ -46,6 +49,7 @@ mod imp {
                 flights: RefCell::default(),
                 shared: RefCell::default(),
                 postpone_timeout: Cell::new(DEFAULT_POSTPONE_TIMEOUT),
+                fallback: Cell::new(SharedFallback::default()),
             }
         }
     }
@@ -83,6 +87,10 @@ mod imp {
                         .default_value(DEFAULT_POSTPONE_TIMEOUT)
                         .explicit_notify()
                         .build(),
+                    glib::ParamSpecEnum::builder_with_default("fallback", SharedFallback::default())
+                        .blurb("What a shared element with nothing to fly to looks like as it fades out")
+                        .explicit_notify()
+                        .build(),
                 ]
             })
         }
@@ -96,6 +104,17 @@ mod imp {
                     glib::subclass::Signal::builder("transition-finished")
                         .param_types([SharedTransition::static_type(), bool::static_type()])
                         .build(),
+                    // Where a key goes whose other end isn't shown: the first handler
+                    // that says anything but `Auto` has the say.
+                    glib::subclass::Signal::builder("resolve")
+                        .param_types([SharedKey::static_type()])
+                        .return_type::<Resolve>()
+                        .accumulator(|_hint, _so_far, said| match said.get::<Option<Resolve>>() {
+                            Ok(Some(Resolve::Auto)) | Ok(None) | Err(_) => std::ops::ControlFlow::Continue(Resolve::Auto.to_value()),
+                            Ok(Some(_)) => std::ops::ControlFlow::Break(said.clone()),
+                        })
+                        .run_last()
+                        .build(),
                 ]
             })
         }
@@ -105,6 +124,7 @@ mod imp {
                 "child" => self.set_child(value.get().expect("a widget")),
                 "navigation-view" => self.obj().set_navigation_view(value.get::<Option<gtk::Widget>>().expect("a widget").as_ref()),
                 "postpone-timeout" => self.obj().set_postpone_timeout(value.get().expect("a number")),
+                "fallback" => self.obj().set_fallback(value.get().expect("a fallback")),
                 _ => unimplemented!(),
             }
         }
@@ -114,6 +134,7 @@ mod imp {
                 "child" => self.child.borrow().to_value(),
                 "navigation-view" => self.shared.borrow().nav.widget().to_value(),
                 "postpone-timeout" => self.postpone_timeout.get().to_value(),
+                "fallback" => self.fallback.get().to_value(),
                 _ => unimplemented!(),
             }
         }
@@ -353,6 +374,59 @@ impl TransitionLayer {
     /// See [`set_postpone_timeout`](Self::set_postpone_timeout).
     pub fn postpone_timeout(&self) -> u32 {
         self.imp().postpone_timeout.get()
+    }
+
+    /// What a shared element looks like as it fades out because it has nothing to fly
+    /// to: its target never came (a key named in
+    /// [`begin_transition_for`](Self::begin_transition_for) that nothing on the new
+    /// screen has), or went away on the way (a list row that was removed). By default
+    /// it grows a little while it fades ([`SharedFallback::RiseAndFade`]).
+    pub fn set_fallback(&self, fallback: SharedFallback) {
+        if self.imp().fallback.replace(fallback) != fallback {
+            self.notify("fallback");
+        }
+    }
+
+    /// See [`set_fallback`](Self::set_fallback).
+    pub fn fallback(&self) -> SharedFallback {
+        self.imp().fallback.get()
+    }
+
+    /// Calls `f` for a key that has an element on the screen that is left and none on
+    /// the one that is shown next, to ask where it goes (the `resolve` signal). The
+    /// usual case is the way back to a row of a `GtkListView` or `GtkGridView` that
+    /// has no widget any more: the list was scrolled, the page went on to another
+    /// item, the list was sorted. Elements are paired by key (the model item), never by
+    /// widget, so a row widget that shows another item now is not the target.
+    ///
+    /// What `f` returns says what happens ([`Resolve`]): [`Resolve::Reveal`] scrolls the
+    /// list to the row and flies to it, [`Resolve::Bounds`] and [`Resolve::Widget`]
+    /// name a place, [`Resolve::Lost`] says there is none. Without a handler, and for
+    /// [`Resolve::Auto`], the element flies towards where its row is and leaves over
+    /// the edge of the list; nothing is scrolled. With several handlers the first that
+    /// returns something else than `Auto` has the say.
+    ///
+    /// It is asked about every such key, so return `Auto` for the ones that aren't
+    /// yours. It is called from the frame clock's update phase (before the frame is
+    /// laid out), one frame after the transition was first seen: the element starts
+    /// from where it is drawn then. With reduced motion a navigation view crossfades
+    /// its pages, nothing flies and nothing is asked.
+    ///
+    /// ```no_run
+    /// # use gtk::prelude::*;
+    /// # fn f(layer: &gtk_smth::TransitionLayer, shown: gtk::glib::Object) {
+    /// use gtk_smth::Resolve;
+    ///
+    /// // Back from a page that went on to another item: scroll the list to its row.
+    /// layer.connect_resolve(move |_, key| if key.as_item() == Some(&shown) { Resolve::Reveal } else { Resolve::Auto });
+    /// # }
+    /// ```
+    pub fn connect_resolve<F: Fn(&Self, &SharedKey) -> Resolve + 'static>(&self, f: F) -> glib::SignalHandlerId {
+        self.connect_local("resolve", false, move |args| {
+            let layer = args[0].get::<TransitionLayer>().expect("the layer");
+            let key = args[1].get::<SharedKey>().expect("a key");
+            Some(f(&layer, &key).to_value())
+        })
     }
 
     /// Calls `f` when a shared element transition has paired its elements and starts
