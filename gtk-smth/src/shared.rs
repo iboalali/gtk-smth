@@ -823,6 +823,13 @@ fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, l
 /// with its speed (the flight's carry), and meets the page's progress again within the
 /// transition. A swipe that is let go changes the visible page too, but the page carries
 /// on from under the fingers, and so does the element.
+///
+/// **A container transform that is the whole upper page** takes the place of the slide:
+/// where the view draws the upper page (nothing but its background while its content
+/// flies), the layer draws the lower page, which the view cuts off there, and the view's
+/// own shade and edge shadow are left out meanwhile (see [`backdrop`] and
+/// [`Nav::hush`]). What is seen is the box opening out of the lower page, whole under
+/// the scrim, not a blank page sliding in behind it.
 #[derive(Default)]
 pub(crate) struct Nav {
     /// The widget the app named, and the navigation view found at or under it.
@@ -831,10 +838,14 @@ pub(crate) struct Nav {
     /// The page that was shown when nothing moved last.
     current: glib::WeakRef<gtk::Widget>,
     run: Option<NavRun>,
+    /// The view's own decorations of a slide that are left out while a container
+    /// transform takes its place, and how opaque each was.
+    hushed: Vec<(glib::WeakRef<gtk::Widget>, f64)>,
 }
 
 /// One transition of the navigation view being followed.
 struct NavRun {
+    view: gtk::Widget,
     lower: gtk::Widget,
     upper: gtk::Widget,
     /// Towards the upper page (a push): the progress is how much of it is in. Otherwise
@@ -936,6 +947,41 @@ impl Nav {
         let found = find(&widget, view_type, 2);
         self.view.set(found.as_ref());
         found
+    }
+
+    /// Leave out (`on`) what the view draws around a sliding page: the shade over the
+    /// lower page, the shadow at the upper page's edge, the border and outline of high
+    /// contrast. libadwaita draws them with children of the view that aren't pages
+    /// (CSS nodes `dimming`, `shadow`, `border`, `outline`) and sets how opaque they
+    /// are whenever it lays out a frame of the slide, so this is said again in every
+    /// frame, after layout; a libadwaita without them is left alone. Off again: each is
+    /// as opaque as it was.
+    fn hush(&mut self, on: bool) {
+        if !on {
+            for (widget, opacity) in self.hushed.drain(..) {
+                if let Some(widget) = widget.upgrade()
+                    && widget.opacity() == 0.0
+                {
+                    widget.set_opacity(opacity);
+                }
+            }
+            return;
+        }
+        let Some(run) = self.run.as_ref() else { return };
+        let page_type = type_named("AdwNavigationPage");
+        let mut child = run.view.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            if page_type.is_some_and(|t| c.type_().is_a(t)) || !matches!(c.css_name().as_str(), "dimming" | "shadow" | "border" | "outline") {
+                continue;
+            }
+            if c.opacity() != 0.0 {
+                if !self.hushed.iter().any(|(w, _)| w.upgrade().as_ref() == Some(&c)) {
+                    self.hushed.push((c.downgrade(), c.opacity()));
+                }
+                c.set_opacity(0.0);
+            }
+        }
     }
 
     /// Whether the view shows two pages now: a transition to follow.
@@ -1339,6 +1385,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
                 shared.nav.current.set(page.as_ref());
             }
             if shared.is_idle() {
+                shared.nav.hush(false);
                 return;
             }
         }
@@ -1422,6 +1469,9 @@ pub(crate) fn frame(layer: &TransitionLayer) {
         flight.drawn = Some((rect, now));
         flight.mix = Some((mix, now));
     }
+    // (Before the view is drawn in this frame.)
+    let replaces_slide = backdrop(&shared.nav, &shared.flights, layer).is_some();
+    shared.nav.hush(replaces_slide);
 }
 
 /// Follow the navigation view for one frame: begin a transition when two of its pages
@@ -1480,7 +1530,7 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
         shared.transitions.push(transition.clone());
         shared.events.push(Event::Started(transition.clone()));
         shared.clock.started();
-        run = Some(NavRun { lower, upper, to_upper, transition, since: now, seen_offset: false, own: false, generation: None, visible: visible.clone() });
+        run = Some(NavRun { view: view.clone(), lower, upper, to_upper, transition, since: now, seen_offset: false, own: false, generation: None, visible: visible.clone() });
     }
     let mut run = run.expect("a run");
     // (A page that hasn't been seen anywhere but in its place says nothing yet: a push
@@ -1726,8 +1776,16 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
     let now = guard.clock.now();
     let bounds = graphene::Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32);
     snapshot.push_clip(&bounds);
-    let Shared { flights, pictures, .. } = &mut *guard;
+    let Shared { flights, pictures, nav, .. } = &mut *guard;
     pictures.new_frame();
+    if let Some((view, page, origin, upper)) = backdrop(nav, flights, layer) {
+        snapshot.push_clip(&upper);
+        snapshot.save();
+        snapshot.translate(&origin);
+        view.snapshot_child(&page, snapshot);
+        snapshot.restore();
+        snapshot.pop();
+    }
     for flight in flights.iter_mut() {
         let Some((rect, _)) = flight.drawn else { continue };
         let look = flight.container.filter(|_| flight.stage == Stage::Flying && !flight.crossfade && flight.target.is_some());
@@ -1782,6 +1840,40 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
         }
     }
     snapshot.pop();
+}
+
+/// What to draw under the container transforms of the navigation that is followed, if
+/// one of them is all of the upper page: the lower page, where the view draws the upper
+/// one (the view, the page, where the view is in the layer, and the upper page's box
+/// there).
+///
+/// The view slides the upper page in over the lower one and cuts the lower one off at
+/// its edge. With its content flying, the upper page is nothing but the background, and
+/// what should be seen behind the box is the screen it opens from. The lower page stays
+/// where it is during a navigation, so drawing it again where the upper page is (its
+/// render node as the view drew it in this frame) puts that screen back, whole.
+fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(gtk::Widget, gtk::Widget, graphene::Point, graphene::Rect)> {
+    let run = nav.run.as_ref()?;
+    if !run.lower.is_mapped() || !run.upper.is_mapped() {
+        return None;
+    }
+    let area = run.view.compute_bounds(layer)?;
+    let covers = |r: Rect| {
+        r.x <= area.x() as f64 + 0.5 && r.y <= area.y() as f64 + 0.5 && r.x + r.w >= (area.x() + area.width()) as f64 - 0.5 && r.y + r.h >= (area.y() + area.height()) as f64 - 0.5
+    };
+    let whole_page = flights.iter().any(|f| {
+        let open = if f.content_from_target { f.target.as_ref() } else { Some(&f.source) };
+        f.transition == run.transition
+            && f.stage == Stage::Flying
+            && !f.crossfade
+            && f.container.is_some()
+            && open.is_some_and(|end| covers(end.rect) && end.page.as_ref().is_some_and(|(page, _)| page.upgrade().as_ref() == Some(&run.upper)))
+    });
+    if !whole_page {
+        return None;
+    }
+    let upper = run.upper.compute_bounds(layer)?.intersection(&area)?;
+    Some((run.view.clone(), run.lower.clone(), graphene::Point::new(area.x(), area.y()), upper))
 }
 
 /// The shadow under a container transform's box: a soft wide one and a tight one
@@ -1991,6 +2083,7 @@ pub(crate) fn stop(layer: &TransitionLayer) {
             flight.release();
         }
         shared.nav.run = None;
+        shared.nav.hush(false);
         shared.pictures.warm.clear();
         let transitions = std::mem::take(&mut shared.transitions);
         for t in &transitions {

@@ -3,7 +3,8 @@
 //! pop, right to left), a transition the view turns around ends at its source, a
 //! postponed target is waited for and caught up with, the view going on to another page
 //! mid-flight, `ride-page`, a container transform (`Bounds` mode) that opens with a
-//! push, closes with a pop and is turned around in between, reduced motion and
+//! push, closes with a pop and is turned around in between, and takes the place of the
+//! slide when it is the whole page (checked on the pixels), reduced motion and
 //! animations off, keys of the app's own transitions, a collapsed
 //! `AdwNavigationSplitView`, the self-check, and what the follower assumes about
 //! libadwaita. GTK runs on the main thread, so this test has its own `main`
@@ -59,6 +60,48 @@ fn lerp(a: Rect, b: Rect, t: f64) -> Rect {
 fn bounds(widget: &impl IsA<gtk::Widget>, layer: &TransitionLayer) -> Rect {
     let b = widget.as_ref().compute_bounds(layer).expect("bounds");
     Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64)
+}
+
+/// The children of `view` that aren't pages: what it draws around a slide.
+fn decorations(view: &adw::NavigationView) -> Vec<gtk::Widget> {
+    let mut found = Vec::new();
+    let mut child = view.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        if !c.is::<adw::NavigationPage>() {
+            found.push(c);
+        }
+    }
+    found
+}
+
+/// A block of one colour.
+fn swatch(colour: (f64, f64, f64), width: i32, height: i32) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder().content_width(width).content_height(height).build();
+    area.set_draw_func(move |_, cr, w, h| {
+        cr.set_source_rgb(colour.0, colour.1, colour.2);
+        cr.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = cr.fill();
+    });
+    area
+}
+
+/// What the layer draws now, as pixels (premultiplied BGRA) in its own coordinates.
+fn pixels(layer: &TransitionLayer) -> impl Fn(f64, f64) -> [u8; 4] {
+    let parent = layer.parent().expect("in a window");
+    let window = layer.root().and_downcast::<gtk::Window>().expect("a window");
+    let snapshot = gtk::Snapshot::new();
+    parent.snapshot_child(layer, &snapshot);
+    let node = snapshot.to_node().expect("something drawn");
+    let bounds = layer.compute_bounds(&parent).expect("bounds");
+    let texture = window.renderer().expect("a renderer").render_texture(node, Some(&bounds));
+    let (width, height) = (texture.width() as usize, texture.height() as usize);
+    let mut data = vec![0; width * height * 4];
+    texture.download(&mut data, width * 4);
+    move |x: f64, y: f64| {
+        let n = ((y as usize).min(height - 1) * width + (x as usize).min(width - 1)) * 4;
+        [data[n], data[n + 1], data[n + 2], data[n + 3]]
+    }
 }
 
 /// How far `page` is slid from its resting place in `view`.
@@ -209,11 +252,22 @@ fn libadwaita_behaves_as_assumed() {
     // visible page and slides in from the view's width to 0, sideways only.
     s.view.push(&s.detail);
     let mut offsets = Vec::new();
+    let mut shades = Vec::new();
     loop {
         frames(&s.layer, 1);
         if !s.sliding() {
             break;
         }
+        // What the view draws around the slide (a shade over the lower page, a shadow
+        // at the upper page's edge) are children of its own that aren't pages, and it
+        // says how opaque they are in every frame it lays out: made transparent here,
+        // the shade is back in the next frame. (A container transform that takes the
+        // place of the slide leaves them out, frame by frame.)
+        let decorations = decorations(&s.view);
+        assert!(decorations.iter().any(|d| d.css_name() == "shadow"), "{:?}", decorations.iter().map(|d| d.css_name()).collect::<Vec<_>>());
+        let shade = decorations.iter().find(|d| d.css_name() == "dimming").expect("the shade over the lower page");
+        shades.push(shade.opacity());
+        shade.set_opacity(0.0);
         assert_eq!(mapped_pages(), ["grid", "detail"], "the lower page first");
         assert_eq!(s.view.visible_page().as_ref(), Some(&s.detail));
         let p = s.detail.compute_point(&s.view, &graphene::Point::zero()).unwrap();
@@ -222,6 +276,7 @@ fn libadwaita_behaves_as_assumed() {
         offsets.push(p.x() as f64);
     }
     assert!(offsets.len() >= 5, "a transition of several frames: {offsets:?}");
+    assert!(shades.iter().skip(1).filter(|o| **o > 0.0).count() >= 3, "the view says how opaque its shade is in every frame: {shades:?}");
     assert!(offsets[0] > 0.6 * width && offsets[0] <= width, "in from the edge: {offsets:?}");
     assert!(offsets.windows(2).all(|w| w[1] <= w[0]), "and on to its place: {offsets:?}");
     assert!(*offsets.last().unwrap() < 0.1 * width);
@@ -578,6 +633,105 @@ fn a_container_transform_turned_around() {
     s.window.destroy();
 }
 
+fn a_whole_page_transform_takes_the_place_of_the_slide() {
+    // A list page with a row at the top and a red mark in its far corner, and a page
+    // that is one element. With `whole` the element is all of its page.
+    let run = |whole: bool| {
+        let row = SharedElement::new("mail");
+        row.set_mode(SharedMode::Bounds);
+        row.set_child(Some(swatch((0.1, 0.1, 0.9), 300, 50)));
+        row.set_halign(gtk::Align::Start);
+        row.set_margin_start(30);
+        row.set_margin_top(30);
+        let mark = swatch((0.9, 0.1, 0.1), 60, 60);
+        mark.set_halign(gtk::Align::End);
+        mark.set_valign(gtk::Align::End);
+        mark.set_vexpand(true);
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list.append(&row);
+        list.append(&mark);
+        let root = adw::NavigationPage::builder().title("List").tag("list").child(&list).build();
+        let page = SharedElement::new("mail");
+        page.set_mode(SharedMode::Bounds);
+        let content = swatch((0.1, 0.7, 0.1), 100, 100);
+        content.set_hexpand(true);
+        content.set_vexpand(whole);
+        page.set_child(Some(content));
+        if !whole {
+            page.set_valign(gtk::Align::Start);
+        }
+        let detail = adw::NavigationPage::builder().title("Page").tag("page").child(&page).build();
+        let view = adw::NavigationView::new();
+        view.add(&root);
+        let layer = TransitionLayer::new();
+        layer.set_child(Some(&view));
+        layer.set_navigation_view(Some(&view));
+        let window = gtk::Window::builder().child(&layer).default_width(700).default_height(500).build();
+        window.present();
+        wait_for("shown", || row.is_mapped() && row.width() > 0);
+        frames(&layer, 2);
+        let mark_rect = bounds(&mark, &layer);
+        let red = |p: [u8; 4]| p[2] > p[1].saturating_add(40) && p[2] > p[0].saturating_add(40);
+        let at_rest = pixels(&layer);
+        assert!(red(at_rest(mark_rect.x + 30.0, mark_rect.y + 30.0)), "the mark is where it is thought to be");
+        let both = || root.is_mapped() && detail.is_mapped();
+        let shade = || decorations(&view).into_iter().find(|d| d.css_name() == "dimming").expect("the view's shade");
+        // Opening and closing: in the middle of each, where the view draws the upper
+        // page over the mark.
+        for opening in [true, false] {
+            if opening {
+                view.push(&detail);
+            } else {
+                view.pop();
+            }
+            let mut looked = false;
+            loop {
+                frames(&layer, 1);
+                if !both() {
+                    break;
+                }
+                let edge = slide(&detail, &view);
+                let flight = layer.shared_flights().into_iter().next().expect("the transform flies");
+                if looked || !flight.bounds || edge < 150.0 || edge > mark_rect.x - 80.0 || flight.rect.y + flight.rect.h > mark_rect.y - 60.0 {
+                    continue;
+                }
+                looked = true;
+                let seen = pixels(&layer);
+                let on_mark = seen(mark_rect.x + 30.0, mark_rect.y + 30.0);
+                // Two places with nothing on them, at the same height on both sides of
+                // the upper page's edge.
+                let (left, right) = (seen(edge - 60.0, mark_rect.y - 30.0), seen(edge + 60.0, mark_rect.y - 30.0));
+                let same = (0..3).all(|c| left[c].abs_diff(right[c]) <= 2);
+                if whole {
+                    // The list is there, whole, under the scrim: the mark shows where
+                    // the view has the upper page, and nothing tells where its edge is.
+                    assert!(red(on_mark), "opening {opening}: the lower page shows through where the upper one is: {on_mark:?}");
+                    assert!(same, "opening {opening}: no shade on one side of the page's edge: {left:?} vs {right:?}");
+                    assert_eq!(shade().opacity(), 0.0, "the view's own shade is left out");
+                } else {
+                    // An element that is part of its page: the page slides as it does.
+                    assert!(!red(on_mark), "opening {opening}: the page covers the mark: {on_mark:?}");
+                    assert!(shade().opacity() > 0.0, "and the view shades the lower page");
+                }
+            }
+            assert!(looked, "whole {whole}, opening {opening}: a frame in the middle was looked at");
+            wait_for("landed", || layer.shared_flights().is_empty());
+            frames(&layer, 2);
+        }
+        // Afterwards the view's decorations are its own again.
+        view.push(&detail);
+        frames(&layer, 3);
+        layer.set_navigation_view(None::<&gtk::Widget>);
+        frames(&layer, 2);
+        if both() {
+            assert!(shade().opacity() > 0.0, "whole {whole}: the shade is back when the layer stops following");
+        }
+        window.destroy();
+    };
+    run(true);
+    run(false);
+}
+
 fn the_apps_own_transition_keeps_its_keys() {
     let s = Scene::new();
     // Begun by hand before the push: the key is that transition's, on its own curve,
@@ -757,7 +911,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 13] = [
+    let tests: [(&str, fn()); 14] = [
         ("libadwaita_behaves_as_assumed", libadwaita_behaves_as_assumed),
         ("push_and_pop_follow_the_page", push_and_pop_follow_the_page),
         ("turned_around_it_ends_at_the_source", turned_around_it_ends_at_the_source),
@@ -767,6 +921,7 @@ fn main() {
         ("right_to_left", right_to_left),
         ("a_container_transform_follows_the_page", a_container_transform_follows_the_page),
         ("a_container_transform_turned_around", a_container_transform_turned_around),
+        ("a_whole_page_transform_takes_the_place_of_the_slide", a_whole_page_transform_takes_the_place_of_the_slide),
         ("the_apps_own_transition_keeps_its_keys", the_apps_own_transition_keeps_its_keys),
         ("a_view_that_does_not_slide", a_view_that_does_not_slide),
         ("collapsed_split_view", collapsed_split_view),
