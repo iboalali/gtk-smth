@@ -8,6 +8,30 @@ bumps the patch version.
 
 ### Added
 
+- Shared element transitions (phase 1 of [the design](shared-element-design.md)): a
+  `SharedElement` wraps one end (a thumbnail, a title) and has a key (`key`, a name, or
+  `key-item`, a model item, or both: `SharedKey`); two elements with the same key under
+  one `TransitionLayer` are the two ends. `TransitionLayer::begin_transition()` (every
+  key shown) or `begin_transition_for(keys)` remembers where they are; the app then
+  changes what is shown (a `GtkStack` page, a revealer, anything), and in the next frame
+  each element flies from where its key was to where it is now, drawn above everything
+  by the layer, on one progress (`SharedTransition`, by default the new
+  `Preset::Navigation` spring). Laid out once and scaled into the moving box
+  (`SharedResize::Scale` with `scale-fit`, `scale-xalign`, `scale-yalign`) or clipped
+  (`Clip`); live, or as a picture (`as-picture`). A transition begun in the middle of
+  another turns the elements around from where they are drawn, with their speed.
+  `SharedTransition::seek` puts the progress in the app's hands (its own gesture),
+  `finish(commit, velocity)` lets it run on or back, `skip` ends it; `finished`, and the
+  layer's `transition-started` / `transition-finished`, say how it ended. A target that
+  isn't there yet, has no size yet or is `postponed` (a picture still loading) is waited
+  for, up to the layer's `postpone-timeout` (300 ms), with the element held at its
+  source. The source leaves a hole while it flies (`keep-source-visible` to keep it).
+  Reduced motion crossfades in place (a sought transition still moves: it follows the
+  fingers); animations off: nothing in between.
+- `Preset::Navigation`: libadwaita's page transition spring (damping 1, stiffness 1000).
+- The `gallery` demo: a photo grid whose tiles open into a detail page and back, five
+  shared elements each, with a drag that closes the photo (`seek`), a scripted tour
+  (`SMTH_GALLERY`) and a benchmark (`SMTH_BENCH`).
 - `ListAnimator`: animates a stock `GtkListView` or `GtkGridView` from outside, the way
   Android's `ItemAnimator` animates a `RecyclerView`. GTK keeps the virtualization,
   recycling, scrolling, selection, keyboard navigation, sections and accessibility; after

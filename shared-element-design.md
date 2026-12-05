@@ -560,11 +560,11 @@ Each phase ends with tests (`gtk-smth/tests/shared.rs`, display-needing like the
 tests, failing on any GTK warning), a demo step with tour checks that wait for their
 condition, clippy and docs clean, and a commit series.
 
-0. **Shared modules.** Move the flight channels and arrival, the fit math and the picture
+0. **Shared modules** (done). Move the flight channels and arrival, the fit math and the picture
    taking out of `AnimatedContainer` (`flight.rs`, `fit.rs`, `picture.rs`). Tests: the
    whole suite unchanged; the `expensive` and `tiles-prototype` benchmarks show no
    regression.
-1. **Explicit transitions in one window.** `SharedElement`, the registry, `begin_transition`
+1. **Explicit transitions in one window** (done, see [as built](#as-built)). `SharedElement`, the registry, `begin_transition`
    with its own spring, `Element` mode, `Scale` and `Clip`, interruption with speed,
    `Reduced` and `Off`, the frame-pacing guard, seeking. Demo: `gallery`, grid ↔ detail
    in a `GtkStack`. Tests: flies from the source box, lands, no relayout in `Scale`,
@@ -591,6 +591,61 @@ condition, clippy and docs clean, and a commit series.
    section with the snippets above.
 8. **Benchmark and docs.** The `gallery` benchmark, numbers here and in the README,
    CHANGELOG, then the release decision.
+
+### As built
+
+Where what was built differs from the sketch above, and why.
+
+**Phase 1** (2026-12-05):
+
+- **The content on the way is the larger end's**, not the incoming one's. Scaling the
+  small end's drawing up to the large box would blur it, and "incoming" changes at an
+  interruption (open, then back mid-flight), which swapped the content at the turn. The
+  larger end's content is the same in both directions, so a turn changes nothing but the
+  direction. An end that is gone (its page unmapped) is drawn from the last recording
+  of it.
+- **`SharedResize` is a plain enum** (`Scale`, `Clip`) with the fit in properties of its
+  own (`scale-fit`, `scale-xalign`, `scale-yalign`), like `AnimatedContainerItem`: an
+  enum with data can't be a GObject property or be written in a `.ui` file. `Reflow`
+  comes with the phase that needs it.
+- **Keys**: the `key` property is the name (a string), `key-item` the item; the
+  `SharedKey` of both is `shared_key()` / `set_shared_key()` (the sketch's `set_key`
+  took a `SharedKey`, which would have left the property setter without a name).
+  `SharedKey::item()` and `SharedKey::both()` build keys from objects; `From` is for
+  names only (a blanket `From<&impl IsA<Object>>` collides with `From<&str>`).
+- **Which end is which**, with both mapped (a `GtkStack` that crossfades keeps both
+  pages mapped): the element under a stack page that isn't the visible child, or in a
+  revealer that is closing, is the outgoing one. Otherwise an element that wasn't
+  there when the transition began is the target; with neither, nothing flies (there
+  is no telling the ends apart).
+- **Waiting.** Keys named in `begin_transition_for` wait for a target up to
+  `postpone-timeout`, held at the source by the layer (the source's page may be gone);
+  a target that is there but has no size yet, or is `postponed`, is waited for the same
+  way. The progress runs meanwhile; the element catches up from the source without a
+  jump. With no target at the timeout it fades out where it is (rise and fade and the
+  resolve hook are phase 4). `begin_transition()` only flies keys that have both ends
+  in the next frame.
+- **A progress sought before take-off** isn't jumped to: the element starts in the
+  source's box and catches up in a few frames, like after waiting.
+- **The spring's end**: the progress settles a thousandth from its end (libadwaita's
+  epsilon), then the element is drawn in place.
+- **`finished`** (and the layer's signals) are emitted from the frame clock's update
+  phase or an idle, never from inside a snapshot; a handler that puts the old screen
+  back after a cancelled gesture does it before that frame is laid out and drawn, so no
+  frame is without the element (the gallery's tour checks this on every painted frame).
+- **Not yet**: `mode` / `ContainerTransform` (phase 3), `resolve`, `set_fallback`
+  (phase 4), `register_bounds`, `element-hidden` (phase 5), and the speed of a source
+  that is mid-animation in an `AnimatedContainer` (its drawn place is used, its speed
+  isn't).
+- **Budget** (GL, three interleaved rounds, CPU per frame; baseline: the gallery's page
+  switch without shared elements, 1.6–1.8 ms): one photo live 1.5–1.6 ms, clipped the
+  same (within the 0.3 ms); five elements live 3.2–3.6 ms (**over** the 1 ms: three of
+  the five are labels, and each scaled label costs 0.35–0.9 ms a frame, glyphs being
+  rasterized at every size); five as pictures 2.4–2.6 ms (within). No layout of the
+  content on the way in any mode. Cairo: 18–19 ms per frame with one or five elements
+  against 26 ms without, over more frames (the flight outlasts the stack's crossfade),
+  so 1.8 s against 1.9 s of CPU for eight switches. Phase 2 measures against the
+  navigation view's own transition, which lasts as long as the flight.
 
 ## Spike results
 

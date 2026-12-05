@@ -1418,9 +1418,41 @@ this round, so not caused by it):
         three interleaved rounds of the build before and after with GL and Cairo, are
         within ±3 % of each other in both directions (the machine's spread), with the
         same document layouts per frame
-  - [ ] Build the transition on those shared modules so it works with any widget, and
-        with `AnimatedContainer` too: a tile moving within the grid and a tile flying to a
-        detail page should feel the same
+  - [x] Explicit transitions in one window (phase 1 of the design, 2026-12-05):
+        `SharedElement`, the registry in `TransitionLayer`, `begin_transition` /
+        `begin_transition_for`, `SharedTransition` (curve, `seek`, `finish`, `skip`),
+        `Scale` and `Clip`, live or as a picture, interruption with speed, waiting for
+        targets (`postponed`, `postpone-timeout`), reduced motion and off, the
+        frame-pacing guard; tests in `gtk-smth/tests/shared.rs`, the `gallery` demo with
+        a tour. Findings:
+    - What the design assumed about GTK holds: the layer measures in its own snapshot
+      (after layout, in the same frame), and an element told there to stop drawing in
+      place draws nothing in that same frame (`queue_draw` from inside an ancestor's
+      snapshot, before the child is snapshotted, is honoured). The tests check it on
+      pixels: the first frame has the element in the source's box and nothing at the
+      target; the tour checks on every painted frame that the photo is drawn exactly
+      once.
+    - The content drawn on the way is the **larger** end's, not always the incoming
+      one: nothing is ever scaled up, and it stays the same content through a turn
+      (open, back mid-flight) instead of swapping at the turn.
+    - One model covers interruption, late targets and a progress set before take-off:
+      the box is `lerp(source, target, progress)` plus a carry that springs to zero from
+      (where it was drawn − where the new path starts) with the old speed.
+    - The progress spring stops a thousandth from its end, like libadwaita's (half a
+      pixel on a 500 px flight); at a ten-thousandth every transition drew five more
+      frames nobody can see.
+    - Cost (GL, `gallery` `SMTH_BENCH`, three interleaved rounds, CPU per frame, the
+      machine shared with a VM): the same page switch without shared elements
+      1.6–1.8 ms; the photo alone, live, 1.5–1.6 ms (scaled or clipped): free. Text is
+      what costs: each scaled label adds 0.35–0.9 ms per frame (GTK's GL renderer
+      rasterizes glyphs again at every size), so all five live are 3.2–3.6 ms, over the
+      design's 1 ms budget for five; as pictures 2.4–2.6 ms. Zero layouts of the
+      content per frame in every mode. The numbers that count against the budget come
+      with phase 2, where the navigation view's own transition is the baseline (here the
+      stack's 200 ms crossfade ends before the flight does, so the frames differ).
+    - Still open from this item: a source inside an `AnimatedContainer` that is itself
+      mid-animation gives its drawn place but not its speed.
+  - [ ] Following `AdwNavigationView` (phase 2)
   - [ ] Requirements found in real apps:
     - [ ] The target can be a row in a virtualized list that isn't built or mapped yet,
           or gets recycled mid-flight; fall back (rise and fade) when the target is lost
@@ -1432,7 +1464,7 @@ this round, so not caused by it):
           never re-wrap the flying text
     - [ ] Container transform: an element (thumbnail, button, row) grows into a card,
           dialog or detail page and shrinks back
-  - [ ] Build it into the demo (a tile opening into a detail view and back)
+  - [x] Build it into the demo (a tile opening into a detail view and back): `gallery`
 
 ## Performance
 

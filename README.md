@@ -15,8 +15,8 @@ A Cargo workspace:
 
 | Path | What |
 |---|---|
-| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, `TabStripLayout`); children that fly from one container to another (`Departure`, `move_child_to`, `TransitionLayer` to draw them above every clip) and children with expensive layout moved laid out once and scaled (`SizeMode::Scale`, `move-as-picture`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
-| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, a board whose cards fly between columns, a page of expensive children (long documents) with a mode switch, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
+| [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, `TabStripLayout`); children that fly from one container to another (`Departure`, `move_child_to`, `TransitionLayer` to draw them above every clip); shared element transitions between screens (`SharedElement`, `SharedTransition`) and children with expensive layout moved laid out once and scaled (`SizeMode::Scale`, `move-as-picture`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
+| [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, a board whose cards fly between columns, a photo gallery with shared element transitions, a page of expensive children (long documents) with a mode switch, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
 | [shared-elements.md](shared-elements.md), [shared-element-design.md](shared-element-design.md) | Research for shared element transitions, and the design (a draft for review, not implemented yet) |
 
@@ -240,6 +240,41 @@ While the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2
 everything else the patch version (0.1.0 → 0.1.1), as Cargo reads 0.x versions: pin a tag
 and read the changelog before moving to a new minor version. Items marked `#[doc(hidden)]`
 and `gtk_smth::__private` are for this repository's demos and tests, not part of the API.
+
+### Shared element transitions
+
+An element (a photo, a title) that is on two screens moves from its place on one to its
+place on the other instead of the old view cutting to the new one. Wrap each end in a
+`SharedElement` with the same key, under one `TransitionLayer`; begin a transition, then
+change what is shown:
+
+```rust
+use gtk_smth::{ScaleFit, SharedElement, TransitionLayer};
+
+let layer = TransitionLayer::new();
+layer.set_child(Some(&stack));               // both pages are under it
+
+let tile = SharedElement::new("photo-42");   // in the grid
+tile.set_child(Some(thumbnail));
+let hero = SharedElement::new("photo-42");   // on the detail page: the same key
+hero.set_child(Some(picture));
+hero.set_scale_fit(ScaleFit::Cover);
+
+let transition = layer.begin_transition_for(["photo-42"]); // remembers where it is…
+stack.set_visible_child_name("detail");                    // …and flies to where it is now
+```
+
+The element is laid out once, at its final size, and scaled into the moving box (or
+clipped: `SharedResize::Clip`), drawn above both pages by the layer; `as-picture` flies a
+texture instead of the live widget (text scaled live is rasterized again at every size).
+Beginning another transition mid-flight turns the elements around from where they are,
+with their speed. `transition.seek(progress)` follows an app's own gesture,
+`finish(commit, velocity)` lets go of it. A target that isn't there yet, or is
+`postponed` (its picture still loading), is waited for. Keys can be names, model items
+(`key-item`, for list rows) or both. Reduced motion crossfades in place. The `gallery`
+demo shows all of it; the design, and what is still to come (following
+`AdwNavigationView`, container transforms, lists, dialogs), is in
+[shared-element-design.md](shared-element-design.md).
 
 ## Research
 
