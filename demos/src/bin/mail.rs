@@ -30,8 +30,8 @@
 //! the frame stats and quits. `SMTH_MAIL_SHARED=0` is the same navigation without shared
 //! elements; `SMTH_MAIL_FADE=in|out|cross|through` sets the fade mode of both transforms
 //! (default: `through` for a message, `in` for the editor), `SMTH_MAIL_PICTURE=always`
-//! flies both ends as pictures and `never` live (the default, `auto`: live, and text
-//! from a picture when the layer has one), `SMTH_MAIL_PLAIN=1` leaves out the scrim and
+//! flies both ends as pictures and `never` live (the default, `auto`: text from a
+//! picture taken in the first frame), `SMTH_MAIL_PLAIN=1` leaves out the scrim and
 //! the shadow.
 
 use std::cell::{Cell, RefCell};
@@ -266,7 +266,7 @@ impl Mail {
                 // The focus goes back to where the page came from.
                 match small.parent().filter(|p| p.is::<gtk::ListBoxRow>()) {
                     Some(row) => row.grab_focus(),
-                    None => small.child().map_or(false, |c| c.grab_focus()),
+                    None => small.child().is_some_and(|c| c.grab_focus()),
                 };
             }
         }

@@ -135,7 +135,10 @@ pub enum SharedPicture {
     /// layer has one of the content exactly as it is drawn now: never a picture that is
     /// out of date (content that changes in flight shows live, at once), and never a
     /// frame that waits for one (pictures are taken when nothing moves, after a flight
-    /// has landed, or a little at a time on the way). The default.
+    /// has landed, or a little at a time on the way). In a container transform
+    /// ([`SharedMode::Bounds`]), where two whole screens of content are scaled, text is
+    /// drawn from a picture from the first frame on: each end's is taken when the
+    /// flight first draws it. The default.
     #[default]
     Auto,
     /// Always a picture, taken when the flight starts (or kept from the last one, while
