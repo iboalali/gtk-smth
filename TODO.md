@@ -1596,7 +1596,9 @@ this round, so not caused by it):
   - [ ] `Resolve::Reveal` makes one long frame (the list view builds its rows). To
         look at: scroll a frame before the pop where the app knows it is coming, or
         have the layer hold the flight at the page until the rows are there
-  - [ ] `GtkColumnView` rows that aren't built aren't found (only list and grid views)
+  - [x] `GtkColumnView` rows that aren't built aren't found (only list and grid views)
+        (2026-12-05: cells of a column view, the `columns` demo; a whole row can't be an
+        element, a `GtkColumnViewRow` has no child. See the design's as built)
   - [x] A whole-page container transform with Cairo on a machine with no core to
         spare: 30–41 frames a second in `long-list` against 53–55 without, and the
         first opening shows three or four frames (2026-12-05: drawn the cheaper way

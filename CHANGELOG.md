@@ -8,6 +8,13 @@ bumps the patch version.
 
 ### Added
 
+- Shared elements in the cells of a `GtkColumnView` (made by a column's factory): the
+  column view is a list for the layer like a list or grid view (`Resolve::Reveal`, and
+  `Resolve::ScrollTo` with the column view), a place over the edge is at the edge of its
+  rows below the header, and a cell's flight is cut off by what shows of the rows
+  (below the header, at the columns scrolled past). A whole row can't be an element (a
+  `GtkColumnViewRow` has no child). The `columns` demo.
+
 - Shared element transitions (phases 1 and 2 of [the design](shared-element-design.md)): a
   `SharedElement` wraps one end (a thumbnail, a title) and has a key (`key`, a name, or
   `key-item`, a model item, or both: `SharedKey`); two elements with the same key under

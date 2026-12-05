@@ -339,8 +339,9 @@ shadow costs: 9.5–10.1 ms a frame against 7.2–7.9 without the transform, and
 with the scrim and the shadow left out.
 
 **In a list.** A row of a `GtkListView` or `GtkGridView` (with or without a
-`ListAnimator`) is an end like any other, with its model item for a key: set it when
-the factory binds the row and clear it when it unbinds, because the list view uses the
+`ListAnimator`), or a cell of a `GtkColumnView` (made by a column's factory), is an end
+like any other, with its model item for a key: set it when the factory binds the row
+and clear it when it unbinds, because the list view uses the
 row's widget for another item as soon as it is scrolled away. Pairing is by key in
 every frame, never by widget.
 
@@ -387,7 +388,7 @@ ms without shared elements): 0.1–0.4 ms more for an element of a row, 0.1–0.
 edge to a row that isn't built, 0.2–0.7 and one long frame with `Reveal` (the list
 view builds its rows), 0.3–0.6 for a row that opens as a container.
 
-The `gallery`, `mail` and `long-list` demos show all of it; the design, what was
+The `gallery`, `mail`, `long-list` and `columns` demos show all of it; the design, what was
 built and measured, and what is still to come (canvases, dialogs), is in
 [shared-element-design.md](shared-element-design.md).
 

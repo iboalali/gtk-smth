@@ -63,7 +63,9 @@ changes per version in `CHANGELOG.md`.
   libadwaita; `demos/tests/shared_nav.rs`), and shared elements in the rows of a
   stock list view and grid view and in an `AnimatedContainer` (back to a row that was
   scrolled, isn't built, was removed or sorted away, or whose widget got another item
-  mid-flight, every answer of `resolve`; `gtk-smth/tests/shared_lists.rs`), the same
+  mid-flight, every answer of `resolve`; `gtk-smth/tests/shared_lists.rs`), in the
+  cells of a stock column view (over the edge below the header, sorted by a header,
+  cut off by the header and the columns; `gtk-smth/tests/shared_columns.rs`), the same
   following a navigation view, with the interruptions, what is under the scrim after
   a turn and the focus after the return compared with stock
   (`demos/tests/shared_nav_lists.rs`). The widget tests need a display (they
@@ -87,9 +89,9 @@ changes per version in `CHANGELOG.md`.
 - The display is 60 Hz. The frame stats count frames drawn and, separately, frames
   presented (the rate on screen and the refreshes without a new frame); the CPU time per
   frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
-- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`) use
+- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
-  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail` and `long-list`'s `SMTH_LIST_TOUR` exit with 1
+  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns` and `long-list`'s `SMTH_LIST_TOUR` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
   board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
   `demos/README.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's

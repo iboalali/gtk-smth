@@ -913,9 +913,8 @@ Where what was built differs from the sketch above, and why.
   push unmaps the list page with its two hundred rows (about 2.4 ms per frame of the
   whole run in `long-list`, with or without shared elements), which is why the list
   benchmark counts only the frames in which the page is on its way.
-- **Not built / limits.** `GtkColumnView` rows aren't looked for (only `GtkListView`
-  and `GtkGridView`): an element there that has no widget is `Lost` unless the app
-  answers. The estimate of an unbuilt row's place assumes lines of one height, which
+- **Not built / limits.** `GtkColumnView` rows weren't looked for (only `GtkListView`
+  and `GtkGridView`; built since, see below). The estimate of an unbuilt row's place assumes lines of one height, which
   only has to get the side and the column right. A swipe that is let go early after
   `Reveal` leaves the list scrolled to the row. A horizontal list is covered by the
   unit tests of the estimate only.
@@ -1036,6 +1035,45 @@ Where what was built differs from the sketch above, and why.
   +0.23–0.42 ms, the phase 4 build +0.23–0.63 in the same rounds: **at the budget,
   over in two rounds of four by up to 0.12**. What is left is GTK's work for the
   transform's frames more than the layer's own code (0.1 ms).
+- **`GtkColumnView`** (after phase 4). A cell made by a column's factory is an end like
+  a list row, with its item for a key. The column view is the list (its model,
+  `scroll_to` for `Reveal` and `ScrollTo`, which now take a column view); its rows are
+  drawn in a list view of its own below the header, so a place over the edge is at the
+  edge of that, not of the column view or the scrolled window, and an element in a
+  cell is cut off by what shows of the rows (that inner list view, the column view and
+  the scrolled window: below the header, and at the columns the view is scrolled past
+  sideways). Before, the inner list view was found as a plain list: a cell flew to its
+  place and over the edge, but drawn over the header, and `Reveal` / `ScrollTo` with
+  the column view were `Lost`.
+  - **Deviation: no whole rows.** The brief asked for whole rows through the row
+    factory (GTK 4.12) if that applies; it doesn't: a `GtkColumnViewRow` has no child
+    widget (the row factory sets a row's properties: selectable, activatable, its
+    accessible label), so there is nothing for a `SharedElement` to wrap. A row is as
+    wide as its cells; an app that wants one element per row uses a single column.
+  - **Found on the way** (GTK 4.22, stock widgets only, in the test session): a column
+    view sorted while it is scrolled to the very top (a click on a header) shows no
+    rows until it is scrolled; the same as the list view's splice above. The layer has
+    no rows to go by then, and the element stays with its page. Sorted further down,
+    a stock column view stays with the rows it showed, at their new places.
+  - **Tests**: `gtk-smth/tests/shared_columns.rs` (6: open and close into a cell in
+    both modes; over the top and bottom edge below the header, right to left; sorted
+    by the header (`sort_by_column`, what the header's click does) to where the row is
+    now, both ways; removed; a cell given another item mid-flight, no jump and never a
+    negative size; `Reveal` and `ScrollTo` with the column view; cut off by the header
+    and by a column scrolled half away). Demo: `columns` (`SMTH_COLUMNS_TOUR`, 23
+    checks: from and into the cell, the focus back in the view, sorted by the header,
+    scrolled away, scrolled away mid-way, removed, `Reveal`); passes with GL and Cairo,
+    right to left, as a container (`SMTH_COLUMNS_OPEN=bounds`), reduced motion,
+    animations off, and with a busy loop on every core (GL, Cairo, Cairo as a container,
+    two runs each).
+  - **Budget** (`columns`' `SMTH_OPEN_BENCH`, three interleaved rounds, CPU per frame
+    while the page is on its way). GPU: without shared elements 1.83–2.04 ms; a cell's
+    name +0.19–0.37 (**within** 0.3 in two rounds of three, over by 0.07 in one); the
+    cell opening into the page as a container −0.2–−0.06 (it takes the place of the
+    slide). Cairo, idle: 6.04–6.26 without; the name −0.06–+0.51; as a container
+    +0.66–1.01 (**over**). Cairo with a busy loop on every core (two rounds): 45–51
+    frames a second without, the name 43–54 (kept), as a container 36–42 (**a miss**,
+    as `long-list`'s row as a container).
 - **Budget after the change** (Cairo, `long-list`, three interleaved rounds against
   the phase 4 build, CPU per frame while the page is on its way):
   - *Idle.* Without shared elements (the number) 5.76–6.19 ms before, 6.01–6.35
