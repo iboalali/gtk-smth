@@ -1554,10 +1554,55 @@ this round, so not caused by it):
         back quickly in turn; `SMTH_MAIL_EXPLICIT=1`), and how the turn in the middle
         looks on Material's motion (it is fast at its start, so a turn early on goes
         on opening for a moment: about 0.4 of the way in the tour)
-  - [ ] The "double interruption": a third page pushed and popped quickly while a
-        container transform runs, and what is under the scrim after a turn in the
-        middle (the layer draws the lower page for the run that began the transform).
-        Not hit in the tours or tests; to look at after the touchpad test
+  - [x] The "double interruption" (open, back, open again before the first has
+        settled), and what is under the scrim after a turn in the middle (2026-12-05,
+        with phase 4): both hold. The flight goes on from where it is drawn at both
+        turns and ends on the page; the layer draws the lower page whole before the
+        turn, after it and after a second one, and the view's shade isn't drawn
+        (`interrupted_once_and_twice`, `under_the_scrim_after_a_turn` in
+        `demos/tests/shared_nav_lists.rs`, the second on the pixels). Nothing to fix
+  - [x] Lists (phase 4 of the design, 2026-12-05): an element in a row of a stock
+        `GtkListView` / `GtkGridView` (with or without `ListAnimator`) or in an
+        `AnimatedContainer` opens into a page and flies back to where its row is now.
+        Findings (the full account is in the design's "as built"):
+    - Keys are set by the app's factory (`key-item` in `bind`, `clear_shared_key` in
+      `unbind`); the animator isn't involved. Pairing is by key in every frame.
+    - A row that has no widget: by default the element leaves over the edge of the
+      list its row is beyond (found in the list's model, placed by the rows that are
+      built), cut off by the list; nothing is scrolled. `Resolve::Reveal` from the
+      new `resolve` signal scrolls to the row instead (one long frame: the list view
+      builds two hundred rows). The other answers: `ScrollTo`, `Wait`, `Widget`,
+      `Bounds`, `Lost`.
+    - An item that is gone: following a navigation view nothing flies (the page
+      leaves with it); an app's own transition fades it out (`SharedFallback`).
+    - A row widget that gets another item leaves its flight at once; the flight
+      looks for the key's new element, else asks, else fades on the way.
+    - A stock list view keeps a widget with its item through one model change, so
+      widgets change items by scrolling, not by sorting; one `splice` of the whole
+      model with the same items leaves it without rows shown until it is scrolled.
+    - The focus after the return is libadwaita's, the same with and without the
+      layer (compared in a test).
+    - A navigation's transition was reported finished in its second frame when
+      nothing flew yet; with `Reveal` that was before the element joined. It lasts
+      as long as the navigation now.
+    - Cost: within the budget for a row's element in most rounds, over it for a row
+      as a container (as `mail` is on the same day) and for `Reveal`; with Cairo and
+      every core busy the container transform drops to 30–41 frames a second
+      (**a miss**), an element doesn't.
+  - [ ] By hand on the ThinkPad: `long-list` (open a row with its arrow, **+1000**,
+        swipe back slowly, half way and back, a flick; **Back: scroll to the row**;
+        **Open: row**; the grid; `SMTH_RTL=1`; Tab and Enter on a row, Escape back, and
+        where the focus is; a screen reader on the row after the return)
+  - [ ] `Resolve::Reveal` makes one long frame (the list view builds its rows). To
+        look at: scroll a frame before the pop where the app knows it is coming, or
+        have the layer hold the flight at the page until the rows are there
+  - [ ] `GtkColumnView` rows that aren't built aren't found (only list and grid views)
+  - [ ] A whole-page container transform with Cairo on a machine with no core to
+        spare: 30–41 frames a second in `long-list` against 53–55 without, and the
+        first opening shows three or four frames (the `SMTH_LIST_TOUR` check for five
+        fails in three runs of four with `SMTH_OPEN=row GSK_RENDERER=cairo` under a
+        busy loop on every core). The shadow is 2 ms of it at rest (phase 3); what
+        the rest is under load isn't measured yet (`SMTH_RENDER_PROFILE`)
   - [x] Text in flight costs 0.2–0.5 ms a frame per label, and a picture costs a
         rendering: keep a taken picture for the way back while the content hasn't
         changed, and don't take it where it makes a frame late (2026-12-05:

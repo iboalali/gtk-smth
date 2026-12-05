@@ -500,7 +500,14 @@ Measured (see [as built](#as-built) for each phase's numbers): one element and f
 are within the budget with the default picture policy; a container transform is within
 it with the GPU renderer by default (+0.0–0.3 ms; +0.2–0.5 with the `in` fade) and
 2 ms over with Cairo because of its shadow. The container transform is measured with
-the `mail` demo's `SMTH_BENCH`, not the gallery's.
+the `mail` demo's `SMTH_BENCH`, not the gallery's. List rows (phase 4, measured with
+`long-list`'s `SMTH_OPEN_BENCH`, which also ran the gallery and `mail` again): an
+element of a row is within the budget in most rounds (+0.1–0.4 ms; +0.1–0.5 over the
+edge of the list to a row that isn't built), a row that opens as a container is over
+it as `mail`'s is on the same day (+0.3–0.6), scrolling the list to the row
+(`Resolve::Reveal`) is over (+0.2–0.7, and one long frame). With Cairo and every core
+busy a row's element keeps the frame rate; the container transform does not (30–41
+frames a second against 53–55).
 
 ## Risks
 
@@ -587,9 +594,10 @@ condition, clippy and docs clean, and a commit series.
    mask, scrim, shadow, container colour. Demo: a mail list row → message page, a
    compose button → editor page. Tests: the pure functions (fade, fit, ranges) by value,
    the drawing by node inspection.
-4. **Lists.** Keys on `ListAnimator` rows, the resolve hook (scroll to, bounds, lost),
-   recycled mid-flight → fallback, rise and fade. Demo: `long-list` rows open into a
-   detail page and back to a row scrolled away. Tests on a real list and grid view.
+4. **Lists** (done, see [as built](#as-built)). Keys on list rows, the resolve hook
+   (over the edge, scroll to, bounds, lost), recycled mid-flight → the key's new
+   element or the fallback, rise and fade. Demo: `long-list` rows open into a detail
+   page and back to a row scrolled away. Tests on a real list and grid view.
 5. **Canvases.** `register_bounds`, `element-hidden`, canvas as source and as target.
    Demo: the `springs` canvas, a box opening into a detail page.
 6. **Dialogs.** The window hook, `SmthApplicationWindow` / `SmthWindow`, flights into and
@@ -641,8 +649,7 @@ Where what was built differs from the sketch above, and why.
   phase or an idle, never from inside a snapshot; a handler that puts the old screen
   back after a cancelled gesture does it before that frame is laid out and drawn, so no
   frame is without the element (the gallery's tour checks this on every painted frame).
-- **Not yet**: `resolve`, `set_fallback`
-  (phase 4), `register_bounds`, `element-hidden` (phase 5), and the speed of a source
+- **Not yet**: `register_bounds`, `element-hidden` (phase 5), and the speed of a source
   that is mid-animation in an `AnimatedContainer` (its drawn place is used, its speed
   isn't).
 - **Budget** (GL, three interleaved rounds, CPU per frame; baseline: the gallery's page
@@ -798,6 +805,170 @@ Where what was built differs from the sketch above, and why.
 - **For the upstream note** (facts, not a draft): there is no public progress of a
   navigation transition, no way to hold a push until the next page is ready, and a pop
   during a push restarts from the end of the push rather than from where the page is.
+
+**Phase 4, lists** (2026-12-05):
+
+- **What was built.** A shared element in a row of a stock `GtkListView` or
+  `GtkGridView` (with or without a `ListAnimator` around it), or a child of an
+  `AnimatedContainer`, opens into a page and goes back, as one content (`Element`) or
+  as a container transform (`Bounds`). On the way back the element flies to wherever
+  the element with its key is *now*: the row may have been scrolled, be another widget,
+  or be in another place after a sort. When no element has the key, the layer asks
+  (`resolve`), and by itself sends the element over the edge of the list its row is
+  beyond. Public API: `Resolve` (`Auto`, `Reveal`, `ScrollTo { list, position }`,
+  `Wait`, `Widget`, `Bounds`, `Lost`; boxed, `SmthResolve`),
+  `TransitionLayer::connect_resolve` (the `resolve` signal: the first handler that
+  says anything but `Auto` has the say), `SharedFallback` (`RiseAndFade`, `Fade`) with
+  `TransitionLayer::set_fallback` / `fallback` (a property), `SharedKey` as a boxed
+  type (`SmthSharedKey`, what the signal carries), and four setters without an
+  argument: `SharedElement::clear_scrim`, `clear_container_color`, `clear_shared_key`,
+  `TransitionLayer::clear_navigation_view`.
+- **Keys are the app's, set in the factory**, not the animator's. The plan said "keys
+  on `ListAnimator` rows" (the animator registering rows as they are recycled). Built:
+  the factory's `bind` sets `key-item` on the row's element and `unbind` clears it,
+  which is two lines, works on a stock list view without an animator, and leaves the
+  animator out of it. Pairing is by key in every frame, never by widget.
+- **A row that isn't built: over the edge, not scrolled.** The draft had the app
+  answer with `ScrollTo` or a box. Built: with no answer (`Resolve::Auto`) the layer
+  looks for the key's item in the models of the list views on the page that is shown
+  next, estimates where its row is from the rows that are built (the lattice
+  `ListAnimator` uses: columns and a line pitch), and flies the element to a row-sized
+  place just outside the list's visible area on that side, in its column, cut off by
+  that area on the way (the clip goes from the source's to the target's over the
+  flight). Nothing is scrolled and nothing but the drawing changes, which is the
+  design's first principle, and it is what stock navigation does with the list on a
+  pop: leave it where the user put it. `Resolve::Reveal` scrolls the list by the least
+  it takes (`scroll_to` without flags) and flies into the row; `ScrollTo` is the same
+  for a list and position the app knows; both are opt-in. What `Reveal` costs: the list
+  view builds about two hundred rows for the new place in one frame, a long one (stock
+  cost, the same as calling `scroll_to` without a layer), and the element catches up
+  after it.
+- **When it is asked.** In the frame clock's update phase, before layout, never from a
+  snapshot (a handler scrolls a list), once per key and transition. Following a
+  navigation view only on the way back, for keys that the page that leaves has alone
+  (the first version asked about every row of the list on every push). The answer
+  takes effect one frame after the navigation began: the element is on its page in the
+  first frame, and its flight starts where the page drew it. An app's own transition
+  asks about keys named in `begin_transition_for` that have no target. With reduced
+  motion and with animations off nobody is asked and nothing is scrolled.
+- **Removed, filtered out, or no list has it** (`Lost`, or `Auto` that finds nothing):
+  following a navigation view, nothing flies, the element stays part of its page and
+  the page leaves as it does without a layer. The draft had it rise and fade there;
+  a page sliding away with the element on it is what stock libadwaita shows, and a
+  second, fading copy over it is not better. In an app's own transition the element
+  fades out where it is (after `postpone-timeout` if nobody said `Lost`: a named key
+  may be on a page that is built late), and an element that loses its target on the
+  way goes on to where it was going and fades out over 0.15 s. Fading is with a rise
+  (6% larger when gone) by default, `SharedFallback::Fade` without.
+- **Recycled mid-flight.** A row element whose key changes (the list view binds its
+  widget to another item) leaves its flight in the same call: it draws its new item in
+  place at once, and the flight never touches it again (ends are compared by key when
+  the flight holds, releases or measures them). The flight then looks for an element
+  with its key on the same page: found (the row is another widget now), it goes on to
+  that one from where it is drawn, with its speed; not found, the layer asks as above
+  (over the edge by default); no list has the item, it fades on the way. The draft had
+  only "lost, falls back".
+- **Under a list's edge.** An end inside a `GtkScrolledWindow` remembers what that
+  window shows; a flight to or from an element that is cut off by it (a row half
+  scrolled out) is clipped between the two ends' clips, so it goes in under the list's
+  edge instead of landing on top of the header. Ends that aren't cut have no clip, as
+  before.
+- **A navigation's transition lasts as long as the navigation.** Until now one with
+  nothing to fly was reported finished in its second frame. With `Reveal` the element
+  joins late, so `transition-finished` came before it, committed, whatever the swipe
+  did after (found by the swipe script). Now it comes when the view is on one page
+  again, for every navigation, with or without elements.
+- **Focus and accessibility.** The layer never moves the keyboard focus; flights are
+  drawings. `focus_after_the_return` runs the same pages with and without a layer and
+  compares where the focus is after the pop: the same in every case (on the row that
+  was opened; where stock leaves it when the list was scrolled away). An app that
+  wants the focus on the row the page went on to scrolls with
+  `GTK_LIST_SCROLL_FOCUS` in its `resolve` handler and answers `Wait` (tested).
+  libadwaita gives the focus back to the list only if the page had it (a page with
+  nothing focusable loses it for good, with or without a layer).
+- **`AnimatedContainer`.** A child is an element like any other; a target that the
+  container is moving is measured where it is drawn in every frame, and the flight
+  lands on it (tested with a `move_to` during the way back). Its speed still isn't
+  used.
+- **The two open points of phase 3.** *Double interruption* (open, back, open again
+  before the first has settled): the flight goes on from where it is drawn at both
+  turns without a jump, ends on the page, nothing is left hidden, and every transition
+  that started is reported finished (`interrupted_once_and_twice`, as one content and
+  as a container; the tour does it too). *Under the scrim after a turn*, for a
+  transform that is the whole page: the layer draws the lower page whole in every
+  frame before the turn, after it and after a second one, the view's shade isn't
+  drawn, and nothing shows where the upper page's edge is
+  (`under_the_scrim_after_a_turn`, on the pixels). In the one frame between two of the
+  view's transitions the shade's opacity is the view's own again, but the view doesn't
+  show it then. Nothing to fix in either.
+- **What stock GTK does, found on the way** (4.22): in one model change a list view
+  keeps a row's widget with its item when the item stays (a swap moves the widgets),
+  so widgets are given other items by scrolling and by remove-then-insert, not by a
+  sort; one `splice` that replaces the whole model with the same items leaves the list
+  view with no row shown until it is scrolled; a far jump of the adjustment's value
+  did the same in the test session (the tests scroll with `scroll_to`); `scroll_to` on
+  a list whose page is hidden takes effect when it is shown; and the frame that ends a
+  push unmaps the list page with its two hundred rows (about 2.4 ms per frame of the
+  whole run in `long-list`, with or without shared elements), which is why the list
+  benchmark counts only the frames in which the page is on its way.
+- **Not built / limits.** `GtkColumnView` rows aren't looked for (only `GtkListView`
+  and `GtkGridView`): an element there that has no widget is `Lost` unless the app
+  answers. The estimate of an unbuilt row's place assumes lines of one height, which
+  only has to get the side and the column right. A swipe that is let go early after
+  `Reveal` leaves the list scrolled to the row. A horizontal list is covered by the
+  unit tests of the estimate only.
+- **Tests.** `gtk-smth/tests/shared_lists.rs` (11: list and grid, with and without the
+  animator, both modes; scrolled, not built above and below, every answer, removed,
+  sorted, another item mid-flight in four ways, a widget that is scrolled away
+  mid-flight, an `AnimatedContainer`, reduced motion and off);
+  `demos/tests/shared_nav_lists.rs` (11, on an `AdwNavigationView`: the above
+  following the page, the interruptions, the scrim, right to left, focus); six unit
+  tests of the estimate. The `long-list` tour (`SMTH_LIST_TOUR`, 43 checks, each on
+  every frame of its step) passes with the GPU renderer, Cairo, right to left, reduced
+  motion, animations off, on the stock list view, starting in the grid, and with rows
+  as containers (also Cairo and right to left). Real swipes
+  (`demos/scripts/drive-long-list.py`: half way and back, then all the way) pass to a
+  built row, over the edge, right to left, Cairo, as a container, in the grid, with
+  `Reveal` and with reduced motion. With a busy loop on every core the tour passes
+  with the GPU renderer and with Cairo (three runs each) and as containers with the
+  GPU renderer, and the swipe over the edge passes with both; **as containers with
+  Cairo it fails one check of 36 in three runs of four**: the first opening of a row
+  into the whole page shows three or four frames where the check wants five. Nothing
+  is drawn wrong; frames are dropped (see the budget).
+- **Budget** (`long-list`, 5000 rows, a row opened and closed every 700 ms, CPU per
+  frame of the frames in which the page is on its way; the gallery and `mail` as
+  before; the machine shared with a VM, so compare within a round):
+  - *GPU, idle, four interleaved rounds.* Without shared elements 1.80–1.90 ms. The
+    row's number into its row +0.07–0.40 (**within** 0.3 in three rounds of four);
+    over the edge to a row that isn't built +0.14–0.46 (one round of four **over**);
+    with `Reveal` +0.24–0.68 (**over**: the rows the list builds); the row as a
+    container +0.29–0.58, over the edge +0.31–0.57 (**over** by up to 0.3). In the
+    grid (three rounds, 2.38–2.61 without) over the edge −0.10–+0.25; on the stock
+    list view without the animator (1.78–2.05) +0.01–0.36. No layout of the flying
+    content.
+  - *The gallery again* (not run after phase 3): 2.50–2.68 ms without, one photo
+    +0.12–0.26 (**within**), five elements +0.31–0.65 (**within** 1). The phase 3
+    build, run in the same rounds, measures the same (+0.05–0.35, +0.43–0.57).
+  - *`mail` again*: 2.16–2.28 without, the transform +0.43–0.65: **over** the 0.3 it
+    was within after phase 3. The phase 3 build in the same rounds is at +0.28–0.51,
+    so most of the difference is the day, and about 0.1 ms may be phase 4's (each
+    end's clip is measured in every frame); it is inside the spread of three rounds.
+  - *GPU, a busy loop on every core, two rounds.* 1.18–1.45 without; the number
+    +0.09–0.17, over the edge +0.16–0.24, `Reveal` +0.41–0.81, the row as a container
+    +0.43–0.63; 60 frames a second on screen in all of them. Gallery: +0.12–0.18 and
+    +0.50.
+  - *Cairo, idle, three rounds.* 5.71–6.28 without; the number 5.86–5.99, over the
+    edge 6.18–6.34 (+0.1–0.5), `Reveal` 5.65–5.76; the row as a container 8.28–8.64,
+    over the edge 7.63–8.29: **+1.9–2.6 ms**, the blurred shadow again, as in `mail`
+    (8.2–8.4 → 11.7–11.8 today, and the same with the phase 3 build). 60 frames a
+    second in all. Gallery 18.8–19.6 without, 18.2–18.7 with one or five elements.
+  - *Cairo, a busy loop on every core, two rounds.* Without 6.1–8.2 ms and 53–55
+    frames a second on screen; the number 53–54, over the edge 52, `Reveal` 55–56:
+    the frame rate is kept. The row as a container 14.6–16.8 ms and **30–41 frames a
+    second: a miss** of "keeps the frame rate it has" (and the first opening, which
+    also takes the two pictures, shows three or four frames in all); `elevation` off
+    is still the switch for the shadow. Gallery: 9–10 frames a second with or without
+    elements.
 
 ## Spike results
 

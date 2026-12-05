@@ -59,8 +59,22 @@ changes per version in `CHANGELOG.md`.
   turn, a postponed target, a third page mid-flight, right to left, a collapsed split
   view, the self-check, a container transform that opens with the page and, when it is
   the whole page, takes the place of the slide, and what the follower assumes about
-  libadwaita; `demos/tests/shared_nav.rs`). The widget tests need a display (they
+  libadwaita; `demos/tests/shared_nav.rs`), and shared elements in the rows of a
+  stock list view and grid view and in an `AnimatedContainer` (back to a row that was
+  scrolled, isn't built, was removed or sorted away, or whose widget got another item
+  mid-flight, every answer of `resolve`; `gtk-smth/tests/shared_lists.rs`), the same
+  following a navigation view, with the interruptions, what is under the scrim after
+  a turn and the focus after the return compared with stock
+  (`demos/tests/shared_nav_lists.rs`). The widget tests need a display (they
   skip themselves without one) and fail on any GTK warning or critical.
+- Tests, tours, benchmarks and the `drive-*.py` scripts run through
+  `demos/scripts/headless.sh <command>`: a headless GNOME Shell of its own with its
+  own bus, its own Wayland display and settings in memory, so no window opens on the
+  desktop, the scripts' pointer is that shell's, and no setting is written. The
+  `drive-*.py` scripts refuse to run anywhere else (`SMTH_TEST_SESSION`); keep that
+  guard. Never `gsettings set` or `dconf write` for a test run, not even under
+  `dbus-run-session`: use the demos' `SMTH_*` variables (`SMTH_REDUCED_MOTION=1`,
+  `SMTH_ANIMATIONS=0` in `long-list`).
 - The public API is what `gtk-smth/src/lib.rs` re-exports. GObject type names use the
   `Smth` prefix. Demo-only hooks are `#[doc(hidden)]` or in `gtk_smth::__private`.
 - Releases: bump the version in `gtk-smth/Cargo.toml`, add a `CHANGELOG.md` entry, tag
@@ -72,14 +86,16 @@ changes per version in `CHANGELOG.md`.
 - The display is 60 Hz. The frame stats count frames drawn and, separately, frames
   presented (the rate on screen and the refreshes without a new frame); the CPU time per
   frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
-- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`) use
+- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
-  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery` and `mail` exit with 1
+  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail` and `long-list`'s `SMTH_LIST_TOUR` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
   board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
   `demos/README.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's
   navigation view back with it (a real swipe gesture: let go early, and all the way);
-  `demos/scripts/drive-mail.py` does the same to a container transform in `mail`.
+  `demos/scripts/drive-mail.py` does the same to a container transform in `mail`, and
+  `demos/scripts/drive-long-list.py` to a row's page in `long-list` (back into a row,
+  or over the list's edge).
 - The library doesn't link libadwaita: `TransitionLayer` follows an `AdwNavigationView`
   by type name and properties (and leaves out the view's shade and edge shadow, found
   by their CSS names, while a container transform takes the place of a slide). Keep it that way; tests that need libadwaita live in

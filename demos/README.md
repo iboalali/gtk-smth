@@ -40,7 +40,7 @@ cards come from.
 | `expensive` | Children with expensive layout ([src/bin/expensive.rs](src/bin/expensive.rs)): four long documents of 150 wrapped labels each (a stand-in for markdown rendered into labels) and a small card in a grid; **Columns** switches between two and three columns. The drop-down picks how they move: Exact, Reflow width, Clip, Scale (laid out once, scaled; fit from the second drop-down), Scale as picture (`move-as-picture`), or Scale for the documents only (the item's own `size-mode`). The line at the bottom shows the CPU time per frame and the document layouts per frame of the last animation. |
 | `gallery` | Shared element transitions ([src/bin/gallery.rs](src/bin/gallery.rs)): a grid of photo tiles and a detail page in an `AdwNavigationView`, under one `TransitionLayer` that follows the view (`navigation-view`). A tile's photo, title, star, date and author are `SharedElement`s with the same keys as their counterparts on the detail page: opening a tile (the app only pushes the page) flies each from its place in the tile to its place on the page, in step with the page sliding in (laid out once, scaled; the photo cropped like the tile's), and back. Open or go back (the header's back button, Escape, Alt+←) in the middle of the other: they turn around from where they are, with their speed. **Swipe back** (two fingers on a touchpad, a drag from the edge on a touchscreen): the elements follow the fingers; let go early and they run back to the page. **Slow photos** makes the large photo take a moment (`postponed`): the element waits at the tile, then catches up. `SMTH_GALLERY_STACK=1` holds the pages in a `GtkStack` instead, with transitions the app begins itself (`begin_transition_for`); there, **drag the photo down** to close it: the transition follows the pointer (`SharedTransition::seek`); let go early and it runs back. |
 | `mail` | The container transform ([src/bin/mail.rs](src/bin/mail.rs)): a mail list in an `AdwNavigationView` under a `TransitionLayer` that follows it. A row's card and the message's page are `SharedElement`s in `Bounds` mode with the same key, and so are the **Compose** button and the editor's page: opening one, a rounded box grows from the row (or the button) to the page with both contents in it, the one fading into the other, above a scrim and with a shadow; the list stays where it is underneath (the transform takes the place of the view's slide). Back (the header's button, Escape, Alt+←) closes it into the row again; do either in the middle of the other and it turns around from the look it has. **Swipe back** (two fingers on a touchpad, a drag from the edge on a touchscreen): the box closes with the fingers; let go early and it opens again. `SMTH_MAIL_EXPLICIT=1` shows the pages above the list without a navigation view, with transitions the app begins itself on Material's motion (300 ms, emphasized). |
-| `long-list` | A long list (5000 rows) in a stock `GtkListView` or `GtkGridView`, animated from outside by `ListAnimator` ([src/bin/long-list.rs](src/bin/long-list.rs)). GTK does the virtualization, recycling, scrolling, selection (multiple, rubber band), sections and accessibility. The model chain is an app's: `gio::ListStore` → `GtkSortListModel` (drop-down; **Sections** by hundreds) → `GtkFilterListModel` (search field) → `GtkMultiSelection`. **+** inserts near the top of the view, the bin removes the selected rows, ✕ on a row removes it, **Shuffle** is one `splice`, **Live** inserts and removes near the view every 300 ms (also while scrolling), **List / Grid** swaps the view, a narrower window changes the grid's column count (animated), **Animate** off shows the stock list view, **Slow** runs at 20%. |
+| `long-list` | A long list (5000 rows) in a stock `GtkListView` or `GtkGridView`, animated from outside by `ListAnimator` ([src/bin/long-list.rs](src/bin/long-list.rs)). GTK does the virtualization, recycling, scrolling, selection (multiple, rubber band), sections and accessibility. The model chain is an app's: `gio::ListStore` → `GtkSortListModel` (drop-down; **Sections** by hundreds) → `GtkFilterListModel` (search field) → `GtkMultiSelection`. **+** inserts near the top of the view, the bin removes the selected rows, ✕ on a row removes it, **Shuffle** is one `splice`, **Live** inserts and removes near the view every 300 ms (also while scrolling), **List / Grid** swaps the view, a narrower window changes the grid's column count (animated), **Animate** off shows the stock list view, **Slow** runs at 20%. A row opens into a page of an `AdwNavigationView` as a shared element (its number flies, or the row opens as a container) and flies back to where its row is now, also when that row has no widget any more. |
 | `springs` | Springs without a container ([src/bin/springs.rs](src/bin/springs.rs)), on a cairo `DrawingArea`: click and six boxes spring to a ring around the point, each a little softer than the one before; click again while they move and they turn towards the new point keeping their speed (`SpringValue<graphene::Point>`s stepped from one tick callback). Ctrl+scroll, a pinch, or Ctrl+plus/minus/0 spring the zoom (`SpringAnimation<f64>` on the area's frame clock). The drop-down picks the spring from `motion::Preset` (Material 3's included). The **Curves** page plots every easing preset (`motion::EasingPreset`: Material 3's standard and emphasized curves, the emphasized one as Android's two-piece path, legacy and CSS) with a dot running along the curve and a box along a track; **Play** sends them all across, a click sends one back, also mid-flight (the retarget adds a curve on top: no jump), and the drop-down picks the duration (`motion::DurationToken`). On both pages **Slow** runs at 20%, **Slow start** makes the first frame of each animation take 300 ms (like a frame that builds many widgets) and **Guard** switches the frame-pacing guard: on, the animation still starts from its beginning; off, it skips the first 300 ms. With reduced motion or animations off everything jumps. |
 
 What to try:
@@ -192,6 +192,10 @@ To compare the two parts of the Pango change separately, switch one off with
 | `SMTH_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step checks that the container matches the store (`check ...: ok`). |
 | `SMTH_BENCH=<seconds>` (`long-list`) | Scrolls up and down continuously (10 px per frame over 6000 px) while inserting, removing, filtering, sorting and shuffling every 150 ms; prints the frame stats (with the CPU per phase and the frames presented) and quits. `SMTH_ANIMATE=0` runs it on the stock list view (no animator in the widget tree), `SMTH_GRID=1` on a grid view, `SMTH_ITEMS=<n>` with another size. |
 | `SMTH_DEMO=<file.mp4>` (`long-list`) | Records a tour (insert, remove, move, filter, sort, shuffle, sections, live changes while scrolling, grid view, removal and reflow in the grid) and prints, two frames after each step, whether rows move and how many pictures of gone rows fade. `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs mid-animation. |
+| `SMTH_LIST_TOUR=<file.mp4>` (`long-list`) | The tour of the rows that open into a page (shared elements in a list): opens a row and goes back into it, to the row the page went on to, over the list's bottom edge to a row that isn't built (nothing scrolled), with the list scrolled to the row (`Resolve::Reveal`), with `Resolve::Lost`, after the row was removed, after a sort, with the list scrolled away in the middle of the way back (over the top edge), open-back-open in quick turn, then the same in the grid and with rows that open as containers. Every step is checked on every painted frame (it flew from the row, it is drawn exactly once, where it went, no jump, nothing left hidden); ends with `checks: N ok, M failed`, exit status 1 if any failed. `-` for no video. Works with `GSK_RENDERER=cairo`, `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` and `SMTH_ANIMATIONS=0` (nothing flies then, and the checks say so), `SMTH_ANIMATE=0` (the stock list view), `SMTH_GRID=1`, `SMTH_OPEN=row`. |
+| `SMTH_OPEN_BENCH=<seconds>` (`long-list`) | Opens a row and goes back every 700 ms for that long, prints the CPU time per frame (by phase) of the frames in which the page is on its way, and quits. `SMTH_OPEN=number\|row\|off` picks what is shared (`off`: the same navigation without shared elements), `SMTH_OPEN_FAR=1` has the page go on to the row 1000 further before it goes back (over the edge, or with `SMTH_RETURN=reveal` to the row the list is scrolled to; `SMTH_RETURN=fade`: nothing flies), `SMTH_GRID=1` and `SMTH_ANIMATE=0` as above. |
+| `SMTH_LIST_PROBE=1` (`long-list`) | For `scripts/drive-long-list.py`: opens a row (with `SMTH_OPEN_FAR=1` the page then goes on to a row that isn't built), prints `probe: ready`, and checks every frame of each navigation that follows. |
+| `SMTH_ANIMATIONS=0` (`long-list`) | Turns GTK's animations off in this process (no setting is written). |
 | `SMTH_RTL=1` | Starts right to left (`gtk::Widget::set_default_direction`); `SMTH_DRAG` mirrors its path. |
 | `SMTH_SEED=<n>` | Fixes the random cards and choices, so different binaries and Pango builds run the same sequence. |
 | `SMTH_SIZE_MODE=text` or `clip` | Starts `tiles-prototype` in that size mode (default: exact). |
@@ -203,14 +207,18 @@ each check waits for its condition (an animation settled, a card landed; up to 1
 instead of looking at a fixed time, so a recording or a busy machine makes a tour longer
 rather than failing it. The last line says how long the checks waited in all.
 
-A locked screen stops frame callbacks, so benchmarks run best in a headless GNOME Shell:
+A locked screen stops frame callbacks, and a tour on the desktop opens windows there, so
+tests, tours and benchmarks run in a headless GNOME Shell of their own.
+[scripts/headless.sh](scripts/headless.sh) starts one (its own session bus, its own
+Wayland display, `GSETTINGS_BACKEND=memory` and a throwaway `XDG_CONFIG_HOME`: nothing
+shows on the desktop and no setting of it is read or written), runs a command in it and
+stops it again; the exit status is the command's:
 
 ```bash
-dbus-run-session sh -c '
-  gnome-shell --headless --wayland --no-x11 --virtual-monitor 1280x800 --wayland-display demo-wl &
-  sleep 3
-  WAYLAND_DISPLAY=demo-wl SMTH_SEED=7 SMTH_BENCH=6 LD_LIBRARY_PATH=$PANGO target/release/tiles-prototype
-  kill %1'
+demos/scripts/headless.sh cargo test --workspace
+demos/scripts/headless.sh env SMTH_SEED=7 SMTH_BENCH=6 target/release/tiles-prototype
+demos/scripts/headless.sh env SMTH_LIST_TOUR=- target/release/long-list
+demos/scripts/headless.sh -s 1920x1080 env SMTH_MAIL=- target/release/mail
 ```
 
 Real input in the headless shell: its remote desktop interface
@@ -220,18 +228,14 @@ surfaces). [scripts/drive-board.py](scripts/drive-board.py) drives `board` that 
 `SMTH_BOARD_PROBE` (where the cards are, what the drag does): a drop into another column,
 a cancel with Escape, a drop on the header bar and one outside the window, each checked
 (`checks: N ok, M failed`, exit status 1 on a failure); with `a11y` it prints a column's
-AT-SPI children while a drag hovers over it. It runs on X11 as well: the same shell
-without `--no-x11`, `GDK_BACKEND=x11` and `DISPLAY` set to that shell's Xwayland (its log
-says which, `Using public X11 display`). Run the shell with
-`GSETTINGS_BACKEND=memory` and a throwaway `XDG_CONFIG_HOME`, so nothing touches the
-desktop's settings:
+AT-SPI children while a drag hovers over it. (It ran on X11 as well, against
+a headless shell started without `--no-x11`; `headless.sh` is Wayland only.) The scripts move
+the pointer of the session they run in, so they run in the test session only and refuse
+to start anywhere else (they look for `SMTH_TEST_SESSION`, which `headless.sh` sets to
+its own display):
 
 ```bash
-GSETTINGS_BACKEND=memory XDG_CONFIG_HOME=$(mktemp -d) dbus-run-session sh -c '
-  gnome-shell --headless --wayland --no-x11 --virtual-monitor 1280x800 --wayland-display demo-wl &
-  sleep 3
-  WAYLAND_DISPLAY=demo-wl demos/scripts/drive-board.py target/release/board captures/real
-  kill %1'
+demos/scripts/headless.sh demos/scripts/drive-board.py target/release/board captures/real
 ```
 
 [scripts/drive-gallery.py](scripts/drive-gallery.py) swipes the gallery's detail page
@@ -243,11 +247,7 @@ between its two places, it is drawn exactly once); the script checks how each en
 exits with 1 if anything failed. `SMTH_RTL=1` swipes the other way:
 
 ```bash
-GSETTINGS_BACKEND=memory XDG_CONFIG_HOME=$(mktemp -d) dbus-run-session sh -c '
-  gnome-shell --headless --wayland --no-x11 --virtual-monitor 1280x800 --wayland-display demo-wl &
-  sleep 3
-  WAYLAND_DISPLAY=demo-wl demos/scripts/drive-gallery.py target/release/gallery
-  kill %1'
+demos/scripts/headless.sh demos/scripts/drive-gallery.py target/release/gallery
 ```
 
 [scripts/drive-mail.py](scripts/drive-mail.py) does the same to an open message in
@@ -255,6 +255,18 @@ GSETTINGS_BACKEND=memory XDG_CONFIG_HOME=$(mktemp -d) dbus-run-session sh -c '
 closes with the swipe, opens again when it is let go early, and closes into the row
 when it is swiped all the way. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` and
 `GSK_RENDERER=cairo`.
+
+[scripts/drive-long-list.py](scripts/drive-long-list.py) swipes back the page of a row
+of `long-list` (`SMTH_LIST_PROBE`): half way and back (the element returns to the
+page), then all the way: the row's number lands in its row, or, with `SMTH_OPEN_FAR=1`,
+leaves over the edge of the list towards a row that isn't built, in step with the
+fingers in every frame. `SMTH_RETURN=reveal` scrolls the list to the row instead,
+`SMTH_OPEN=row` swipes a row that opened as a container, `SMTH_GRID=1` the grid; also
+with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` and `GSK_RENDERER=cairo`:
+
+```bash
+demos/scripts/headless.sh env SMTH_OPEN_FAR=1 demos/scripts/drive-long-list.py target/release/long-list
+```
 
 What it can't show: the compositor's own drag icon (a window capture doesn't contain it),
 so how GNOME Shell's cancel animation and the card flying back look together needs a real

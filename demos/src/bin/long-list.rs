@@ -42,7 +42,8 @@
 //!   a number and as a row, checks every frame, prints `check ...: ok` or `FAILED` and
 //!   ends with `checks: N ok, M failed` (exit status 1 if any failed).
 //! - `SMTH_OPEN_BENCH=<seconds>` opens a row and goes back every 700 ms for that long
-//!   and prints the CPU time per frame. `SMTH_OPEN=number|row|off` picks what is shared
+//!   and prints the CPU time per frame, of the frames in which the page is on its way
+//!   (between 2% and 98% in). `SMTH_OPEN=number|row|off` picks what is shared
 //!   (`off`: the same navigation without shared elements), `SMTH_OPEN_FAR=1` has the
 //!   page go on to the row 1000 further before it goes back (so the way back is over
 //!   the edge, or with `SMTH_RETURN=reveal` to the row the list is scrolled to;
@@ -888,7 +889,14 @@ fn build_ui(app: &adw::Application) {
     let bench = std::env::var("SMTH_BENCH").ok().and_then(|s| s.parse::<f64>().ok());
     let running = Rc::new(Cell::new(bench.is_none()));
     let r = running.clone();
-    let stats = FrameStats::attach(&window, move || r.get());
+    // (The rows-that-open benchmark counts the frames in which the page is on its way:
+    // the frame that ends a push unmaps the list page and its two hundred rows, with
+    // or without shared elements, and would drown what is measured.)
+    let transit = std::env::var_os("SMTH_OPEN_BENCH").map(|_| demo.clone());
+    let stats = FrameStats::attach(&window, move || match &transit {
+        Some(d) => d.pages_busy() && d.page_shown().is_some_and(|shown| shown > 0.02 && shown < 0.98),
+        None => r.get(),
+    });
     demo.stats.replace(Some(stats.clone()));
     let d = Rc::downgrade(&demo);
     glib::timeout_add_local(Duration::from_millis(250), move || {
@@ -1267,6 +1275,15 @@ fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
     let from: Rc<Cell<Option<Rect>>> = Rc::default();
     let scrolled_to = Rc::new(Cell::new(0.0));
     let open = |ms: u64, position: u32| {
+        // (Its row is there and laid out first: the list may just have been built
+        // anew or scrolled.)
+        let d = demo.clone();
+        tour.wait_then(
+            ms,
+            "the row to open is laid out",
+            move || d.selection.item(position).and_downcast::<RowObject>().and_then(|row| d.row_element(&row)).is_some_and(|e| e.width() > 0 && e.height() > 0),
+            || {},
+        );
         let (from, at) = (from.clone(), scrolled_to.clone());
         act(ms, Box::new(move |d| {
             let row = d.selection.item(position).and_downcast::<RowObject>();

@@ -80,6 +80,28 @@ bumps the patch version.
   motion; with a scripted tour (`SMTH_MAIL`), a benchmark (`SMTH_BENCH`) and
   `demos/scripts/drive-mail.py`, which swipes a message back with the headless shell's
   remote desktop.
+- Shared elements in lists (phase 4 of the design): an element in a row of a
+  `GtkListView` or `GtkGridView` (its `key-item` set in the factory's `bind`, cleared
+  in `unbind`) or in an `AnimatedContainer` flies back to wherever its key's element
+  is now. When the row has no widget, the layer's new `resolve` signal
+  (`TransitionLayer::connect_resolve`) is asked and answers with a `Resolve`: `Auto`
+  (the default: over the edge of the list the row is beyond, cut off by it, nothing
+  scrolled), `Reveal` and `ScrollTo { list, position }` (scroll the list to the row),
+  `Wait`, `Widget`, `Bounds`, `Lost`. `TransitionLayer:fallback` (`SharedFallback`:
+  `RiseAndFade`, `Fade`) is how an element that has nothing to fly to fades out. A row
+  widget that is given another item leaves its flight at once, and a flight that loses
+  its target looks for the key's new element. A flight to or from an element that a
+  scrolled window cuts off is clipped by it. `SharedKey` is a boxed type
+  (`SmthSharedKey`).
+- `SharedElement::clear_scrim()`, `clear_container_color()`, `clear_shared_key()` and
+  `TransitionLayer::clear_navigation_view()`: the setters that take an `Option` of
+  something generic, without the `None::<T>`.
+- `long-list`: rows open into a page (the number flies, or the row opens as a
+  container) and fly back to where their row is now; a tour (`SMTH_LIST_TOUR`), a
+  benchmark (`SMTH_OPEN_BENCH`) and `demos/scripts/drive-long-list.py` for a real
+  swipe. `demos/scripts/headless.sh` runs a command in a headless GNOME Shell of its
+  own (its own bus, display and in-memory settings); the `drive-*.py` scripts refuse to
+  run anywhere else.
 - `Preset::Navigation`: libadwaita's page transition spring (damping 1, stiffness 1000).
 - The `gallery` demo: a photo grid whose tiles open into a detail page and back, five
   shared elements each, on an `AdwNavigationView` (or, `SMTH_GALLERY_STACK`, a
@@ -279,6 +301,10 @@ bumps the patch version.
 
 ### Changed
 
+- A navigation the layer follows is one transition from its first frame to the frame
+  the view is on one page again: `transition-finished` (and `SharedTransition::finished`)
+  now come then, also when nothing flies. Before, a navigation without shared elements
+  was reported finished in its second frame.
 - `AnimatedContainer` with software rendering (GTK's Cairo renderer): a child that only
   moves is drawn from an image of its drawing, on whole device pixels, while its render
   node stays the same; any change inside it shows at once (a new node), and GPU renderers

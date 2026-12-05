@@ -338,8 +338,57 @@ rounds; the navigation without shared elements 2.3–2.4 ms a frame): 0.0–0.3 
 shadow costs: 9.5–10.1 ms a frame against 7.2–7.9 without the transform, and 7.0–7.5
 with the scrim and the shadow left out.
 
-The `gallery` and `mail` demos show all of it; the design, and what is still to come
-(lists, canvases, dialogs), is in
+**In a list.** A row of a `GtkListView` or `GtkGridView` (with or without a
+`ListAnimator`) is an end like any other, with its model item for a key: set it when
+the factory binds the row and clear it when it unbinds, because the list view uses the
+row's widget for another item as soon as it is scrolled away. Pairing is by key in
+every frame, never by widget.
+
+```rust
+use gtk_smth::{Resolve, SharedElement};
+
+factory.connect_setup(|_, item| {
+    let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+    let element = SharedElement::unkeyed();
+    element.set_child(Some(gtk::Picture::new()));
+    item.set_child(Some(&element));
+});
+factory.connect_bind(|_, item| {
+    let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+    let element = item.child().and_downcast::<SharedElement>().unwrap();
+    element.set_key_item(item.item().as_ref());        // the item, not the row
+});
+factory.connect_unbind(|_, item| {
+    let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+    item.child().and_downcast::<SharedElement>().unwrap().clear_shared_key();
+});
+// On the page: hero.set_key_item(Some(&photo)) for the item it shows.
+
+// Optional: where an element goes when its row has no widget.
+layer.connect_resolve(|_, _key| Resolve::Reveal);      // scroll the list to the row
+```
+
+Going back, the element flies to where its row is *now*: scrolled, another widget,
+sorted somewhere else. A row that has no widget (the list was scrolled far, the page
+went on to another item) is flown to anyway: the layer finds the item in the list's
+model, works out from the rows that are built which side and column it is in, and the
+element leaves over that edge of the list, cut off by it. Nothing is scrolled.
+`Resolve::Reveal` from the layer's `resolve` signal scrolls the list to the row instead
+and lands in it (`ScrollTo { list, position }` when the app knows where; `Wait` when it
+scrolls itself; `Widget` and `Bounds` for a place that isn't an element; `Lost` for
+nowhere). An item that is gone from the list doesn't fly: following a navigation view
+the page leaves with it as it would without shared elements, and in an app's own
+transition it fades out (`TransitionLayer::set_fallback`: `RiseAndFade` or `Fade`). A
+row widget that is given another item in the middle of a flight draws that item at
+once and the flight goes on to the key's new place. The keyboard focus is where
+libadwaita puts it, with or without the layer. What it costs (the `long-list` demo,
+5000 rows, same machine, four interleaved rounds, the frames of the navigation; 1.8–1.9
+ms without shared elements): 0.1–0.4 ms more for an element of a row, 0.1–0.5 over the
+edge to a row that isn't built, 0.2–0.7 and one long frame with `Reveal` (the list
+view builds its rows), 0.3–0.6 for a row that opens as a container.
+
+The `gallery`, `mail` and `long-list` demos show all of it; the design, what was
+built and measured, and what is still to come (canvases, dialogs), is in
 [shared-element-design.md](shared-element-design.md).
 
 ## Research
