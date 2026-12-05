@@ -1620,6 +1620,21 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       cropped to even sizes. PNG captures wait for the next painted frame (a pending
       allocation drew nothing)
 
+- [x] `raster_cache::same_as_live` failed once in a full run and passed alone
+      (2026-12-05). The cause was the test, not the cache: it allowed 3 % of the pixels
+      to differ between the cached picture and the live one, and how many differ
+      depends on where the frame it samples catches the cards. A cached card is drawn
+      at whole pixels and a live one where it is; when the cards are near half a pixel
+      off, every stripe edge in them differs (5.0–5.4 % of the pixels). Alone it failed
+      19 times out of 40, idle or under load; the full run had just been lucky. The
+      test now asks what it means: every pixel of the cached picture is within the
+      range of the live picture's 3×3 pixels around it (what a shift of less than a
+      pixel can do, wherever the cards are), the other way round but for a seam one
+      pixel wide (live Cairo drawing leaves one between two cards that pass less than
+      a pixel apart), and a picture shifted by 3 px is told apart. 150 runs idle and
+      100 with a busy loop on every core: no failure; the whole suite five times over:
+      no failure
+
 - [ ] Re-record the showcase videos on an idle machine (the current ones still show the
       settle jump and the shadow pop)
 

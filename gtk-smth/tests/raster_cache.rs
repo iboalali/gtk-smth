@@ -135,21 +135,63 @@ fn render(g: &Grid) -> (Vec<u8>, usize) {
     (data, stride)
 }
 
+/// How many pixels of `a` aren't in `b` within a pixel: outside the range of the nine
+/// pixels of `b` around the same place (by more than `slack` in any channel). A drawing
+/// moved by less than a pixel passes; one that is missing, different or further off
+/// doesn't.
+fn strangers(a: &[u8], b: &[u8], stride: usize, slack: u8) -> usize {
+    let (width, height) = (stride / 4, a.len() / stride);
+    let mut n = 0;
+    for y in 0..height {
+        for x in 0..width {
+            let p = &a[y * stride + x * 4..][..4];
+            let (mut low, mut high) = ([255_u8; 4], [0_u8; 4]);
+            for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    let q = &b[ny * stride + nx * 4..][..4];
+                    for c in 0..4 {
+                        low[c] = low[c].min(q[c]);
+                        high[c] = high[c].max(q[c]);
+                    }
+                }
+            }
+            n += (0..4).any(|c| p[c] < low[c].saturating_sub(slack) || p[c] > high[c].saturating_add(slack)) as usize;
+        }
+    }
+    n
+}
+
 fn same_as_live() {
     let Some(g) = grid() else { return };
     g.c.move_to(&g.areas[0], 3);
     wait_for("drawn from an image", || g.c.is_drawn_from_cache(&g.areas[1]));
     // Both drawings of the same moment: no frame in between.
-    let (cached, _) = render(&g);
+    let (cached, stride) = render(&g);
     gtk_smth::__private::set_raster_cache(false);
     let (live, _) = render(&g);
     gtk_smth::__private::set_raster_cache(true);
     assert_eq!(cached.len(), live.len());
-    // The image sits on whole pixels, the live drawing may be up to half a pixel away:
-    // only edge pixels may differ.
     let pixels = cached.len() / 4;
-    let differ = cached.chunks(4).zip(live.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 48)).count();
-    assert!(differ * 100 < pixels * 3, "{differ} of {pixels} pixels differ");
+    let drawn = cached.chunks(4).filter(|p| p[3] > 0).count();
+    assert!(drawn * 3 > pixels, "the cards are in the picture: {drawn} of {pixels} pixels");
+    // The image sits on whole pixels, the live drawing where the animation is, up to
+    // half a pixel away. How many pixels that changes depends on where the cards are
+    // in this frame (at half a pixel every edge of every stripe is another colour), so
+    // the pixels aren't counted: each one of the image has to be in the live drawing
+    // within a pixel.
+    let stale = strangers(&cached, &live, stride, 8);
+    assert_eq!(stale, 0, "{stale} of {pixels} pixels of the image aren't in the live drawing");
+    // The other way round the edges may differ: between two cards that pass each other
+    // less than a pixel apart the live drawing leaves a row open that the images, on
+    // whole pixels, close. Nothing but edges.
+    let missing = strangers(&live, &cached, stride, 8);
+    let edges: usize = g.areas.iter().map(|a| 2 * (a.width() + a.height()) as usize).sum();
+    assert!(missing <= edges, "{missing} of {pixels} pixels of the live drawing aren't in the image ({edges} are edges)");
+    // (The comparison does tell a picture that is three pixels off.)
+    let mut moved = live.clone();
+    moved.copy_within(0..live.len() - 12, 12);
+    let off = strangers(&moved, &live, stride, 8);
+    assert!(off > edges / 2, "a picture three pixels off is told apart: {off} pixels");
     wait_for("settled", || !g.c.is_animating());
     g.window.destroy();
 }
