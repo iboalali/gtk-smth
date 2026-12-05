@@ -1843,13 +1843,11 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &mut NavRun, view
         let on = |page: &gtk::Widget| list.iter().filter_map(|e| e.upgrade()).find(|e| e.is_mapped() && e.is_ancestor(page));
         match (on(&run.lower), on(&run.upper)) {
             (Some(low), Some(up)) => pairs.push((key.clone(), low, up)),
-            (low, up) => {
-                if let Some(from) = if run.to_upper { low } else { up }
-                    && !run.asked.contains(key)
-                {
-                    orphans.push((key.clone(), from));
-                }
-            }
+            // On the way back, a key the page that leaves has alone is asked about (its
+            // row may not be built). Not on the way in: the page that is left then is
+            // the list, and its other rows go nowhere.
+            (None, Some(up)) if !run.to_upper && !run.asked.contains(key) => orphans.push((key.clone(), up)),
+            _ => {}
         }
     }
     let (leaves, comes) = if run.to_upper { (&run.lower, &run.upper) } else { (&run.upper, &run.lower) };
