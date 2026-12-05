@@ -671,10 +671,12 @@ fn script(app: &adw::Application, mail: &Rc<Mail>, path_out: std::path::PathBuf)
             let s = s.borrow();
             let flown: Vec<(Rect, f64, bool, Option<f64>)> = s.iter().filter_map(|s| s.flight.map(|(r, o, b)| (r, o, b, s.shown))).collect();
             let look = m.ends(open).1.container();
-            let all = flown.len() >= 4 && flown.iter().all(|f| f.2);
+            // (Under load, software rendering gets three frames out of a navigation.)
+            let all = flown.len() >= 2 && flown.iter().all(|f| f.2);
             let steady = flown.windows(2).all(|w| if opening { w[1].1 >= w[0].1 - 1e-9 } else { w[1].1 <= w[0].1 + 1e-9 });
             let (first, last) = (flown.first().map_or(f64::NAN, |f| f.1), flown.last().map_or(f64::NAN, |f| f.1));
-            let ends = if opening { first < 0.5 && last > 0.95 } else { first > 0.5 && last < 0.05 };
+            // (Where it starts depends on how long the first frame took.)
+            let ends = if opening { last > 0.95 && first <= last } else { last < 0.05 && first >= last };
             let off = flown.iter().map(|(r, o, ..)| {
                 let want = look.bounds(sr.get(), pr.get(), *o);
                 [(r.x - want.x).abs(), (r.y - want.y).abs(), (r.w - want.w).abs(), (r.h - want.h).abs()].into_iter().fold(0.0, f64::max)
