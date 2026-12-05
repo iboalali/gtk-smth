@@ -1,6 +1,6 @@
 //! Where a shared element flies when its other end isn't there: [`Resolve`], what a
 //! [`TransitionLayer`](crate::TransitionLayer) is told by its `resolve` signal, and what
-//! it does by itself for the rows of a `GtkListView` or `GtkGridView`.
+//! it does by itself for the rows of a `GtkListView`, `GtkGridView` or `GtkColumnView`.
 //!
 //! A list view only has widgets for the rows near the part of it that shows. The row a
 //! page was opened from may have none when the page closes: the list was scrolled, the
@@ -22,8 +22,9 @@ use crate::list_animator::{Lattice, ListAnimator};
 /// ([`connect_resolve`](crate::TransitionLayer::connect_resolve)).
 ///
 /// The usual reason is a list: the row a page was opened from has no widget any more
-/// when the page closes (a `GtkListView` and a `GtkGridView` only have widgets for the
-/// rows near what they show). Elements are paired by key, never by widget, so a row
+/// when the page closes (a `GtkListView`, a `GtkGridView` and a `GtkColumnView` only
+/// have widgets for the rows near what they show; in a column view an element is in a
+/// cell, made by a column's factory). Elements are paired by key, never by widget, so a row
 /// widget that shows another item now is not the target.
 ///
 /// GObject type: `SmthResolve` (boxed).
@@ -48,7 +49,8 @@ pub enum Resolve {
     /// The same, for a list and a position the app knows (a list with very many items:
     /// [`Reveal`](Self::Reveal) looks for the item from the start of the model).
     ScrollTo {
-        /// A `GtkListView`, a `GtkGridView` or the [`ListAnimator`] around one.
+        /// A `GtkListView`, a `GtkGridView`, a `GtkColumnView` or the [`ListAnimator`]
+        /// around a list or grid view.
         list: gtk::Widget,
         /// The item's position in the list's model.
         position: u32,
@@ -100,7 +102,8 @@ pub(crate) fn ptr(object: &glib::Object) -> usize {
     object.as_ptr() as usize
 }
 
-/// The list views (`GtkListView`, `GtkGridView`) shown under `root`, `root` included.
+/// The list views (`GtkListView`, `GtkGridView`, `GtkColumnView`) shown under `root`,
+/// `root` included.
 pub(crate) fn lists_under(root: &gtk::Widget) -> Vec<gtk::Widget> {
     fn walk(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>, depth: u32) {
         if is_list(widget) {
@@ -127,7 +130,24 @@ pub(crate) fn lists_under(root: &gtk::Widget) -> Vec<gtk::Widget> {
 }
 
 fn is_list(widget: &gtk::Widget) -> bool {
-    widget.is::<gtk::ListView>() || widget.is::<gtk::GridView>()
+    // (A column view's rows are a list view inside it: the column view is the list.)
+    widget.is::<gtk::ColumnView>() || ((widget.is::<gtk::ListView>() || widget.is::<gtk::GridView>()) && !widget.parent().is_some_and(|p| p.is::<gtk::ColumnView>()))
+}
+
+/// The part of `list` that its rows are drawn in: a column view's rows are below its
+/// header, in a list view of its own (allocated as wide as all the columns, and cut
+/// off by the column view); any other list is that itself.
+pub(crate) fn rows_area(list: &gtk::Widget) -> gtk::Widget {
+    if list.is::<gtk::ColumnView>() {
+        let mut child = list.first_child();
+        while let Some(c) = child {
+            if c.is::<gtk::ListView>() {
+                return c;
+            }
+            child = c.next_sibling();
+        }
+    }
+    list.clone()
 }
 
 /// The list view `widget` is, or (a [`ListAnimator`]) animates.
@@ -142,6 +162,9 @@ pub(crate) fn list_of(widget: &gtk::Widget) -> Option<gtk::Widget> {
 pub(crate) fn model_of(list: &gtk::Widget) -> Option<gio::ListModel> {
     if let Some(list) = list.downcast_ref::<gtk::ListView>() {
         return list.model().map(|m| m.upcast());
+    }
+    if let Some(columns) = list.downcast_ref::<gtk::ColumnView>() {
+        return columns.model().map(|m| m.upcast());
     }
     list.downcast_ref::<gtk::GridView>()?.model().map(|m| m.upcast())
 }
@@ -176,6 +199,9 @@ pub(crate) fn reveal(list: &gtk::Widget, position: u32) -> bool {
         list.scroll_to(position, gtk::ListScrollFlags::NONE, None);
     } else if let Some(grid) = list.downcast_ref::<gtk::GridView>() {
         grid.scroll_to(position, gtk::ListScrollFlags::NONE, None);
+    } else if let Some(columns) = list.downcast_ref::<gtk::ColumnView>() {
+        // (Its row; the columns stay where they are scrolled to.)
+        columns.scroll_to(position, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::NONE, None);
     }
     true
 }

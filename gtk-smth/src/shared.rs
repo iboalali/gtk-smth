@@ -393,9 +393,10 @@ struct End {
     /// The navigation page it is on and that page's view: its box is its resting place,
     /// with the page's slide taken out (unless the element rides its page).
     page: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>,
-    /// The scrolled window it is in, and what that shows (its box, at rest): what cuts
-    /// the element off where it is, and the flight on its way there.
-    scroller: Option<glib::WeakRef<gtk::Widget>>,
+    /// The scrolled window it is in (and in a column view, the part its rows are drawn
+    /// in), and what they show (their boxes' overlap, at rest): what cuts the element off
+    /// where it is, and the flight on its way there.
+    scroller: Vec<glib::WeakRef<gtk::Widget>>,
     clip: Option<Rect>,
     /// A place without an element (see [`Resolve`]): a box, or where a widget is.
     place_only: bool,
@@ -405,9 +406,25 @@ struct End {
     searching: Option<i64>,
 }
 
-/// The scrolled window `element` is in, if any: what cuts it off where it is.
-fn scroller_of(element: &SharedElement) -> Option<glib::WeakRef<gtk::Widget>> {
-    element.ancestor(gtk::ScrolledWindow::static_type()).map(|s| s.downgrade())
+/// The scrolled window `element` is in, if any, and the column view: what cuts it off
+/// where it is. (A column view draws its rows below its header, and cuts off the
+/// columns it is scrolled past.)
+fn scroller_of(element: &SharedElement) -> Vec<glib::WeakRef<gtk::Widget>> {
+    let mut cut = Vec::new();
+    if let Some(scrolled) = element.ancestor(gtk::ScrolledWindow::static_type()) {
+        cut.push(scrolled.downgrade());
+    }
+    if let Some(columns) = element.ancestor(gtk::ColumnView::static_type()) {
+        cut.push(resolve::rows_area(&columns).downgrade());
+        cut.push(columns.downgrade());
+    }
+    cut
+}
+
+/// Where two boxes overlap (an empty box where they don't).
+fn overlap(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect::new(x, y, ((a.x + a.w).min(b.x + b.w) - x).max(0.0), ((a.y + a.h).min(b.y + b.h) - y).max(0.0))
 }
 
 /// How far `page` is drawn from its resting place in `view` (a navigation view slides
@@ -461,7 +478,7 @@ impl End {
             container: None,
             radius: like.radius,
             page: None,
-            scroller: None,
+            scroller: Vec::new(),
             clip: None,
             place_only: true,
             anchor: anchor.map(|a| a.downgrade()),
@@ -482,9 +499,11 @@ impl End {
 
     /// What the scrolled window it is in shows, as of now.
     fn measure_clip(&mut self, rides: bool, layer: &TransitionLayer) {
-        if let Some(scroller) = &self.scroller {
-            self.clip = scroller.upgrade().filter(|s| s.is_mapped()).and_then(|s| s.compute_bounds(layer)).map(|b| self.at_rest(rides, Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64)));
+        if self.scroller.is_empty() {
+            return;
         }
+        let boxes = self.scroller.iter().map(|s| s.upgrade().filter(|s| s.is_mapped()).and_then(|s| s.compute_bounds(layer)));
+        self.clip = boxes.map(|b| b.map(|b| Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))).collect::<Option<Vec<Rect>>>().and_then(|b| b.into_iter().reduce(overlap)).map(|b| self.at_rest(rides, b));
     }
 
     /// Whether the scrolled window it is in cuts some of it off.
@@ -1504,7 +1523,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                 container: old.container,
                 radius: old.radius,
                 page: None,
-                scroller: None,
+                scroller: Vec::new(),
                 clip: None,
                 place_only: false,
                 anchor: None,
@@ -1545,7 +1564,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                     container: c.container,
                     radius: c.radius,
                     page: None,
-                    scroller: c.element.upgrade().as_ref().and_then(scroller_of),
+                    scroller: c.element.upgrade().as_ref().map(scroller_of).unwrap_or_default(),
                     clip: None,
                     place_only: false,
                     anchor: None,
@@ -2667,7 +2686,8 @@ fn find(layer: &TransitionLayer, request: &Request) -> Option<Found> {
         let positions = resolve::positions(&model, &wanted);
         let Some(&position) = positions.get(&resolve::ptr(item)) else { continue };
         let rows: Vec<(u32, Rect)> = here.iter().filter_map(|(element, item)| Some((*positions.get(item)?, at_rest(element.compute_bounds(layer)?)))).collect();
-        let edge = list.compute_bounds(layer).map(at_rest).and_then(|view| {
+        let shows = |w: &gtk::Widget| w.compute_bounds(layer).map(at_rest);
+        let edge = shows(&resolve::rows_area(&list)).zip(shows(&list)).map(|(rows, list)| overlap(rows, list)).and_then(|view| {
             let rtl = list.direction() == gtk::TextDirection::Rtl;
             Some((resolve::edge_place(view, &rows, position, resolve::is_vertical(&list), rtl)?, view))
         });
