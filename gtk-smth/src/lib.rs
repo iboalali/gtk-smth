@@ -27,6 +27,11 @@
 //!   the pointer let go ([`DragReturn`]). Children with expensive layout can move laid
 //!   out once and scaled ([`SizeMode::Scale`], Compose's `ScaleToBounds`), or as a picture
 //!   (`move-as-picture`).
+//! - Shared element transitions: a [`SharedElement`] around one end (a thumbnail, a
+//!   title) with a key; after [`TransitionLayer::begin_transition`] and a change of what
+//!   is shown (another `GtkStack` page, say), every element flies from where its key was
+//!   to where it is now, above everything, on one progress ([`SharedTransition`]) that
+//!   can be interrupted, sought by a gesture, finished or cancelled.
 //! - [`ListAnimator`] animates a stock `GtkListView` or `GtkGridView` from outside, for
 //!   long lists: GTK keeps virtualizing, recycling, scrolling, selecting and the
 //!   accessibility tree; rows glide to their new places after a model change, new ones
@@ -126,11 +131,12 @@
 //! `SmthTileLayout`, `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`,
 //! `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthTabStripLayout`,
 //! `SmthTabGroup`, `SmthFastLabel`, `SmthTransitionLayer`,
+//! `SmthSharedElement`, `SmthSharedTransition`,
 //! `SmthListAnimator`, `SmthListAnimatorModel`, and the
-//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthTileLayoutKind`,
+//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
 //! a `.ui` file that names them. The CSS nodes are `animatedcontainer`,
-//! `animatedcontaineritem`, `listanimator` and `transitionlayer`.
+//! `animatedcontaineritem`, `listanimator`, `transitionlayer` and `sharedelement`.
 //!
 //! # Versions
 //!
@@ -163,6 +169,8 @@ mod pane_layout;
 mod picture;
 #[cfg(feature = "relm4")]
 mod relm4_support;
+mod shared;
+mod shared_element;
 pub mod spring;
 mod tab_strip;
 mod tile_layouts;
@@ -184,6 +192,8 @@ pub use layouts::{ChildLayout, TileLayoutKind};
 pub use list_animator::ListAnimator;
 pub use list_animator_model::ListAnimatorModel;
 pub use pane_layout::PaneLayout;
+pub use shared::SharedTransition;
+pub use shared_element::{SharedElement, SharedKey, SharedResize};
 pub use tab_strip::{TabGroup, TabStripLayout};
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
 pub use transition_layer::TransitionLayer;
@@ -208,6 +218,9 @@ pub fn init() {
     ListAnimator::static_type();
     ListAnimatorModel::static_type();
     TransitionLayer::static_type();
+    SharedElement::static_type();
+    SharedTransition::static_type();
+    SharedResize::static_type();
     SizeMode::static_type();
     ScaleFit::static_type();
     TileLayoutKind::static_type();
@@ -235,6 +248,7 @@ pub mod subclass {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::layouts::{Config, SizeRange, compute, PADDING, ROW_HEIGHT, SPACING};
+    pub use crate::shared::FlightInfo;
 
     /// Turns the frame-pacing guard of [`AnimationClock`](crate::motion::AnimationClock)
     /// off (or on again) for every animation, to show what it prevents.
