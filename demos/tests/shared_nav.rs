@@ -2,7 +2,8 @@
 //! (`TransitionLayer:navigation-view`): the progress is the page's in every frame (push,
 //! pop, right to left), a transition the view turns around ends at its source, a
 //! postponed target is waited for and caught up with, the view going on to another page
-//! mid-flight, `ride-page`, reduced motion and
+//! mid-flight, `ride-page`, a container transform (`Bounds` mode) that opens with a
+//! push, closes with a pop and is turned around in between, reduced motion and
 //! animations off, keys of the app's own transitions, a collapsed
 //! `AdwNavigationSplitView`, the self-check, and what the follower assumes about
 //! libadwaita. GTK runs on the main thread, so this test has its own `main`
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{glib, graphene};
 use gtk_smth::__private::FlightInfo;
-use gtk_smth::{Rect, SharedElement, SharedTransition, TransitionLayer};
+use gtk_smth::{Rect, SharedElement, SharedMode, SharedTransition, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -502,6 +503,81 @@ fn right_to_left() {
     gtk::Widget::set_default_direction(gtk::TextDirection::Ltr);
 }
 
+fn a_container_transform_follows_the_page() {
+    for rtl in [false, true] {
+        if rtl {
+            gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
+        }
+        let s = Scene::new();
+        s.tile.set_mode(SharedMode::Bounds);
+        s.tile.set_radius(8.0);
+        s.hero.set_mode(SharedMode::Bounds);
+        let look = s.hero.container();
+        // A push opens it: as far open as the page is in, in the same frame, in the
+        // box the transform has there.
+        s.view.push(&s.detail);
+        let mut seen = Vec::new();
+        let n = s.each_frame(|f, shown| {
+            assert!(f.bounds && f.stage == "flying", "{f:?}");
+            assert!((f.openness - shown).abs() < 1e-9 && (f.progress - shown).abs() < 1e-9, "open {} with {shown} of the page in", f.openness);
+            assert!(close(f.rect, look.bounds(s.tile_rect, s.hero_rect, shown), 0.01), "{:?} at {shown}", f.rect);
+            assert!(s.tile.is_hidden_in_place() && s.hero.is_hidden_in_place());
+            seen.push(shown);
+        });
+        assert!(n >= 5 && seen[0] < 0.4 && seen.windows(2).all(|w| w[1] >= w[0]), "rtl {rtl}: {seen:?}");
+        s.landed();
+        // A pop closes it: the same boxes and the same look, the other way.
+        s.view.pop();
+        let mut seen = Vec::new();
+        let n = s.each_frame(|f, shown| {
+            assert!(f.bounds, "{f:?}");
+            assert!((f.openness - shown).abs() < 1e-9 && (f.progress - (1.0 - shown)).abs() < 1e-9, "open {} with {shown} of the page in", f.openness);
+            assert!(close(f.rect, look.bounds(s.tile_rect, s.hero_rect, shown), 0.01), "{:?} at {shown}", f.rect);
+            seen.push(shown);
+        });
+        assert!(n >= 5 && seen[0] > 0.6 && seen.windows(2).all(|w| w[1] <= w[0]), "rtl {rtl}: {seen:?}");
+        s.landed();
+        wait_for("told", || s.finished.get() == (2, 0));
+        s.window.destroy();
+        gtk::Widget::set_default_direction(gtk::TextDirection::Ltr);
+    }
+}
+
+fn a_container_transform_turned_around() {
+    let s = Scene::new();
+    s.tile.set_mode(SharedMode::Bounds);
+    s.hero.set_mode(SharedMode::Bounds);
+    s.view.push(&s.detail);
+    let popped: Cell<Option<usize>> = Cell::new(None);
+    let mut open = Vec::new();
+    let mut pages = Vec::new();
+    s.each_frame(|f, shown| {
+        assert!(f.bounds && (0.0..=1.0).contains(&f.openness), "{f:?}");
+        if popped.get().is_none() {
+            assert!((f.openness - shown).abs() < 1e-9, "in step with the page until the turn");
+        }
+        open.push(f.openness);
+        pages.push(shown);
+        if popped.get().is_none() && shown > 0.4 {
+            s.view.pop();
+            popped.set(Some(open.len()));
+        }
+    });
+    let at = popped.get().expect("popped mid-push");
+    // libadwaita's page jumps in at the turn; the look doesn't jump with it (no flash
+    // of the scrim, no content popping in): it goes on from how far open it was.
+    assert!(pages[at] - pages[at - 1] > 0.25, "the page jumped: {pages:?}");
+    let before = open[..at].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+    let after = open[at - 1..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
+    assert!(after < 1.5 * before + 0.03, "no jump at the turn: steps up to {before:.3} before, {after:.3} after: {open:?}");
+    let widest = open.iter().cloned().fold(0.0, f64::max);
+    assert!(widest < 0.97, "it never opened all the way: {open:?}");
+    assert!(*open.last().unwrap() < 0.1, "closed again at the end: {open:?}");
+    s.landed();
+    wait_for("told", || s.finished.get() == (0, 1));
+    s.window.destroy();
+}
+
 fn the_apps_own_transition_keeps_its_keys() {
     let s = Scene::new();
     // Begun by hand before the push: the key is that transition's, on its own curve,
@@ -681,7 +757,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 13] = [
         ("libadwaita_behaves_as_assumed", libadwaita_behaves_as_assumed),
         ("push_and_pop_follow_the_page", push_and_pop_follow_the_page),
         ("turned_around_it_ends_at_the_source", turned_around_it_ends_at_the_source),
@@ -689,6 +765,8 @@ fn main() {
         ("on_to_another_page_mid_flight", on_to_another_page_mid_flight),
         ("riding_the_page", riding_the_page),
         ("right_to_left", right_to_left),
+        ("a_container_transform_follows_the_page", a_container_transform_follows_the_page),
+        ("a_container_transform_turned_around", a_container_transform_turned_around),
         ("the_apps_own_transition_keeps_its_keys", the_apps_own_transition_keeps_its_keys),
         ("a_view_that_does_not_slide", a_view_that_does_not_slide),
         ("collapsed_split_view", collapsed_split_view),
