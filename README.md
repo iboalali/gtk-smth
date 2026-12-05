@@ -245,35 +245,57 @@ and `gtk_smth::__private` are for this repository's demos and tests, not part of
 
 An element (a photo, a title) that is on two screens moves from its place on one to its
 place on the other instead of the old view cutting to the new one. Wrap each end in a
-`SharedElement` with the same key, under one `TransitionLayer`; begin a transition, then
-change what is shown:
+`SharedElement` with the same key, under one `TransitionLayer`. With libadwaita's
+`AdwNavigationView`, tell the layer which view to follow and push:
 
 ```rust
 use gtk_smth::{ScaleFit, SharedElement, TransitionLayer};
 
 let layer = TransitionLayer::new();
-layer.set_child(Some(&stack));               // both pages are under it
+layer.set_child(Some(&nav_view));            // both pages are under it
+layer.set_navigation_view(Some(&nav_view));
 
-let tile = SharedElement::new("photo-42");   // in the grid
+let tile = SharedElement::new("photo-42");   // in the grid, on the root page
 tile.set_child(Some(thumbnail));
 let hero = SharedElement::new("photo-42");   // on the detail page: the same key
 hero.set_child(Some(picture));
 hero.set_scale_fit(ScaleFit::Cover);
 
+nav_view.push(&detail_page);                 // the photo flies with the page
+```
+
+The elements move on the view's own progress: in step with the page sliding in, under
+the fingers of a swipe back, back to the detail page if the swipe is let go early. (The
+library doesn't link libadwaita: the view is found by its type name, and its progress is
+read from how far it has slid its page.) Anywhere else (a `GtkStack`, a revealer, a
+panel), begin the transition yourself, then change what is shown:
+
+```rust
 let transition = layer.begin_transition_for(["photo-42"]); // remembers where it is…
 stack.set_visible_child_name("detail");                    // …and flies to where it is now
 ```
 
 The element is laid out once, at its final size, and scaled into the moving box (or
 clipped: `SharedResize::Clip`), drawn above both pages by the layer; `as-picture` flies a
-texture instead of the live widget (text scaled live is rasterized again at every size).
-Beginning another transition mid-flight turns the elements around from where they are,
-with their speed. `transition.seek(progress)` follows an app's own gesture,
+texture instead of the live widget. Beginning another transition mid-flight (or the
+navigation view turning around) turns the elements around from where they are, with
+their speed. `transition.seek(progress)` follows an app's own gesture,
 `finish(commit, velocity)` lets go of it. A target that isn't there yet, or is
 `postponed` (its picture still loading), is waited for. Keys can be names, model items
-(`key-item`, for list rows) or both. Reduced motion crossfades in place. The `gallery`
-demo shows all of it; the design, and what is still to come (following
-`AdwNavigationView`, container transforms, lists, dialogs), is in
+(`key-item`, for list rows) or both. Reduced motion crossfades in place.
+
+What it costs (the `gallery` demo's benchmark on the reference laptop, GL renderer, CPU
+time per frame of a navigation, three interleaved rounds, the machine shared with a VM):
+2.5 ms without shared elements, 2.6–2.7 ms with the photo flying (scaled or clipped),
+and never a layout of the flying content. Text is what costs: each label scaled live is
+rasterized again at every size, 0.2–0.5 ms a frame, so all five of the gallery's elements
+(three labels) come to 3.5–4.1 ms. `as-picture` trades that for one texture per element
+at take-off, which with GTK's GPU renderers is a download (about 20 ms for the photo):
+worth it for a long document, not for a title. With the Cairo renderer the navigation
+costs the same with and without the elements (18–20 ms a frame).
+
+The `gallery` demo shows all of it; the design, and what is still to come (container
+transforms, lists, canvases, dialogs), is in
 [shared-element-design.md](shared-element-design.md).
 
 ## Research

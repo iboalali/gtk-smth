@@ -8,7 +8,7 @@ bumps the patch version.
 
 ### Added
 
-- Shared element transitions (phase 1 of [the design](shared-element-design.md)): a
+- Shared element transitions (phases 1 and 2 of [the design](shared-element-design.md)): a
   `SharedElement` wraps one end (a thumbnail, a title) and has a key (`key`, a name, or
   `key-item`, a model item, or both: `SharedKey`); two elements with the same key under
   one `TransitionLayer` are the two ends. `TransitionLayer::begin_transition()` (every
@@ -28,10 +28,27 @@ bumps the patch version.
   source. The source leaves a hole while it flies (`keep-source-visible` to keep it).
   Reduced motion crossfades in place (a sought transition still moves: it follows the
   fingers); animations off: nothing in between.
+- Shared elements follow libadwaita's `AdwNavigationView`:
+  `TransitionLayer::set_navigation_view` (the `navigation-view` property; an
+  `AdwNavigationSplitView` works too, its collapsed pages are found). Nothing else is
+  needed: on a push, a pop or a swipe back, every key with an element on both pages
+  flies between them on the view's own progress, read each frame from how far the
+  upper page is slid: in step with the page, under the fingers of a swipe, back to the
+  source when a swipe is let go early (`finished` with `committed` false). When the view
+  turns a transition around libadwaita's page jumps; the element goes on from where it
+  was drawn, with its speed. A `postponed` target is waited for at the source and
+  caught up with. `SharedElement:ride-page` flies to where the element is on its
+  sliding page instead of its resting place. `SharedTransition::follows_navigation`.
+  The library still doesn't link libadwaita (the view is found by its type name), and
+  a view whose pages don't slide is noticed (the elements then run on their own curve).
+  With reduced motion libadwaita crossfades its pages and the elements fade with them.
 - `Preset::Navigation`: libadwaita's page transition spring (damping 1, stiffness 1000).
 - The `gallery` demo: a photo grid whose tiles open into a detail page and back, five
-  shared elements each, with a drag that closes the photo (`seek`), a scripted tour
-  (`SMTH_GALLERY`) and a benchmark (`SMTH_BENCH`).
+  shared elements each, on an `AdwNavigationView` (or, `SMTH_GALLERY_STACK`, a
+  `GtkStack` with the app's own transitions and a drag that closes the photo, `seek`),
+  with a scripted tour (`SMTH_GALLERY`), a benchmark (`SMTH_BENCH`) and
+  `demos/scripts/drive-gallery.py`, which swipes back with the headless shell's remote
+  desktop.
 - `ListAnimator`: animates a stock `GtkListView` or `GtkGridView` from outside, the way
   Android's `ItemAnimator` animates a `RecyclerView`. GTK keeps the virtualization,
   recycling, scrolling, selection, keyboard navigation, sections and accessibility; after

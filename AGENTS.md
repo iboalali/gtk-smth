@@ -48,7 +48,11 @@ changes per version in `CHANGELOG.md`.
   shared element transitions across a `GtkStack` and a `GtkRevealer` (drawn in the
   source's box in the first frame, the hole at the source, no layout on the way,
   interruption with speed, seeking and cancelling, targets that are late, sizeless or
-  postponed, pictures, keys, reduced motion and off; `gtk-smth/tests/shared.rs`). The widget tests need a display (they
+  postponed, pictures, keys, reduced motion and off; `gtk-smth/tests/shared.rs`) and
+  following a real `AdwNavigationView` (the progress is the page's in every frame, a
+  turn, a postponed target, a third page mid-flight, right to left, a collapsed split
+  view, the self-check, and what the follower assumes about libadwaita;
+  `demos/tests/shared_nav.rs`). The widget tests need a display (they
   skip themselves without one) and fail on any GTK warning or critical.
 - The public API is what `gtk-smth/src/lib.rs` re-exports. GObject type names use the
   `Smth` prefix. Demo-only hooks are `#[doc(hidden)]` or in `gtk_smth::__private`.
@@ -66,4 +70,8 @@ changes per version in `CHANGELOG.md`.
   checks that way. They end with `checks: N ok, M failed`; `board`, `tabs` and `gallery` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
   board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
-  `demos/README.md`).
+  `demos/README.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's
+  navigation view back with it (a real swipe gesture: let go early, and all the way).
+- The library doesn't link libadwaita: `TransitionLayer` follows an `AdwNavigationView`
+  by type name and properties. Keep it that way; tests that need libadwaita live in
+  `demos/tests/`.

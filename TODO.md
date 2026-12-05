@@ -1452,7 +1452,53 @@ this round, so not caused by it):
       stack's 200 ms crossfade ends before the flight does, so the frames differ).
     - Still open from this item: a source inside an `AnimatedContainer` that is itself
       mid-animation gives its drawn place but not its speed.
-  - [ ] Following `AdwNavigationView` (phase 2)
+  - [x] Following `AdwNavigationView` (phase 2 of the design, 2026-12-05):
+        `TransitionLayer:navigation-view`, `SharedElement:ride-page`,
+        `SharedTransition::follows_navigation`; the gallery on a navigation view with
+        its tour, `demos/scripts/drive-gallery.py` for a real swipe, tests in
+        `demos/tests/shared_nav.rs`. Findings:
+    - No libadwaita in the library: the view and its pages are found by type name, the
+      one property read is `visible-page`. No signals are needed either: while two
+      pages of the view are mapped it is in a transition, the upper page is the later
+      child, and `1 − |its offset| / width`, read in the layer's snapshot, is this
+      frame's progress. That covers push, pop, swipe and a collapsed
+      `AdwNavigationSplitView` (its inner navigation view is found under it) with one
+      rule. Both pages are mapped from the first frame, so nothing has to be captured
+      before the push.
+    - libadwaita's first drawn frame of a push is already about 10 % in. The element
+      starts there too (in step with the page), not at its source with a catch-up.
+    - A pop in the middle of a push: libadwaita finishes the push at once and pops
+      from the end, so its page jumps (48 % → 91 % in one frame in the test). The
+      element doesn't: it goes on from where it was drawn with its speed and meets the
+      page's progress again. A swipe that is let go changes the visible page the same
+      way but without a jump, and is told apart by where the element was heading.
+    - With reduced motion libadwaita crossfades its pages with no slide, and the
+      elements, drawn in place, fade with them: nothing to do, so nothing flies (the
+      design had a crossfade of our own). A swipe still slides, and is followed. The
+      self-check (two pages, nothing slides for 120 ms at full motion) puts the
+      elements on their own curve; it is tested with the follower made blind.
+    - A real swipe in the headless shell (touchpad scroll with a finger source through
+      the remote desktop): let go early, the photo and the page run back and the
+      transition ends with `committed` false; all the way, it lands in the tile; in
+      every frame the photo's progress is the page's and the photo is drawn exactly
+      once. Ten runs (idle, under load on every core, right to left, reduced motion,
+      Cairo), all passed.
+    - Cost against the design's budget (GL, CPU per frame of the navigation, three
+      interleaved rounds; the navigation without shared elements 2.5 ms): one photo
+      live 2.6–2.7 ms (**within** the 0.3 ms), clipped 2.6–2.8 ms; five elements live
+      3.5–4.1 ms (**over** the 1 ms by up to 0.6: the three labels); as pictures 3.7 ms
+      for one and 3.8–4.2 ms for five (**over**: a picture is a texture download with
+      GTK's GPU renderers, about 20 ms at take-off, spread over the 17 frames of a
+      navigation). No layout of the content per frame in any mode. Cairo: 18–20 ms
+      with or without the elements.
+    - Not built: a view with `animate-transitions` off (or animations off) has no
+      transition to follow; begin one by hand before the push (tested).
+  - [ ] By hand on the ThinkPad (the headless shell has no touchpad or touchscreen):
+        the touchpad swipe back in `gallery` (slowly, half way and back, a flick), the
+        touchscreen edge swipe, and the same right to left (`SMTH_RTL=1`)
+  - [ ] Text in flight costs 0.2–0.5 ms a frame per label, and a picture costs a
+        download: keep a taken picture for the way back while the content hasn't
+        changed, or take it a frame ahead
   - [ ] Requirements found in real apps:
     - [ ] The target can be a row in a virtualized list that isn't built or mapped yet,
           or gets recycled mid-flight; fall back (rise and fade) when the target is lost

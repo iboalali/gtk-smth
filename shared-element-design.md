@@ -570,7 +570,7 @@ condition, clippy and docs clean, and a commit series.
    in a `GtkStack`. Tests: flies from the source box, lands, no relayout in `Scale`,
    retarget keeps speed, reduced crossfades, off is instant, unmapped / 0×0 targets are
    waited for, the source hole and one-frame overlap.
-2. **Following `AdwNavigationView`.** Push, pop, swipe (seek and cancel), interruption,
+2. **Following `AdwNavigationView`** (done, see [as built](#as-built)). Push, pop, swipe (seek and cancel), interruption,
    right to left, reduced motion (crossfade, self-check), postpone with catch-up, split
    view check. Demo: the gallery on a navigation view; the tour drives push/pop, and the
    remote-desktop swipe script (from the spike) drives the swipe. Tests: progress from the
@@ -646,6 +646,59 @@ Where what was built differs from the sketch above, and why.
   against 26 ms without, over more frames (the flight outlasts the stack's crossfade),
   so 1.8 s against 1.9 s of CPU for eight switches. Phase 2 measures against the
   navigation view's own transition, which lasts as long as the flight.
+
+**Phase 2** (2026-12-05):
+
+- **No libadwaita in the library**, and no optional feature for it: the layer's
+  `navigation-view` property takes any widget; an `AdwNavigationView` (or one under an
+  `AdwNavigationSplitView`) is recognized by its type name, its pages by theirs, and the
+  only property read is `visible-page`. A test in the demos crate
+  (`libadwaita_behaves_as_assumed`) pins what is relied on.
+- **Polling, not signals.** The sketch started a transition on a page's `showing` and
+  ended it on `shown` / `hidden`. Built: in its snapshot the layer looks at the view's
+  mapped pages. Two mapped pages are a transition; the upper one is the later child;
+  `1 − |offset| / width` of it is the progress of a push, one minus that of a pop or a
+  swipe. One page left is the end, and which page it is says whether the transition got
+  to its targets. No per-page signal handlers, nothing to capture before the push (both
+  pages are mapped and laid out in the first frame), and swipes, `pop_to_page` and the
+  split view fall out of the same rule.
+- **The first frame is in step with the page**, about 10 % in for a push (libadwaita's
+  animation is a frame old when it is first drawn), not at the source.
+- **Interruption.** The design assumed the view carries on from where it is. It
+  doesn't: libadwaita finishes the running animation at once and starts the new one from
+  its end, so the page jumps. The element goes on from where it was drawn with its speed
+  (the same carry as an explicit transition's interruption) and is back on the page's
+  progress within the transition. The view going on to a third page mid-flight ends the
+  transition and starts another that takes the element over the same way.
+- **Reduced motion**: nothing flies. libadwaita crossfades the two pages without a
+  slide, and the elements are part of their pages. A crossfade of our own on top would
+  draw them twice. A swipe slides at any motion level and is followed.
+- **Self-check**: at full motion, two pages and no slide for 120 ms put the elements on
+  the transition's own curve (the `Navigation` spring, not a timed 200 ms ease); until
+  then they stay at their sources.
+- **`animate-transitions` off, or animations off**: the view switches in one frame and
+  there is nothing to follow. A transition begun by hand before the push flies anyway;
+  keys in a transition of the app's own are left to it.
+- **API**: `TransitionLayer::set_navigation_view` / `navigation-view`,
+  `SharedElement:ride-page` (decision 4's option), `SharedTransition::follows_navigation`
+  (`seek`, `finish` and `skip` do nothing on such a transition: the view has the
+  progress).
+- **Split view**: collapsed, its pages are followed (tested); side by side nothing
+  navigates.
+- **Budget** (GL, CPU per frame of a navigation, three interleaved rounds, the machine
+  shared with a VM; the navigation without shared elements: 2.49–2.52 ms, one round
+  3.58): one element live 2.56–2.68 ms, clipped 2.64–2.77 (**within** 0.3 ms); five live
+  3.46–4.09 ms (**over** 1 ms by up to 0.6; three of the five are labels, rasterized
+  again at every size); one as a picture 3.68–3.78 ms, five 3.78–4.20 (**over**: with
+  GTK's GPU renderers a texture of a widget is rendered and downloaded, about 20 ms for
+  the photo, in the take-off frame; over the 17 frames of a navigation that is more than
+  drawing it live). Zero layouts of the content per frame in every mode. Cairo: 18.5–20.2
+  ms with elements, 19.4–19.7 without, 17.9–18.2 as pictures: the frame rate is kept.
+  The gap for text is noted in the to-do list (reuse a picture for the way back, or
+  take it a frame ahead).
+- **For the upstream note** (facts, not a draft): there is no public progress of a
+  navigation transition, no way to hold a push until the next page is ready, and a pop
+  during a push restarts from the end of the push rather than from where the page is.
 
 ## Spike results
 
