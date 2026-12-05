@@ -588,8 +588,8 @@ glib::wrapper! {
     /// darkens the rest and with a shadow around it. One end in `Bounds` mode is
     /// enough. The look is a [`ContainerTransform`] ([`container`](Self::set_container),
     /// or its parts: [`fade-mode`](Self::set_fade_mode),
-    /// [`fit-mode`](Self::set_fit_mode), [`scrim`](Self::set_scrim),
-    /// [`elevation`](Self::set_elevation),
+    /// [`fit-mode`](Self::set_fit_mode), [`scrim`](Self::set_scrim) (none:
+    /// [`clear_scrim`](Self::clear_scrim)), [`elevation`](Self::set_elevation),
     /// [`container-color`](Self::set_container_color)), taken from the larger end if
     /// that is in `Bounds` mode and from the smaller one otherwise; the box's corners
     /// go from the one element's [`radius`](Self::set_radius) to the other's. The
@@ -681,6 +681,28 @@ impl SharedElement {
         let _freeze = self.freeze_notify();
         self.set_key(name);
         self.set_key_item(item);
+    }
+
+    /// Take the key away (both `key` and `key-item`): the element takes part in nothing
+    /// until it has one again. The same as [`set_shared_key`](Self::set_shared_key) with
+    /// `None`, which needs its type written out (`None::<SharedKey>`).
+    pub fn clear_shared_key(&self) {
+        self.set_shared_key(None::<SharedKey>);
+    }
+
+    /// No scrim behind the box of the container transform: the same as
+    /// [`set_scrim`](Self::set_scrim) with `None`, which needs its type written out
+    /// (`None::<gdk::RGBA>`). `set_scrim(Some(ContainerTransform::SCRIM))` puts the
+    /// default back.
+    pub fn clear_scrim(&self) {
+        self.set_scrim(None::<gdk::RGBA>);
+    }
+
+    /// No background of its own for the box of the container transform (the default):
+    /// the same as [`set_container_color`](Self::set_container_color) with `None`, which
+    /// needs its type written out.
+    pub fn clear_container_color(&self) {
+        self.set_container_color(None::<gdk::RGBA>);
     }
 
     /// Whether a transition is drawing this element somewhere else right now (as its

@@ -319,7 +319,8 @@ nav_view.push(&message_page);                   // the row opens into the page
 ```
 
 The look is the larger end's `container`: the fade (`in`, `out`, `cross`, `through`),
-how the contents are fitted into the box (by `width`, by `height`, `auto`), the scrim,
+how the contents are fitted into the box (by `width`, by `height`, `auto`), the scrim
+(`clear_scrim()` for none),
 the shadow, a colour of its own behind the contents, and the part of the way each of
 them takes (`ProgressRanges`); the defaults are Material's. All of it is a function of
 how far open the box is: a pop is the push in reverse, a swipe back scrubs it, and a

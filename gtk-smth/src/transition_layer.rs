@@ -326,6 +326,13 @@ impl TransitionLayer {
         self.notify("navigation-view");
     }
 
+    /// Follow no navigation view any more: the same as
+    /// [`set_navigation_view`](Self::set_navigation_view) with `None`, which needs its
+    /// type written out (`None::<&gtk::Widget>`).
+    pub fn clear_navigation_view(&self) {
+        self.set_navigation_view(None::<&gtk::Widget>);
+    }
+
     /// See [`set_navigation_view`](Self::set_navigation_view).
     pub fn navigation_view(&self) -> Option<gtk::Widget> {
         self.imp().shared.borrow().nav.widget()

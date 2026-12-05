@@ -752,8 +752,11 @@ Where what was built differs from the sketch above, and why.
   same element can be either end); the shadow is **on or off** (`elevation`), a fixed
   pair of outset shadows that fades in and out near both ends, not a start and end
   elevation; the container colour is `color` / `container-color`. `set_scrim(None)`
-  from Rust needs the type written out (`None::<gdk::RGBA>`): use
-  `container().with_scrim(None)`.
+  from Rust needs the type written out (`None::<gdk::RGBA>`): `clear_scrim()` does it
+  without (and `clear_container_color()`, `clear_shared_key()`,
+  `TransitionLayer::clear_navigation_view()` for the other setters that take an
+  `Option` of something generic; `set_child(None::<&gtk::Widget>)` stays as it is in
+  every gtk-rs widget). `ContainerTransform::with_scrim(None)` never needed it.
 - **Motion.** The transition's curve is the transition's: following a navigation view
   it is the view's spring; for an app's own transition
   `ContainerTransform::material_curve()` gives Material's 300 ms on the emphasized

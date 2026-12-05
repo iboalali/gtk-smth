@@ -1443,6 +1443,32 @@ fn container_transform_properties() {
     names.sort();
     assert_eq!(names, ["container", "container-color", "elevation", "fade-mode", "fit-mode", "scrim"]);
     assert_eq!(element.fade_mode(), FadeMode::In);
+    // Taking the scrim, the colour and the key away from code, without a type to write
+    // out.
+    element.set_container_color(Some(grey));
+    element.set_shared_key(Some(SharedKey::both("part", &element)));
+    notified.borrow_mut().clear();
+    assert!(element.scrim().is_some() && element.shared_key().is_some());
+    element.clear_scrim();
+    element.clear_container_color();
+    element.clear_shared_key();
+    assert_eq!(element.container(), ContainerTransform::default().with_scrim(None));
+    assert_eq!((element.scrim(), element.container_color(), element.shared_key()), (None, None, None));
+    let mut names = std::mem::take(&mut *notified.borrow_mut());
+    names.sort();
+    assert_eq!(names, ["container", "container", "container-color", "key", "key-item", "scrim"]);
+    // (Nothing to take away: nobody is told.)
+    element.clear_scrim();
+    element.clear_container_color();
+    element.clear_shared_key();
+    assert!(notified.borrow().is_empty());
+    element.set_scrim(Some(ContainerTransform::SCRIM));
+    assert_eq!(element.container(), ContainerTransform::default());
+    let layer = TransitionLayer::new();
+    let view = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    layer.set_navigation_view(Some(&view));
+    layer.clear_navigation_view();
+    assert!(layer.navigation_view().is_none());
     // In a `.ui` file.
     let ui = r#"<interface><object class="SmthSharedElement" id="e">
         <property name="key">mail</property>
