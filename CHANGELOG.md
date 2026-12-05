@@ -6,6 +6,12 @@ bumps the patch version.
 
 ## Unreleased
 
+### Changed
+
+- A picture kept for a shared element whose content draws the same again is compared
+  by its nodes from then on, not by value in every frame (54–106 node comparisons a
+  frame in `long-list` with the row as the container → 15; −0.08 ms a frame).
+
 ### Added
 
 - Accessible boxes on a canvas: each `SharedBounds` has an accessible object of its

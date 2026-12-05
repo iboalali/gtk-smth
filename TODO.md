@@ -1635,6 +1635,16 @@ this round, so not caused by it):
         (`set_current`, by itself for a flight). Tests: `shared_canvas.rs`
         `accessible_boxes`; over AT-SPI `demos/scripts/check-springs-a11y.py`. The focus
         is announced only with GTK 4.18 or later (looked up at run time)
+  - [ ] `long-list` with the whole row as the container is over the GPU budget:
+        +0.45–0.59 ms against 0.3 (2026-12-06, after comparing a kept picture's nodes
+        instead of its values in every frame: was +0.53–0.69). About 0.3 ms of it is
+        the renderer drawing the whole list page under the scrim for the whole
+        transition (a slide hides more of it every frame); the layer's own work is
+        0.26–0.32. A backdrop picture costs more than it saves (2.8–10 ms to take, on
+        every navigation). Not done: leaving the backdrop out. See the design's "after
+        phase 5" for the profile. Next idea, if any: ask GTK to render the backdrop
+        once into an offscreen it keeps (a `GskRenderNode` cache upstream), measured
+        against today's
   - [ ] With Cairo, a whole-page container transform (a canvas box's, as `mail`'s) is
         over the budget idle (+0.7–1.6 ms) and a miss with every core busy (33–40
         frames a second against 45–52). 2026-12-05: `TransitionLayer:software-effects`

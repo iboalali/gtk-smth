@@ -1277,6 +1277,49 @@ of the navigation):
   scrim from a picture while it doesn't change (see the open question in TODO.md);
   not built here.
 
+**After phase 5: `long-list` with the row as the container** (2026-12-05/06): the
+one case over the 0.3 ms budget on GPU (+0.42–0.52 ms in the table above). Profiled
+in-process (`perf` and `sysprof` can't run here: `perf_event_paranoid` is 4), by
+timing the layer's phases and the renderer per flying frame (`FrameStats`' meter for
+snapshot against render, timers around the layer's steps, kept out of the tree).
+
+- **Where the time goes**, per frame while the row flies (the list page under the
+  scrim, the row's page opening from the row):
+  - the layer's `frame()`: 0.11–0.13 ms (following the navigation view 0.03, measuring
+    both ends 0.04);
+  - its snapshot: 0.15–0.19 ms (recording both ends 0.04–0.07; comparing pictures by
+    value 0.05–0.11);
+  - rendering: about +0.3 ms, and it is the backdrop. Rendering without the backdrop
+    (the lower page left out from under the scrim, for the measurement only) is
+    1.50–1.54 ms against 1.68–1.90 with it. The scrim and the shadow cost nothing
+    measurable on GPU.
+- **What was cut.** Pictures: a drawing found the same as the kept picture by value was
+  compared by value again in every frame (54–106 node comparisons a frame). Now the
+  kept picture takes the new drawing's nodes once they compare equal, so the next frame
+  finds the same nodes at once: 15 comparisons a frame. Text kept as a picture works
+  the same way. Four interleaved rounds: without shared elements 1.73–1.90 ms; before
+  +0.53–0.69, after **+0.45–0.59**.
+- **Tried and dropped:**
+  - The backdrop from a picture (the list page drawn once into a texture, the texture
+    drawn under the scrim): taking it costs 2.8–10 ms, and it has to be taken on every
+    navigation, because the list page draws itself anew after it has been unmapped (its
+    rows' nodes aren't the ones from before). The first frame misses its deadline by
+    that much, and over a 250 ms transition there is no gain left.
+  - The backdrop unclipped (no clip node around the lower page): no difference
+    outside the noise.
+- **Why it can't fit without dropping a feature.** In a stock slide the lower page is
+  covered by the upper page more and more as it comes in, and the renderer culls what
+  is covered; in a container transform the whole list page stays visible under the
+  scrim for the whole transition (Material's look, and the design's: the page the row
+  opens from stays behind it), so the renderer draws all of the list's text in every
+  frame, behind the box. That is the 0.3 ms, on top of the layer's own 0.26–0.32 ms.
+  Leaving the backdrop out would show the window's background under the scrim, which
+  stock doesn't and the design rejects. **Result: a miss, +0.45–0.59 ms against 0.3**;
+  the budget is unchanged. The other cases are within it (the table above, and the
+  re-run at the end of this round below). An app that wants the cheaper look can use
+  the row's content as the element (`long-list`'s default, a row's number: within) or
+  a page that is the container without the list behind it.
+
 **After phase 5: accessible boxes on a canvas** (2026-12-06): a box registered with
 `register_bounds` isn't a widget, so a screen reader heard only the canvas, and on the
 way back from a page it announced the canvas, not the box the page closed into (a row
