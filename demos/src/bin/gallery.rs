@@ -1,0 +1,897 @@
+//! Shared element transitions: a photo gallery. A grid of tiles; a tile opens into a
+//! detail page, and its photo, title, star, date and author fly from the tile to their
+//! places on the page (and back): each is a `SharedElement` with the same key on both
+//! pages, under one `TransitionLayer`. The pages are the children of a `GtkStack`; the
+//! app starts each transition itself (`begin_transition_for`, then it switches the page).
+//!
+//! - Click a tile (or Enter on it) to open it; the back button, Escape or Alt+← go back.
+//!   Do either in the middle of the other: the elements turn around from where they are,
+//!   with their speed.
+//! - **Drag the photo down** on the detail page to close it: the transition follows the
+//!   pointer (`seek`); let go early and it runs back (`finish(false, …)`).
+//! - **Slow photos** makes the large photo take a moment to load (`postponed`): the
+//!   element waits at the tile, then catches up.
+//!
+//! `SMTH_GALLERY=<file.mp4>` (or `-` for no video) runs a scripted tour and prints what it
+//! checks; it ends with `checks: N ok, M failed` and the exit status is 1 if any failed.
+//! `SMTH_CAPTURE=<dir>` saves PNGs of its steps. `SMTH_RTL=1` and `SMTH_REDUCED_MOTION=1`
+//! work with it.
+//!
+//! `SMTH_BENCH=<seconds>` opens and closes a photo every 700 ms for that long, prints the
+//! frame stats and how often the photo was laid out per frame, and quits.
+//! `SMTH_GALLERY_ELEMENTS=<0..5>` sets how many of the five elements are shared (default
+//! 5; 0 is the same navigation without shared elements), `SMTH_GALLERY_PICTURE=1` flies
+//! them as pictures (`as-picture`), `SMTH_GALLERY_RESIZE=clip` clips instead of scaling.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use adw::prelude::*;
+use gtk::subclass::prelude::*;
+use gtk::{gdk, glib};
+use gtk_smth::motion::{MotionLevel, level};
+use gtk_smth::{Rect, ScaleFit, SharedElement, SharedResize, SharedTransition, TransitionLayer};
+use gtk_smth_demos::stats::FrameStats;
+use gtk_smth_demos::tour::Tour;
+
+const PHOTOS: [(&str, &str, &str); 18] = [
+    ("Harbour at dusk", "3 May", "Ada"),
+    ("Old bridge", "7 May", "Noor"),
+    ("Market street", "12 May", "Lin"),
+    ("Pine ridge", "20 May", "Ada"),
+    ("Salt flats", "1 June", "Omar"),
+    ("Lighthouse", "4 June", "Lin"),
+    ("Tram stop", "9 June", "Noor"),
+    ("Tea fields", "15 June", "Omar"),
+    ("Quiet lake", "21 June", "Ada"),
+    ("Clock tower", "2 July", "Lin"),
+    ("Dunes", "8 July", "Omar"),
+    ("Orchard", "13 July", "Noor"),
+    ("Ferry", "19 July", "Ada"),
+    ("Stone steps", "25 July", "Lin"),
+    ("Night market", "1 August", "Omar"),
+    ("Glacier", "6 August", "Noor"),
+    ("Rooftops", "11 August", "Ada"),
+    ("Coast road", "17 August", "Lin"),
+];
+
+/// What can be shared between a tile and the detail page, in the order
+/// `SMTH_GALLERY_ELEMENTS` counts them.
+const PARTS: [&str; 5] = ["photo", "title", "star", "date", "author"];
+
+/// How far the photo is dragged down for the whole way back to its tile.
+const DRAG_FULL: f64 = 320.0;
+
+const CSS: &str = "
+.gallery-tile { padding: 6px; }
+.gallery-hero { background: alpha(currentColor, 0.06); }
+";
+
+thread_local! {
+    static FAILED: Cell<bool> = const { Cell::new(false) };
+}
+
+mod counted {
+    use super::*;
+
+    /// A bin that counts how often it is laid out.
+    #[derive(Default)]
+    pub struct Counted {
+        pub allocs: Cell<u64>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Counted {
+        const NAME: &'static str = "GalleryCounted";
+        type Type = super::Counted;
+        type ParentType = gtk::Widget;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_layout_manager_type::<gtk::BinLayout>();
+        }
+    }
+
+    impl ObjectImpl for Counted {
+        fn dispose(&self) {
+            while let Some(child) = self.obj().first_child() {
+                child.unparent();
+            }
+        }
+    }
+
+    impl WidgetImpl for Counted {
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            self.allocs.set(self.allocs.get() + 1);
+            self.parent_size_allocate(width, height, baseline);
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Counted(ObjectSubclass<counted::Counted>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+impl Counted {
+    fn new(child: &impl IsA<gtk::Widget>) -> Self {
+        let this: Self = glib::Object::new();
+        child.set_parent(&this);
+        this
+    }
+
+    fn allocs(&self) -> u64 {
+        self.imp().allocs.get()
+    }
+}
+
+/// A stand-in for a photo: a gradient with a sun and hills, different for every `n`.
+fn photo(n: usize) -> gdk::Texture {
+    let (w, h) = (640_usize, 480_usize);
+    let hue = (n as f64 * 47.0) % 360.0;
+    let rgb = |hue: f64, light: f64| -> [f64; 3] {
+        let f = |k: f64| {
+            let k = (k + hue / 30.0) % 12.0;
+            light - 0.45 * light.min(1.0 - light) * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0) * 2.0
+        };
+        [f(0.0), f(8.0), f(4.0)]
+    };
+    let (sky_top, sky_low, hill, sun) = (rgb(hue, 0.35), rgb(hue + 40.0, 0.7), rgb(hue + 150.0, 0.3), rgb(hue + 60.0, 0.9));
+    let (sx, sy) = (120.0 + (n * 83 % 400) as f64, 110.0 + (n * 31 % 120) as f64);
+    let mut data = vec![0_u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let t = y as f64 / h as f64;
+            let mut c = [0.0; 3];
+            for k in 0..3 {
+                c[k] = sky_top[k] + (sky_low[k] - sky_top[k]) * t;
+            }
+            let d = ((x as f64 - sx).powi(2) + (y as f64 - sy).powi(2)).sqrt();
+            if d < 46.0 {
+                c = sun;
+            }
+            let ridge = 330.0 + 46.0 * ((x as f64 / 90.0) + n as f64).sin() + 18.0 * ((x as f64 / 31.0) + 2.0 * n as f64).sin();
+            if y as f64 > ridge {
+                let shade = 1.0 - 0.35 * ((y as f64 - ridge) / 150.0).min(1.0);
+                c = [hill[0] * shade, hill[1] * shade, hill[2] * shade];
+            }
+            let p = (y * w + x) * 4;
+            data[p] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
+            data[p + 1] = (c[1].clamp(0.0, 1.0) * 255.0) as u8;
+            data[p + 2] = (c[2].clamp(0.0, 1.0) * 255.0) as u8;
+            data[p + 3] = 255;
+        }
+    }
+    gdk::MemoryTexture::new(w as i32, h as i32, gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from_owned(data), w * 4).upcast()
+}
+
+/// The five elements of one end (a tile, or the detail page), in the order of [`PARTS`].
+struct Parts {
+    elements: [SharedElement; 5],
+    picture: gtk::Picture,
+    title: gtk::Label,
+    star: gtk::Image,
+    date: gtk::Label,
+    author: gtk::Label,
+}
+
+impl Parts {
+    fn new(large: bool) -> Parts {
+        let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::Cover).can_shrink(true).build();
+        let title = gtk::Label::builder().xalign(0.0).css_classes([if large { "title-1" } else { "heading" }]).build();
+        let star = gtk::Image::builder().pixel_size(if large { 32 } else { 16 }).build();
+        let date = gtk::Label::builder().xalign(0.0).css_classes(if large { vec!["title-4"] } else { vec!["caption", "dim-label"] }).build();
+        let author = gtk::Label::builder().xalign(0.0).css_classes(if large { vec!["title-4"] } else { vec!["caption"] }).build();
+        let elements: [SharedElement; 5] = std::array::from_fn(|_| SharedElement::unkeyed());
+        for element in &elements {
+            // Text and icons keep their proportions on the way; the photo has the same
+            // shape on both pages.
+            element.set_scale_fit(ScaleFit::Contain);
+            element.set_scale_xalign(0.0);
+            if std::env::var_os("SMTH_GALLERY_PICTURE").is_some() {
+                element.set_as_picture(true);
+            }
+            if std::env::var("SMTH_GALLERY_RESIZE").is_ok_and(|v| v == "clip") {
+                element.set_resize(SharedResize::Clip);
+            }
+        }
+        // The photo covers its box, cropped around its centre like the tile's picture.
+        elements[0].set_scale_fit(ScaleFit::Cover);
+        elements[0].set_scale_xalign(0.5);
+        elements[0].set_scale_yalign(0.5);
+        elements[1].set_child(Some(title.clone()));
+        elements[2].set_child(Some(star.clone()));
+        elements[3].set_child(Some(date.clone()));
+        elements[4].set_child(Some(author.clone()));
+        Parts { elements, picture, title, star, date, author }
+    }
+
+    /// Show photo `n`, with the first `shared` elements keyed to it.
+    fn show(&self, n: usize, texture: &gdk::Texture, starred: bool, shared: usize) {
+        let (title, date, author) = PHOTOS[n];
+        self.picture.set_paintable(Some(texture));
+        self.picture.set_alternative_text(Some(title));
+        self.title.set_label(title);
+        self.star.set_icon_name(Some(if starred { "starred-symbolic" } else { "non-starred-symbolic" }));
+        self.date.set_label(date);
+        self.author.set_label(author);
+        for (k, element) in self.elements.iter().enumerate() {
+            element.set_key((k < shared).then(|| key(k, n)));
+        }
+    }
+}
+
+fn key(part: usize, n: usize) -> String {
+    format!("{}-{n}", PARTS[part])
+}
+
+/// The drag that closes a photo: its transition, and the last two points (progress,
+/// time) for its speed.
+struct Drag {
+    transition: SharedTransition,
+    points: [(f64, Instant); 2],
+}
+
+struct Gallery {
+    window: adw::ApplicationWindow,
+    layer: TransitionLayer,
+    stack: gtk::Stack,
+    back: gtk::Button,
+    title: adw::WindowTitle,
+    grid: gtk::FlowBox,
+    grid_scroll: gtk::ScrolledWindow,
+    textures: Vec<gdk::Texture>,
+    tiles: Vec<Parts>,
+    detail: Parts,
+    /// Counts the large photo's layouts.
+    hero: Counted,
+    /// The photo on the detail page (or the one being closed).
+    current: Cell<Option<usize>>,
+    /// How many of the five elements are shared.
+    shared: usize,
+    /// How long the large photo takes to load.
+    slow: Cell<Duration>,
+    /// The drag that closes the photo, while it lasts.
+    drag: RefCell<Option<Drag>>,
+    /// Transitions that ended at their targets, and back at their sources.
+    finished: Cell<(u32, u32)>,
+}
+
+impl Gallery {
+    fn keys(&self, n: usize) -> Vec<String> {
+        (0..self.shared).map(|k| key(k, n)).collect()
+    }
+
+    fn on_detail(&self) -> bool {
+        self.stack.visible_child_name().as_deref() == Some("detail")
+    }
+
+    fn show_page(&self, detail: bool, transition: gtk::StackTransitionType) {
+        self.stack.set_visible_child_full(if detail { "detail" } else { "grid" }, transition);
+        self.back.set_visible(detail);
+        let title = self.current.get().filter(|_| detail).map_or("Gallery", |n| PHOTOS[n].0);
+        self.title.set_title(title);
+    }
+
+    /// Open photo `n`: fill the detail page, begin the transition, switch the page.
+    fn open(self: &Rc<Self>, n: usize) {
+        if self.drag.borrow().is_some() {
+            return;
+        }
+        self.detail.show(n, &self.textures[n], n.is_multiple_of(3), self.shared);
+        self.current.set(Some(n));
+        let slow = self.slow.get();
+        if !slow.is_zero() {
+            // The photo "loads": its element isn't ready until it has.
+            let hero = self.detail.elements[0].clone();
+            hero.set_postponed(true);
+            glib::timeout_add_local_once(slow, move || hero.set_postponed(false));
+        }
+        self.layer.begin_transition_for(self.keys(n));
+        self.show_page(true, gtk::StackTransitionType::Crossfade);
+    }
+
+    /// Back to the grid.
+    fn close(self: &Rc<Self>) {
+        let Some(n) = self.current.get() else { return };
+        if !self.on_detail() || self.drag.borrow().is_some() {
+            return;
+        }
+        self.layer.begin_transition_for(self.keys(n));
+        self.show_page(false, gtk::StackTransitionType::Crossfade);
+    }
+
+    /// The photo is dragged down by `dy`: the transition back to the grid follows it.
+    fn drag_to(self: &Rc<Self>, dy: f64) {
+        let Some(n) = self.current.get() else { return };
+        let progress = (dy / DRAG_FULL).clamp(0.0, 1.0);
+        let now = Instant::now();
+        let mut drag = self.drag.borrow_mut();
+        match drag.as_mut() {
+            Some(drag) => {
+                drag.transition.seek(progress);
+                drag.points = [drag.points[1], (progress, now)];
+            }
+            None if dy > 8.0 && self.on_detail() => {
+                let transition = self.layer.begin_transition_for(self.keys(n));
+                transition.seek(progress);
+                // Back at the sources (let go early): the detail page again.
+                let me = Rc::downgrade(self);
+                transition.connect_finished(move |_, committed| {
+                    if let Some(me) = me.upgrade()
+                        && !committed
+                    {
+                        me.show_page(true, gtk::StackTransitionType::None);
+                    }
+                });
+                *drag = Some(Drag { transition, points: [(progress, now), (progress, now)] });
+                drop(drag);
+                // The grid shows at once under the photo: the drag is the transition.
+                self.show_page(false, gtk::StackTransitionType::None);
+            }
+            None => {}
+        }
+    }
+
+    /// The drag ended: on to the tile if it went far or fast enough, else back.
+    fn drag_end(&self, cancelled: bool) {
+        let Some(Drag { transition, points: [(p0, t0), (p1, t1)] }) = self.drag.borrow_mut().take() else { return };
+        let dt = t1.duration_since(t0).as_secs_f64();
+        let velocity = if dt > 0.0 && t1.elapsed() < Duration::from_millis(100) { (p1 - p0) / dt } else { 0.0 };
+        let commit = !cancelled && (p1 + 0.15 * velocity > 0.35);
+        transition.finish(commit, velocity);
+    }
+
+    /// Where `widget` is, in the layer.
+    fn rect(&self, widget: &impl IsA<gtk::Widget>) -> Rect {
+        let b = widget.as_ref().compute_bounds(&self.layer).unwrap_or_else(gtk::graphene::Rect::zero);
+        Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64)
+    }
+
+    /// The photo's flight, if it flies.
+    fn photo_flight(&self) -> Option<gtk_smth::__private::FlightInfo> {
+        let n = self.current.get()?;
+        self.layer.shared_flights().into_iter().find(|f| f.key.as_name() == Some(key(0, n).as_str()))
+    }
+}
+
+fn build(app: &adw::Application) {
+    gtk_smth_demos::toggles::reduced_motion_from_env();
+    if std::env::var_os("SMTH_RTL").is_some() {
+        gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
+    }
+    if let Some(display) = gdk::Display::default() {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    let shared = std::env::var("SMTH_GALLERY_ELEMENTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(PARTS.len()).min(PARTS.len());
+    let textures: Vec<gdk::Texture> = (0..PHOTOS.len()).map(photo).collect();
+
+    // The grid: a tile per photo.
+    let grid = gtk::FlowBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .activate_on_single_click(true)
+        .homogeneous(true)
+        .min_children_per_line(2)
+        .max_children_per_line(6)
+        .row_spacing(6)
+        .column_spacing(6)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .valign(gtk::Align::Start)
+        .build();
+    let mut tiles = Vec::new();
+    for (n, texture) in textures.iter().enumerate() {
+        let parts = Parts::new(false);
+        // The tile's photo fills the tile's width at a fixed height (cropped: `Cover`).
+        parts.picture.set_size_request(150, 120);
+        parts.elements[0].set_child(Some(parts.picture.clone()));
+        let line = gtk::Box::builder().spacing(6).build();
+        parts.elements[1].set_hexpand(true);
+        parts.elements[1].set_halign(gtk::Align::Start);
+        line.append(&parts.elements[1]);
+        line.append(&parts.elements[2]);
+        let credits = gtk::Box::builder().spacing(6).build();
+        credits.append(&parts.elements[3]);
+        credits.append(&parts.elements[4]);
+        let tile = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(3).css_classes(["gallery-tile"]).build();
+        tile.append(&parts.elements[0]);
+        tile.append(&line);
+        tile.append(&credits);
+        parts.show(n, texture, n.is_multiple_of(3), shared);
+        grid.append(&tile);
+        tiles.push(parts);
+    }
+    let grid_scroll = gtk::ScrolledWindow::builder().child(&grid).hscrollbar_policy(gtk::PolicyType::Never).build();
+
+    // The detail page: the photo large, its title and credits under it, some text.
+    let detail = Parts::new(true);
+    let hero = Counted::new(&gtk::AspectFrame::builder().ratio(4.0 / 3.0).obey_child(false).child(&detail.picture).css_classes(["gallery-hero"]).build());
+    detail.elements[0].set_child(Some(hero.clone()));
+    let line = gtk::Box::builder().spacing(12).build();
+    detail.elements[1].set_hexpand(true);
+    detail.elements[1].set_halign(gtk::Align::Start);
+    line.append(&detail.elements[1]);
+    detail.elements[2].set_valign(gtk::Align::Center);
+    line.append(&detail.elements[2]);
+    let credits = gtk::Box::builder().spacing(12).build();
+    credits.append(&detail.elements[3]);
+    credits.append(&detail.elements[4]);
+    let text = gtk::Label::builder()
+        .label("Drag the photo down to put it back in the grid, or go back with the button, Escape or Alt+←. Open another one while this one is still on its way: the photo, the title, the star and the credits turn around from where they are.")
+        .wrap(true)
+        .xalign(0.0)
+        .css_classes(["dim-label"])
+        .build();
+    let column = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_start(12).margin_end(12).margin_top(12).margin_bottom(12).build();
+    column.append(&detail.elements[0]);
+    column.append(&line);
+    column.append(&credits);
+    column.append(&text);
+    let detail_page = gtk::ScrolledWindow::builder()
+        .child(&adw::Clamp::builder().child(&column).maximum_size(560).build())
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .build();
+
+    let stack = gtk::Stack::builder().transition_duration(200).vexpand(true).build();
+    stack.add_named(&grid_scroll, Some("grid"));
+    stack.add_named(&detail_page, Some("detail"));
+    // The layer: around both pages, so an element can be drawn above either on its way.
+    let layer = TransitionLayer::new();
+    layer.set_child(Some(&stack));
+
+    let back = gtk::Button::builder().icon_name("go-previous-symbolic").tooltip_text("Back").visible(false).build();
+    let slow = gtk::ToggleButton::builder().label("Slow photos").tooltip_text("The large photo takes a moment to load: its element waits at the tile").build();
+    let title = adw::WindowTitle::new("Gallery", "");
+    let header = adw::HeaderBar::builder().title_widget(&title).build();
+    header.pack_start(&back);
+    header.pack_end(&slow);
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&header);
+    view.set_content(Some(&layer));
+    let window = adw::ApplicationWindow::builder().application(app).title("Gallery").default_width(900).default_height(700).content(&view).build();
+
+    let gallery = Rc::new(Gallery {
+        window: window.clone(),
+        layer: layer.clone(),
+        stack,
+        back: back.clone(),
+        title,
+        grid: grid.clone(),
+        grid_scroll,
+        textures,
+        tiles,
+        detail,
+        hero,
+        current: Cell::new(None),
+        shared,
+        slow: Cell::new(Duration::ZERO),
+        drag: RefCell::default(),
+        finished: Cell::new((0, 0)),
+    });
+    let g = gallery.clone();
+    grid.connect_child_activated(move |_, child| g.open(child.index() as usize));
+    let g = gallery.clone();
+    back.connect_clicked(move |_| g.close());
+    let g = gallery.clone();
+    slow.connect_toggled(move |b| g.slow.set(Duration::from_millis(if b.is_active() { 220 } else { 0 })));
+    let g = Rc::downgrade(&gallery);
+    layer.connect_transition_finished(move |_, _, committed| {
+        if let Some(g) = g.upgrade() {
+            let (yes, no) = g.finished.get();
+            g.finished.set(if committed { (yes + 1, no) } else { (yes, no + 1) });
+        }
+    });
+    // Escape and Alt+← go back.
+    let keys = gtk::ShortcutController::new();
+    keys.set_scope(gtk::ShortcutScope::Managed);
+    for trigger in ["Escape", "<Alt>Left"] {
+        let g = gallery.clone();
+        keys.add_shortcut(gtk::Shortcut::new(gtk::ShortcutTrigger::parse_string(trigger), Some(gtk::CallbackAction::new(move |_, _| {
+            g.close();
+            glib::Propagation::Stop
+        }))));
+    }
+    window.add_controller(keys);
+    // Dragging the photo down closes it.
+    let drag = gtk::GestureDrag::new();
+    let g = gallery.clone();
+    drag.connect_drag_update(move |gesture, _, dy| {
+        if g.drag.borrow().is_none() && dy > 8.0 {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        }
+        g.drag_to(dy);
+    });
+    let g = gallery.clone();
+    drag.connect_drag_end(move |_, _, _| g.drag_end(false));
+    let g = gallery.clone();
+    drag.connect_cancel(move |_, _| g.drag_end(true));
+    // On the layer: the photo's own page is gone while it is dragged.
+    layer.add_controller(drag);
+
+    let stats = {
+        let g = Rc::downgrade(&gallery);
+        FrameStats::attach(&layer, move || g.upgrade().is_some_and(|g| g.stack.is_transition_running() || !g.layer.shared_flights().is_empty()))
+    };
+    if let Some(path) = std::env::var_os("SMTH_GALLERY") {
+        script(app, &gallery, path.into());
+    } else if let Some(seconds) = std::env::var("SMTH_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
+        bench(app, &gallery, &stats, seconds);
+    }
+    window.present();
+}
+
+fn bench(app: &adw::Application, gallery: &Rc<Gallery>, stats: &Rc<FrameStats>, seconds: u64) {
+    let (g, s, a) = (gallery.clone(), stats.clone(), app.clone());
+    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+        s.reset();
+        let start = g.hero.allocs();
+        let switches = Rc::new(Cell::new(0_u32));
+        let (g2, n) = (g.clone(), switches.clone());
+        glib::timeout_add_local(Duration::from_millis(700), move || {
+            if g2.on_detail() { g2.close() } else { g2.open(7) }
+            n.set(n.get() + 1);
+            glib::ControlFlow::Continue
+        });
+        if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
+            let w = g.window.clone();
+            glib::timeout_add_local_once(Duration::from_millis(790), move || {
+                gtk_smth_demos::record::save_png(&w, &std::path::Path::new(&dir).join("gallery-bench.png"));
+            });
+        }
+        glib::timeout_add_local_once(Duration::from_secs(seconds), move || {
+            let st = s.get();
+            let frames = st.frames.max(1) as f64;
+            println!(
+                "shared {} of 5{}{}: {} · {:.2} photo layouts/frame · {} page switches · finished {:?}",
+                g.shared,
+                if std::env::var_os("SMTH_GALLERY_PICTURE").is_some() { " as pictures" } else { "" },
+                if std::env::var("SMTH_GALLERY_RESIZE").is_ok_and(|v| v == "clip") { " (clip)" } else { "" },
+                st.summary(),
+                (g.hero.allocs() - start) as f64 / frames,
+                switches.get(),
+                g.finished.get(),
+            );
+            println!("{}", st.phases_summary());
+            println!("{}", st.presented_summary());
+            a.quit();
+        });
+    });
+}
+
+/// What one painted frame showed of the current photo.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    /// The flight's box, if the photo flies.
+    flight: Option<Rect>,
+    /// The photo is drawn in place somewhere (on the detail page or in its tile).
+    in_place: bool,
+}
+
+fn close_to(a: Rect, b: Rect, by: f64) -> bool {
+    (a.x - b.x).abs() <= by && (a.y - b.y).abs() <= by && (a.w - b.w).abs() <= by && (a.h - b.h).abs() <= by
+}
+
+fn lerp(a: Rect, b: Rect, t: f64) -> Rect {
+    Rect::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.w + (b.w - a.w) * t, a.h + (b.h - a.h) * t)
+}
+
+/// The largest change of the box's width from one frame to the next.
+fn largest_step(samples: &[Sample]) -> f64 {
+    let widths: Vec<f64> = samples.iter().filter_map(|s| s.flight.map(|r| r.w)).collect();
+    widths.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max)
+}
+
+/// The scripted tour: open and close a photo, turn around mid-flight (both ways), a
+/// photo that loads slowly, the drag that closes (let go early, then all the way), and a
+/// tile far down the scrolled grid. Checks wait for their condition (`Tour`), so slow
+/// frames make the tour longer, not wrong.
+fn script(app: &adw::Application, gallery: &Rc<Gallery>, path_out: std::path::PathBuf) {
+    use gtk_smth_demos::record::Recorder;
+    let tour = Tour::new(1500);
+    let g = gallery.clone();
+    let full = move || level(&g.layer) == MotionLevel::Full;
+    let moving = full();
+    let shot = |ms: u64, name: &'static str| {
+        let w = gallery.window.clone();
+        tour.at(ms, move || {
+            if let Some(dir) = std::env::var_os("SMTH_CAPTURE") {
+                gtk_smth_demos::record::save_png(&w, &std::path::Path::new(&dir).join(name));
+            }
+        });
+    };
+    let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
+    if path_out.as_os_str() != "-" {
+        let (r, window) = (recorder.clone(), gallery.window.clone());
+        tour.at(0, move || match Recorder::start(&window, &path_out) {
+            Ok(rec) => *r.borrow_mut() = Some(rec),
+            Err(err) => eprintln!("can't start ffmpeg: {err}"),
+        });
+    }
+    // Every painted frame: where the photo is drawn.
+    let samples: Rc<RefCell<Vec<Sample>>> = Rc::default();
+    let (g, s) = (gallery.clone(), samples.clone());
+    gallery.window.connect_realize(move |window| {
+        let Some(clock) = window.frame_clock() else { return };
+        let (g, s) = (g.clone(), s.clone());
+        clock.connect_after_paint(move |_| {
+            let Some(n) = g.current.get() else { return };
+            let shown = |e: &SharedElement| e.is_mapped() && !e.is_hidden_in_place();
+            s.borrow_mut().push(Sample { flight: g.photo_flight().map(|f| f.rect), in_place: shown(&g.detail.elements[0]) || shown(&g.tiles[n].elements[0]) });
+        });
+    });
+    let calm = |g: &Gallery| g.layer.shared_flights().is_empty() && !g.stack.is_transition_running();
+    // The tile's and the hero's resting places, measured when each is shown.
+    let tile_rect: Rc<Cell<Rect>> = Rc::default();
+    let hero_rect: Rc<Cell<Rect>> = Rc::default();
+    let note_tile = |ms: u64, n: usize| {
+        let (g, t, s) = (gallery.clone(), tile_rect.clone(), samples.clone());
+        tour.at(ms, move || {
+            t.set(g.rect(&g.tiles[n].elements[0]));
+            s.borrow_mut().clear();
+        });
+    };
+    let open = |ms: u64, n: usize| {
+        let g = gallery.clone();
+        tour.at(ms, move || g.open(n));
+    };
+    let close = |ms: u64| {
+        let (g, s) = (gallery.clone(), samples.clone());
+        tour.at(ms, move || {
+            s.borrow_mut().clear();
+            g.close();
+        });
+    };
+    let landed = |ms: u64, what: &'static str, detail: bool| {
+        let (g, h) = (gallery.clone(), hero_rect.clone());
+        tour.check(ms, what, move || {
+            let done = calm(&g) && g.on_detail() == detail;
+            if done && detail {
+                h.set(g.rect(&g.detail.elements[0]));
+            }
+            done
+        });
+    };
+    // No frame showed the photo nowhere, or twice.
+    let seamless = |ms: u64, what: &'static str| {
+        let (t, s, g) = (tour.clone(), samples.clone(), gallery.clone());
+        tour.at(ms, move || {
+            let s = s.borrow();
+            let gaps = s.iter().filter(|s| s.flight.is_none() && !s.in_place).count();
+            let twice = s.iter().filter(|s| s.flight.is_some() && s.in_place).count();
+            let ok = g.shared == 0 || (gaps == 0 && twice == 0 && !s.is_empty());
+            if !ok {
+                println!("  {} frames: {gaps} without the photo, {twice} with it twice", s.len());
+            }
+            t.report(what, ok);
+        });
+    };
+
+    let (g, t) = (gallery.clone(), tour.clone());
+    tour.at(200, move || {
+        let registered: usize = (0..PHOTOS.len()).map(|n| g.layer.n_shared_elements(key(0, n).as_str())).sum();
+        t.report("every tile's photo is registered with the layer", registered == if g.shared > 0 { PHOTOS.len() } else { 0 });
+    });
+    shot(300, "1-grid.png");
+
+    // Open a photo.
+    note_tile(500, 4);
+    open(520, 4);
+    let (g, t, tr) = (gallery.clone(), tour.clone(), tile_rect.clone());
+    tour.wait_then(540, "the elements take off", { let g = gallery.clone(); move || g.layer.shared_flights().len() == g.shared && g.photo_flight().is_some_and(|f| f.stage == "flying") }, move || {
+        let flight = g.photo_flight().expect("flying");
+        t.report("open: every shared element flies", g.layer.shared_flights().len() == g.shared);
+        t.report("the photo flies from its tile", close_to(flight.source, tr.get(), 1.0));
+        if moving {
+            t.report("it is drawn by the layer, not in place", g.detail.elements[0].is_hidden_in_place() && g.detail.elements[0].is_in_flight());
+        } else {
+            t.report("reduced motion: it crossfades in place", flight.crossfade);
+        }
+    });
+    shot(600, "2-opening.png");
+    landed(700, "the photo lands on the detail page", true);
+    let (g, t, s, tr, hr) = (gallery.clone(), tour.clone(), samples.clone(), tile_rect.clone(), hero_rect.clone());
+    tour.at(720, move || {
+        let s = s.borrow();
+        let boxes: Vec<Rect> = s.iter().filter_map(|s| s.flight).collect();
+        if moving {
+            t.report("the first frame draws it in the tile's box", boxes.first().is_some_and(|r| close_to(*r, tr.get(), 2.0)));
+            t.report("the last frame draws it in the hero's box", boxes.last().is_some_and(|r| close_to(*r, hr.get(), 2.0)));
+            t.report("it grows all the way", boxes.windows(2).all(|w| w[1].w >= w[0].w - 0.01));
+        }
+        t.report("the transition ended at its targets", g.finished.get() == (1, 0));
+        t.report("the large photo is drawn in place again", !g.detail.elements[0].is_hidden_in_place() && !g.detail.elements[0].is_in_flight());
+    });
+    seamless(730, "open: no frame without the photo, none with two");
+    shot(800, "3-detail.png");
+
+    // And back.
+    close(1100);
+    shot(1180, "4-closing.png");
+    landed(1200, "back: the photo lands in its tile", false);
+    let (t, s, tr, hr) = (tour.clone(), samples.clone(), tile_rect.clone(), hero_rect.clone());
+    tour.at(1220, move || {
+        let boxes: Vec<Rect> = s.borrow().iter().filter_map(|s| s.flight).collect();
+        if moving {
+            t.report("back: from the hero's box", boxes.first().is_some_and(|r| close_to(*r, hr.get(), 2.0)));
+            t.report("back: to the tile's box", boxes.last().is_some_and(|r| close_to(*r, tr.get(), 2.0)));
+        }
+    });
+    seamless(1230, "back: no frame without the photo, none with two");
+
+    // Turn around mid-flight: back while it opens.
+    note_tile(1500, 7);
+    open(1520, 7);
+    // At the turn: how many frames were seen, the largest step so far, the progress.
+    let turn: Rc<Cell<(usize, f64, f64)>> = Rc::default();
+    let (g, s, tn) = (gallery.clone(), samples.clone(), turn.clone());
+    tour.wait_then(1560, "the photo is on its way", { let g = gallery.clone(); move || !moving || g.photo_flight().is_some_and(|f| f.progress > 0.3) }, move || {
+        let s = s.borrow();
+        tn.set((s.len(), largest_step(&s), g.photo_flight().map_or(1.0, |f| f.progress)));
+        drop(s);
+        g.close();
+    });
+    landed(1700, "turned around: it lands back in its tile", false);
+    let (g, t, s, tn, tr) = (gallery.clone(), tour.clone(), samples.clone(), turn.clone(), tile_rect.clone());
+    tour.at(1720, move || {
+        let s = s.borrow();
+        let (at, before, progress) = tn.get();
+        if moving {
+            let after = largest_step(&s[at.saturating_sub(1).min(s.len())..]);
+            let ok = after <= 2.5 * before + 3.0;
+            if !ok {
+                println!("  largest step {before:.1} px before the turn, {after:.1} px after");
+            }
+            t.report("no jump at the turn (it carries on with its speed)", ok);
+            let biggest = s.iter().filter_map(|s| s.flight.map(|r| r.w)).fold(0.0, f64::max);
+            // (Only if the turn came in time: on a machine too busy to draw a frame
+            // before the photo is nearly there, there is nothing left to turn.)
+            if progress < 0.7 {
+                t.report("it never reached the hero's box", biggest < 0.95 * g.rect(&g.stack).w.min(560.0));
+            } else {
+                println!("  (the turn came late, at {:.0} %: not checking how far it got)", progress * 100.0);
+            }
+            t.report("it ends in the tile's box", s.iter().rev().find_map(|s| s.flight).is_some_and(|r| close_to(r, tr.get(), 2.0)));
+        }
+        t.report("the interrupted transition ended away from its targets", g.finished.get() == (3, 1));
+    });
+    seamless(1730, "turn: no frame without the photo, none with two");
+
+    // A photo that loads slowly: the element waits at the tile.
+    let g = gallery.clone();
+    tour.at(2000, move || g.slow.set(Duration::from_millis(220)));
+    note_tile(2010, 9);
+    open(2020, 9);
+    if moving {
+        let (g, t, tr) = (gallery.clone(), tour.clone(), tile_rect.clone());
+        tour.wait_then(2060, "the photo waits", { let g = gallery.clone(); move || g.photo_flight().is_some_and(|f| f.stage == "waiting") }, move || {
+            let flight = g.photo_flight().expect("waiting");
+            t.report("slow photo: held at the tile while it loads", close_to(flight.rect, tr.get(), 1.0) && g.detail.elements[0].is_hidden_in_place());
+        });
+        shot(2100, "5-waiting.png");
+        let g = gallery.clone();
+        tour.check(2120, "slow photo: it takes off when the photo is there", move || g.photo_flight().is_some_and(|f| f.stage == "flying"));
+    }
+    landed(2400, "slow photo: it lands", true);
+    let (t, s) = (tour.clone(), samples.clone());
+    tour.at(2420, move || {
+        if moving {
+            let step = largest_step(&s.borrow());
+            t.report("slow photo: it catches up without a jump", step < 120.0);
+        }
+    });
+    seamless(2430, "slow photo: no frame without the photo, none with two");
+    let g = gallery.clone();
+    tour.at(2440, move || g.slow.set(Duration::ZERO));
+
+    // Drag the photo down a little and let go: back to the detail page.
+    let (g, s) = (gallery.clone(), samples.clone());
+    tour.at(2700, move || {
+        s.borrow_mut().clear();
+        g.drag_to(0.1 * DRAG_FULL);
+    });
+    for (k, p) in [0.15, 0.2, 0.25, 0.3].into_iter().enumerate() {
+        let g = gallery.clone();
+        tour.at(2740 + 40 * k as u64, move || g.drag_to(p * DRAG_FULL));
+    }
+    let (g, t, hr) = (gallery.clone(), tour.clone(), hero_rect.clone());
+    let tile9: Rc<Cell<Rect>> = Rc::default();
+    let t9 = tile9.clone();
+    tour.wait_then(2900, "the photo follows the drag", { let g = gallery.clone(); move || g.photo_flight().is_some_and(|f| (f.progress - 0.3).abs() < 1e-6) && g.tiles[9].elements[0].is_mapped() }, move || {
+        let tile = g.rect(&g.tiles[9].elements[0]);
+        t9.set(tile);
+        let want = lerp(hr.get(), tile, 0.3);
+        let (g2, t2) = (g.clone(), t.clone());
+        // (It moves there from where it was: wait for the frame that shows it.)
+        glib::timeout_add_local(Duration::from_millis(10), {
+            let begun = Instant::now();
+            move || {
+                let at = g2.photo_flight().map(|f| f.rect);
+                let ok = at.is_some_and(|r| close_to(r, want, 1.0));
+                if ok || begun.elapsed() > Duration::from_secs(5) {
+                    t2.report("dragged: the photo is where the drag put it (30 % of the way)", ok);
+                    t2.report("dragged: the grid is shown under it", !g2.on_detail());
+                    return glib::ControlFlow::Break;
+                }
+                g2.layer.queue_draw();
+                glib::ControlFlow::Continue
+            }
+        });
+    });
+    shot(3000, "6-dragging.png");
+    let g = gallery.clone();
+    tour.at(3200, move || g.drag_end(false));
+    landed(3300, "let go early: back on the detail page", true);
+    let (g, t) = (gallery.clone(), tour.clone());
+    tour.at(3320, move || t.report("let go early: the transition ended at its sources", g.finished.get() == (4, 2)));
+    seamless(3330, "let go early: no frame without the photo, none with two");
+
+    // Drag it far and let go: it closes.
+    let (g, s) = (gallery.clone(), samples.clone());
+    tour.at(3600, move || {
+        s.borrow_mut().clear();
+        g.drag_to(0.1 * DRAG_FULL);
+    });
+    for (k, p) in [0.2, 0.3, 0.4, 0.5, 0.6].into_iter().enumerate() {
+        let g = gallery.clone();
+        tour.at(3640 + 40 * k as u64, move || g.drag_to(p * DRAG_FULL));
+    }
+    let g = gallery.clone();
+    tour.at(3860, move || g.drag_end(false));
+    landed(3900, "dragged far: it closes", false);
+    let (g, t, s, t9) = (gallery.clone(), tour.clone(), samples.clone(), tile9.clone());
+    tour.at(3920, move || {
+        t.report("dragged far: the transition ended at its targets", g.finished.get() == (5, 2));
+        t.report("dragged far: it ends in the tile's box", s.borrow().iter().rev().find_map(|s| s.flight).is_some_and(|r| close_to(r, t9.get(), 2.0)));
+    });
+    seamless(3930, "dragged far: no frame without the photo, none with two");
+
+    // A tile far down the scrolled grid.
+    let g = gallery.clone();
+    tour.at(4200, move || {
+        let adjustment = g.grid_scroll.vadjustment();
+        adjustment.set_value(adjustment.upper() - adjustment.page_size());
+    });
+    let last = PHOTOS.len() - 1;
+    {
+        let g = gallery.clone();
+        tour.check(4300, "the grid is scrolled to its end", move || g.rect(&g.tiles[last].elements[0]).y + g.rect(&g.tiles[last].elements[0]).h <= g.layer.height() as f64);
+    }
+    note_tile(4320, last);
+    open(4340, last);
+    landed(4400, "scrolled: the last photo opens", true);
+    close(4700);
+    landed(4800, "scrolled: and lands back in its tile", false);
+    let (g, t, s, tr) = (gallery.clone(), tour.clone(), samples.clone(), tile_rect.clone());
+    tour.at(4820, move || {
+        if moving {
+            t.report("scrolled: it ends in the tile's box, where the grid is scrolled to", s.borrow().iter().rev().find_map(|s| s.flight).is_some_and(|r| close_to(r, tr.get(), 2.0)));
+        }
+        t.report("nothing is left hidden", g.tiles.iter().chain([&g.detail]).flat_map(|p| p.elements.iter()).all(|e| !e.is_hidden_in_place() && !e.is_in_flight()));
+        let _ = &g.grid;
+    });
+    seamless(4830, "scrolled: no frame without the photo, none with two");
+    shot(4900, "7-end.png");
+
+    let (a, r, w, t) = (app.clone(), recorder.clone(), gallery.window.clone(), tour.clone());
+    tour.at(5100, move || {
+        if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
+            rec.finish(clock.frame_time());
+        }
+        t.summary();
+        FAILED.set(t.results().1 > 0);
+        a.quit();
+    });
+    tour.start();
+}
+
+fn main() -> glib::ExitCode {
+    let scripted = std::env::var_os("SMTH_GALLERY").is_some() || std::env::var_os("SMTH_BENCH").is_some();
+    let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
+    let app = adw::Application::builder().application_id("org.example.Gallery").flags(flags).build();
+    app.connect_activate(build);
+    let code = app.run_with_args::<&str>(&[]);
+    if FAILED.get() { glib::ExitCode::FAILURE } else { code }
+}
