@@ -1189,6 +1189,29 @@ Where what was built differs from the sketch above, and why.
     −0.16–+0.14 ms, Cairo −0.13–−0.07, Cairo with a busy loop on every core 56.6–58.0
     frames a second against 56.6–58.4: nothing measurable.
 
+**The gallery, `mail` and `long-list` again** (2026-12-05, after phase 5 and the
+column view; GPU renderer unless said, idle, three interleaved rounds, CPU per frame
+of the navigation):
+
+| Case | Without shared elements | With | Against the budget |
+|---|---|---|---|
+| Gallery, one element | 2.34–2.65 ms | +0.05–0.33 | within 0.3 in two rounds of three (over by 0.03 in one) |
+| Gallery, five elements | 2.34–2.65 | +0.32–0.76 | within 1 |
+| `mail`, the message as a container | 2.31–2.52 | −0.03–+0.26 | within (was +0.23–0.42) |
+| `long-list`, a row's number | 1.46–1.58 | −0.02–+0.76 | within in two rounds, over in one (its update phase alone 0.79) |
+| `long-list`, the row as a container | 1.46–1.58 | +0.42–0.52 | **over** (as before: +0.3–0.6) |
+| `long-list`, the row as a container, Cairo | 5.88–6.06 | +0.33–0.52 | as after the software change (+0.2–0.6) |
+
+- **The gallery's frames reach the screen late**: 59.3–59.4 frames a second on screen
+  without shared elements, **39.9–40.4 with one or five** (67 refreshes without a new
+  frame in a 6 s run). `mail` and `long-list` show 58–60 in every case. The build this
+  round started from (before part 1) shows the same 40, so it is older than this
+  round's changes. GTK draws a frame at every refresh while the page moves (a trace of
+  the frame counter); what comes late is the presentation, so it is the rendering of
+  the frame (the scaled photo, in the headless shell's GL, which may be Mesa's
+  software rasterizer there) or the compositor. Not looked into further; to check on
+  real hardware first (the TODO has it).
+
 ## Spike results
 
 Two throwaway experiments, run in a headless GNOME Shell (1280 × 800,

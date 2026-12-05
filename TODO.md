@@ -1624,6 +1624,11 @@ this round, so not caused by it):
         page (`SMTH_SPRINGS_TOUR`, 27 checks; `drive-springs.py` swipes it back).
         Tests: `shared_canvas.rs` (6), `demos/tests/shared_canvas_nav.rs` (6). See the
         design's as built for the deviations and the numbers
+  - [ ] The gallery's frames reach the screen late with shared elements in the headless
+        shell: 40 frames a second on screen against 59 without, with one element or
+        five (the CPU per frame is within the budget, GTK draws every refresh; the
+        build before 2026-12-05's round shows the same). `mail` and `long-list` are at
+        58–60. Check on real hardware first, then the rendering of the scaled photo
   - [ ] Canvas items aren't accessible objects of their own: a screen reader hears the
         canvas, not the box that opens. Look at giving `register_bounds` boxes (or the
         app's canvas items) a `GtkAccessible` of their own, so the page's return can
