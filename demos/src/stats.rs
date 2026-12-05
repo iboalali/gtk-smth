@@ -151,6 +151,8 @@ struct NodeSamples {
     limit: Cell<usize>,
     seen: Cell<u32>,
     nodes: RefCell<Vec<gtk::gsk::RenderNode>>,
+    /// Only frames for which this says yes are counted and kept (all without one).
+    when: RefCell<Option<Box<dyn Fn() -> bool>>>,
 }
 
 impl FrameStats {
@@ -295,6 +297,13 @@ impl FrameStats {
         self.samples.nodes.borrow_mut().clear();
     }
 
+    /// Like [`sample_nodes`](Self::sample_nodes), counting only the frames in which
+    /// `when` says yes.
+    pub fn sample_nodes_when(&self, every: u32, limit: usize, when: impl Fn() -> bool + 'static) {
+        self.samples.when.replace(Some(Box::new(when)));
+        self.sample_nodes(every, limit);
+    }
+
     /// The kept render nodes; stops keeping more.
     pub fn take_samples(&self) -> Vec<gtk::gsk::RenderNode> {
         self.samples.every.set(0);
@@ -346,6 +355,9 @@ mod imp {
             let samples = self.samples.borrow().clone();
             let keep = samples.as_ref().is_some_and(|s| {
                 let every = s.every.get();
+                if every == 0 || s.when.borrow().as_ref().is_some_and(|when| !when()) {
+                    return false;
+                }
                 s.seen.set(s.seen.get() + 1);
                 every > 0 && s.seen.get().is_multiple_of(every) && s.nodes.borrow().len() < s.limit.get()
             });

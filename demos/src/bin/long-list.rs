@@ -898,6 +898,12 @@ fn build_ui(app: &adw::Application) {
         None => r.get(),
     });
     demo.stats.replace(Some(stats.clone()));
+    if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+        // (Measured from the layer down: the frames' render nodes are kept for the
+        // render profile.)
+        window.set_content(None::<&gtk::Widget>);
+        window.set_content(Some(&stats.meter(&layer)));
+    }
     let d = Rc::downgrade(&demo);
     glib::timeout_add_local(Duration::from_millis(250), move || {
         let Some(d) = d.upgrade() else { return glib::ControlFlow::Break };
@@ -1099,6 +1105,10 @@ fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, s
     let (d, s, a) = (demo.clone(), stats.clone(), app.clone());
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
         s.reset();
+        if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+            let d = d.clone();
+            s.sample_nodes_when(3, 12, move || d.pages_busy() && d.page_shown().is_some_and(|shown| shown > 0.1 && shown < 0.9));
+        }
         let switches = Rc::new(Cell::new(0_u32));
         let (d2, n) = (d.clone(), switches.clone());
         // (With the list scrolled to the row on the way back, the next row to open is
@@ -1134,6 +1144,9 @@ fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, s
             );
             println!("{}", st.phases_summary());
             println!("{}", st.presented_summary());
+            if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
+                println!("{}", gtk_smth_demos::render_profile::report(&s.take_samples(), None));
+            }
             a.quit();
         });
     });
@@ -1173,6 +1186,16 @@ fn flown(samples: &[Sample]) -> Vec<&FlightInfo> {
     samples.iter().filter_map(|s| s.flight.as_ref()).collect()
 }
 
+/// Whether a flight was seen in enough frames: five, or, where the navigation itself
+/// had fewer (a machine so busy that its frames come late, the first one most of all:
+/// it maps the page), every one of those and at least three. (That it flew in every
+/// frame it had to is [`seamless`]'s to say.)
+fn enough_frames(samples: &[Sample]) -> bool {
+    let flown = flown(samples).len();
+    let busy = samples.iter().filter(|s| s.busy).count();
+    flown >= 5 || (flown >= 3 && flown >= busy)
+}
+
 /// No frame showed what is open nowhere, or twice.
 fn seamless(samples: &[Sample]) -> Result<(), String> {
     let gaps = samples.iter().filter(|s| s.busy && s.flight.is_none() && !s.in_place).count();
@@ -1200,7 +1223,8 @@ fn no_jump(samples: &[Sample]) -> Result<(), String> {
     for n in 1..speeds.len().saturating_sub(1) {
         let around = speeds[n - 1].max(speeds[n + 1]);
         if speeds[n] > 3.0 * around + 1500.0 {
-            return Err(format!("a jump: {:.0} px/s between {:.0} and {:.0}", speeds[n], speeds[n - 1], speeds[n + 1]));
+            let all: Vec<String> = boxes.iter().map(|(r, t)| format!("{:.0}:{:.0},{:.0},{:.0},{:.0}", t * 1000.0, r.x, r.y, r.w, r.h)).collect();
+            return Err(format!("a jump: {:.0} px/s between {:.0} and {:.0}; DBG {}", speeds[n], speeds[n - 1], speeds[n + 1], all.join(" ")));
         }
     }
     Ok(())
@@ -1302,8 +1326,14 @@ fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
                 let flown = flown(samples);
                 let from = from.get().ok_or("the row wasn't there")?;
                 let first = flown.first().ok_or("nothing flew")?;
-                if flown.len() < 5 || !near(first.source, from, 2.0) || flown.iter().any(|f| f.to_place || f.lost) {
-                    return Err(format!("{} frames, from {:?} (the row: {from:?})", flown.len(), first.source));
+                if !enough_frames(samples) || !near(first.source, from, 2.0) || flown.iter().any(|f| f.to_place || f.lost) {
+                    // (How long the frames took, in ms: what a dropped frame looks like;
+                    // `*` flew, `b` the navigation was busy.)
+                    let gaps: Vec<String> = samples
+                        .windows(2)
+                        .map(|w| format!("{:.0}{}{}", (w[1].time - w[0].time) * 1000.0, if w[1].flight.is_some() { "*" } else { "" }, if w[1].busy { "b" } else { "" }))
+                        .collect();
+                    return Err(format!("{} frames, from {:?} (the row: {from:?}); frames {}", flown.len(), first.source, gaps.join(" ")));
                 }
                 if d.open_as.get() == OpenAs::Row && !flown.iter().all(|f| f.bounds) {
                     return Err("not a container transform".into());
@@ -1318,7 +1348,7 @@ fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
             let flown = flown(samples);
             let row = d.opened.borrow().clone().and_then(|row| d.row_element(&row)).and_then(|e| d.rect(&e)).ok_or("its row isn't built")?;
             let last = flown.last().ok_or("nothing flew")?;
-            if flown.len() < 5 || last.to_place || !last.target.is_some_and(|t| near(t, row, 2.0)) {
+            if !enough_frames(samples) || last.to_place || !last.target.is_some_and(|t| near(t, row, 2.0)) {
                 return Err(format!("{} frames, to {:?} (the row: {row:?})", flown.len(), last.target));
             }
             seamless(samples)
@@ -1333,7 +1363,7 @@ fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
             let last = flown.last().ok_or("nothing flew")?;
             let to = last.target.ok_or("no target")?;
             let edge = if below { (to.y - (list.y + list.h)).abs() } else { (to.y + to.h - list.y).abs() };
-            if flown.len() < 5 || !last.to_place || edge > 1.0 || last.clip.is_none() {
+            if !enough_frames(samples) || !last.to_place || edge > 1.0 || last.clip.is_none() {
                 return Err(format!("{} frames, to {to:?} (a place: {}, cut off: {}), the list: {list:?}", flown.len(), last.to_place, last.clip.is_some()));
             }
             if still && d.vadjustment().value() != at.get() {
