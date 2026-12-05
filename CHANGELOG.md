@@ -8,6 +8,16 @@ bumps the patch version.
 
 ### Added
 
+- Shared elements on a canvas: `TransitionLayer::register_bounds(key, widget, rect,
+  drawing)` makes a box a widget draws itself (an item on a canvas, a bar of a chart)
+  one end of a key and gives a `SharedBounds` handle (`update` when the item moves or
+  changes, `rect`, `is_hidden`, `key`, `element` for its look; dropping it takes the box
+  away). The drawing is a render node drawn by the layer while the box flies; without
+  one the box is a place the other end's content flies into. The layer's new
+  `element-hidden` signal (`connect_element_hidden`) tells the widget to leave the item
+  out while the layer draws it, in the same frame. A box is measured in every frame, so
+  the flight follows it as it moves. The `springs` demo: a box opens into its page.
+
 - Shared elements in the cells of a `GtkColumnView` (made by a column's factory): the
   column view is a list for the layer like a list or grid view (`Resolve::Reveal`, and
   `Resolve::ScrollTo` with the column view), a place over the edge is at the edge of its

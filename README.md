@@ -388,8 +388,35 @@ ms without shared elements): 0.1–0.4 ms more for an element of a row, 0.1–0.
 edge to a row that isn't built, 0.2–0.7 and one long frame with `Reveal` (the list
 view builds its rows), 0.3–0.6 for a row that opens as a container.
 
-The `gallery`, `mail`, `long-list` and `columns` demos show all of it; the design, what was
-built and measured, and what is still to come (canvases, dialogs), is in
+**On a canvas.** An item a widget draws itself (a shape on a canvas, a bar of a chart)
+is an end too: `TransitionLayer::register_bounds` takes its box in the widget and a
+drawing of it (a render node, its top left corner at 0, 0; without one the box is a
+place the other end's content flies into) and gives a handle. Keep the handle while
+the item is there, `update` it when the item moves or changes, and leave the item out
+of the drawing while the layer draws it elsewhere (`element-hidden`, or the handle's
+`is_hidden`). The flight follows the box wherever it moves in the meantime.
+
+```rust
+use gtk_smth::{Rect, SharedMode};
+
+let shape = layer.register_bounds("shape-7", &canvas, Rect::new(40.0, 60.0, 64.0, 64.0), Some(&drawing));
+shape.element().set_mode(SharedMode::Bounds);       // it opens into a page
+shape.element().set_radius(12.0);
+let c = canvas.clone();
+layer.connect_element_hidden(move |_, _key, _hidden| c.queue_draw());
+// In the canvas's draw: skip the item while shape.is_hidden().
+// When it moves: shape.update(new_rect, Some(&new_drawing)). Dropping it takes it away.
+```
+
+The signal comes while the layer draws, before the canvas is drawn, so the canvas
+leaves the item out of the very frame the flight starts in: queue a draw there and
+nothing else. What it costs (`springs`, a box opening into a whole page): what any
+container transform costs (within the budget with the GPU renderer; over with Cairo,
+the scrim and the shadow); keeping the handles up to date as the items move costs
+nothing measurable.
+
+The `gallery`, `mail`, `long-list`, `columns` and `springs` demos show all of it; the
+design, what was built and measured, and what is still to come (dialogs), is in
 [shared-element-design.md](shared-element-design.md).
 
 ## Research

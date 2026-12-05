@@ -1617,6 +1617,20 @@ this round, so not caused by it):
   - [ ] With Cairo and every core busy the row as a container is still below the
         frame rate without it (42–48 against 47–58): the scaled page picture (the
         renderer's copy of it in every frame), the scrim and the opacity group
+  - [x] Canvases (phase 5 of the design, 2026-12-05): `register_bounds` gives a
+        `SharedBounds` for a box a widget draws itself (and a render node of it),
+        `element-hidden` tells the widget to leave it out while it flies; a source and
+        a target, followed every frame as it moves. `springs`: a box opens into its
+        page (`SMTH_SPRINGS_TOUR`, 27 checks; `drive-springs.py` swipes it back).
+        Tests: `shared_canvas.rs` (6), `demos/tests/shared_canvas_nav.rs` (6). See the
+        design's as built for the deviations and the numbers
+  - [ ] Canvas items aren't accessible objects of their own: a screen reader hears the
+        canvas, not the box that opens. Look at giving `register_bounds` boxes (or the
+        app's canvas items) a `GtkAccessible` of their own, so the page's return can
+        point at it
+  - [ ] With Cairo, a whole-page container transform (a canvas box's, as `mail`'s) is
+        over the budget idle (+0.7–1.6 ms, all of it the scrim and the shadow) and a
+        miss with every core busy (33–40 frames a second against 45–52)
   - [x] `mail` with the GPU renderer over the 0.3 ms budget after phase 4 (+0.43–0.65)
         (2026-12-05). Findings:
     - Phase 4 added nothing measurable: the phase 3 build and today's, each timed
@@ -1669,8 +1683,8 @@ this round, so not caused by it):
   - [ ] Requirements found in real apps:
     - [ ] The target can be a row in a virtualized list that isn't built or mapped yet,
           or gets recycled mid-flight; fall back (rise and fade) when the target is lost
-    - [ ] The source can be a rectangle plus a picture from a custom-drawn widget (a
-          cairo canvas), not only a widget
+    - [x] The source can be a rectangle plus a picture from a custom-drawn widget (a
+          cairo canvas), not only a widget (phase 5, below)
     - [ ] Into and out of dialogs (`adw::Dialog`) and, if possible, other windows; drawn
           on a layer above both
     - [ ] Re-measure the target every frame (it may still be moving or revealing), and

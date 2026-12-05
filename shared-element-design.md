@@ -509,7 +509,11 @@ it as `mail`'s is on the same day (+0.3–0.6), scrolling the list to the row
 (`Resolve::Reveal`) is over (+0.2–0.7, and one long frame). With Cairo and every core
 busy a row's element keeps the frame rate; the container transform does not (30–41
 frames a second against 53–55; 42–48 since software rendering has its own way of
-drawing a flight, see as built).
+drawing a flight, see as built). A box of a canvas (phase 5) opening into a whole page
+costs what any container transform does: within the budget with the GPU renderer in
+six rounds of seven, over with Cairo (+0.7–1.6 ms idle, all of it the scrim and the
+shadow; 33–40 frames a second against 45–52 with every core busy, as `mail`); keeping
+the boxes' handles up to date as they move costs nothing measurable.
 
 ## Risks
 
@@ -600,8 +604,9 @@ condition, clippy and docs clean, and a commit series.
    (over the edge, scroll to, bounds, lost), recycled mid-flight → the key's new
    element or the fallback, rise and fade. Demo: `long-list` rows open into a detail
    page and back to a row scrolled away. Tests on a real list and grid view.
-5. **Canvases.** `register_bounds`, `element-hidden`, canvas as source and as target.
-   Demo: the `springs` canvas, a box opening into a detail page.
+5. **Canvases** (done, see [as built](#as-built)). `register_bounds`, `element-hidden`,
+   canvas as source and as target. Demo: the `springs` canvas, a box opening into a
+   detail page.
 6. **Dialogs.** The window hook, `SmthApplicationWindow` / `SmthWindow`, flights into and
    out of `adw::Dialog` (floating and bottom sheet). Demo: a photo opening into a details
    dialog. Tests: drawn above the dialog, measured through the sheet's open animation.
@@ -651,7 +656,7 @@ Where what was built differs from the sketch above, and why.
   phase or an idle, never from inside a snapshot; a handler that puts the old screen
   back after a cancelled gesture does it before that frame is laid out and drawn, so no
   frame is without the element (the gallery's tour checks this on every painted frame).
-- **Not yet**: `register_bounds`, `element-hidden` (phase 5), and the speed of a source
+- **Not yet**: `register_bounds`, `element-hidden` (built in phase 5), and the speed of a source
   that is mid-animation in an `AnimatedContainer` (its drawn place is used, its speed
   isn't).
 - **Budget** (GL, three interleaved rounds, CPU per frame; baseline: the gallery's page
@@ -1089,6 +1094,100 @@ Where what was built differs from the sketch above, and why.
   - The `long-list` tour with rows as containers, Cairo, a busy loop on every core:
     36 of 36 in eight runs of eight (it failed in three of four with one check, and
     in about one of three with the jump).
+
+**Phase 5, canvases** (2026-12-05):
+
+- **What was built.** `TransitionLayer::register_bounds(key, widget, rect, drawing)`
+  makes a box of a widget that draws itself (an item on a canvas, a bar of a chart) one
+  end of a key, and gives a `SharedBounds` handle: `update(rect, drawing)` when the item
+  moves or changes, `rect()`, `is_hidden()`, `key()`, and `element()` for its look
+  (`mode`, `radius`, the container transform, `resize`); dropping it takes the box away
+  (`#[must_use]`). `TransitionLayer::connect_element_hidden(key, hidden)` (the
+  `element-hidden` signal) tells the widget to leave the item out while the layer draws
+  it elsewhere and to draw it again when it has landed. A box is a source and a target
+  like any element: in the app's own transitions and on a navigation view the layer
+  follows, as a plain flight or a container transform, interrupted, turned around,
+  swiped and scrubbed, cut off by a scrolled window it is in, and the target of a
+  `Resolve`.
+- **One element, not a second kind of end.** The handle holds a `SharedElement` that
+  isn't in the widget tree and stands in for the box (`StandIn`: the widget, the rect,
+  the drawing). Wherever the layer asks an end where it is (mapped, measured, under a
+  page, in a scrolled window, its direction), a stand-in answers for its widget, with
+  the rect carried through the widget's transform to the layer. So a box is measured
+  in every frame like an element (its page's slide and its scrolled window included)
+  and needs no path of its own. **Deviation:** the sketch had canvas sources go
+  through `Departure::from_bounds` (measured once, at the start); a box that moves on
+  the canvas mid-flight would then be left behind. Measured every frame, the flight
+  follows it there and back (tested, and the `springs` tour sends the boxes away on the
+  way back and opens one while they move).
+- **The drawing is a render node** in the box's coordinates (its top left corner at
+  0, 0), drawn by the layer scaled into the moving box: no picture is taken of it (the
+  element's `picture` is `Never`), and GSK draws it again at the scale it is shown at,
+  so a vector drawing (or a cairo node, as `springs` draws its boxes with the same
+  cairo calls as the canvas) stays sharp as it grows. The sketch said "a picture".
+  **Without a drawing the box is a place**: the other end's content flies into it
+  (and out of it). **Deviation from "the content on the way is the larger end's"**:
+  that holds when both ends have content; an end without any (a place) gives the
+  other end's.
+- **`element-hidden` is emitted while the layer draws**, before it draws its content
+  (where the layer tells its elements that they start or stop flying, after layout).
+  **Deviation from "signals never from inside a snapshot"**: emitted from the update
+  phase, the canvas would draw the item once more in the first frame of the flight, or
+  leave it out of the frame in which it lands. Told here, it queues its draw and is
+  drawn without (or with) the item in the same frame; the tours check "never twice,
+  never missing" on every painted frame. The docs say so: queue a draw in the handler
+  and nothing else.
+- **Coordinates and direction are the widget's.** The rect is where the widget draws
+  the item; the layer doesn't mirror it for right to left (the canvas lays itself
+  out). A container transform's look and `scale-xalign` follow the widget's direction.
+- **Updates.** `update` stores the new rect and drawing; the layer draws again only
+  when the box is in flight (a canvas that moves its items in every frame costs it
+  nothing otherwise: measured, below).
+- **Focus and accessibility.** As for list rows, the layer doesn't move the keyboard
+  focus; `AdwNavigationView` gives it back to the canvas on the way back (the tour
+  checks it after every return, turned around included). Canvas items aren't
+  accessible objects of their own (that is the app's); the demo labels the canvas,
+  describes what a click does, and opens a box with its number key.
+- **Tests.** `gtk-smth/tests/shared_canvas.rs` (6: the canvas as source and as target
+  with `element-hidden` in order and a box moved mid-flight; a box as a container; a
+  box without a drawing as a place; cut off by a scrolled window and dropped
+  mid-flight; interrupted; reduced motion and animations off) and
+  `demos/tests/shared_canvas_nav.rs` (6, on a real `AdwNavigationView`: push and pop in
+  step with the page in every frame, plain and as a container, both directions; the
+  canvas leaves the box out, checked on the pixels; moved while the page was open and
+  on the way back; a push turned around ends at the box; taken away while the page is
+  open; reduced motion and animations off). Demo: `springs` (a click on a box, or its
+  number, opens it into its page; `SMTH_SPRINGS_TOUR`, 27 checks: from and into the box
+  in every frame, the focus back on the canvas, sent elsewhere while open, moving on
+  the way back, opened while moving, zoomed, turned around), passing with GL and Cairo,
+  right to left (both renderers), reduced motion, animations off, and with a busy loop
+  on every core (GL and Cairo, three runs each). `demos/scripts/drive-springs.py`
+  swipes the page back half way and lets go, then all the way, with simulated fingers
+  (12 frame checks: a container transform in every frame, as far open as the page is
+  in, its box the transform's, no frame without the box or with it twice): passes left
+  to right, right to left and with Cairo.
+- **The tour's "no jump" check** compares each frame's box with the container
+  transform's from the box (where it is in that frame) to the page at the flight's
+  openness, and wants the openness to go one way or turn once without a jump. A check
+  of pixel steps between frames (as in the other tours) failed in one or two GL runs
+  of six on a navigation that skipped frames (the page's own steps were as large); the
+  flight was where the transform puts it in every frame.
+- **Budget** (`springs`, a box opened into its page and closed every 700 ms,
+  `SMTH_OPEN_BENCH`, CPU per frame while the page is on its way, interleaved rounds):
+  - *GPU, idle* (seven rounds, two sessions): without shared elements 5.00–5.47 ms;
+    the box as a container −0.11–+0.28 in six rounds, +0.85 in one: **within 0.3**
+    but for one round. `mail` the same day: +0.16–0.37.
+  - *Cairo, idle* (six rounds): 6.39–6.80 ms without, +0.7–1.6 with (**over**). The
+    whole of it is the scrim and the shadow: without them (a trial build) +0.0–0.1.
+    The box's drawing costs nothing measurable (a cairo node, a plain rounded colour,
+    or none: the same).
+  - *A busy loop on every core.* GPU: 55.9–58.7 frames a second without, 58.4–59.6
+    with (kept, +0.2–0.6 ms). Cairo: 45–52 without, 33–40 with (**a miss**, as `mail`
+    the same day: 41–42 without, 29–30 with). Without the scrim and the shadow 40–44.
+  - *A canvas whose boxes move* (`SMTH_CANVAS_BENCH`, the boxes sent somewhere every
+    700 ms, their handles updated in every frame they move, three rounds): GPU
+    −0.16–+0.14 ms, Cairo −0.13–−0.07, Cairo with a busy loop on every core 56.6–58.0
+    frames a second against 56.6–58.4: nothing measurable.
 
 ## Spike results
 

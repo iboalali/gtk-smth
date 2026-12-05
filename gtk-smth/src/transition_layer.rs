@@ -469,6 +469,11 @@ impl TransitionLayer {
     /// starts being drawn by the layer elsewhere (`hidden` is `true`: the widget leaves
     /// it out of its drawing) and when it is the widget's to draw again (`false`, when the
     /// flight has landed or gone). [`SharedBounds::is_hidden`] says the same at any time.
+    ///
+    /// It is emitted while the layer draws, before it draws its content, so the widget
+    /// that is told leaves the item out of the same frame: queue a draw of the widget in
+    /// `f` and nothing else (a change of size or of the widget tree there would only show
+    /// in a frame after this one).
     pub fn connect_element_hidden<F: Fn(&Self, &SharedKey, bool) + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.connect_local("element-hidden", false, move |args| {
             let layer = args[0].get::<TransitionLayer>().expect("the layer");
