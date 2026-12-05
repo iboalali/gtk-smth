@@ -337,7 +337,9 @@ mod imp {
         }
 
         fn unrealize(&self) {
-            self.obj().drop_picture();
+            // (The picture stays: a page that is popped is unrealized, and the same
+            // page shown again draws the same. It is for the renderer that made it.)
+            self.obj().imp().seen.take();
             self.parent_unrealize();
         }
 
@@ -803,8 +805,16 @@ impl SharedElement {
     /// The picture it has of its content, if that is still what `now` (its recording as
     /// of this frame) draws: the same drawing, at the same size and scale.
     pub(crate) fn warm_picture(&self, now: &Content) -> Option<Content> {
-        let scale = self.native()?.surface()?.scale();
-        let taken = self.imp().taken.borrow();
+        let native = self.native()?;
+        let (scale, renderer) = (native.surface()?.scale(), native.renderer());
+        let imp = self.imp();
+        // (One rendered by another renderer, or one that is gone: this window was
+        // realized again, or the element is in another one now.)
+        if imp.taken.borrow().as_ref().is_some_and(|t| t.renderer.upgrade() != renderer) {
+            self.drop_picture();
+            return None;
+        }
+        let taken = imp.taken.borrow();
         let taken = taken.as_ref()?;
         (taken.scale == scale && taken.content.size == now.size && same_drawing(&taken.of, &now.node)).then(|| taken.content.clone())
     }
@@ -825,7 +835,8 @@ impl SharedElement {
         let picture = crate::picture::take(self.upcast_ref(), &child, None, 1.0, Some(picture_seen(size)))?;
         let bytes = picture.bytes;
         let content = Content::of_picture(picture, size);
-        self.imp().taken.replace(Some(Taken { of: now.node.clone(), content: content.clone(), scale, bytes }));
+        let renderer = self.native()?.renderer().map_or_else(glib::WeakRef::new, |r| r.downgrade());
+        self.imp().taken.replace(Some(Taken { of: now.node.clone(), content: content.clone(), scale, renderer, bytes }));
         Some(content)
     }
 
@@ -885,6 +896,8 @@ pub(crate) struct Taken {
     content: Content,
     /// The surface scale it was rendered for.
     scale: f64,
+    /// The renderer that rendered it.
+    renderer: glib::WeakRef<gsk::Renderer>,
     bytes: usize,
 }
 
@@ -893,18 +906,118 @@ pub(crate) struct Taken {
 /// drawing. A recording isn't always that node itself: a widget at an offset in its
 /// parent is recorded as a transform node around it, made anew every time, and a widget
 /// whose node is a container is recorded as a new container of the same children (a
-/// snapshot takes a container node apart when it is appended).
+/// snapshot takes a container node apart when it is appended). And a widget that was
+/// unmapped, or styled again (a state that doesn't change its look), draws anew: new
+/// nodes with the same values (see [`same_drawing_in`]).
 fn same_drawing(a: &gsk::RenderNode, b: &gsk::RenderNode) -> bool {
+    same_drawing_in(a, b, 0)
+}
+
+/// Whether two rectangles are the same.
+fn same_rect(a: &graphene::Rect, b: &graphene::Rect) -> bool {
+    (a.x(), a.y(), a.width(), a.height()) == (b.x(), b.y(), b.width(), b.height())
+}
+
+/// Whether two rounded rectangles are the same.
+fn same_rounded(a: &gsk::RoundedRect, b: &gsk::RoundedRect) -> bool {
+    same_rect(a.bounds(), b.bounds()) && a.corner().iter().zip(b.corner()).all(|(a, b)| (a.width(), a.height()) == (b.width(), b.height()))
+}
+
+/// [`same_drawing`], `depth` nodes down. Two nodes draw the same if they are one node,
+/// or of the same kind with the same values and children that draw the same. Only the
+/// kinds widgets are made of are compared by value; any other kind is the same only as
+/// the same node (another picture is taken then, never a wrong one kept).
+fn same_drawing_in(a: &gsk::RenderNode, b: &gsk::RenderNode, depth: u32) -> bool {
+    use gsk::RenderNodeType as T;
     if a.as_ptr() == b.as_ptr() {
         return true;
     }
-    if let (Some(a), Some(b)) = (a.downcast_ref::<gsk::TransformNode>(), b.downcast_ref::<gsk::TransformNode>()) {
-        return a.transform() == b.transform() && same_drawing(&a.child(), &b.child());
+    if depth > 64 || a.node_type() != b.node_type() || !same_rect(&a.bounds(), &b.bounds()) {
+        return false;
     }
-    if let (Some(a), Some(b)) = (a.downcast_ref::<gsk::ContainerNode>(), b.downcast_ref::<gsk::ContainerNode>()) {
-        return a.n_children() == b.n_children() && (0..a.n_children()).all(|n| a.child(n).as_ptr() == b.child(n).as_ptr());
+    let same = |x: gsk::RenderNode, y: gsk::RenderNode| same_drawing_in(&x, &y, depth + 1);
+    macro_rules! both {
+        ($t:ty) => {
+            (a.downcast_ref::<$t>().expect("its kind"), b.downcast_ref::<$t>().expect("its kind"))
+        };
     }
-    false
+    match a.node_type() {
+        T::ContainerNode => {
+            let (a, b) = both!(gsk::ContainerNode);
+            a.n_children() == b.n_children() && (0..a.n_children()).all(|n| same(a.child(n), b.child(n)))
+        }
+        T::TransformNode => {
+            let (a, b) = both!(gsk::TransformNode);
+            a.transform() == b.transform() && same(a.child(), b.child())
+        }
+        T::ClipNode => {
+            let (a, b) = both!(gsk::ClipNode);
+            same_rect(&a.clip(), &b.clip()) && same(a.child(), b.child())
+        }
+        T::RoundedClipNode => {
+            let (a, b) = both!(gsk::RoundedClipNode);
+            same_rounded(&a.clip(), &b.clip()) && same(a.child(), b.child())
+        }
+        T::OpacityNode => {
+            let (a, b) = both!(gsk::OpacityNode);
+            a.opacity() == b.opacity() && same(a.child(), b.child())
+        }
+        T::DebugNode => {
+            let (a, b) = both!(gsk::DebugNode);
+            same(a.child(), b.child())
+        }
+        T::ShadowNode => {
+            let (a, b) = both!(gsk::ShadowNode);
+            a.n_shadows() == b.n_shadows()
+                && (0..a.n_shadows()).all(|n| {
+                    let (x, y) = (a.shadow(n), b.shadow(n));
+                    x.color() == y.color() && (x.dx(), x.dy(), x.radius()) == (y.dx(), y.dy(), y.radius())
+                })
+                && same(a.child(), b.child())
+        }
+        T::MaskNode => {
+            let (a, b) = both!(gsk::MaskNode);
+            a.mask_mode() == b.mask_mode() && same(a.source(), b.source()) && same(a.mask(), b.mask())
+        }
+        T::ColorNode => {
+            let (a, b) = both!(gsk::ColorNode);
+            a.color() == b.color()
+        }
+        T::BorderNode => {
+            let (a, b) = both!(gsk::BorderNode);
+            same_rounded(&a.outline(), &b.outline()) && a.widths() == b.widths() && a.colors() == b.colors()
+        }
+        T::OutsetShadowNode => {
+            let (a, b) = both!(gsk::OutsetShadowNode);
+            same_rounded(&a.outline(), &b.outline()) && a.color() == b.color() && (a.dx(), a.dy(), a.spread(), a.blur_radius()) == (b.dx(), b.dy(), b.spread(), b.blur_radius())
+        }
+        T::InsetShadowNode => {
+            let (a, b) = both!(gsk::InsetShadowNode);
+            same_rounded(&a.outline(), &b.outline()) && a.color() == b.color() && (a.dx(), a.dy(), a.spread(), a.blur_radius()) == (b.dx(), b.dy(), b.spread(), b.blur_radius())
+        }
+        T::TextureNode => {
+            let (a, b) = both!(gsk::TextureNode);
+            a.texture() == b.texture()
+        }
+        T::TextNode => {
+            let (a, b) = both!(gsk::TextNode);
+            let (p, q) = (a.offset(), b.offset());
+            // (A font is one object for one font, size and options.)
+            a.font() == b.font()
+                && a.color() == b.color()
+                && (p.x(), p.y()) == (q.x(), q.y())
+                && a.has_color_glyphs() == b.has_color_glyphs()
+                && {
+                    let (x, y) = (a.glyphs(), b.glyphs());
+                    x.len() == y.len()
+                        && x.iter().zip(&y).all(|(g, h)| {
+                            let (u, v) = (g.geometry(), h.geometry());
+                            g.glyph() == h.glyph() && (u.width(), u.x_offset(), u.y_offset()) == (v.width(), v.x_offset(), v.y_offset())
+                        })
+                }
+        }
+        _ => false,
+    }
 }
 
 /// Whether `node` draws text anywhere in it (through the nodes widgets are made of).
@@ -967,4 +1080,36 @@ mod tests {
         set.insert(SharedKey::item(&a));
         assert!(set.contains(&SharedKey::item(&a)) && !set.contains(&SharedKey::item(&b)));
     }
+
+    #[test]
+    fn drawings_compare_by_value() {
+        let rect = graphene::Rect::new(0.0, 0.0, 20.0, 10.0);
+        let colour = |r: f32| -> gsk::RenderNode { gsk::ColorNode::new(&gdk::RGBA::new(r, 0.5, 0.5, 1.0), &rect).upcast() };
+        let shadow = |blur: f32| -> gsk::RenderNode {
+            let outline = gsk::RoundedRect::from_rect(rect, 4.0);
+            gsk::OutsetShadowNode::new(&outline, &gdk::RGBA::BLACK, 0.0, 2.0, 0.0, blur).upcast()
+        };
+        let drawing = |r: f32, blur: f32, x: f32| -> gsk::RenderNode {
+            let inner: gsk::RenderNode = gsk::ContainerNode::new(&[shadow(blur), colour(r)]).upcast();
+            let moved = gsk::TransformNode::new(&inner, Some(&gsk::Transform::new().translate(&graphene::Point::new(x, 0.0))));
+            let clipped: gsk::RenderNode = gsk::RoundedClipNode::new(&moved, &gsk::RoundedRect::from_rect(rect, 3.0)).upcast();
+            gsk::OpacityNode::new(&clipped, 0.5).upcast()
+        };
+        // Made twice, the same values: the same drawing.
+        let a = drawing(0.2, 6.0, 1.0);
+        assert!(same_drawing(&a, &a));
+        assert!(same_drawing(&a, &drawing(0.2, 6.0, 1.0)));
+        // Any value that draws otherwise: not.
+        assert!(!same_drawing(&a, &drawing(0.3, 6.0, 1.0)), "another colour");
+        assert!(!same_drawing(&a, &drawing(0.2, 5.0, 1.0)), "another blur");
+        assert!(!same_drawing(&a, &drawing(0.2, 6.0, 2.0)), "moved");
+        let fewer: gsk::RenderNode = gsk::ContainerNode::new(&[colour(0.2)]).upcast();
+        assert!(!same_drawing(&gsk::ContainerNode::new(&[shadow(6.0), colour(0.2)]).upcast(), &fewer), "fewer children");
+        // A kind that isn't compared by value is the same only as itself.
+        let stops = [gsk::ColorStop::new(0.0, gdk::RGBA::BLACK), gsk::ColorStop::new(1.0, gdk::RGBA::WHITE)];
+        let gradient = || -> gsk::RenderNode { gsk::LinearGradientNode::new(&rect, &graphene::Point::new(0.0, 0.0), &graphene::Point::new(20.0, 0.0), &stops).upcast() };
+        let g = gradient();
+        assert!(same_drawing(&g, &g) && !same_drawing(&g, &gradient()));
+    }
+
 }

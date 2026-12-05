@@ -749,12 +749,22 @@ fn pictures_are_kept_while_the_content_is_the_same() {
     assert_eq!(s.takes(), takes, "the same picture: none taken for the way back");
     let (_, hits) = s.layer.shared_picture_counts();
     assert!(hits >= 1, "drawn from the one that was there");
-    // Shown again, the page is drawn again (GTK draws a widget anew when it is mapped):
-    // one picture for that, and again none for the way back.
+    // Shown again, the page is drawn again (GTK draws a widget anew when it is mapped),
+    // to the same render nodes' values: the picture is still good.
     s.fly("detail");
-    assert_eq!(s.takes(), takes + 1, "one for the page shown again");
+    assert_eq!(s.takes(), takes, "none for the page shown again");
     s.fly("grid");
-    assert_eq!(s.takes(), takes + 1);
+    assert_eq!(s.takes(), takes);
+    // Taken out of the window and put back (unrealized, as a navigation view does with
+    // a page it pops): the same.
+    s.stack.remove(&s.hero);
+    frames(&s.layer, 1);
+    assert!(s.hero.has_picture(), "kept while it is out");
+    s.stack.add_named(&s.hero, Some("detail"));
+    frames(&s.layer, 1);
+    s.fly("detail");
+    assert_eq!(s.takes(), takes, "none for the page put back");
+    s.fly("grid");
 
     // The content changes: the picture is out of date, the next flight takes another.
     s.fly("detail");
@@ -798,31 +808,32 @@ fn text_flies_from_a_warm_picture_only() {
     let (pictures, all) = s.fly("grid");
     assert_eq!(pictures, all, "the way back is drawn from it");
     assert_eq!(s.takes(), takes, "and costs none");
-    // Shown again, the page is drawn again: no old picture of it. Live at first, and,
-    // now that the renderer has made pictures before, from a new one taken on the way
-    // once the content has stayed the same for a frame.
+    // Shown again, the page is drawn again, the same: from its picture from the first
+    // frame.
     s.go("detail");
-    assert!(!s.flight().as_picture, "live in the first frame");
+    assert!(s.flight().as_picture, "from its picture in the first frame");
     frames(&s.layer, 3);
-    assert!(s.flight().as_picture, "a picture taken on the way");
-    assert_eq!(s.takes(), takes + 1);
+    assert!(s.flight().as_picture);
+    assert_eq!(s.takes(), takes);
     // It changes in the middle of the flight: live at once (never an old picture),
-    // then from a new one.
+    // then, now that the renderer has made pictures before, from a new one taken on
+    // the way once the content has stayed the same for a frame.
     s.label.set_label("Changed on the way\nand still text");
     frames(&s.layer, 1);
     assert!(!s.flight().as_picture, "the change shows in the next frame, live");
     frames(&s.layer, 3);
     assert!(s.flight().as_picture, "a new picture once it is steady");
-    assert_eq!(s.takes(), takes + 2);
+    assert_eq!(s.takes(), takes + 1);
     wait_for("landed", || s.layer.shared_flights().is_empty());
     frames(&s.layer, 2);
     s.fly("grid");
 
-    // Content that is drawn again in every frame is never worth one.
+    // Content that changes in every frame is never worth one. (Drawn again the same,
+    // it is: a widget drawn anew to the same values draws what its picture shows.)
     let takes = s.takes();
     s.go("detail");
-    for _ in 0..4 {
-        s.label.queue_draw();
+    for n in 0..4 {
+        s.label.set_label(&format!("Frame {n}\nof text that keeps changing"));
         frames(&s.layer, 1);
         assert!(!s.flight().as_picture);
     }
