@@ -303,10 +303,12 @@ fn flights_same_as_plain_with(picture: SharedPicture) {
         let pixels = plain.len() / 4;
         let raw = cheaper.chunks(4).zip(plain.chunks(4)).filter(|(x, y)| x != y).count();
         let (stale, missing) = (strangers(&cheaper, &plain, stride, 8), strangers(&plain, &cheaper, stride, 8));
-        if picture == SharedPicture::Auto && progress < 0.99 {
-            // Content scaled on the way is drawn live either way (no picture of text is
-            // taken before the renderer has made one), and the shadow is the same to
-            // the byte.
+        // (`Auto` flies from a picture when it has taken one by then: taken while
+        // nothing moved, whenever the frames allowed. That case is `Always`'s.)
+        let as_picture = layer.shared_flights()[0].as_picture;
+        if picture == SharedPicture::Auto && !as_picture && progress < 0.99 {
+            // Content scaled on the way and drawn live is drawn the same either way, and
+            // the shadow is the same to the byte.
             assert_eq!(raw, 0, "at {progress}: {raw} of {pixels} pixels differ");
         }
         // Content drawn at its size sits on whole pixels: within a pixel. A picture
