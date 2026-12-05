@@ -560,12 +560,15 @@ struct Sample {
     in_place: bool,
     /// How much of the page the navigation view showed.
     shown: Option<f64>,
+    /// The frame's time (seconds).
+    time: f64,
 }
 
-/// The largest change of the openness from one frame to the next.
-fn largest_step(samples: &[Sample]) -> f64 {
-    let open: Vec<f64> = samples.iter().filter_map(|s| s.flight.map(|f| f.1)).collect();
-    open.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max)
+/// The fastest the openness changed from one frame to the next (per second): a late
+/// frame makes a larger step, not a faster one.
+fn fastest(samples: &[Sample]) -> f64 {
+    let open: Vec<(f64, f64)> = samples.iter().filter_map(|s| s.flight.map(|f| (f.1, s.time))).collect();
+    open.windows(2).filter(|w| w[1].1 > w[0].1).map(|w| (w[1].0 - w[0].0).abs() / (w[1].1 - w[0].1)).fold(0.0, f64::max)
 }
 
 /// The scripted tour: open a message and close it, turn around in the middle, the
@@ -602,11 +605,12 @@ fn script(app: &adw::Application, mail: &Rc<Mail>, path_out: std::path::PathBuf)
     mail.window.connect_realize(move |window| {
         let Some(clock) = window.frame_clock() else { return };
         let (m, s) = (m.clone(), s.clone());
-        clock.connect_after_paint(move |_| {
+        clock.connect_after_paint(move |clock| {
             let Some(open) = m.open.get() else { return };
             let (small, page) = m.ends(open);
             let shows = |e: &SharedElement| e.is_mapped() && !e.is_hidden_in_place();
-            s.borrow_mut().push(Sample { flight: m.flight().map(|f| (f.rect, f.openness, f.bounds)), in_place: shows(small) || shows(page), shown: m.page_shown().filter(|_| m.pages_busy()) });
+            let time = clock.frame_time() as f64 / 1e6;
+            s.borrow_mut().push(Sample { time, flight: m.flight().map(|f| (f.rect, f.openness, f.bounds)), in_place: shows(small) || shows(page), shown: m.page_shown().filter(|_| m.pages_busy()) });
         });
     });
     // The small end's and the page's resting places, measured when each is shown.
@@ -788,16 +792,18 @@ fn script(app: &adw::Application, mail: &Rc<Mail>, path_out: std::path::PathBuf)
         }
         let s = s.borrow();
         let at = at.get().clamp(1, s.len());
-        let before = largest_step(&s[..at]);
-        let after = largest_step(&s[at - 1..]);
-        let widest = s.iter().filter_map(|s| s.flight.map(|f| f.1)).fold(0.0, f64::max);
-        // (It goes on at its speed for a moment. With frames as slow as software
-        // rendering's, one step from where the tour turned it around can be all the
-        // way open: then it closes from there, and that is all.)
-        let at_turn = s[..at].iter().rev().find_map(|s| s.flight.map(|f| f.1)).unwrap_or(0.0);
-        let ok = after < 1.5 * before + 0.05 && (widest < 0.98 || at_turn + 1.5 * before > 0.9);
+        // (It goes on at its speed for a moment, then closes. So the frame after the
+        // turn is no further from the one before it than that speed takes it, and
+        // nothing later is faster than the way there and the page's own transition
+        // together. Speeds, not steps: a frame at the turn that takes long makes a
+        // long step.)
+        let before = fastest(&s[..at]);
+        let after = fastest(&s[at - 1..]);
+        let flown: Vec<(f64, f64)> = s[at - 1..].iter().filter_map(|s| s.flight.map(|f| (f.1, s.time))).take(2).collect();
+        let turn = flown.windows(2).map(|w| ((w[1].0 - w[0].0).abs(), w[1].1 - w[0].1)).next();
+        let ok = turn.is_none_or(|(step, time)| step <= 1.5 * before * time + 0.05) && after < 2.0 * before + 12.0;
         if !ok {
-            println!("  steps up to {before:.3} before the turn, {after:.3} after; {at_turn:.3} open at the turn, up to {widest:.3}");
+            println!("  up to {before:.2} of the way a second before the turn, {after:.2} after; the turn: {turn:?}");
         }
         t.report("turned around: the look goes on from where it was, no jump", ok);
     });
