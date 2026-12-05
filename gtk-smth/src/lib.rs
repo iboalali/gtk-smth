@@ -31,7 +31,9 @@
 //!   title) with a key; after [`TransitionLayer::begin_transition`] and a change of what
 //!   is shown (another `GtkStack` page, say), every element flies from where its key was
 //!   to where it is now, above everything, on one progress ([`SharedTransition`]) that
-//!   can be interrupted, sought by a gesture, finished or cancelled.
+//!   can be interrupted, sought by a gesture, finished or cancelled. With
+//!   [`TransitionLayer::set_navigation_view`] the elements follow libadwaita's
+//!   `AdwNavigationView` by themselves: pushes, pops and swipes back.
 //! - [`ListAnimator`] animates a stock `GtkListView` or `GtkGridView` from outside, for
 //!   long lists: GTK keeps virtualizing, recycling, scrolling, selecting and the
 //!   accessibility tree; rows glide to their new places after a model change, new ones
@@ -248,7 +250,7 @@ pub mod subclass {
 #[doc(hidden)]
 pub mod __private {
     pub use crate::layouts::{Config, SizeRange, compute, PADDING, ROW_HEIGHT, SPACING};
-    pub use crate::shared::FlightInfo;
+    pub use crate::shared::{FlightInfo, set_nav_blind};
 
     /// Turns the frame-pacing guard of [`AnimationClock`](crate::motion::AnimationClock)
     /// off (or on again) for every animation, to show what it prevents.

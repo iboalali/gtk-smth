@@ -175,6 +175,12 @@ mod imp {
         /// (by default the source leaves a hole).
         #[property(get, set = Self::set_keep_source_visible, explicit_notify)]
         pub(super) keep_source_visible: Cell<bool>,
+        /// On a navigation page that slides in or out (the layer's `navigation-view`):
+        /// fly to and from where the element is on the sliding page, instead of its
+        /// resting place on the page (the default: the direct path, while the pages
+        /// slide under it).
+        #[property(get, set = Self::set_ride_page, explicit_notify)]
+        pub(super) ride_page: Cell<bool>,
         /// The layer it is registered with (while mapped), and under which key.
         pub(super) layer: glib::WeakRef<TransitionLayer>,
         pub(super) registered: RefCell<Option<SharedKey>>,
@@ -196,6 +202,7 @@ mod imp {
                 as_picture: Cell::new(false),
                 postponed: Cell::new(false),
                 keep_source_visible: Cell::new(false),
+                ride_page: Cell::new(false),
                 layer: glib::WeakRef::new(),
                 registered: RefCell::default(),
                 hidden: Cell::new(false),
@@ -327,6 +334,12 @@ mod imp {
             let value = value.clamp(0.0, 1.0);
             if self.scale_yalign.replace(value) != value {
                 self.obj().notify_scale_yalign();
+            }
+        }
+
+        fn set_ride_page(&self, value: bool) {
+            if self.ride_page.replace(value) != value {
+                self.obj().notify_ride_page();
             }
         }
 

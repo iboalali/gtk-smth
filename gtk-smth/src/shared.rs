@@ -18,6 +18,12 @@
 //!    its own widget (its render node as GTK keeps it; nothing is drawn twice) and drawn
 //!    in the flight's box.
 //!
+//! **Following a navigation view.** With the layer's `navigation-view` set, step 1 first
+//! looks at the view ([`nav_frame`]): while two of its pages are mapped it is in a
+//! transition (a push, a pop or a swipe), and the upper page's offset from its resting
+//! place, read after layout, is this frame's progress. Keys with an element on both
+//! pages fly between them on that progress; see [`Nav`].
+//!
 //! **Where a flight is drawn.** `box = lerp(source, target, progress) + carry`. The
 //! source and target boxes are measured every frame while their elements are there (a
 //! target still sliding in, a list scrolling); the progress comes from the transition
@@ -78,6 +84,8 @@ enum Driver {
     Running(Channel),
     /// The app sets it ([`SharedTransition::seek`]).
     Seek(f64),
+    /// Read every frame from the navigation view it follows.
+    Followed(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +139,8 @@ mod imp {
         pub(super) keys: RefCell<Vec<SharedKey>>,
         /// When it began (monotonic µs), for the postpone timeout.
         pub(super) begun: Cell<i64>,
+        /// It follows a navigation view's own transition.
+        pub(super) followed: Cell<bool>,
     }
 
     impl Default for SharedTransition {
@@ -148,6 +158,7 @@ mod imp {
                 interrupted: RefCell::default(),
                 keys: RefCell::default(),
                 begun: Cell::new(0),
+                followed: Cell::new(false),
             }
         }
     }
@@ -218,7 +229,7 @@ impl SharedTransition {
     /// fingers), as libadwaita's swipes do.
     pub fn seek(&self, progress: f64) {
         let imp = self.imp();
-        if imp.phase.get() == Phase::Finished {
+        if imp.phase.get() == Phase::Finished || imp.followed.get() {
             return;
         }
         imp.sought.set(true);
@@ -233,7 +244,7 @@ impl SharedTransition {
     /// speed now, per second (the gesture's; 0 if unknown).
     pub fn finish(&self, commit: bool, velocity: f64) {
         let imp = self.imp();
-        if imp.phase.get() == Phase::Finished {
+        if imp.phase.get() == Phase::Finished || imp.followed.get() {
             return;
         }
         let Some(layer) = imp.layer.upgrade() else { return };
@@ -249,7 +260,7 @@ impl SharedTransition {
     /// End it now where it is heading: every element lands in the next frame.
     pub fn skip(&self) {
         let imp = self.imp();
-        if imp.phase.get() == Phase::Finished {
+        if imp.phase.get() == Phase::Finished || imp.followed.get() {
             return;
         }
         let target = if imp.committed.get() { UNITS } else { 0.0 };
@@ -266,6 +277,13 @@ impl SharedTransition {
             Some(layer) => self.progress_at(layer.imp().shared.borrow().clock.now()),
             None => 1.0,
         }
+    }
+
+    /// Whether it follows a navigation view's own transition (the layer's
+    /// `navigation-view`): a push, a pop or a swipe. Its progress is the view's, so
+    /// [`seek`](Self::seek), [`finish`](Self::finish) and [`skip`](Self::skip) do nothing.
+    pub fn follows_navigation(&self) -> bool {
+        self.imp().followed.get()
     }
 
     /// Whether it has ended.
@@ -293,11 +311,11 @@ impl SharedTransition {
         match &*self.imp().driver.borrow() {
             Driver::Auto => 0.0,
             Driver::Running(c) => c.value(now) / UNITS,
-            Driver::Seek(p) => *p,
+            Driver::Seek(p) | Driver::Followed(p) => *p,
         }
     }
 
-    /// Whether the progress has arrived by itself (a sought one never has).
+    /// Whether the progress has arrived by itself (a sought or followed one never has).
     fn settled_at(&self, now: f64) -> bool {
         match &*self.imp().driver.borrow() {
             Driver::Running(c) => c.is_settled(now),
@@ -321,11 +339,39 @@ struct End {
     spec: ResizeSpec,
     /// Still measured and recorded from its element (otherwise what was captured stays).
     live: bool,
+    /// The navigation page it is on and that page's view: its box is its resting place,
+    /// with the page's slide taken out (unless the element rides its page).
+    page: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>,
+}
+
+/// How far `page` is drawn from its resting place in `view` (a navigation view slides
+/// its pages with an allocation transform).
+fn page_offset(page: &gtk::Widget, view: &gtk::Widget) -> (f64, f64) {
+    page.compute_point(view, &graphene::Point::zero()).map_or((0.0, 0.0), |p| (p.x() as f64, p.y() as f64))
 }
 
 impl End {
     fn of(element: &SharedElement, rect: Rect) -> Self {
-        End { element: element.downgrade(), rect, content: None, spec: element.resize_spec(), live: true }
+        End { element: element.downgrade(), rect, content: None, spec: element.resize_spec(), live: true, page: None }
+    }
+
+    /// An element on a navigation page, measured now.
+    fn on_page(element: &SharedElement, layer: &TransitionLayer, page: &gtk::Widget, view: &gtk::Widget) -> Option<Self> {
+        let mut end = End::of(element, element.bounds_in(layer)?);
+        end.page = Some((page.downgrade(), view.downgrade()));
+        end.rect = end.at_rest(element, end.rect);
+        Some(end)
+    }
+
+    /// `rect` (measured now) without its page's slide.
+    fn at_rest(&self, element: &SharedElement, rect: Rect) -> Rect {
+        match self.page.as_ref().and_then(|(page, view)| Some((page.upgrade()?, view.upgrade()?))) {
+            Some((page, view)) if !element.ride_page() => {
+                let (dx, dy) = page_offset(&page, &view);
+                Rect::new(rect.x - dx, rect.y - dy, rect.w, rect.h)
+            }
+            _ => rect,
+        }
     }
 
     /// Measure it again if its element is still there with this key.
@@ -335,7 +381,7 @@ impl End {
         }
         match self.element.upgrade().filter(|e| e.shared_key().as_ref() == Some(key)).and_then(|e| e.bounds_in(layer).map(|r| (e, r))) {
             Some((element, rect)) => {
-                self.rect = rect;
+                self.rect = self.at_rest(&element, rect);
                 self.spec = element.resize_spec();
             }
             None => self.live = false,
@@ -449,6 +495,148 @@ pub(crate) struct Shared {
     tick: Option<gtk::TickCallbackId>,
     events: Vec<Event>,
     flush_scheduled: bool,
+    /// Counts changes of the registry (an element registered or gone).
+    generation: u64,
+    pub(crate) nav: Nav,
+}
+
+/// Following a navigation view (`AdwNavigationView`, found by its type name: the library
+/// doesn't link libadwaita).
+///
+/// The view has no public progress. What it has: during a push, a pop or a swipe both
+/// pages are mapped children of the view, the lower one first; the upper one is slid
+/// with an allocation transform, from the view's width (pushed: in from the edge) to 0,
+/// or the other way (popped, swiped back). So in the layer's snapshot `1 − |offset| /
+/// width` of the upper page is how much of it is in, this frame: 0 → 1 for a push, 1 → 0
+/// for a pop, wherever the fingers are for a swipe. One page left means it is over, and
+/// which page says how it ended.
+///
+/// When the view turns a transition around (a pop in the middle of a push), libadwaita
+/// finishes the running animation at once and starts the new one from its end: the page
+/// jumps. The elements don't: when the view's visible page changes and the progress
+/// isn't where the element was heading, the element goes on from where it was drawn,
+/// with its speed (the flight's carry), and meets the page's progress again within the
+/// transition. A swipe that is let go changes the visible page too, but the page carries
+/// on from under the fingers, and so does the element.
+#[derive(Default)]
+pub(crate) struct Nav {
+    /// The widget the app named, and the navigation view found at or under it.
+    widget: glib::WeakRef<gtk::Widget>,
+    view: glib::WeakRef<gtk::Widget>,
+    /// The page that was shown when nothing moved last.
+    current: glib::WeakRef<gtk::Widget>,
+    run: Option<NavRun>,
+}
+
+/// One transition of the navigation view being followed.
+struct NavRun {
+    lower: gtk::Widget,
+    upper: gtk::Widget,
+    /// Towards the upper page (a push): the progress is how much of it is in. Otherwise
+    /// (a pop, a swipe back) how much of it is out.
+    to_upper: bool,
+    transition: SharedTransition,
+    /// When it was first seen (the clock's time).
+    since: f64,
+    /// The upper page has been seen away from its resting place.
+    seen_offset: bool,
+    /// The pages don't slide (the self-check): the progress runs on its own curve.
+    own: bool,
+    /// The registry as it was when the keys were last paired.
+    generation: Option<u64>,
+    /// The view's visible page as last seen.
+    visible: Option<gtk::Widget>,
+}
+
+thread_local! {
+    /// A test's stand-in for a navigation view that doesn't slide its pages.
+    static NAV_BLIND: Cell<bool> = const { Cell::new(false) };
+}
+
+/// For tests: follow navigation views as if they never slid their pages (what the
+/// self-check is for).
+#[doc(hidden)]
+pub fn set_nav_blind(on: bool) {
+    NAV_BLIND.set(on);
+}
+
+/// How long a navigation transition may show no slide before the elements stop waiting
+/// for one and run on their own curve (seconds).
+const NAV_SELF_CHECK: f64 = 0.12;
+
+fn type_named(name: &str) -> Option<glib::Type> {
+    glib::Type::from_name(name)
+}
+
+/// The mapped pages of a navigation view, in drawing order (the upper one last).
+fn nav_pages(view: &gtk::Widget) -> Vec<gtk::Widget> {
+    let Some(page_type) = type_named("AdwNavigationPage") else { return Vec::new() };
+    let mut pages = Vec::new();
+    let mut child = view.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        if c.type_().is_a(page_type) && c.is_mapped() {
+            pages.push(c);
+        }
+    }
+    pages
+}
+
+impl Nav {
+    pub(crate) fn set_widget(&mut self, widget: Option<&gtk::Widget>) {
+        self.widget.set(widget);
+        self.view.set(None);
+        self.current.set(None);
+    }
+
+    pub(crate) fn widget(&self) -> Option<gtk::Widget> {
+        self.widget.upgrade()
+    }
+
+    /// The navigation view to follow: the widget itself, or one just under it (a
+    /// collapsed `AdwNavigationSplitView` keeps its pages in a navigation view of its
+    /// own).
+    fn view(&mut self) -> Option<gtk::Widget> {
+        let widget = self.widget.upgrade()?;
+        let view_type = type_named("AdwNavigationView")?;
+        if widget.type_().is_a(view_type) {
+            return Some(widget);
+        }
+        if let Some(view) = self.view.upgrade()
+            && view.is_mapped()
+            && view.is_ancestor(&widget)
+        {
+            return Some(view);
+        }
+        // Not through pages: what a page holds is the app's.
+        fn find(widget: &gtk::Widget, view_type: glib::Type, depth: u32) -> Option<gtk::Widget> {
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                if !c.is_mapped() {
+                    continue;
+                }
+                if c.type_().is_a(view_type) {
+                    return Some(c);
+                }
+                if depth > 0
+                    && type_named("AdwNavigationPage").is_none_or(|t| !c.type_().is_a(t))
+                    && let Some(found) = find(&c, view_type, depth - 1)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let found = find(&widget, view_type, 2);
+        self.view.set(found.as_ref());
+        found
+    }
+
+    /// Whether the view shows two pages now: a transition to follow.
+    fn in_transition(&mut self) -> bool {
+        self.view().is_some_and(|view| nav_pages(&view).len() >= 2)
+    }
 }
 
 impl Shared {
@@ -456,9 +644,11 @@ impl Shared {
         let list = self.elements.entry(key.clone()).or_default();
         list.retain(|e| e.upgrade().is_some_and(|e| &e != element));
         list.push(element.downgrade());
+        self.generation += 1;
     }
 
     pub(crate) fn unregister(&mut self, key: &SharedKey, element: &SharedElement) {
+        self.generation += 1;
         if let Some(list) = self.elements.get_mut(key) {
             list.retain(|e| e.upgrade().is_some_and(|e| &e != element));
             if list.is_empty() {
@@ -474,6 +664,16 @@ impl Shared {
 
     fn is_idle(&self) -> bool {
         self.transitions.is_empty() && self.flights.is_empty()
+    }
+
+    /// Every flight of `transition` goes on from where it is drawn, with its speed (what
+    /// drives its progress changed).
+    fn rebase(&mut self, transition: &SharedTransition) {
+        for flight in self.flights.iter_mut().filter(|f| &f.transition == transition && f.stage == Stage::Flying) {
+            if let Some((drawn, _)) = flight.drawn {
+                flight.adopt = Some((drawn, flight.velocity()));
+            }
+        }
     }
 
     fn drop_carries(&mut self, transition: &SharedTransition) {
@@ -706,7 +906,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             let leaving = old.target.upgrade();
             let target = there.iter().filter(incoming).find(|e| Some(*e) != leaving.as_ref()).cloned();
             let rect = before.iter().find(|c| c.element.upgrade() == leaving && leaving.is_some()).map_or(old.target_rect, |c| c.rect);
-            let source = End { element: old.target.clone(), rect, content: old.content.clone(), spec: old.spec, live: false };
+            let source = End { element: old.target.clone(), rect, content: old.content.clone(), spec: old.spec, live: false, page: None };
             (Some(source), Some((old.drawn, old.velocity)), target)
         } else {
             let gone = |c: &&&Capture| c.element.upgrade().is_none_or(|e| !there.contains(&e) || is_outgoing(&e, layer));
@@ -728,7 +928,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                 // Still shown (a stack's own transition keeps the old page mapped):
                 // measured on. What was captured is its content from then on otherwise.
                 let live = c.element.upgrade().is_some_and(|e| e.is_placed());
-                End { element: c.element.clone(), rect: c.rect, content: c.content.clone(), spec: c.spec, live }
+                End { element: c.element.clone(), rect: c.rect, content: c.content.clone(), spec: c.spec, live, page: None }
             });
             (source, None, target)
         };
@@ -783,12 +983,33 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
 /// The first step of the layer's snapshot (see the module docs).
 pub(crate) fn frame(layer: &TransitionLayer) {
     let imp = layer.imp();
-    if imp.shared.borrow().is_idle() {
-        return;
+    let following = {
+        let mut shared = imp.shared.borrow_mut();
+        let following = shared.nav.run.is_some() || (shared.nav.widget.upgrade().is_some() && shared.nav.in_transition());
+        if !following {
+            // The page that rests now is where the next navigation starts from.
+            if shared.nav.widget.upgrade().is_some()
+                && let Some(view) = shared.nav.view()
+            {
+                let page = nav_pages(&view).pop();
+                shared.nav.current.set(page.as_ref());
+            }
+            if shared.is_idle() {
+                return;
+            }
+        }
+        following
+    };
+    if following {
+        // Time has to run from this frame on (it is the first to show the navigation).
+        layer.ensure_shared_tick(true);
     }
     let mut guard = imp.shared.borrow_mut();
     let shared = &mut *guard;
     let now = shared.clock.now();
+    if following {
+        nav_frame(shared, layer, now);
+    }
     let pending: Vec<SharedTransition> = shared.transitions.iter().filter(|t| t.imp().phase.get() == Phase::Capturing).cloned().collect();
     for transition in &pending {
         resolve(shared, layer, transition, now);
@@ -855,6 +1076,221 @@ pub(crate) fn frame(layer: &TransitionLayer) {
     }
 }
 
+/// Follow the navigation view for one frame: begin a transition when two of its pages
+/// are shown, set its progress from the upper page's offset, end it when one is left.
+fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
+    let Some(view) = shared.nav.view() else {
+        if let Some(run) = shared.nav.run.take() {
+            nav_end(shared, run, None, now);
+        }
+        return;
+    };
+    let mut pages = nav_pages(&view);
+    if pages.len() < 2 {
+        let remaining = pages.pop();
+        if let Some(run) = shared.nav.run.take() {
+            nav_end(shared, run, remaining.as_ref(), now);
+        }
+        shared.nav.current.set(remaining.as_ref());
+        return;
+    }
+    let upper = pages.pop().expect("two pages");
+    let lower = pages.pop().expect("two pages");
+    let width = (view.width() as f64).max(1.0);
+    let offset = if NAV_BLIND.get() { 0.0 } else { page_offset(&upper, &view).0 };
+    // How much of the upper page is in.
+    let shown = (1.0 - offset.abs() / width).clamp(0.0, 1.0);
+    let level = motion::level(layer);
+    let visible = view.find_property("visible-page").and_then(|_| view.property::<Option<gtk::Widget>>("visible-page"));
+    let mut run = shared.nav.run.take();
+    if run.as_ref().is_some_and(|r| r.lower != lower || r.upper != upper)
+        && let Some(old) = run.take()
+    {
+        nav_interrupted(shared, old, now);
+    }
+    if run.is_none() {
+        // With reduced motion libadwaita crossfades its pages (nothing slides, and the
+        // elements fade with their pages); with animations off it switches at once.
+        // Only a swipe moves then, with the fingers: that is followed.
+        if level != MotionLevel::Full && offset == 0.0 {
+            return;
+        }
+        // A push shows the upper page: it is the visible page and wasn't there before.
+        // (A swipe back starts with the upper page visible too, but it was the page.)
+        let to_upper = visible.as_ref() == Some(&upper)
+            && match shared.nav.current.upgrade() {
+                Some(current) => current != upper,
+                None => shown < 0.5,
+            };
+        let transition = SharedTransition::new(layer, level);
+        let imp = transition.imp();
+        imp.followed.set(true);
+        // It follows the pages (and the fingers on them): it moves at any motion level.
+        imp.sought.set(true);
+        imp.phase.set(Phase::Running);
+        imp.keys.replace(Vec::new());
+        shared.transitions.push(transition.clone());
+        shared.events.push(Event::Started(transition.clone()));
+        shared.clock.started();
+        run = Some(NavRun { lower, upper, to_upper, transition, since: now, seen_offset: false, own: false, generation: None, visible: visible.clone() });
+    }
+    let mut run = run.expect("a run");
+    // (A page that hasn't been seen anywhere but in its place says nothing yet: a push
+    // starts with the page out at the edge, so this isn't one that slides. The
+    // elements stay at their sources until the self-check below gives up waiting.)
+    let progress = if !run.seen_offset && offset == 0.0 {
+        0.0
+    } else if run.to_upper {
+        shown
+    } else {
+        1.0 - shown
+    };
+    if run.visible != visible {
+        run.visible = visible;
+        // The view turned around: its page may have jumped (see `Nav`). An element
+        // that isn't where the page's progress would put it now goes on from where it
+        // was, with its speed.
+        for flight in shared.flights.iter_mut().filter(|f| f.transition == run.transition && f.stage == Stage::Flying) {
+            let (Some((drawn, at)), Some(target)) = (flight.drawn, flight.target.as_ref()) else { continue };
+            let velocity = flight.velocity();
+            let dt = (now - at).max(0.0);
+            let step = Rect::new(velocity[0] * dt, velocity[1] * dt, velocity[2] * dt, velocity[3] * dt);
+            let expected = plus(drawn, step);
+            let jump = minus(lerp(flight.source.rect, target.rect, progress), expected);
+            let largest = |r: Rect| r.x.abs().max(r.y.abs()).max(r.w.abs()).max(r.h.abs());
+            if largest(jump) > 6.0 + 0.5 * largest(step) {
+                flight.adopt = Some((expected, velocity));
+            }
+        }
+    }
+    if offset != 0.0 {
+        run.seen_offset = true;
+        if std::mem::take(&mut run.own) {
+            // The pages slide after all: back to following them, from where it is.
+            shared.rebase(&run.transition);
+        }
+    } else if !run.seen_offset && !run.own && now - run.since > NAV_SELF_CHECK {
+        // The self-check: two pages, and nothing slides (a libadwaita that animates its
+        // pages another way). The elements go on their own curve.
+        run.own = true;
+        let curve = run.transition.curve();
+        run.transition.imp().driver.replace(Driver::Running(Channel::moving(curve, now, UNITS, 0.0, 0.0)));
+    }
+    if !run.own {
+        run.transition.imp().driver.replace(Driver::Followed(progress));
+    }
+    if run.generation != Some(shared.generation) {
+        run.generation = Some(shared.generation);
+        nav_pair(shared, layer, &run, &view);
+    }
+    shared.nav.run = Some(run);
+}
+
+/// Pair the keys that have an element on both pages of `run` and don't fly yet.
+fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &NavRun, view: &gtk::Widget) {
+    let mut pairs = Vec::new();
+    for (key, list) in &shared.elements {
+        // Keys of an app's own transition are its own; keys this run flies stay.
+        if shared.flights.iter().any(|f| &f.key == key && (!f.transition.imp().followed.get() || f.transition == run.transition)) {
+            continue;
+        }
+        let on = |page: &gtk::Widget| list.iter().filter_map(|e| e.upgrade()).find(|e| e.is_mapped() && e.is_ancestor(page));
+        if let (Some(low), Some(up)) = (on(&run.lower), on(&run.upper)) {
+            pairs.push((key.clone(), low, up));
+        }
+    }
+    for (key, low, up) in pairs {
+        let ((source, source_page), (target, target_page)) = if run.to_upper { ((low, &run.lower), (up, &run.upper)) } else { ((up, &run.upper), (low, &run.lower)) };
+        let Some(source) = End::on_page(&source, layer, source_page, view) else { continue };
+        // A target that isn't laid out yet is waited for (measured when it takes off).
+        let mut target_end = End::of(&target, source.rect);
+        target_end.page = Some((target_page.downgrade(), view.downgrade()));
+        // A flight of the transition before (the view went on to another page): the
+        // element carries on from where it is drawn.
+        let adopt = shared.take_flight(&key).map(|old| {
+            // (The transition it is taken from didn't get this element to its target.)
+            old.transition.imp().committed.set(false);
+            (old.drawn.map_or(old.source.rect, |(r, _)| r), old.velocity())
+        });
+        let flight = Flight {
+            key: key.clone(),
+            transition: run.transition.clone(),
+            source,
+            target: Some(target_end),
+            stage: Stage::Waiting,
+            crossfade: false,
+            adopt,
+            carry: None,
+            drawn: None,
+            before: None,
+            progress: 0.0,
+            content_from_target: true,
+            picture: None,
+            last_content: None,
+        };
+        flight.hold();
+        shared.flights.push(flight);
+        run.transition.imp().keys.borrow_mut().push(key);
+    }
+}
+
+/// The view shows one page again (`remaining`): the transition is over, at its targets
+/// if that is the page it was heading for.
+fn nav_end(shared: &mut Shared, run: NavRun, remaining: Option<&gtk::Widget>, now: f64) {
+    let target_page = if run.to_upper { &run.upper } else { &run.lower };
+    let committed = remaining == Some(target_page);
+    let imp = run.transition.imp();
+    imp.committed.set(committed);
+    let _ = now;
+    if !(run.own && committed) {
+        imp.driver.replace(Driver::Running(Channel::at_rest(if committed { UNITS } else { 0.0 })));
+    }
+    if !committed {
+        // Back where it started: what still waited for its target has nowhere to go.
+        shared.flights.retain(|f| {
+            let waiting = f.transition == run.transition && f.stage == Stage::Waiting;
+            if waiting {
+                f.release();
+            }
+            !waiting
+        });
+    }
+}
+
+/// The view went on to other pages in the middle of `run`: its elements finish by
+/// themselves, towards the end whose page is still shown (the new run takes over the
+/// keys it shares).
+fn nav_interrupted(shared: &mut Shared, run: NavRun, now: f64) {
+    let (target_page, source_page) = if run.to_upper { (&run.upper, &run.lower) } else { (&run.lower, &run.upper) };
+    let imp = run.transition.imp();
+    let progress = run.transition.progress_at(now);
+    let towards = if target_page.is_mapped() {
+        Some(true)
+    } else if source_page.is_mapped() {
+        Some(false)
+    } else {
+        None
+    };
+    match towards {
+        Some(commit) => {
+            imp.committed.set(commit);
+            let curve = run.transition.curve();
+            imp.driver.replace(Driver::Running(Channel::moving(curve, now, if commit { UNITS } else { 0.0 }, progress * UNITS, 0.0)));
+            shared.rebase(&run.transition);
+        }
+        None => {
+            imp.committed.set(false);
+            shared.flights.retain(|f| {
+                let gone = f.transition == run.transition;
+                if gone {
+                    f.release();
+                }
+                !gone
+            });
+        }
+    }
+}
+
 /// A waiting flight starts to move: its target is there and laid out.
 fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
     let Some(target) = flight.target.as_mut() else { return };
@@ -865,8 +1301,10 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
     // One content is drawn on the way: the larger end's, so nothing is scaled up.
     let area = |r: Rect| r.w * r.h;
     flight.content_from_target = area(target.rect) >= area(flight.source.rect);
-    // Held at the source until now: it catches up from there.
-    if flight.adopt.is_none() {
+    // Held at the source until now: it catches up from there. (Not when it follows a
+    // navigation view and takes off in the first frame: the view's first frame is
+    // already a step in, and the element is in step with the page from the start.)
+    if flight.adopt.is_none() && (flight.drawn.is_some() || !flight.transition.imp().followed.get()) {
         flight.adopt = Some((flight.drawn.map_or(flight.source.rect, |(r, _)| r), [0.0; 4]));
     }
     let content_end = if flight.content_from_target { flight.target.as_ref() } else { Some(&flight.source) };
@@ -1047,6 +1485,7 @@ pub(crate) fn stop(layer: &TransitionLayer) {
         for flight in shared.flights.drain(..) {
             flight.release();
         }
+        shared.nav.run = None;
         let transitions = std::mem::take(&mut shared.transitions);
         for t in &transitions {
             shared.finished(t, None);

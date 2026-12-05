@@ -74,6 +74,10 @@ mod imp {
                         .blurb("The content: usually all of a window's content")
                         .explicit_notify()
                         .build(),
+                    glib::ParamSpecObject::builder::<gtk::Widget>("navigation-view")
+                        .blurb("The AdwNavigationView (or AdwNavigationSplitView) whose page transitions shared elements follow")
+                        .explicit_notify()
+                        .build(),
                     glib::ParamSpecUInt::builder("postpone-timeout")
                         .blurb("How long a shared element transition waits for a target that isn't ready, in ms")
                         .default_value(DEFAULT_POSTPONE_TIMEOUT)
@@ -99,6 +103,7 @@ mod imp {
         fn set_property(&self, _id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
             match pspec.name() {
                 "child" => self.set_child(value.get().expect("a widget")),
+                "navigation-view" => self.obj().set_navigation_view(value.get::<Option<gtk::Widget>>().expect("a widget").as_ref()),
                 "postpone-timeout" => self.obj().set_postpone_timeout(value.get().expect("a number")),
                 _ => unimplemented!(),
             }
@@ -107,6 +112,7 @@ mod imp {
         fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
             match pspec.name() {
                 "child" => self.child.borrow().to_value(),
+                "navigation-view" => self.shared.borrow().nav.widget().to_value(),
                 "postpone-timeout" => self.postpone_timeout.get().to_value(),
                 _ => unimplemented!(),
             }
@@ -281,6 +287,48 @@ impl TransitionLayer {
     /// most for the `postpone-timeout`; then it fades out there.
     pub fn begin_transition_for<K: Into<SharedKey>>(&self, keys: impl IntoIterator<Item = K>) -> SharedTransition {
         shared::begin(self, Some(keys.into_iter().map(Into::into).collect()))
+    }
+
+    /// Follow a navigation view: libadwaita's `AdwNavigationView`, or an
+    /// `AdwNavigationSplitView` (whose pages are in a navigation view of its own while it
+    /// is collapsed), somewhere under this layer. Nothing else is needed then: when the
+    /// view pushes or pops a page, or a page is swiped back, every key with a
+    /// [`SharedElement`](crate::SharedElement) on both pages flies from one to the
+    /// other, on the view's own progress: in step with the page sliding in, following
+    /// the fingers of a swipe, back to where it was if the swipe is let go early, and
+    /// turning around with the view when a pop interrupts a push.
+    ///
+    /// By default an element flies between its resting places on the two pages (the
+    /// pages slide under it); [`ride-page`](crate::SharedElement::set_ride_page) makes
+    /// it go to where it is on the sliding page instead. A target that is
+    /// [`postponed`](crate::SharedElement::set_postponed) can't hold the view back: the
+    /// element waits at its source, above the pages, and catches up when the target is
+    /// ready (or after the [`postpone-timeout`](Self::set_postpone_timeout)).
+    ///
+    /// With reduced motion libadwaita crossfades its pages, and the elements fade with
+    /// them, in place; a swipe still slides with the fingers and is followed. With
+    /// animations off there is nothing between the pages. To fly then, or across a view
+    /// whose `animate-transitions` is off, begin a transition yourself
+    /// ([`begin_transition_for`](Self::begin_transition_for)) before the push: keys in
+    /// a transition of the app's own are left to it.
+    ///
+    /// The view is found by its type name, so the library needs no libadwaita. It reads
+    /// how far the view has slid its upper page, which libadwaita doesn't promise; if a
+    /// libadwaita to come animates its pages another way, the elements notice that
+    /// nothing slides and fly on their own curve instead.
+    pub fn set_navigation_view(&self, view: Option<&impl IsA<gtk::Widget>>) {
+        let view = view.map(|v| v.as_ref().clone());
+        if self.imp().shared.borrow().nav.widget() == view {
+            return;
+        }
+        self.imp().shared.borrow_mut().nav.set_widget(view.as_ref());
+        self.queue_draw();
+        self.notify("navigation-view");
+    }
+
+    /// See [`set_navigation_view`](Self::set_navigation_view).
+    pub fn navigation_view(&self) -> Option<gtk::Widget> {
+        self.imp().shared.borrow().nav.widget()
     }
 
     /// How long a transition waits for a target that isn't ready, in ms (default 300):
