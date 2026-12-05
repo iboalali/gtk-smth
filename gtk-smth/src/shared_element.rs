@@ -1017,7 +1017,11 @@ impl SharedBounds {
             stand_in.rect = rect;
             stand_in.drawing = drawing.cloned();
         }
-        if let Some(layer) = self.element.imp().layer.upgrade() {
+        // (A flight to or from it is drawn by the layer: it draws again. Otherwise the
+        // canvas draws the box itself.)
+        if self.element.is_in_flight()
+            && let Some(layer) = self.element.imp().layer.upgrade()
+        {
             layer.queue_draw();
         }
     }
