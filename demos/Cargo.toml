@@ -36,3 +36,7 @@ harness = false
 [[test]]
 name = "shared_nav_lists"
 harness = false
+
+[[test]]
+name = "shared_canvas_nav"
+harness = false
