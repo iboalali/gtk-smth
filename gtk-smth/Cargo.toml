@@ -50,3 +50,7 @@ harness = false
 [[test]]
 name = "shared_columns"
 harness = false
+
+[[test]]
+name = "shared_canvas"
+harness = false

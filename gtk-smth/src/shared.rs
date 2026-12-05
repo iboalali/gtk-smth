@@ -411,10 +411,10 @@ struct End {
 /// columns it is scrolled past.)
 fn scroller_of(element: &SharedElement) -> Vec<glib::WeakRef<gtk::Widget>> {
     let mut cut = Vec::new();
-    if let Some(scrolled) = element.ancestor(gtk::ScrolledWindow::static_type()) {
+    if let Some(scrolled) = element.ancestor_of(gtk::ScrolledWindow::static_type()) {
         cut.push(scrolled.downgrade());
     }
-    if let Some(columns) = element.ancestor(gtk::ColumnView::static_type()) {
+    if let Some(columns) = element.ancestor_of(gtk::ColumnView::static_type()) {
         cut.push(resolve::rows_area(&columns).downgrade());
         cut.push(columns.downgrade());
     }
@@ -1233,7 +1233,7 @@ impl Shared {
 
     /// The mapped elements with `key`.
     fn elements(&self, key: &SharedKey) -> Vec<SharedElement> {
-        self.elements.get(key).map(|l| l.iter().filter_map(|e| e.upgrade()).filter(|e| e.is_mapped()).collect()).unwrap_or_default()
+        self.elements.get(key).map(|l| l.iter().filter_map(|e| e.upgrade()).filter(|e| e.is_there()).collect()).unwrap_or_default()
     }
 
     fn is_idle(&self) -> bool {
@@ -1341,7 +1341,7 @@ impl Shared {
 /// child any more (still mapped while the stack's own transition runs), or in a
 /// `GtkRevealer` that is closing.
 fn is_outgoing(element: &SharedElement, layer: &TransitionLayer) -> bool {
-    let mut widget: gtk::Widget = element.clone().upcast();
+    let Some(mut widget) = element.tree_widget() else { return true };
     while let Some(parent) = widget.parent() {
         if &parent == layer.upcast_ref::<gtk::Widget>() {
             break;
@@ -1715,7 +1715,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
                         Some(e) != other.as_ref()
                             && e.is_placed()
                             && match &page {
-                                Some(page) => e.is_ancestor(page),
+                                Some(page) => e.is_under(page),
                                 None => !is_outgoing(e, layer),
                             }
                     })
@@ -1916,7 +1916,7 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &mut NavRun, view
         if shared.flights.iter().any(|f| &f.key == key && (!f.transition.imp().followed.get() || f.transition == run.transition)) {
             continue;
         }
-        let on = |page: &gtk::Widget| list.iter().filter_map(|e| e.upgrade()).find(|e| e.is_mapped() && e.is_ancestor(page));
+        let on = |page: &gtk::Widget| list.iter().filter_map(|e| e.upgrade()).find(|e| e.is_there() && e.is_under(page));
         match (on(&run.lower), on(&run.upper)) {
             (Some(low), Some(up)) => pairs.push((key.clone(), low, up)),
             // On the way back, a key the page that leaves has alone is asked about (its
@@ -2038,8 +2038,10 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
     flight.crossfade = !flight.transition.moves();
     // One content is drawn on the way: the larger end's, so nothing is scaled up.
     let area = |r: Rect| r.w * r.h;
-    // (A place that isn't an element has no content of its own.)
-    flight.content_from_target = area(target.rect) >= area(flight.source.rect) && !(target.place_only && target.content.is_none());
+    // (A place that isn't an element has no content of its own, nor has a box registered
+    // without a drawing: the other end's is drawn.)
+    let (target_has, source_has) = (target.record().is_some(), flight.source.record().is_some());
+    flight.content_from_target = (area(target.rect) >= area(flight.source.rect) && target_has) || !source_has;
     // A container transform if either end asks for one; the look is the open (larger)
     // end's if it has one.
     let (open, closed) = if flight.content_from_target { (&*target, &flight.source) } else { (&flight.source, &*target) };
@@ -2222,7 +2224,7 @@ fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, picture
         Stage::Waiting | Stage::Fading(_) => {
             // Held at the source, drawn by the layer only when the element doesn't
             // draw itself there (it is gone, or hidden for the flight).
-            let shows_itself = flight.source.element_with(&flight.key).is_some_and(|e| e.is_mapped() && !e.is_hidden_in_place());
+            let shows_itself = flight.source.element_with(&flight.key).is_some_and(|e| e.is_there() && !e.is_hidden_in_place());
             if shows_itself {
                 return;
             }
@@ -2449,7 +2451,7 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
                         && !f.crossfade
                         && let Some(element) = end.filter(|e| e.live).and_then(|e| e.element.upgrade())
                         && element.picture() == SharedPicture::Auto
-                        && element.is_mapped()
+                        && element.is_there()
                     {
                         pictures.warm_later(&element);
                     }
@@ -2680,12 +2682,15 @@ fn find(layer: &TransitionLayer, request: &Request) -> Option<Found> {
     let at_rest = |b: graphene::Rect| Rect::new(b.x() as f64 - dx, b.y() as f64 - dy, b.width() as f64, b.height() as f64);
     for list in lists {
         let Some(model) = resolve::model_of(&list) else { continue };
-        let here: Vec<&(SharedElement, usize)> = keyed.iter().filter(|(element, _)| element.is_ancestor(&list)).collect();
+        let here: Vec<&(SharedElement, usize)> = keyed.iter().filter(|(element, _)| element.is_under(&list)).collect();
         let mut wanted: std::collections::HashSet<usize> = here.iter().map(|(_, item)| *item).collect();
         wanted.insert(resolve::ptr(item));
         let positions = resolve::positions(&model, &wanted);
         let Some(&position) = positions.get(&resolve::ptr(item)) else { continue };
-        let rows: Vec<(u32, Rect)> = here.iter().filter_map(|(element, item)| Some((*positions.get(item)?, at_rest(element.compute_bounds(layer)?)))).collect();
+        let rows: Vec<(u32, Rect)> = here.iter().filter_map(|(element, item)| {
+            let r = element.bounds_in(layer)?;
+            Some((*positions.get(item)?, at_rest(graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32))))
+        }).collect();
         let shows = |w: &gtk::Widget| w.compute_bounds(layer).map(at_rest);
         let edge = shows(&resolve::rows_area(&list)).zip(shows(&list)).map(|(rows, list)| overlap(rows, list)).and_then(|view| {
             let rtl = list.direction() == gtk::TextDirection::Rtl;

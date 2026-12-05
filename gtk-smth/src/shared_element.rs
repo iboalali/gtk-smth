@@ -253,6 +253,9 @@ mod imp {
         pub(super) seen: RefCell<Option<gsk::RenderNode>>,
         /// Whether a drawing of the content has text in it (the drawing asked about last).
         pub(super) text: RefCell<Option<(gsk::RenderNode, bool)>>,
+        /// What it stands in for when it isn't in the widget tree: a box of another
+        /// widget (see [`SharedBounds`](super::SharedBounds)).
+        pub(super) stand_in: RefCell<Option<super::StandIn>>,
     }
 
     impl Default for SharedElement {
@@ -279,6 +282,7 @@ mod imp {
                 taken: RefCell::default(),
                 seen: RefCell::default(),
                 text: RefCell::default(),
+                stand_in: RefCell::default(),
             }
         }
     }
@@ -532,16 +536,20 @@ mod imp {
         }
 
         /// Known to the layer above while mapped and keyed.
-        fn register(&self) {
+        pub(super) fn register(&self) {
             let obj = self.obj();
-            let (Some(key), Some(layer)) = (self.shared_key(), TransitionLayer::above(obj.upcast_ref())) else { return };
+            let layer = match self.stand_in.borrow().as_ref() {
+                Some(stand_in) => stand_in.layer.upgrade(),
+                None => TransitionLayer::above(obj.upcast_ref()),
+            };
+            let (Some(key), Some(layer)) = (self.shared_key(), layer) else { return };
             layer.imp().shared.borrow_mut().register(&key, &obj);
             self.layer.set(Some(&layer));
             self.registered.replace(Some(key));
             crate::shared::picture_policy_changed(&layer, &obj);
         }
 
-        fn unregister(&self) {
+        pub(super) fn unregister(&self) {
             let key = self.registered.take();
             let layer = self.layer.upgrade();
             self.layer.set(None);
@@ -559,7 +567,7 @@ mod imp {
             if self.in_flight.get() {
                 obj.set_flight(false, false);
             }
-            if obj.is_mapped() {
+            if obj.is_mapped() || self.stand_in.borrow().is_some() {
                 self.unregister();
                 self.register();
             }
@@ -737,7 +745,8 @@ impl SharedElement {
     pub(crate) fn resize_spec(&self) -> ResizeSpec {
         let imp = self.imp();
         let x = imp.scale_xalign.get();
-        let x = if self.direction() == gtk::TextDirection::Rtl { 1.0 - x } else { x };
+        let direction = self.tree_widget().map_or_else(|| self.direction(), |w| w.direction());
+        let x = if direction == gtk::TextDirection::Rtl { 1.0 - x } else { x };
         ResizeSpec { resize: imp.resize.get(), fit: imp.scale_fit.get(), align: (x, imp.scale_yalign.get()) }
     }
 
@@ -746,18 +755,53 @@ impl SharedElement {
         (self.imp().mode.get() == SharedMode::Bounds).then(|| self.imp().container.get())
     }
 
-    /// Start or stop being part of a flight: `hidden` draws nothing in place.
+    /// Start or stop being part of a flight: `hidden` draws nothing in place. (One that
+    /// stands in for a box of another widget isn't drawn by itself: the layer says
+    /// `element-hidden` for it.)
     pub(crate) fn set_flight(&self, in_flight: bool, hidden: bool) {
         let imp = self.imp();
         imp.in_flight.set(in_flight);
         if imp.hidden.replace(hidden) != hidden {
-            self.queue_draw();
+            if imp.stand_in.borrow().is_some() {
+                if let (Some(layer), Some(key)) = (imp.layer.upgrade(), imp.registered.borrow().clone()) {
+                    layer.emit_by_name::<()>("element-hidden", &[&key, &hidden]);
+                }
+            } else {
+                self.queue_draw();
+            }
         }
+    }
+
+    /// The widget in the tree it is: itself, or the widget it stands in for a box of
+    /// (`None` once that is gone).
+    pub(crate) fn tree_widget(&self) -> Option<gtk::Widget> {
+        match self.imp().stand_in.borrow().as_ref() {
+            Some(stand_in) => stand_in.widget.upgrade(),
+            None => Some(self.clone().upcast()),
+        }
+    }
+
+    /// Whether it is on the screen: mapped (or the widget it stands in for a box of is).
+    pub(crate) fn is_there(&self) -> bool {
+        self.tree_widget().is_some_and(|w| w.is_mapped())
+    }
+
+    /// Whether it is in `widget` (or is it).
+    pub(crate) fn is_under(&self, widget: &impl IsA<gtk::Widget>) -> bool {
+        self.tree_widget().is_some_and(|w| &w == widget.as_ref() || w.is_ancestor(widget))
+    }
+
+    /// The nearest widget of type `of` it is in (itself included).
+    pub(crate) fn ancestor_of(&self, of: glib::Type) -> Option<gtk::Widget> {
+        self.tree_widget()?.ancestor(of)
     }
 
     /// Whether it can be measured: mapped and laid out with a size. (Bounds of a widget
     /// that isn't allocated yet are silently 0×0 or where it was before.)
     pub(crate) fn is_placed(&self) -> bool {
+        if let Some(stand_in) = self.imp().stand_in.borrow().as_ref() {
+            return stand_in.rect.w > 0.0 && stand_in.rect.h > 0.0 && stand_in.widget.upgrade().is_some_and(|w| w.is_mapped() && w.width() > 0 && w.height() > 0);
+        }
         self.is_mapped() && self.width() > 0 && self.height() > 0
     }
 
@@ -766,16 +810,26 @@ impl SharedElement {
         if !self.is_placed() {
             return None;
         }
+        if let Some(stand_in) = self.imp().stand_in.borrow().as_ref() {
+            let r = stand_in.rect;
+            let m = stand_in.widget.upgrade()?.compute_transform(layer)?;
+            let b = m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
+            return Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64));
+        }
         let b = self.compute_bounds(layer)?;
         Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))
     }
 
     /// Its content's drawing as of now (its coordinates) and the size it is laid out at.
     /// GTK keeps a widget's render node until the widget draws again, so this costs
-    /// next to nothing while the content doesn't change.
+    /// next to nothing while the content doesn't change. (One that stands in for a box:
+    /// the drawing it was given, if any.)
     pub(crate) fn record(&self) -> Option<Content> {
         if !self.is_placed() {
             return None;
+        }
+        if let Some(stand_in) = self.imp().stand_in.borrow().as_ref() {
+            return stand_in.drawing.clone().map(|node| Content { node, size: (stand_in.rect.w, stand_in.rect.h), raster: None });
         }
         let child = self.imp().child.borrow().clone()?;
         let snapshot = gtk::Snapshot::new();
@@ -899,6 +953,100 @@ pub(crate) struct Taken {
     /// The renderer that rendered it.
     renderer: glib::WeakRef<gsk::Renderer>,
     bytes: usize,
+}
+
+/// What a [`SharedElement`] stands in for when it isn't a widget in the tree: a box of
+/// another widget, and that box's drawing.
+pub(crate) struct StandIn {
+    pub(crate) layer: glib::WeakRef<TransitionLayer>,
+    pub(crate) widget: glib::WeakRef<gtk::Widget>,
+    /// In `widget`'s coordinates.
+    pub(crate) rect: Rect,
+    /// In the box's coordinates (its top left corner at 0, 0).
+    pub(crate) drawing: Option<gsk::RenderNode>,
+}
+
+/// A box of a widget that draws itself (an item on a canvas, a bar of a chart) as one end
+/// of a key: what [`TransitionLayer::register_bounds`] gives. It is an end like a
+/// [`SharedElement`]: it flies to an element with the same key (or one flies to it) in a
+/// transition the app begins and on a navigation view the layer follows, it is measured
+/// in every frame (where the widget is now, its page's slide and its scrolled window
+/// included), and it is the target of a `Resolve` like any other.
+///
+/// While it is part of a flight that draws it elsewhere, the layer emits
+/// [`element-hidden`](TransitionLayer::connect_element_hidden) with `true`: the widget
+/// leaves the item out of its drawing until the signal comes again with `false` (when it
+/// has landed). The layer draws the box's `drawing` (a render node in the box's
+/// coordinates, its top left corner at 0, 0) in flight; without one the box is a place,
+/// and the other end's content flies into it.
+///
+/// Its look (`mode`, `radius`, the container transform, `resize` and the rest) is set on
+/// [`element`](Self::element), as on any element. Dropping the handle takes the box away.
+#[must_use = "dropping it takes the box away"]
+pub struct SharedBounds {
+    element: SharedElement,
+}
+
+impl std::fmt::Debug for SharedBounds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let imp = self.element.imp();
+        let stand_in = imp.stand_in.borrow();
+        f.debug_struct("SharedBounds").field("key", &self.element.shared_key()).field("rect", &stand_in.as_ref().map(|s| s.rect)).finish()
+    }
+}
+
+impl SharedBounds {
+    pub(crate) fn new(layer: &TransitionLayer, key: SharedKey, widget: &gtk::Widget, rect: Rect, drawing: Option<&gsk::RenderNode>) -> Self {
+        let element = SharedElement::unkeyed();
+        // (Its drawing is the app's own picture of it: nothing to take one of.)
+        element.set_picture(SharedPicture::Never);
+        element.imp().stand_in.replace(Some(StandIn { layer: layer.downgrade(), widget: widget.downgrade(), rect, drawing: drawing.cloned() }));
+        element.set_shared_key(Some(key));
+        SharedBounds { element }
+    }
+
+    /// Its key.
+    pub fn key(&self) -> SharedKey {
+        self.element.shared_key().expect("a box has a key")
+    }
+
+    /// Where it is now (in the widget's coordinates) and what it looks like: call it
+    /// whenever the item moves or changes on the canvas. A flight to or from it follows.
+    pub fn update(&self, rect: Rect, drawing: Option<&gsk::RenderNode>) {
+        if let Some(stand_in) = self.element.imp().stand_in.borrow_mut().as_mut() {
+            stand_in.rect = rect;
+            stand_in.drawing = drawing.cloned();
+        }
+        if let Some(layer) = self.element.imp().layer.upgrade() {
+            layer.queue_draw();
+        }
+    }
+
+    /// Its box (in the widget's coordinates).
+    pub fn rect(&self) -> Rect {
+        self.element.imp().stand_in.borrow().as_ref().map_or_else(Rect::default, |s| s.rect)
+    }
+
+    /// Whether the layer draws it elsewhere now: the widget leaves it out of its drawing
+    /// (what [`element-hidden`](TransitionLayer::connect_element_hidden) said last).
+    pub fn is_hidden(&self) -> bool {
+        self.element.is_hidden_in_place()
+    }
+
+    /// The element that stands in for the box, to set its look: `mode` (a box that opens
+    /// into a page as a container transform: [`SharedMode::Bounds`]), `radius`, the
+    /// container transform, `resize`, `postponed`, `keep-source-visible`. It isn't in the
+    /// widget tree: don't give it a child or put it in a container.
+    pub fn element(&self) -> &SharedElement {
+        &self.element
+    }
+}
+
+impl Drop for SharedBounds {
+    fn drop(&mut self) {
+        self.element.imp().unregister();
+        self.element.imp().stand_in.take();
+    }
 }
 
 /// Whether two recordings of a widget draw the same thing. GTK keeps a widget's render

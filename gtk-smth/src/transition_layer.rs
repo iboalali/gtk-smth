@@ -21,7 +21,8 @@ use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use crate::resolve::{Resolve, SharedFallback};
 use crate::shared::{self, SharedTransition};
-use crate::shared_element::SharedKey;
+use crate::layout_manager::Rect;
+use crate::shared_element::{SharedBounds, SharedKey};
 
 /// The default of `postpone-timeout` (ms).
 const DEFAULT_POSTPONE_TIMEOUT: u32 = 300;
@@ -115,6 +116,9 @@ mod imp {
                         })
                         .run_last()
                         .build(),
+                    // A box of a widget that draws itself (see `register_bounds`) is
+                    // drawn elsewhere now, or not any more.
+                    glib::subclass::Signal::builder("element-hidden").param_types([SharedKey::static_type(), bool::static_type()]).build(),
                 ]
             })
         }
@@ -426,6 +430,50 @@ impl TransitionLayer {
             let layer = args[0].get::<TransitionLayer>().expect("the layer");
             let key = args[1].get::<SharedKey>().expect("a key");
             Some(f(&layer, &key).to_value())
+        })
+    }
+
+    /// A box of `widget` (`rect`, in its coordinates) as one end of `key`: for what isn't
+    /// a widget of its own, an item on a canvas that draws itself, or a bar of a chart.
+    /// `drawing` is what it looks like (a render node in the box's coordinates, its top
+    /// left corner at 0, 0), drawn by the layer while it flies; without one the box is a
+    /// place, and the other end's content flies into it. See [`SharedBounds`]: keep the
+    /// handle while the item is there, [`update`](SharedBounds::update) it when the item
+    /// moves or changes, and leave the item out of the widget's drawing while
+    /// [`element-hidden`](Self::connect_element_hidden) says so.
+    ///
+    /// ```no_run
+    /// # use gtk::prelude::*;
+    /// # fn f(layer: &gtk_smth::TransitionLayer, canvas: &gtk::DrawingArea) {
+    /// use gtk_smth::Rect;
+    ///
+    /// // A box on the canvas, drawn as a blue rounded square.
+    /// let rect = Rect::new(40.0, 60.0, 64.0, 64.0);
+    /// let snapshot = gtk::Snapshot::new();
+    /// let shape = gtk::gsk::RoundedRect::from_rect(gtk::graphene::Rect::new(0.0, 0.0, 64.0, 64.0), 12.0);
+    /// snapshot.push_rounded_clip(&shape);
+    /// snapshot.append_color(&gtk::gdk::RGBA::BLUE, &shape.bounds());
+    /// snapshot.pop();
+    /// let shape_7 = layer.register_bounds("shape-7", canvas, rect, snapshot.to_node().as_ref());
+    /// // While it flies, the canvas leaves it out.
+    /// let c = canvas.clone();
+    /// layer.connect_element_hidden(move |_, key, _| if key.as_name() == Some("shape-7") { c.queue_draw() });
+    /// # std::mem::forget(shape_7);
+    /// # }
+    /// ```
+    pub fn register_bounds(&self, key: impl Into<SharedKey>, widget: &impl IsA<gtk::Widget>, rect: Rect, drawing: Option<&gsk::RenderNode>) -> SharedBounds {
+        SharedBounds::new(self, key.into(), widget.upcast_ref(), rect, drawing)
+    }
+
+    /// Calls `f` when a box registered with [`register_bounds`](Self::register_bounds)
+    /// starts being drawn by the layer elsewhere (`hidden` is `true`: the widget leaves
+    /// it out of its drawing) and when it is the widget's to draw again (`false`, when the
+    /// flight has landed or gone). [`SharedBounds::is_hidden`] says the same at any time.
+    pub fn connect_element_hidden<F: Fn(&Self, &SharedKey, bool) + 'static>(&self, f: F) -> glib::SignalHandlerId {
+        self.connect_local("element-hidden", false, move |args| {
+            let layer = args[0].get::<TransitionLayer>().expect("the layer");
+            f(&layer, &args[1].get::<SharedKey>().expect("a key"), args[2].get::<bool>().expect("hidden"));
+            None
         })
     }
 

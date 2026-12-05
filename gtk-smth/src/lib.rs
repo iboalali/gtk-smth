@@ -201,7 +201,7 @@ pub use list_animator_model::ListAnimatorModel;
 pub use pane_layout::PaneLayout;
 pub use resolve::{Resolve, SharedFallback};
 pub use shared::SharedTransition;
-pub use shared_element::{SharedElement, SharedKey, SharedPicture, SharedResize};
+pub use shared_element::{SharedBounds, SharedElement, SharedKey, SharedPicture, SharedResize};
 pub use tab_strip::{TabGroup, TabStripLayout};
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
 pub use transition_layer::TransitionLayer;
