@@ -54,7 +54,27 @@ pub(crate) fn take(
     tmp.scale(zoom, zoom);
     tmp.transform(Some(&inverse));
     parent.snapshot_child(child, &tmp);
-    let node = tmp.to_node()?;
+    let (texture, bounds) = render(&renderer, tmp.to_node()?, zoom, seen)?;
+    Some(Picture { texture, bounds, size: (child.width() as f64, child.height() as f64) })
+}
+
+/// A texture of `node` (a recording of a widget of `size`, in its coordinates), rendered
+/// with `widget`'s window's renderer at its surface's scale: for a drawing whose widget
+/// isn't shown any more. `seen` as in [`take`].
+pub(crate) fn of_node(widget: &gtk::Widget, node: &gsk::RenderNode, size: (f64, f64), seen: Option<graphene::Rect>) -> Option<Picture> {
+    let native = widget.native()?;
+    let renderer = native.renderer()?;
+    let zoom = native.surface().map_or(1.0, |s| s.scale()) as f32;
+    let tmp = gtk::Snapshot::new();
+    tmp.scale(zoom, zoom);
+    tmp.append_node(node);
+    let (texture, bounds) = render(&renderer, tmp.to_node()?, zoom, seen)?;
+    Some(Picture { texture, bounds, size })
+}
+
+/// Render `node` (drawn `zoom` times as large as the widget it shows) into a texture:
+/// the texture and what it covers in the widget's coordinates.
+fn render(renderer: &gsk::Renderer, node: gsk::RenderNode, zoom: f32, seen: Option<graphene::Rect>) -> Option<(gdk::Texture, graphene::Rect)> {
     let b = match seen {
         Some(seen) => node.bounds().intersection(&seen.scale(zoom, zoom))?,
         None => node.bounds(),
@@ -64,6 +84,5 @@ pub(crate) fn take(
     }
     let b = graphene::Rect::new(b.x().floor(), b.y().floor(), (b.x() + b.width()).ceil() - b.x().floor(), (b.y() + b.height()).ceil() - b.y().floor());
     let texture = renderer.render_texture(node, Some(&b));
-    let bounds = graphene::Rect::new(b.x() / zoom, b.y() / zoom, b.width() / zoom, b.height() / zoom);
-    Some(Picture { texture, bounds, size: (child.width() as f64, child.height() as f64) })
+    Some((texture, graphene::Rect::new(b.x() / zoom, b.y() / zoom, b.width() / zoom, b.height() / zoom)))
 }

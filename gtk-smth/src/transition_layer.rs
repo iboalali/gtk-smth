@@ -375,6 +375,13 @@ impl TransitionLayer {
         self.imp().shared.borrow().flight_info()
     }
 
+    /// Pictures of shared elements taken so far, and frames drawn from one that was
+    /// already there (for tests and the demos' checks).
+    #[doc(hidden)]
+    pub fn shared_picture_counts(&self) -> (u64, u64) {
+        self.imp().shared.borrow().picture_counts()
+    }
+
     /// How many mapped shared elements have `key` (for tests and the demos' checks).
     #[doc(hidden)]
     pub fn n_shared_elements(&self, key: impl Into<SharedKey>) -> usize {

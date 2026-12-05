@@ -28,8 +28,9 @@
 //! `SMTH_BENCH=<seconds>` opens and closes a photo every 700 ms for that long, prints the
 //! frame stats and how often the photo was laid out per frame, and quits.
 //! `SMTH_GALLERY_ELEMENTS=<0..5>` sets how many of the five elements are shared (default
-//! 5; 0 is the same navigation without shared elements), `SMTH_GALLERY_PICTURE=1` flies
-//! them as pictures (`as-picture`), `SMTH_GALLERY_RESIZE=clip` clips instead of scaling.
+//! 5; 0 is the same navigation without shared elements), `SMTH_GALLERY_PICTURE=always`
+//! flies them as pictures and `never` live (the default, `auto`: live, and text from a
+//! picture when the layer has one), `SMTH_GALLERY_RESIZE=clip` clips instead of scaling.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -39,7 +40,7 @@ use adw::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib};
 use gtk_smth::motion::{MotionLevel, level};
-use gtk_smth::{Rect, ScaleFit, SharedElement, SharedResize, SharedTransition, TransitionLayer};
+use gtk_smth::{Rect, ScaleFit, SharedElement, SharedPicture, SharedResize, SharedTransition, TransitionLayer};
 use gtk_smth_demos::stats::FrameStats;
 use gtk_smth_demos::tour::Tour;
 
@@ -195,9 +196,7 @@ impl Parts {
             // shape on both pages.
             element.set_scale_fit(ScaleFit::Contain);
             element.set_scale_xalign(0.0);
-            if std::env::var_os("SMTH_GALLERY_PICTURE").is_some() {
-                element.set_as_picture(true);
-            }
+            element.set_picture(picture_policy());
             if std::env::var("SMTH_GALLERY_RESIZE").is_ok_and(|v| v == "clip") {
                 element.set_resize(SharedResize::Clip);
             }
@@ -225,6 +224,15 @@ impl Parts {
         for (k, element) in self.elements.iter().enumerate() {
             element.set_key((k < shared).then(|| key(k, n)));
         }
+    }
+}
+
+/// `SMTH_GALLERY_PICTURE`: `always` (or `1`), `never`, or the default, `auto`.
+fn picture_policy() -> SharedPicture {
+    match std::env::var("SMTH_GALLERY_PICTURE").as_deref() {
+        Ok("never") => SharedPicture::Never,
+        Ok("auto") | Err(_) => SharedPicture::Auto,
+        Ok(_) => SharedPicture::Always,
     }
 }
 
@@ -618,8 +626,13 @@ fn bench(app: &adw::Application, gallery: &Rc<Gallery>, stats: &Rc<FrameStats>, 
         let start = g.hero.allocs();
         let switches = Rc::new(Cell::new(0_u32));
         let (g2, n) = (g.clone(), switches.clone());
+        let pictures = g.layer.shared_picture_counts();
         glib::timeout_add_local(Duration::from_millis(700), move || {
-            if g2.on_detail() { g2.close() } else { g2.open(7) }
+            if g2.on_detail() {
+                g2.close()
+            } else {
+                g2.open(7)
+            }
             n.set(n.get() + 1);
             glib::ControlFlow::Continue
         });
@@ -632,15 +645,22 @@ fn bench(app: &adw::Application, gallery: &Rc<Gallery>, stats: &Rc<FrameStats>, 
         glib::timeout_add_local_once(Duration::from_secs(seconds), move || {
             let st = s.get();
             let frames = st.frames.max(1) as f64;
+            let (takes, hits) = g.layer.shared_picture_counts();
             println!(
-                "shared {} of 5{}{}: {} · {:.2} photo layouts/frame · {} page switches · finished {:?}",
+                "shared {} of 5 ({}){}: {} · {:.2} photo layouts/frame · {} page switches · finished {:?} · pictures: {} taken, {} frames drawn from one",
                 g.shared,
-                if std::env::var_os("SMTH_GALLERY_PICTURE").is_some() { " as pictures" } else { "" },
+                match picture_policy() {
+                    SharedPicture::Always => "always pictures",
+                    SharedPicture::Never => "always live",
+                    _ => "auto",
+                },
                 if std::env::var("SMTH_GALLERY_RESIZE").is_ok_and(|v| v == "clip") { " (clip)" } else { "" },
                 st.summary(),
                 (g.hero.allocs() - start) as f64 / frames,
                 switches.get(),
                 g.finished.get(),
+                takes - pictures.0,
+                hits - pictures.1,
             );
             println!("{}", st.phases_summary());
             println!("{}", st.presented_summary());

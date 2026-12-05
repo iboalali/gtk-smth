@@ -120,6 +120,32 @@ pub enum SharedResize {
     Clip,
 }
 
+/// Whether a [`SharedElement`]'s content flies live or as a picture (a texture of it).
+///
+/// Scaling live text costs: GTK's renderers draw every glyph again at each size, a few
+/// tenths of a millisecond per label and frame. A picture costs one rendering (a
+/// millisecond or two) and then next to nothing, and stays good for as long as the
+/// content isn't drawn again: the layer keeps it for the way back and for the next time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, glib::Enum)]
+#[enum_type(name = "SmthSharedPicture")]
+#[non_exhaustive]
+pub enum SharedPicture {
+    /// Live, except that content with text in it is drawn from a picture whenever the
+    /// layer has one of the content exactly as it is drawn now: never a picture that is
+    /// out of date (content that changes in flight shows live, at once), and never a
+    /// frame that waits for one (pictures are taken when nothing moves, after a flight
+    /// has landed, or a little at a time on the way). The default.
+    #[default]
+    Auto,
+    /// Always a picture, taken when the flight starts (or kept from the last one, while
+    /// the content hasn't changed since): what changes inside the element on the way
+    /// shows when it lands. For content that is expensive to draw at another size, or
+    /// that redraws all the time (a spinner) and should stand still on the way.
+    Always,
+    /// Always live.
+    Never,
+}
+
 /// How an element's content goes into a box: its `resize`, `scale-fit` and alignment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ResizeSpec {
@@ -161,11 +187,11 @@ mod imp {
         /// text reads from its first line), 1 the bottom.
         #[property(get, set = Self::set_scale_yalign, minimum = 0.0, maximum = 1.0, default = 0.0, explicit_notify)]
         pub(super) scale_yalign: Cell<f64>,
-        /// Drawn from a texture taken when the flight starts, instead of live: for content
-        /// with much text (scaling text live draws every glyph again at each scale). What
-        /// changes inside shows when it lands.
-        #[property(get, set = Self::set_as_picture, explicit_notify)]
-        pub(super) as_picture: Cell<bool>,
+        /// Whether the content flies live or as a picture: `auto` (the default: live, and
+        /// text from a picture while the layer has one that is up to date), `always` or
+        /// `never`.
+        #[property(get, set = Self::set_picture, explicit_notify, builder(SharedPicture::Auto))]
+        pub(super) picture: Cell<SharedPicture>,
         /// Not ready to be flown to yet (a picture still loading): a transition holds the
         /// element at its source until this is false again, or the layer's
         /// `postpone-timeout` has passed.
@@ -187,6 +213,12 @@ mod imp {
         /// In a flight that draws it elsewhere: nothing is drawn in place.
         pub(super) hidden: Cell<bool>,
         pub(super) in_flight: Cell<bool>,
+        /// A picture of the content, good while the content is drawn the same.
+        pub(super) taken: RefCell<Option<Taken>>,
+        /// The content's drawing as of the last frame it flew in.
+        pub(super) seen: RefCell<Option<gsk::RenderNode>>,
+        /// Whether a drawing of the content has text in it (the drawing asked about last).
+        pub(super) text: RefCell<Option<(gsk::RenderNode, bool)>>,
     }
 
     impl Default for SharedElement {
@@ -199,7 +231,7 @@ mod imp {
                 scale_fit: Cell::new(ScaleFit::FillWidth),
                 scale_xalign: Cell::new(0.0),
                 scale_yalign: Cell::new(0.0),
-                as_picture: Cell::new(false),
+                picture: Cell::new(SharedPicture::Auto),
                 postponed: Cell::new(false),
                 keep_source_visible: Cell::new(false),
                 ride_page: Cell::new(false),
@@ -207,6 +239,9 @@ mod imp {
                 registered: RefCell::default(),
                 hidden: Cell::new(false),
                 in_flight: Cell::new(false),
+                taken: RefCell::default(),
+                seen: RefCell::default(),
+                text: RefCell::default(),
             }
         }
     }
@@ -227,7 +262,14 @@ mod imp {
 
     #[glib::derived_properties]
     impl ObjectImpl for SharedElement {
+        fn constructed(&self) {
+            self.parent_constructed();
+            // A picture is rendered for one scale.
+            self.obj().connect_scale_factor_notify(|obj| obj.drop_picture());
+        }
+
         fn dispose(&self) {
+            self.obj().drop_picture();
             self.unregister();
             if let Some(child) = self.child.take() {
                 child.unparent();
@@ -255,6 +297,18 @@ mod imp {
         fn unmap(&self) {
             self.unregister();
             self.parent_unmap();
+        }
+
+        fn unrealize(&self) {
+            self.obj().drop_picture();
+            self.parent_unrealize();
+        }
+
+        fn system_setting_changed(&self, settings: &gtk::SystemSetting) {
+            // Another theme, font or scale: whatever was drawn before is out of date
+            // (the content is drawn again too; this doesn't wait for that).
+            self.obj().drop_picture();
+            self.parent_system_setting_changed(settings);
         }
 
         fn compute_expand(&self, hexpand: &mut bool, vexpand: &mut bool) {
@@ -343,9 +397,16 @@ mod imp {
             }
         }
 
-        fn set_as_picture(&self, value: bool) {
-            if self.as_picture.replace(value) != value {
-                self.obj().notify_as_picture();
+        fn set_picture(&self, value: SharedPicture) {
+            if self.picture.replace(value) != value {
+                if value == SharedPicture::Never {
+                    self.obj().drop_picture();
+                }
+                // (An element that is always a picture gets the renderer ready for it.)
+                if let Some(layer) = self.layer.upgrade() {
+                    crate::shared::picture_policy_changed(&layer, &self.obj());
+                }
+                self.obj().notify_picture();
             }
         }
 
@@ -376,6 +437,7 @@ mod imp {
             layer.imp().shared.borrow_mut().register(&key, &obj);
             self.layer.set(Some(&layer));
             self.registered.replace(Some(key));
+            crate::shared::picture_policy_changed(&layer, &obj);
         }
 
         fn unregister(&self) {
@@ -421,6 +483,12 @@ glib::wrapper! {
     /// the tile, and the same picture shrinking into the tile on the way back. With
     /// reduced motion nothing moves: the source fades out where it is while the target
     /// fades in where it is.
+    ///
+    /// The content flies live: what changes in it on the way shows at once. Text is the
+    /// exception that costs (every glyph is drawn again at each size), so content with
+    /// text is drawn from a picture of it whenever the layer has one that is exactly up
+    /// to date; [`picture`](Self::set_picture) makes that always or never
+    /// ([`SharedPicture`]).
     ///
     /// ```no_run
     /// # use gtk::prelude::*;
@@ -532,7 +600,7 @@ impl SharedElement {
     /// Its content's drawing as of now (its coordinates) and the size it is laid out at.
     /// GTK keeps a widget's render node until the widget draws again, so this costs
     /// next to nothing while the content doesn't change.
-    pub(crate) fn record(&self) -> Option<(gsk::RenderNode, (f64, f64))> {
+    pub(crate) fn record(&self) -> Option<Content> {
         if !self.is_placed() {
             return None;
         }
@@ -542,24 +610,152 @@ impl SharedElement {
         Some((snapshot.to_node()?, (self.width() as f64, self.height() as f64)))
     }
 
-    /// A texture of its content as it is laid out now, as a render node (its
-    /// coordinates); `None` when it can't be rendered or is too large to be worth one.
-    pub(crate) fn record_picture(&self) -> Option<(gsk::RenderNode, (f64, f64))> {
-        const MAX: f64 = 4096.0;
+    /// Whether `node` (its content's drawing now) is what it was when this was last
+    /// asked, a frame ago: content that is drawn again every frame isn't worth a picture.
+    pub(crate) fn steady(&self, node: &gsk::RenderNode) -> bool {
+        let before = self.imp().seen.replace(Some(node.clone()));
+        before.is_some_and(|b| same_drawing(&b, node))
+    }
+
+    /// Whether `node` (its content's drawing) has text in it.
+    pub(crate) fn has_text(&self, node: &gsk::RenderNode) -> bool {
+        if let Some((known, text)) = &*self.imp().text.borrow()
+            && same_drawing(known, node)
+        {
+            return *text;
+        }
+        let text = draws_text(node, 0);
+        self.imp().text.replace(Some((node.clone(), text)));
+        text
+    }
+
+    /// The picture it has of its content, if that is still what `now` (its recording as
+    /// of this frame) draws: the same drawing, at the same size and scale.
+    pub(crate) fn warm_picture(&self, now: &Content) -> Option<Content> {
+        let scale = self.native()?.surface()?.scale();
+        let taken = self.imp().taken.borrow();
+        let taken = taken.as_ref()?;
+        (taken.scale == scale && taken.content.1 == now.1 && same_drawing(&taken.of, &now.0)).then(|| taken.content.clone())
+    }
+
+    /// Take a picture of its content as it is laid out and drawn now (`now` is its
+    /// recording as of this frame) and keep it; `None` when it can't be rendered or is
+    /// too large to be worth one.
+    pub(crate) fn take_picture(&self, now: &Content) -> Option<Content> {
         if !self.is_placed() {
             return None;
         }
         let child = self.imp().child.borrow().clone()?;
         let scale = self.native()?.surface()?.scale();
         let size = (self.width() as f64, self.height() as f64);
-        if size.0 * scale > MAX || size.1 * scale > MAX {
+        if size.0 * scale > PICTURE_MAX || size.1 * scale > PICTURE_MAX {
             return None;
         }
-        let seen = graphene::Rect::new(-32.0, -32.0, size.0 as f32 + 64.0, size.1 as f32 + 64.0);
-        let picture = crate::picture::take(self.upcast_ref(), &child, None, 1.0, Some(seen))?;
+        let picture = crate::picture::take(self.upcast_ref(), &child, None, 1.0, Some(picture_seen(size)))?;
+        let bytes = picture.texture.width() as usize * picture.texture.height() as usize * 4;
         let snapshot = gtk::Snapshot::new();
         picture.snapshot(&snapshot);
-        Some((snapshot.to_node()?, size))
+        let content = (snapshot.to_node()?, size);
+        self.imp().taken.replace(Some(Taken { of: now.0.clone(), content: content.clone(), scale, bytes }));
+        Some(content)
+    }
+
+    /// Forget the picture of its content.
+    pub(crate) fn drop_picture(&self) {
+        self.imp().taken.take();
+        self.imp().seen.take();
+    }
+
+    /// How much memory its picture takes (0 without one).
+    pub(crate) fn picture_bytes(&self) -> usize {
+        self.imp().taken.borrow().as_ref().map_or(0, |t| t.bytes)
+    }
+
+    /// Whether the layer keeps a picture of its content (for tests and the demos'
+    /// checks).
+    #[doc(hidden)]
+    pub fn has_picture(&self) -> bool {
+        self.imp().taken.borrow().is_some()
+    }
+}
+
+/// A render node and the size its widget was laid out at.
+pub(crate) type Content = (gsk::RenderNode, (f64, f64));
+
+/// The largest side a picture may have (device pixels): larger content flies live.
+pub(crate) const PICTURE_MAX: f64 = 4096.0;
+
+/// What a picture of content of `size` shows: a little more than the widget's box (a
+/// shadow), never a drawing that sticks out far.
+pub(crate) fn picture_seen(size: (f64, f64)) -> graphene::Rect {
+    graphene::Rect::new(-32.0, -32.0, size.0 as f32 + 64.0, size.1 as f32 + 64.0)
+}
+
+/// A picture of an element's content.
+pub(crate) struct Taken {
+    /// The drawing it is a picture of.
+    of: gsk::RenderNode,
+    /// The picture, as a drawing in the element's coordinates.
+    content: Content,
+    /// The surface scale it was rendered for.
+    scale: f64,
+    bytes: usize,
+}
+
+/// Whether two recordings of a widget draw the same thing. GTK keeps a widget's render
+/// node until the widget (or anything in it) is drawn again, so the same node is the same
+/// drawing. A recording isn't always that node itself: a widget at an offset in its
+/// parent is recorded as a transform node around it, made anew every time, and a widget
+/// whose node is a container is recorded as a new container of the same children (a
+/// snapshot takes a container node apart when it is appended).
+fn same_drawing(a: &gsk::RenderNode, b: &gsk::RenderNode) -> bool {
+    if a.as_ptr() == b.as_ptr() {
+        return true;
+    }
+    if let (Some(a), Some(b)) = (a.downcast_ref::<gsk::TransformNode>(), b.downcast_ref::<gsk::TransformNode>()) {
+        return a.transform() == b.transform() && same_drawing(&a.child(), &b.child());
+    }
+    if let (Some(a), Some(b)) = (a.downcast_ref::<gsk::ContainerNode>(), b.downcast_ref::<gsk::ContainerNode>()) {
+        return a.n_children() == b.n_children() && (0..a.n_children()).all(|n| a.child(n).as_ptr() == b.child(n).as_ptr());
+    }
+    false
+}
+
+/// Whether `node` draws text anywhere in it (through the nodes widgets are made of).
+pub(crate) fn draws_text(node: &gsk::RenderNode, depth: u32) -> bool {
+    use gsk::RenderNodeType as T;
+    if depth > 64 {
+        return false;
+    }
+    let down = |child: gsk::RenderNode| draws_text(&child, depth + 1);
+    match node.node_type() {
+        T::TextNode => true,
+        T::ContainerNode => {
+            let container = node.downcast_ref::<gsk::ContainerNode>().expect("a container node");
+            (0..container.n_children()).any(|n| down(container.child(n)))
+        }
+        T::TransformNode => down(node.downcast_ref::<gsk::TransformNode>().expect("a transform node").child()),
+        T::OpacityNode => down(node.downcast_ref::<gsk::OpacityNode>().expect("an opacity node").child()),
+        T::ClipNode => down(node.downcast_ref::<gsk::ClipNode>().expect("a clip node").child()),
+        T::RoundedClipNode => down(node.downcast_ref::<gsk::RoundedClipNode>().expect("a rounded clip node").child()),
+        T::ShadowNode => down(node.downcast_ref::<gsk::ShadowNode>().expect("a shadow node").child()),
+        T::ColorMatrixNode => down(node.downcast_ref::<gsk::ColorMatrixNode>().expect("a colour matrix node").child()),
+        T::DebugNode => down(node.downcast_ref::<gsk::DebugNode>().expect("a debug node").child()),
+        T::BlurNode => down(node.downcast_ref::<gsk::BlurNode>().expect("a blur node").child()),
+        T::RepeatNode => down(node.downcast_ref::<gsk::RepeatNode>().expect("a repeat node").child()),
+        T::MaskNode => {
+            let mask = node.downcast_ref::<gsk::MaskNode>().expect("a mask node");
+            down(mask.source()) || down(mask.mask())
+        }
+        T::CrossFadeNode => {
+            let fade = node.downcast_ref::<gsk::CrossFadeNode>().expect("a cross-fade node");
+            down(fade.start_child()) || down(fade.end_child())
+        }
+        T::BlendNode => {
+            let blend = node.downcast_ref::<gsk::BlendNode>().expect("a blend node");
+            down(blend.bottom_child()) || down(blend.top_child())
+        }
+        _ => false,
     }
 }
 

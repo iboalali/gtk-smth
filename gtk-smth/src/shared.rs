@@ -39,13 +39,13 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use glib::subclass::Signal;
-use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, graphene, prelude::*, subclass::prelude::*};
 
 use crate::channel::Channel;
 use crate::flight::BoxChannels;
 use crate::layout_manager::Rect;
 use crate::motion::{self, AnimationClock, Curve, MotionLevel, Preset};
-use crate::shared_element::{ResizeSpec, SharedElement, SharedKey, SharedResize};
+use crate::shared_element::{Content, PICTURE_MAX, ResizeSpec, SharedElement, SharedKey, SharedPicture, SharedResize, draws_text, picture_seen};
 use crate::transition_layer::TransitionLayer;
 
 /// Progress runs in hundredths on its channel, so the springs' settle threshold (0.1)
@@ -56,8 +56,16 @@ const UNITS: f64 = 100.0;
 /// How long an element whose target never came fades out where it waited (seconds).
 const LOST_FADE: f64 = 0.15;
 
-/// A render node and the size its widget was laid out at.
-type Content = (gsk::RenderNode, (f64, f64));
+/// How much memory the pictures kept for the elements of one layer may take: beyond
+/// it the ones used longest ago are dropped (64 MiB: a dozen full-window pictures).
+const PICTURES_MAX: usize = 64 << 20;
+
+/// How long one frame of a flight may spend taking pictures before the rest wait for
+/// the next frame (seconds; one is always taken).
+const TAKE_BUDGET: f64 = 0.0015;
+
+/// The pause between two pictures taken while nothing moves (ms).
+const WARM_PAUSE: u64 = 30;
 
 fn lerp(a: Rect, b: Rect, t: f64) -> Rect {
     Rect::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.w + (b.w - a.w) * t, a.h + (b.h - a.h) * t)
@@ -103,6 +111,9 @@ struct Capture {
     rect: Rect,
     content: Option<Content>,
     spec: ResizeSpec,
+    /// A picture of that content, if the element had one, and its `picture`.
+    picture: Option<Content>,
+    policy: SharedPicture,
 }
 
 /// A key that was in flight when the transition began: where it was drawn, how fast it
@@ -339,6 +350,11 @@ struct End {
     spec: ResizeSpec,
     /// Still measured and recorded from its element (otherwise what was captured stays).
     live: bool,
+    /// A picture of its content: the one its element had when it was captured, then the
+    /// one it drew last (what it goes on with when its element goes away mid-flight).
+    picture: Option<Content>,
+    /// Its element's `picture` as of when it was last there.
+    policy: SharedPicture,
     /// The navigation page it is on and that page's view: its box is its resting place,
     /// with the page's slide taken out (unless the element rides its page).
     page: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>,
@@ -352,7 +368,7 @@ fn page_offset(page: &gtk::Widget, view: &gtk::Widget) -> (f64, f64) {
 
 impl End {
     fn of(element: &SharedElement, rect: Rect) -> Self {
-        End { element: element.downgrade(), rect, content: None, spec: element.resize_spec(), live: true, page: None }
+        End { element: element.downgrade(), rect, content: None, spec: element.resize_spec(), live: true, picture: None, policy: element.picture(), page: None }
     }
 
     /// An element on a navigation page, measured now.
@@ -426,8 +442,10 @@ struct Flight {
     progress: f64,
     /// Which end's content is drawn while it moves.
     content_from_target: bool,
-    /// The content as a texture (`as-picture`), taken when it took off.
-    picture: Option<Content>,
+    /// The picture it flies as (`SharedPicture::Always`): the same one all the way.
+    frozen: Option<Content>,
+    /// Whether the last frame drew it from a picture.
+    from_picture: bool,
     /// What it drew last (for a flight that takes over).
     last_content: Option<(Content, ResizeSpec)>,
 }
@@ -482,6 +500,7 @@ pub struct FlightInfo {
     /// `waiting`, `flying` or `fading`.
     pub stage: &'static str,
     pub crossfade: bool,
+    /// Drawn from a picture in the last frame.
     pub as_picture: bool,
 }
 
@@ -498,6 +517,170 @@ pub(crate) struct Shared {
     /// Counts changes of the registry (an element registered or gone).
     generation: u64,
     pub(crate) nav: Nav,
+    pub(crate) pictures: Pictures,
+}
+
+/// The pictures kept for the elements of one layer (each element holds its own; see
+/// [`SharedPicture`]).
+///
+/// A picture is good for as long as the element's content is drawn the same (GTK keeps
+/// a widget's render node until something in it is drawn again), at the same size and
+/// scale: the way back after a flight, and the next flight after that, cost no
+/// rendering. Taking one is a rendering into a texture: a millisecond or two with GTK's
+/// GPU renderers, and tens of milliseconds for the first one a renderer ever makes (it
+/// builds what it needs to render off screen then). So:
+///
+/// - the first is taken when nothing moves (after the first flight has landed, or when
+///   an element that always flies as a picture shows up): `primed`;
+/// - content with text that flew live is taken after it has landed, one picture per
+///   frame with a pause between, for the way back (`warm`);
+/// - on the way, a frame takes pictures for [`TAKE_BUDGET`] at most; elements whose
+///   turn hasn't come fly live meanwhile.
+#[derive(Default)]
+pub(crate) struct Pictures {
+    /// The elements that have one, the one used longest ago first.
+    kept: Vec<glib::WeakRef<SharedElement>>,
+    /// Taken, and drawn from one that was there, in all.
+    takes: u64,
+    hits: u64,
+    /// The renderer has made one before.
+    primed: bool,
+    /// Elements to take one of when nothing moves.
+    warm: Vec<glib::WeakRef<SharedElement>>,
+    warm_scheduled: bool,
+    /// What this frame has spent taking them (seconds), and how many it took.
+    spent: f64,
+    taken_now: u32,
+}
+
+impl Pictures {
+    fn new_frame(&mut self) {
+        self.spent = 0.0;
+        self.taken_now = 0;
+    }
+
+    fn may_take(&self) -> bool {
+        self.taken_now == 0 || self.spent < TAKE_BUDGET
+    }
+
+    /// `element`'s picture was used (or just taken): it is the last to go.
+    fn used(&mut self, element: &SharedElement) {
+        self.kept.retain(|e| e.upgrade().is_some_and(|e| &e != element));
+        self.kept.push(element.downgrade());
+    }
+
+    /// Take a picture of `element` (`now` is its content's recording as of this frame).
+    fn take(&mut self, element: &SharedElement, now: &Content) -> Option<Content> {
+        let begun = std::time::Instant::now();
+        let picture = element.take_picture(now);
+        self.spent += begun.elapsed().as_secs_f64();
+        self.taken_now += 1;
+        picture.as_ref()?;
+        self.takes += 1;
+        self.primed = true;
+        self.used(element);
+        // Within the memory they may take: the ones used longest ago go.
+        let mut total: usize = self.kept.iter().filter_map(|e| e.upgrade()).map(|e| e.picture_bytes()).sum();
+        while total > PICTURES_MAX && self.kept.len() > 1 {
+            if let Some(oldest) = self.kept.remove(0).upgrade() {
+                total -= oldest.picture_bytes();
+                oldest.drop_picture();
+            }
+        }
+        picture
+    }
+
+    /// A picture of a recording whose element is gone, rendered with `layer`'s renderer.
+    fn take_of(&mut self, layer: &TransitionLayer, content: &Content) -> Option<Content> {
+        let (node, size) = content;
+        let scale = layer.native()?.surface()?.scale();
+        if size.0 * scale > PICTURE_MAX || size.1 * scale > PICTURE_MAX {
+            return None;
+        }
+        let begun = std::time::Instant::now();
+        let picture = crate::picture::of_node(layer.upcast_ref(), node, *size, Some(picture_seen(*size)));
+        self.spent += begun.elapsed().as_secs_f64();
+        self.taken_now += 1;
+        let picture = picture?;
+        self.takes += 1;
+        self.primed = true;
+        let snapshot = gtk::Snapshot::new();
+        picture.snapshot(&snapshot);
+        Some((snapshot.to_node()?, *size))
+    }
+
+    /// `element` gets a picture when nothing moves.
+    fn warm_later(&mut self, element: &SharedElement) {
+        if !self.warm.iter().any(|e| e.upgrade().as_ref() == Some(element)) {
+            self.warm.push(element.downgrade());
+        }
+    }
+}
+
+/// What a flying end draws in this frame: its content live, or a picture of it (and
+/// whether it is one).
+fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, layer: &TransitionLayer) -> Option<(Content, bool)> {
+    if let Some(picture) = frozen {
+        return Some((picture.clone(), true));
+    }
+    let live = end.record()?;
+    let element = end.element.upgrade().filter(|_| end.live);
+    let policy = element.as_ref().map_or(end.policy, |e| e.picture());
+    if policy == SharedPicture::Never {
+        return Some((live, false));
+    }
+    let always = policy == SharedPicture::Always;
+    let picture = match &element {
+        Some(element) => {
+            let steady = element.steady(&live.0);
+            match element.warm_picture(&live) {
+                Some(picture) => {
+                    pictures.hits += 1;
+                    pictures.used(element);
+                    Some(picture)
+                }
+                // None to hand. One that is always a picture takes it now; text is taken
+                // on the way only if that can't make a frame late (the renderer has done
+                // it before, this frame has time left) and the content isn't drawn anew
+                // every frame.
+                None if (always || (pictures.primed && steady && element.has_text(&live.0))) && pictures.may_take() => pictures.take(element, &live),
+                None => None,
+            }
+        }
+        // Its element is gone: what was recorded of it is all there will be, so one
+        // picture lasts the flight. The one it had, or one rendered from the recording.
+        None => {
+            let picture = match end.picture.take() {
+                Some(picture) => {
+                    pictures.hits += 1;
+                    Some(picture)
+                }
+                None if (always || (pictures.primed && draws_text(&live.0, 0))) && pictures.may_take() => pictures.take_of(layer, &live),
+                None => None,
+            };
+            // (Asked once: a recording that doesn't change has nothing new to say.)
+            if picture.is_none() && !(always && !pictures.may_take()) {
+                end.policy = SharedPicture::Never;
+            }
+            *frozen = picture.clone();
+            picture
+        }
+    };
+    if element.is_some() {
+        // Should its element go away before it lands (its page is hidden a frame or
+        // two early), it goes on with what it drew last; nothing new is rendered then.
+        end.picture = picture.clone();
+        end.policy = if picture.is_some() { policy } else { SharedPicture::Never };
+    }
+    match picture {
+        Some(picture) => {
+            if always {
+                *frozen = Some(picture.clone());
+            }
+            Some((picture, true))
+        }
+        None => Some((live, false)),
+    }
 }
 
 /// Following a navigation view (`AdwNavigationView`, found by its type name: the library
@@ -645,6 +828,9 @@ impl Shared {
         list.retain(|e| e.upgrade().is_some_and(|e| &e != element));
         list.push(element.downgrade());
         self.generation += 1;
+        if element.picture() == SharedPicture::Always && !self.pictures.primed {
+            self.pictures.warm_later(element);
+        }
     }
 
     pub(crate) fn unregister(&mut self, key: &SharedKey, element: &SharedElement) {
@@ -698,13 +884,18 @@ impl Shared {
                     Stage::Fading(_) => "fading",
                 },
                 crossfade: f.crossfade,
-                as_picture: f.picture.is_some(),
+                as_picture: f.from_picture,
             })
             .collect()
     }
 
     pub(crate) fn n_registered(&self, key: &SharedKey) -> usize {
         self.elements(key).len()
+    }
+
+    /// Pictures taken, and frames drawn from one that was already there.
+    pub(crate) fn picture_counts(&self) -> (u64, u64) {
+        (self.pictures.takes, self.pictures.hits)
     }
 
     /// End the flight of `key`, if there is one, returning where it was drawn, its speed
@@ -845,7 +1036,10 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
         for key in shared.elements.keys().filter(|k| wanted(k)) {
             for element in shared.elements(key) {
                 if let Some(rect) = element.bounds_in(layer) {
-                    captured.push(Capture { key: key.clone(), element: element.downgrade(), rect, content: element.record(), spec: element.resize_spec() });
+                    let content = element.record();
+                    let policy = element.picture();
+                    let picture = content.as_ref().filter(|_| policy != SharedPicture::Never).and_then(|c| element.warm_picture(c));
+                    captured.push(Capture { key: key.clone(), element: element.downgrade(), rect, content, spec: element.resize_spec(), picture, policy });
                 }
             }
         }
@@ -906,7 +1100,8 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             let leaving = old.target.upgrade();
             let target = there.iter().filter(incoming).find(|e| Some(*e) != leaving.as_ref()).cloned();
             let rect = before.iter().find(|c| c.element.upgrade() == leaving && leaving.is_some()).map_or(old.target_rect, |c| c.rect);
-            let source = End { element: old.target.clone(), rect, content: old.content.clone(), spec: old.spec, live: false, page: None };
+            // (What it drew last is what it goes on with, picture or not.)
+            let source = End { element: old.target.clone(), rect, content: old.content.clone(), spec: old.spec, live: false, picture: None, policy: SharedPicture::Never, page: None };
             (Some(source), Some((old.drawn, old.velocity)), target)
         } else {
             let gone = |c: &&&Capture| c.element.upgrade().is_none_or(|e| !there.contains(&e) || is_outgoing(&e, layer));
@@ -928,7 +1123,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                 // Still shown (a stack's own transition keeps the old page mapped):
                 // measured on. What was captured is its content from then on otherwise.
                 let live = c.element.upgrade().is_some_and(|e| e.is_placed());
-                End { element: c.element.clone(), rect: c.rect, content: c.content.clone(), spec: c.spec, live, page: None }
+                End { element: c.element.clone(), rect: c.rect, content: c.content.clone(), spec: c.spec, live, picture: c.picture.clone(), policy: c.policy, page: None }
             });
             (source, None, target)
         };
@@ -961,7 +1156,8 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             before: None,
             progress: 0.0,
             content_from_target: true,
-            picture: None,
+            frozen: None,
+            from_picture: false,
             last_content: None,
         };
         flight.hold();
@@ -1225,7 +1421,8 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &NavRun, view: &g
             before: None,
             progress: 0.0,
             content_from_target: true,
-            picture: None,
+            frozen: None,
+            from_picture: false,
             last_content: None,
         };
         flight.hold();
@@ -1307,12 +1504,6 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
     if flight.adopt.is_none() && (flight.drawn.is_some() || !flight.transition.imp().followed.get()) {
         flight.adopt = Some((flight.drawn.map_or(flight.source.rect, |(r, _)| r), [0.0; 4]));
     }
-    let content_end = if flight.content_from_target { flight.target.as_ref() } else { Some(&flight.source) };
-    flight.picture = content_end
-        .filter(|end| end.live && !flight.crossfade)
-        .and_then(|end| end.element.upgrade())
-        .filter(|e| e.as_picture())
-        .and_then(|e| e.record_picture());
     flight.hold();
 }
 
@@ -1377,13 +1568,16 @@ fn draw_in_place(snapshot: &gtk::Snapshot, content: &Content, rect: Rect, opacit
 pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
     let imp = layer.imp();
     if imp.shared.borrow().flights.is_empty() {
+        warm(layer);
         return;
     }
     let mut guard = imp.shared.borrow_mut();
     let now = guard.clock.now();
     let bounds = graphene::Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32);
     snapshot.push_clip(&bounds);
-    for flight in guard.flights.iter_mut() {
+    let Shared { flights, pictures, .. } = &mut *guard;
+    pictures.new_frame();
+    for flight in flights.iter_mut() {
         let Some((rect, _)) = flight.drawn else { continue };
         match flight.stage {
             Stage::Waiting | Stage::Fading(_) => {
@@ -1422,13 +1616,10 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
                 let end = if flight.content_from_target { flight.target.as_mut() } else { Some(&mut flight.source) };
                 let Some(end) = end else { continue };
                 let spec = end.spec;
-                let content = match &flight.picture {
-                    Some(picture) => Some(picture.clone()),
-                    None => end.record(),
-                };
-                if let Some(content) = content {
+                if let Some((content, picture)) = flown(end, &mut flight.frozen, pictures, layer) {
                     draw_content(snapshot, &content, spec, rect);
                     flight.last_content = Some((content, spec));
+                    flight.from_picture = picture;
                 }
             }
         }
@@ -1444,6 +1635,7 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
         let mut guard = imp.shared.borrow_mut();
         let shared = &mut *guard;
         let now = shared.clock.tick(frame_clock);
+        let pictures = &mut shared.pictures;
         shared.flights.retain(|f| {
             let done = match f.stage {
                 Stage::Waiting => false,
@@ -1452,6 +1644,17 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
             };
             if done {
                 f.release();
+                // Content with text that flew live and is still shown: a picture of it,
+                // taken now that it has landed, is there for the way back.
+                let end = if f.content_from_target { f.target.as_ref() } else { Some(&f.source) };
+                if f.stage == Stage::Flying
+                    && !f.crossfade
+                    && let Some(element) = end.filter(|e| e.live).and_then(|e| e.element.upgrade())
+                    && element.picture() == SharedPicture::Auto
+                    && element.is_mapped()
+                {
+                    pictures.warm_later(&element);
+                }
             }
             !done
         });
@@ -1465,6 +1668,7 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
     };
     flush(layer);
     if idle {
+        schedule_warm(layer);
         // Something may have begun in a handler just now.
         let again = !imp.shared.borrow().is_idle();
         if again {
@@ -1474,6 +1678,72 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
     }
     layer.queue_draw();
     glib::ControlFlow::Continue
+}
+
+/// An element's `picture` changed: one that always flies as a picture gets the renderer
+/// ready for it while nothing moves (the first picture a renderer makes takes long).
+pub(crate) fn picture_policy_changed(layer: &TransitionLayer, element: &SharedElement) {
+    if element.picture() != SharedPicture::Always {
+        return;
+    }
+    {
+        let mut shared = layer.imp().shared.borrow_mut();
+        if shared.pictures.primed {
+            return;
+        }
+        shared.pictures.warm_later(element);
+    }
+    schedule_warm(layer);
+}
+
+/// Ask for a frame in which to take a picture, if any are waiting and nothing moves.
+fn schedule_warm(layer: &TransitionLayer) {
+    {
+        let mut shared = layer.imp().shared.borrow_mut();
+        if shared.pictures.warm.is_empty() || shared.pictures.warm_scheduled || !shared.is_idle() {
+            return;
+        }
+        shared.pictures.warm_scheduled = true;
+    }
+    glib::timeout_add_local_once(
+        std::time::Duration::from_millis(WARM_PAUSE),
+        glib::clone!(
+            #[weak]
+            layer,
+            move || {
+                layer.imp().shared.borrow_mut().pictures.warm_scheduled = false;
+                // Taken in the layer's snapshot: everything is laid out there.
+                if layer.is_mapped() {
+                    layer.queue_draw();
+                }
+            }
+        ),
+    );
+}
+
+/// In a frame in which nothing flies: take one of the pictures that wait.
+fn warm(layer: &TransitionLayer) {
+    let more = {
+        let mut guard = layer.imp().shared.borrow_mut();
+        let shared = &mut *guard;
+        if shared.pictures.warm.is_empty() || shared.pictures.warm_scheduled || !shared.is_idle() || shared.nav.run.is_some() {
+            return;
+        }
+        let element = shared.pictures.warm.remove(0).upgrade();
+        if let Some(element) = element.filter(|e| e.is_mapped() && e.picture() != SharedPicture::Never)
+            && let Some(now) = element.record()
+            && element.warm_picture(&now).is_none()
+            // (One that is always a picture is here to get the renderer ready: once.)
+            && if element.picture() == SharedPicture::Always { !shared.pictures.primed } else { element.has_text(&now.0) }
+        {
+            shared.pictures.new_frame();
+            shared.pictures.take(&element, &now);
+        }
+        !shared.pictures.warm.is_empty()
+    };
+    if more {
+        schedule_warm(layer);
+    }
 }
 
 /// The layer goes away (unmapped, disposed): every element lands where it is.
@@ -1486,6 +1756,7 @@ pub(crate) fn stop(layer: &TransitionLayer) {
             flight.release();
         }
         shared.nav.run = None;
+        shared.pictures.warm.clear();
         let transitions = std::mem::take(&mut shared.transitions);
         for t in &transitions {
             shared.finished(t, None);

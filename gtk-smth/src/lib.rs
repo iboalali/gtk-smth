@@ -135,7 +135,7 @@
 //! `SmthTabGroup`, `SmthFastLabel`, `SmthTransitionLayer`,
 //! `SmthSharedElement`, `SmthSharedTransition`,
 //! `SmthListAnimator`, `SmthListAnimatorModel`, and the
-//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthTileLayoutKind`,
+//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthSharedPicture`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
 //! a `.ui` file that names them. The CSS nodes are `animatedcontainer`,
 //! `animatedcontaineritem`, `listanimator`, `transitionlayer` and `sharedelement`.
@@ -195,7 +195,7 @@ pub use list_animator::ListAnimator;
 pub use list_animator_model::ListAnimatorModel;
 pub use pane_layout::PaneLayout;
 pub use shared::SharedTransition;
-pub use shared_element::{SharedElement, SharedKey, SharedResize};
+pub use shared_element::{SharedElement, SharedKey, SharedPicture, SharedResize};
 pub use tab_strip::{TabGroup, TabStripLayout};
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
 pub use transition_layer::TransitionLayer;
@@ -223,6 +223,7 @@ pub fn init() {
     SharedElement::static_type();
     SharedTransition::static_type();
     SharedResize::static_type();
+    SharedPicture::static_type();
     SizeMode::static_type();
     ScaleFit::static_type();
     TileLayoutKind::static_type();
