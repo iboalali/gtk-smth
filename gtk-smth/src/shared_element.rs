@@ -846,10 +846,13 @@ impl SharedElement {
 
     /// Whether `node` (its content's drawing) has text in it.
     pub(crate) fn has_text(&self, node: &gsk::RenderNode) -> bool {
-        if let Some((known, text)) = &*self.imp().text.borrow()
-            && same_drawing(known, node)
+        let known = self.imp().text.borrow().clone();
+        if let Some((known, text)) = known
+            && same_drawing(&known, node)
         {
-            return *text;
+            // (Compared with this one from now on, as with a picture's.)
+            self.imp().text.replace(Some((node.clone(), text)));
+            return text;
         }
         let text = draws_text(node, 0);
         self.imp().text.replace(Some((node.clone(), text)));
@@ -868,9 +871,16 @@ impl SharedElement {
             self.drop_picture();
             return None;
         }
-        let taken = imp.taken.borrow();
-        let taken = taken.as_ref()?;
-        (taken.scale == scale && taken.content.size == now.size && same_drawing(&taken.of, &now.node)).then(|| taken.content.clone())
+        let mut taken = imp.taken.borrow_mut();
+        let taken = taken.as_mut()?;
+        if taken.scale != scale || taken.content.size != now.size || !same_drawing(&taken.of, &now.node) {
+            return None;
+        }
+        // (The same drawing in other nodes, such as after the widget was styled again:
+        // from now on it is compared with these, which GTK keeps until it draws anew,
+        // not value by value in every frame.)
+        taken.of = now.node.clone();
+        Some(taken.content.clone())
     }
 
     /// Take a picture of its content as it is laid out and drawn now (`now` is its
