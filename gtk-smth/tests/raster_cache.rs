@@ -2,7 +2,8 @@
 //! renderer): used while a child only moves, dropped as soon as its drawing changes (live
 //! content stays live), the same picture as drawing it live, and gone once it settles.
 //! And shared element flights drawn the cheaper way with software rendering: the same
-//! pixels as drawing them the plain way.
+//! pixels as drawing them the plain way; and the lighter scrim and shadow
+//! (`SharedEffects::Light`) close to the full look.
 //! GTK runs on the main thread, so this test has its own `main` (`harness = false`); it
 //! picks the Cairo renderer for its windows. Without a display it is skipped.
 
@@ -12,7 +13,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk::{gsk, glib, prelude::*};
-use gtk_smth::{AnimatedContainer, ChildLayout, SharedElement, SharedMode, SharedPicture, TileLayout, TransitionLayer};
+use gtk::gdk;
+use gtk_smth::{AnimatedContainer, ChildLayout, SharedEffects, SharedElement, SharedMode, SharedPicture, TileLayout, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -247,22 +249,55 @@ fn render_layer(window: &gtk::Window, layer: &TransitionLayer) -> (Vec<u8>, usiz
     (data, stride)
 }
 
+/// How many parts the layer's scrim is drawn in now (translucent black colour nodes).
+fn scrim_parts(window: &gtk::Window, layer: &TransitionLayer) -> usize {
+    layer.queue_draw();
+    let snapshot = gtk::Snapshot::new();
+    window.snapshot_child(layer, &snapshot);
+    fn count(node: &gsk::RenderNode) -> usize {
+        if let Some(c) = node.downcast_ref::<gsk::ColorNode>() {
+            let rgba = c.color();
+            return (rgba.red() == 0.0 && rgba.alpha() > 0.0 && rgba.alpha() < 1.0) as usize;
+        }
+        let children: Vec<gsk::RenderNode> = if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+            (0..c.n_children()).map(|i| c.child(i)).collect()
+        } else if let Some(c) = node.downcast_ref::<gsk::ClipNode>() {
+            vec![c.child()]
+        } else if let Some(c) = node.downcast_ref::<gsk::TransformNode>() {
+            vec![c.child()]
+        } else if let Some(c) = node.downcast_ref::<gsk::DebugNode>() {
+            vec![c.child()]
+        } else {
+            Vec::new()
+        };
+        children.iter().map(count).sum()
+    }
+    count(&snapshot.to_node().expect("drawn"))
+}
+
 /// A row that opens into a page (a container transform, with its shadow and pictures):
 /// at every point of the way, what the layer draws the cheaper way is what it draws the
 /// plain way, within a pixel (content drawn at its size sits on whole pixels).
 fn flights_same_as_plain() {
     for picture in [SharedPicture::Auto, SharedPicture::Always] {
-        flights_same_as_plain_with(picture);
+        // (With an opaque colour of its own the box covers the scrim: it isn't drawn
+        // under it.)
+        for color in [None, Some(gdk::RGBA::new(0.95, 0.94, 0.92, 1.0))] {
+            flights_same_as_plain_with(picture, color);
+        }
     }
 }
 
-fn flights_same_as_plain_with(picture: SharedPicture) {
+/// A layer with a row that opens into a page (a container transform with `color`), in
+/// a window drawn with the Cairo renderer; `None` with another renderer.
+fn row_and_page(picture: SharedPicture, color: Option<gdk::RGBA>) -> Option<(gtk::Window, TransitionLayer, gtk::Stack)> {
     let layer = TransitionLayer::new();
     let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::None).hexpand(true).vexpand(true).build();
     let row = SharedElement::new("row");
     row.set_mode(SharedMode::Bounds);
     row.set_radius(10.0);
     row.set_picture(picture);
+    row.set_container_color(color);
     row.set_child(Some(&striped(300, 50, 0.0).upcast::<gtk::Widget>()));
     row.set_halign(gtk::Align::Start);
     row.set_valign(gtk::Align::Start);
@@ -274,6 +309,7 @@ fn flights_same_as_plain_with(picture: SharedPicture) {
     let page = SharedElement::new("row");
     page.set_mode(SharedMode::Bounds);
     page.set_picture(picture);
+    page.set_container_color(color);
     page.set_child(Some(&striped(200, 200, 1.0).upcast::<gtk::Widget>()));
     stack.add_named(&page, Some("page"));
     layer.set_child(Some(&stack));
@@ -284,8 +320,13 @@ fn flights_same_as_plain_with(picture: SharedPicture) {
     if !window.renderer().is_some_and(|r| r.is::<gsk::CairoRenderer>()) {
         println!("not drawn with the Cairo renderer: skipping");
         window.destroy();
-        return;
+        return None;
     }
+    Some((window, layer, stack))
+}
+
+fn flights_same_as_plain_with(picture: SharedPicture, color: Option<gdk::RGBA>) {
+    let Some((window, layer, stack)) = row_and_page(picture, color) else { return };
     let t = layer.begin_transition();
     t.seek(0.0);
     stack.set_visible_child_name("page");
@@ -309,7 +350,7 @@ fn flights_same_as_plain_with(picture: SharedPicture) {
         if picture == SharedPicture::Auto && !as_picture && progress < 0.99 {
             // Content scaled on the way and drawn live is drawn the same either way, and
             // the shadow is the same to the byte.
-            assert_eq!(raw, 0, "at {progress}: {raw} of {pixels} pixels differ");
+            assert_eq!(raw, 0, "at {progress} ({color:?}): {raw} of {pixels} pixels differ");
         }
         // Content drawn at its size sits on whole pixels: within a pixel. A picture
         // drawn smaller than 0.75 comes from its smaller copy (a filter close to
@@ -324,7 +365,60 @@ fn flights_same_as_plain_with(picture: SharedPicture) {
         if progress == 0.2 && picture == SharedPicture::Always {
             assert!(raw > 0, "the cheaper way is taken");
         }
+        // (The scrim with a hole where an opaque box is: in four parts around it.)
+        if color.is_some() && progress == 0.5 {
+            assert_eq!(scrim_parts(&window, &layer), 4, "the scrim around the box");
+        } else if color.is_none() && progress == 0.5 {
+            assert_eq!(scrim_parts(&window, &layer), 1, "the scrim over everything");
+        }
     }
+    t.finish(true, 0.0);
+    wait_for("landed", || layer.shared_flights().is_empty());
+    window.destroy();
+}
+
+/// The lighter scrim and shadow (`SharedEffects::Light`): at every point of the way
+/// within a pixel and two steps of the full look but for one pixel in 2000, and
+/// within 16 steps everywhere, whatever the picture policy and with or without a colour
+/// of the box's own; and not the same drawing (the shadow is on whole pixels, the box
+/// between them).
+fn light_effects_close_to_full() {
+    for picture in [SharedPicture::Auto, SharedPicture::Always] {
+        for color in [None, Some(gdk::RGBA::new(0.95, 0.94, 0.92, 1.0))] {
+            light_effects_close_to_full_with(picture, color);
+        }
+    }
+}
+
+fn light_effects_close_to_full_with(picture: SharedPicture, color: Option<gdk::RGBA>) {
+    let Some((window, layer, stack)) = row_and_page(picture, color) else { return };
+    assert_eq!(layer.software_effects(), SharedEffects::Full, "the full look by default");
+    let t = layer.begin_transition();
+    t.seek(0.0);
+    stack.set_visible_child_name("page");
+    next_frame(&layer);
+    next_frame(&layer);
+    let mut differed = 0;
+    for progress in [0.0, 0.05, 0.13, 0.2, 0.37, 0.5, 0.71, 0.8, 0.95, 0.999] {
+        t.seek(progress);
+        next_frame(&layer);
+        next_frame(&layer);
+        assert_eq!(layer.shared_flights().len(), 1, "flying at {progress}");
+        let (full, stride) = render_layer(&window, &layer);
+        layer.set_software_effects(SharedEffects::Light);
+        let (light, _) = render_layer(&window, &layer);
+        layer.set_software_effects(SharedEffects::Full);
+        let pixels = full.len() / 4;
+        let raw = light.chunks(4).zip(full.chunks(4)).filter(|(x, y)| x != y).count();
+        differed += (raw > 0) as usize;
+        // (Under the box's corners the radius on quarter pixels shows: a few pixels are
+        // off by more than two steps, none by more than 16.)
+        let (stale, missing) = (strangers(&light, &full, stride, 2), strangers(&full, &light, stride, 2));
+        assert!(stale + missing <= pixels / 2000, "at {progress} ({picture:?}, {color:?}): {stale} and {missing} of {pixels} pixels not within a pixel and two steps ({raw} differ)");
+        let (stale, missing) = (strangers(&light, &full, stride, 16), strangers(&full, &light, stride, 16));
+        assert!(stale == 0 && missing == 0, "at {progress} ({picture:?}, {color:?}): {stale} and {missing} of {pixels} pixels not within a pixel and 16 steps");
+    }
+    assert!(differed > 0, "the lighter way is taken");
     t.finish(true, 0.0);
     wait_for("landed", || layer.shared_flights().is_empty());
     window.destroy();
@@ -354,12 +448,13 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 5] = [
+    let tests: [(&str, fn()); 6] = [
         ("cached_while_moving", cached_while_moving),
         ("live_content_stays_live", live_content_stays_live),
         ("same_as_live", same_as_live),
         ("off_switch", off_switch),
         ("flights_same_as_plain", flights_same_as_plain),
+        ("light_effects_close_to_full", light_effects_close_to_full),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

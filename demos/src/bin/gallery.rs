@@ -503,6 +503,7 @@ fn build(app: &adw::Application) {
 
     // The layer: around both pages, so an element can be drawn above either on its way.
     let layer = TransitionLayer::new();
+    gtk_smth_demos::toggles::software_effects_from_env(&layer);
     let slow = gtk::ToggleButton::builder().label("Slow photos").tooltip_text("The large photo takes a moment to load: its element waits at the tile").build();
     let stack_mode = std::env::var_os("SMTH_GALLERY_STACK").is_some();
     let (pages, content): (Pages, gtk::Widget) = if stack_mode {

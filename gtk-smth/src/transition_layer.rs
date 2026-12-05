@@ -19,6 +19,7 @@ use std::cell::{Cell, RefCell};
 
 use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
+use crate::container_transform::SharedEffects;
 use crate::resolve::{Resolve, SharedFallback};
 use crate::shared::{self, SharedTransition};
 use crate::layout_manager::Rect;
@@ -41,6 +42,8 @@ mod imp {
         pub(crate) postpone_timeout: Cell<u32>,
         /// What an element with nothing to fly to looks like as it fades out.
         pub(crate) fallback: Cell<SharedFallback>,
+        /// How the scrim and the shadow are drawn with software rendering.
+        pub(crate) software_effects: Cell<SharedEffects>,
     }
 
     impl Default for TransitionLayer {
@@ -51,6 +54,7 @@ mod imp {
                 shared: RefCell::default(),
                 postpone_timeout: Cell::new(DEFAULT_POSTPONE_TIMEOUT),
                 fallback: Cell::new(SharedFallback::default()),
+                software_effects: Cell::new(SharedEffects::default()),
             }
         }
     }
@@ -92,6 +96,10 @@ mod imp {
                         .blurb("What a shared element with nothing to fly to looks like as it fades out")
                         .explicit_notify()
                         .build(),
+                    glib::ParamSpecEnum::builder_with_default("software-effects", SharedEffects::default())
+                        .blurb("How the container transform's scrim and shadow are drawn when the layer is rendered in software")
+                        .explicit_notify()
+                        .build(),
                 ]
             })
         }
@@ -129,6 +137,7 @@ mod imp {
                 "navigation-view" => self.obj().set_navigation_view(value.get::<Option<gtk::Widget>>().expect("a widget").as_ref()),
                 "postpone-timeout" => self.obj().set_postpone_timeout(value.get().expect("a number")),
                 "fallback" => self.obj().set_fallback(value.get().expect("a fallback")),
+                "software-effects" => self.obj().set_software_effects(value.get().expect("effects")),
                 _ => unimplemented!(),
             }
         }
@@ -139,6 +148,7 @@ mod imp {
                 "navigation-view" => self.shared.borrow().nav.widget().to_value(),
                 "postpone-timeout" => self.postpone_timeout.get().to_value(),
                 "fallback" => self.fallback.get().to_value(),
+                "software-effects" => self.software_effects.get().to_value(),
                 _ => unimplemented!(),
             }
         }
@@ -394,6 +404,31 @@ impl TransitionLayer {
     /// See [`set_fallback`](Self::set_fallback).
     pub fn fallback(&self) -> SharedFallback {
         self.imp().fallback.get()
+    }
+
+    /// How the container transform's scrim and shadow are drawn when the layer is
+    /// rendered in software (GTK's Cairo renderer): the full look by default
+    /// ([`SharedEffects::Full`]), or [`SharedEffects::Light`], which keeps the shadow
+    /// from frame to frame instead of blurring it again in every one. With a GPU
+    /// renderer this changes nothing.
+    ///
+    /// An app that wants the lighter drawing only where it helps sets it once; it costs
+    /// nothing with a GPU renderer, so there is no need to look at the renderer first:
+    ///
+    /// ```no_run
+    /// # let layer = gtk_smth::TransitionLayer::new();
+    /// layer.set_software_effects(gtk_smth::SharedEffects::Light);
+    /// ```
+    pub fn set_software_effects(&self, effects: SharedEffects) {
+        if self.imp().software_effects.replace(effects) != effects {
+            self.notify("software-effects");
+            self.queue_draw();
+        }
+    }
+
+    /// See [`set_software_effects`](Self::set_software_effects).
+    pub fn software_effects(&self) -> SharedEffects {
+        self.imp().software_effects.get()
     }
 
     /// Calls `f` for a key that has an element on the screen that is left and none on

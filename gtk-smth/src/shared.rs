@@ -2178,6 +2178,8 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
     let rise = imp.fallback.get().rise();
     // (Software rendering on whole device pixels: shadows the cheaper way.)
     let grid = crate::software::grid(layer.upcast_ref());
+    let device = crate::software::device(layer.upcast_ref());
+    let software = Software { grid, device, light: device.is_some() && imp.software_effects.get() == crate::SharedEffects::Light };
     for flight in flights.iter_mut() {
         let Some((rect, _)) = flight.drawn else { continue };
         // One that has nothing to fly to any more goes on, a little larger and fainter
@@ -2200,7 +2202,7 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
             snapshot.push_opacity(1.0 - gone);
         }
         if let Some(look) = look {
-            draw_container(snapshot, flight, &look, rect, &bounds, clip, pictures, layer, grid);
+            draw_container(snapshot, flight, &look, rect, &bounds, clip, pictures, layer, software, gone.is_none());
         } else {
             if let Some(clip) = clip {
                 snapshot.push_clip(&to_graphene(clip));
@@ -2304,6 +2306,35 @@ fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(g
     Some((run.view.clone(), run.lower.clone(), graphene::Point::new(area.x(), area.y()), upper))
 }
 
+/// How the flights are drawn with software rendering (GTK's Cairo renderer).
+#[derive(Clone, Copy)]
+struct Software {
+    /// Device pixels per unit, where the full look can be drawn the cheaper way (see
+    /// [`crate::software::grid`]).
+    grid: Option<f64>,
+    /// Where the layer is on the device pixels, with any software rendering.
+    device: Option<crate::software::Device>,
+    /// The lighter scrim and shadow ([`crate::SharedEffects::Light`]).
+    light: bool,
+}
+
+/// The scrim over `layer_bounds`, but for where an opaque box (`inside`: the part of
+/// it whose pixels it covers whole) is drawn over it anyway: the same pixels, less to
+/// blend with software rendering.
+fn append_scrim(snapshot: &gtk::Snapshot, scrim: &gdk::RGBA, layer_bounds: &graphene::Rect, inside: Option<graphene::Rect>) {
+    let Some(hole) = inside.filter(|r| r.width() > 0.0 && r.height() > 0.0).and_then(|r| r.intersection(layer_bounds)) else {
+        snapshot.append_color(scrim, layer_bounds);
+        return;
+    };
+    let (x0, y0, x1, y1) = (layer_bounds.x(), layer_bounds.y(), layer_bounds.x() + layer_bounds.width(), layer_bounds.y() + layer_bounds.height());
+    let (hx0, hy0, hx1, hy1) = (hole.x(), hole.y(), hole.x() + hole.width(), hole.y() + hole.height());
+    for (l, t, r, b) in [(x0, y0, x1, hy0), (x0, hy1, x1, y1), (x0, hy0, hx0, hy1), (hx1, hy0, x1, hy1)] {
+        if r > l && b > t {
+            snapshot.append_color(scrim, &graphene::Rect::new(l, t, r - l, b - t));
+        }
+    }
+}
+
 /// The shadow under a container transform's box: a soft wide one and a tight one
 /// (offset down, blur radius, opacity), like the ones libadwaita lifts its cards and
 /// dialogs with.
@@ -2312,8 +2343,8 @@ const SHADOWS: [(f32, f32, f32); 2] = [(6.0, 24.0, 0.18), (1.0, 4.0, 0.14)];
 /// One flight in `Bounds` mode: the container transform (see [`ContainerTransform`]).
 /// From below: the scrim over the whole layer, the box's shadow, and in the box's
 /// rounded outline its colour and the two ends' contents, each scaled to the box.
-/// `grid`: the layer is drawn by the Cairo renderer on whole device pixels, this many
-/// per unit.
+/// `software`: how it is drawn with software rendering; `opaque`: nothing above it is
+/// fainter (a flight fading out isn't).
 #[allow(clippy::too_many_arguments)]
 fn draw_container(
     snapshot: &gtk::Snapshot,
@@ -2324,8 +2355,10 @@ fn draw_container(
     clip: Option<Rect>,
     pictures: &mut Pictures,
     layer: &TransitionLayer,
-    grid: Option<f64>,
+    software: Software,
+    opaque: bool,
 ) {
+    let grid = software.grid;
     let opens = flight.content_from_target;
     let openness = flight.openness(flight.mix_now()).clamp(0.0, 1.0);
     let Flight { source, target: Some(target), frozen, looked, .. } = flight else { return };
@@ -2336,8 +2369,17 @@ fn draw_container(
     } else {
         ((&mut *target, frozen_target, looked_target), (source, frozen_source, looked_source))
     };
+    let radius = look.radius(closed.0.radius, open.0.radius, openness).min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
     if let Some(scrim) = look.scrim_at(openness) {
-        snapshot.append_color(&scrim, layer_bounds);
+        // (With software rendering, not under a box that covers it: its colour is
+        // opaque, so are the pixels inside its corners.)
+        let inside = software.device.filter(|_| (software.light || crate::software::is_on()) && opaque && look.color.is_some_and(|c| c.alpha() >= 1.0)).map(|device| {
+            let k = radius * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+            let inner = Rect::new(rect.x + k, rect.y + k, rect.w - 2.0 * k, rect.h - 2.0 * k);
+            let inner = clip.map_or(inner, |c| overlap(inner, c));
+            device.inside(&to_graphene(inner))
+        });
+        append_scrim(snapshot, &scrim, layer_bounds, inside);
     }
     if rect.w <= 0.0 || rect.h <= 0.0 {
         return;
@@ -2346,7 +2388,6 @@ fn draw_container(
     if let Some(clip) = clip {
         snapshot.push_clip(&to_graphene(clip));
     }
-    let radius = look.radius(closed.0.radius, open.0.radius, openness).min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
     let outline = gsk::RoundedRect::from_rect(to_graphene(rect), radius as f32);
     let lift = look.lift(openness) as f32;
     if lift > 0.0 {
@@ -2354,7 +2395,11 @@ fn draw_container(
             let color = gdk::RGBA::new(0.0, 0.0, 0.0, opacity * lift);
             // (With software rendering, the same pixels without blurring the whole
             // outline in every frame; see `software`.)
-            if !grid.is_some_and(|scale| crate::software::shadow(snapshot, &outline, &color, down, blur, scale)) {
+            // (Lighter: kept from frame to frame, on whole pixels.)
+            let light = software.device.filter(|_| software.light).and_then(|device| crate::software::light_shadow_node(&outline, &color, down, blur, device));
+            if let Some(node) = light {
+                snapshot.append_node(&node);
+            } else if !grid.is_some_and(|scale| crate::software::shadow(snapshot, &outline, &color, down, blur, scale)) {
                 snapshot.append_outset_shadow(&outline, &color, 0.0, down, 0.0, blur);
             }
         }
@@ -2845,3 +2890,4 @@ pub(crate) fn stop(layer: &TransitionLayer) {
         layer.schedule_flush();
     }
 }
+

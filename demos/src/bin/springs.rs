@@ -723,6 +723,7 @@ fn build(app: &adw::Application) {
     }
     let shared = std::env::var("SMTH_SPRINGS_SHARED").map_or(true, |v| v != "0");
     let layer = TransitionLayer::new();
+    gtk_smth_demos::toggles::software_effects_from_env(&layer);
 
     let area = gtk::DrawingArea::builder().hexpand(true).vexpand(true).focusable(true).build();
     let status = gtk::Label::builder().xalign(0.0).margin_start(12).margin_end(12).margin_top(6).margin_bottom(6).build();
@@ -976,9 +977,26 @@ fn build(app: &adw::Application) {
     } else if std::env::var_os("SMTH_SPRINGS_PROBE").is_some() {
         probe(&window, &demo);
     } else if let Some(seconds) = std::env::var("SMTH_OPEN_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
-        let d = demo.clone();
-        let stats = FrameStats::attach(&window, move || d.pages_busy() && d.page_shown().is_some_and(|shown| shown > 0.02 && shown < 0.98));
-        open_bench(app, &demo, &stats, seconds);
+        // (`SMTH_OPEN_BENCH_AB=1`: the lighter software effects and the full look in
+        // turn, one opening and closing each, measured apart in one run.)
+        let ab = std::env::var_os("SMTH_OPEN_BENCH_AB").is_some();
+        let measured = |light: Option<bool>| {
+            let d = demo.clone();
+            FrameStats::attach(&window, move || {
+                light.is_none_or(|light| (d.layer.software_effects() == gtk_smth::SharedEffects::Light) == light)
+                    && d.pages_busy()
+                    && d.page_shown().is_some_and(|shown| shown > 0.02 && shown < 0.98)
+            })
+        };
+        if ab {
+            let (full, light) = (measured(Some(false)), measured(Some(true)));
+            // (Snapshot and rendering apart: both measure the layer's snapshot.)
+            window.set_content(None::<&gtk::Widget>);
+            window.set_content(Some(&full.meter(&light.meter(&layer))));
+            open_bench(app, &demo, &full, seconds, Some(&light));
+        } else {
+            open_bench(app, &demo, &measured(None), seconds, None);
+        }
     } else if let Some(seconds) = std::env::var("SMTH_CANVAS_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
         let c = canvas.clone();
         let stats = FrameStats::attach(&window, move || !c.settled());
@@ -1187,23 +1205,60 @@ fn canvas_bench(app: &adw::Application, canvas: &Rc<Canvas>, stats: &Rc<FrameSta
     });
 }
 
-/// `SMTH_OPEN_BENCH`: open a box and go back, every 700 ms.
-fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, seconds: u64) {
-    let (d, s, a) = (demo.clone(), stats.clone(), app.clone());
+/// `SMTH_OPEN_BENCH`: open a box and go back, every 700 ms. With `light`, the layer's
+/// software effects change after every closing, and `stats` measures the full look,
+/// `light` the lighter one.
+fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, seconds: u64, light: Option<&Rc<FrameStats>>) {
+    let (d, s, a, l) = (demo.clone(), stats.clone(), app.clone(), light.cloned());
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
         s.reset();
+        if let Some(l) = &l {
+            l.reset();
+        }
+        // (`SMTH_RENDER_PROFILE=1`: where the rendering time goes, by node type.)
+        let profile = std::env::var_os("SMTH_RENDER_PROFILE").is_some();
+        if profile {
+            for (stats, light) in std::iter::once((&s, false)).chain(l.as_ref().map(|l| (l, true))) {
+                let d = d.clone();
+                let ab = l.is_some();
+                stats.sample_nodes_when(3, 12, move || {
+                    (!ab || (d.layer.software_effects() == gtk_smth::SharedEffects::Light) == light) && d.pages_busy() && d.page_shown().is_some_and(|shown| shown > 0.1 && shown < 0.9)
+                });
+            }
+        }
         let switches = Rc::new(Cell::new(0_u32));
-        let (d2, n) = (d.clone(), switches.clone());
+        let (d2, n, ab) = (d.clone(), switches.clone(), l.is_some());
+        let (s2, l2) = (s.clone(), l.clone());
         glib::timeout_add_local(Duration::from_millis(700), move || {
-            if d2.on_page() { d2.back() } else { d2.open(2) }
+            if d2.on_page() {
+                d2.back()
+            } else {
+                // (In turn: the first opening, which takes the pictures, isn't counted.)
+                if ab && n.get() == 2 {
+                    s2.reset();
+                    l2.iter().for_each(|l| l.reset());
+                }
+                if ab {
+                    // (A B B A: neither is always the odd one.)
+                    let cycle = n.get() / 2;
+                    let light = cycle.div_ceil(2) % 2 == 0;
+                    d2.layer.set_software_effects(if light { gtk_smth::SharedEffects::Light } else { gtk_smth::SharedEffects::Full });
+                }
+                d2.open(2)
+            }
             n.set(n.get() + 1);
             glib::ControlFlow::Continue
         });
         glib::timeout_add_local_once(Duration::from_secs(seconds), move || {
-            let st = s.get();
-            println!("boxes that open (shared {}): {} · {} page switches", d.shared, st.summary(), switches.get());
-            println!("{}", st.phases_summary());
-            println!("{}", st.presented_summary());
+            for (name, s) in std::iter::once(("", &s)).chain(l.as_ref().map(|l| (" light", l))) {
+                let st = s.get();
+                println!("boxes that open (shared {}{name}): {} · {} page switches", d.shared, st.summary(), switches.get());
+                println!("{}", st.phases_summary());
+                println!("{}", st.presented_summary());
+                if profile {
+                    println!("{}", gtk_smth_demos::render_profile::report(&s.take_samples(), None));
+                }
+            }
             a.quit();
         });
     });

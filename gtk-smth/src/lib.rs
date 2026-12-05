@@ -136,7 +136,7 @@
 //! `SmthSharedElement`, `SmthSharedTransition`,
 //! `SmthListAnimator`, `SmthListAnimatorModel`, the boxed `SmthContainerTransform`, and the
 //! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthSharedPicture`,
-//! `SmthSharedMode`, `SmthFadeMode`, `SmthFitMode`, `SmthTileLayoutKind`,
+//! `SmthSharedMode`, `SmthSharedEffects`, `SmthFadeMode`, `SmthFitMode`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
 //! a `.ui` file that names them. The CSS nodes are `animatedcontainer`,
 //! `animatedcontaineritem`, `listanimator`, `transitionlayer` and `sharedelement`.
@@ -185,7 +185,7 @@ mod transition_layer;
 
 pub use animated_container::{AnimatedContainer, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
-pub use container_transform::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, SharedMode};
+pub use container_transform::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, SharedEffects, SharedMode};
 pub use departure::Departure;
 pub use drag_return::DragReturn;
 pub use fast_label::FastLabel;
@@ -232,6 +232,7 @@ pub fn init() {
     SharedPicture::static_type();
     SharedMode::static_type();
     SharedFallback::static_type();
+    SharedEffects::static_type();
     Resolve::static_type();
     SharedKey::static_type();
     FadeMode::static_type();

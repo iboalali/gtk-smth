@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
-use gtk_smth::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, Rect, ScaleFit, SharedMode, SharedElement, SharedKey, SharedPicture, SharedResize, SharedTransition, TransitionLayer};
+use gtk_smth::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, Rect, ScaleFit, SharedEffects, SharedMode, SharedElement, SharedKey, SharedPicture, SharedResize, SharedTransition, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -1319,6 +1319,35 @@ fn container_transform_draws_its_parts() {
     s.window.destroy();
 }
 
+/// With a GPU renderer the lighter software effects draw the same render nodes as the
+/// full look (with the Cairo renderer they are compared on the pixels, in
+/// `raster_cache.rs`).
+fn software_effects_leave_the_gpu_alone() {
+    let s = BoundsScene::new();
+    s.page.set_container_color(Some(gdk::RGBA::new(1.0, 1.0, 1.0, 1.0)));
+    let t = s.seek_to("page");
+    if s.window.renderer().is_some_and(|r| r.is::<gsk::CairoRenderer>()) {
+        println!("drawn with the Cairo renderer: the node comparison is for GPU renderers");
+    } else {
+        for progress in [0.1, 0.5, 0.9] {
+            t.seek(progress);
+            frames(&s.layer, 2);
+            let nodes = |effects| {
+                s.layer.set_software_effects(effects);
+                s.layer.queue_draw();
+                let snapshot = gtk::Snapshot::new();
+                s.window.snapshot_child(&s.layer, &snapshot);
+                snapshot.to_node().expect("drawn").serialize()
+            };
+            assert_eq!(nodes(SharedEffects::Full), nodes(SharedEffects::Light), "the same nodes at {progress}");
+        }
+        s.layer.set_software_effects(SharedEffects::Full);
+    }
+    t.finish(true, 0.0);
+    s.landed();
+    s.window.destroy();
+}
+
 fn container_transform_looks() {
     let s = BoundsScene::new();
     let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
@@ -1476,6 +1505,16 @@ fn container_transform_properties() {
     element.set_scrim(Some(ContainerTransform::SCRIM));
     assert_eq!(element.container(), ContainerTransform::default());
     let layer = TransitionLayer::new();
+    // How the scrim and the shadow are drawn in software: the full look unless asked.
+    assert_eq!(layer.software_effects(), SharedEffects::Full);
+    let told = Rc::new(Cell::new(0));
+    let n = told.clone();
+    layer.connect_notify_local(Some("software-effects"), move |_, _| n.set(n.get() + 1));
+    layer.set_software_effects(SharedEffects::Light);
+    layer.set_software_effects(SharedEffects::Light);
+    assert_eq!((layer.property::<SharedEffects>("software-effects"), told.get()), (SharedEffects::Light, 1));
+    layer.set_property("software-effects", SharedEffects::Full);
+    assert_eq!((layer.software_effects(), told.get()), (SharedEffects::Full, 2));
     let view = gtk::Box::new(gtk::Orientation::Vertical, 0);
     layer.set_navigation_view(Some(&view));
     layer.clear_navigation_view();
@@ -1491,6 +1530,9 @@ fn container_transform_properties() {
         <property name="container-color">#ffffff</property>
     </object></interface>"#;
     let built: SharedElement = gtk::Builder::from_string(ui).object("e").expect("built");
+    let ui_layer = r#"<interface><object class="SmthTransitionLayer" id="l"><property name="software-effects">light</property></object></interface>"#;
+    let built_layer: TransitionLayer = gtk::Builder::from_string(ui_layer).object("l").expect("built");
+    assert_eq!(built_layer.software_effects(), SharedEffects::Light);
     assert_eq!((built.mode(), built.fade_mode(), built.fit_mode(), built.radius()), (SharedMode::Bounds, FadeMode::Through, FitMode::Width, 12.0));
     assert_eq!(built.container().color, Some(gdk::RGBA::new(1.0, 1.0, 1.0, 1.0)));
     assert!(!built.container().elevation);
@@ -1708,7 +1750,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 17] = [
+    let tests: [(&str, fn()); 18] = [
         ("flies_from_the_source_and_lands", flies_from_the_source_and_lands),
         ("back_through_a_stack_transition", back_through_a_stack_transition),
         ("scale_never_lays_out_on_the_way", scale_never_lays_out_on_the_way),
@@ -1723,6 +1765,7 @@ fn main() {
         ("slow_first_frame_does_not_skip_the_start", slow_first_frame_does_not_skip_the_start),
         ("container_transform_draws_its_parts", container_transform_draws_its_parts),
         ("container_transform_looks", container_transform_looks),
+        ("software_effects_leave_the_gpu_alone", software_effects_leave_the_gpu_alone),
         ("container_transform_properties", container_transform_properties),
         ("container_transform_turned_around", container_transform_turned_around),
         ("container_transform_on_material_motion", container_transform_on_material_motion),

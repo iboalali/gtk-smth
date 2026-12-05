@@ -412,6 +412,7 @@ fn build(app: &adw::Application) {
 
     // The layer: around everything, so the box can be drawn above either screen.
     let layer = TransitionLayer::new();
+    gtk_smth_demos::toggles::software_effects_from_env(&layer);
     let pages = if explicit {
         message.set_visible(false);
         editor.set_visible(false);

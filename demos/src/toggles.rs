@@ -16,6 +16,9 @@
 //! `SMTH_SLOW_FIRST_FRAME=<ms>` turns it on in the demos that use it;
 //! `SMTH_PACING_GUARD=0` turns the guard off.
 //!
+//! `SMTH_SOFTWARE_EFFECTS=light` draws the container transform's scrim and shadow the
+//! lighter way with software rendering ([`software_effects_from_env`]).
+//!
 //! `SMTH_RASTER_CACHE=0` draws moving children live with software rendering instead of
 //! from cached images ([`raster_cache_from_env`]), for measuring.
 
@@ -130,5 +133,16 @@ impl SlowStart {
                 }
             });
         }
+    }
+}
+
+/// `SMTH_SOFTWARE_EFFECTS=light` (or `full`, the default): how `layer` draws the
+/// container transform's scrim and shadow when it is rendered in software
+/// ([`gtk_smth::TransitionLayer::set_software_effects`]).
+pub fn software_effects_from_env(layer: &gtk_smth::TransitionLayer) {
+    match std::env::var("SMTH_SOFTWARE_EFFECTS").as_deref() {
+        Ok("light") => layer.set_software_effects(gtk_smth::SharedEffects::Light),
+        Ok("full") | Err(_) => layer.set_software_effects(gtk_smth::SharedEffects::Full),
+        Ok(other) => eprintln!("SMTH_SOFTWARE_EFFECTS: {other}? (light or full)"),
     }
 }

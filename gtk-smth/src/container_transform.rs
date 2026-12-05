@@ -35,6 +35,29 @@ pub enum SharedMode {
     Bounds,
 }
 
+/// How a [`TransitionLayer`](crate::TransitionLayer) draws the container transform's
+/// scrim and shadow when it is rendered in software (GTK's Cairo renderer,
+/// `GSK_RENDERER=cairo`): the layer's
+/// [`software-effects`](crate::TransitionLayer::set_software_effects). With a GPU
+/// renderer both are the full look; there the scrim and the shadow cost next to nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, glib::Enum)]
+#[enum_type(name = "SmthSharedEffects")]
+#[non_exhaustive]
+pub enum SharedEffects {
+    /// The look as designed, pixel for pixel what the renderer draws for it: the
+    /// shadow blurred for the box's exact place, size, corners and strength in every
+    /// frame. The default.
+    #[default]
+    Full,
+    /// The same scrim, and the same shadow kept from frame to frame: put on whole device
+    /// pixels (up to half a pixel from the box's edge), its corner radius on quarter
+    /// pixels and its strength by making kept pixels fainter, so that it is blurred once
+    /// per radius instead of in every frame. A few pixels differ by a few steps of 255
+    /// (up to 16 under the box's corners); for machines that render in software and
+    /// have little time to spare.
+    Light,
+}
+
 /// How the two contents of a container transform fade into each other. The fade runs
 /// over the transform's [fade range](ProgressRanges::fade).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, glib::Enum)]

@@ -678,6 +678,7 @@ fn build_ui(app: &adw::Application) {
     let root = adw::NavigationPage::builder().title("Long list").tag("list").build();
     let nav = adw::NavigationView::new();
     let layer = TransitionLayer::new();
+    gtk_smth_demos::toggles::software_effects_from_env(&layer);
     let demo = Rc::new(Demo {
         layer: layer.clone(),
         nav: nav.clone(),

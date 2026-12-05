@@ -285,6 +285,7 @@ fn build_ui(app: &adw::Application) {
     let nav = adw::NavigationView::new();
     nav.add(&root);
     let layer = TransitionLayer::new();
+    gtk_smth_demos::toggles::software_effects_from_env(&layer);
     layer.set_child(Some(&nav));
     if shared {
         layer.set_navigation_view(Some(&nav));
