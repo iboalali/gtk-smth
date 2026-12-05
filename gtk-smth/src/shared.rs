@@ -348,6 +348,15 @@ impl SharedTransition {
         }
     }
 
+    /// How fast the progress changes at `now`, per second (a sought or followed one
+    /// changes by steps, not by itself: 0).
+    fn speed_at(&self, now: f64) -> f64 {
+        match &*self.imp().driver.borrow() {
+            Driver::Running(c) => c.velocity(now) / UNITS,
+            _ => 0.0,
+        }
+    }
+
     /// Whether the progress has arrived by itself (a sought or followed one never has).
     fn settled_at(&self, now: f64) -> bool {
         match &*self.imp().driver.borrow() {
@@ -657,6 +666,45 @@ impl Flight {
     /// What it would go on from now.
     fn adoption(&self) -> Adopt {
         Adopt { rect: self.drawn_rect(), velocity: self.velocity(), mix: self.mix_now(), mix_velocity: self.mix_velocity() }
+    }
+
+    /// What it would go on from at `now`, a while after its last frame: where its way
+    /// puts it then (its base and what it carries), with its speed there. (Not where
+    /// that frame drew it: the frame that goes on from there would show it standing
+    /// still, then rushing on.)
+    fn adoption_at(&self, now: f64) -> Adopt {
+        let drawn_at = self.drawn.map(|(_, t)| t);
+        if self.stage != Stage::Flying || self.target.is_none() || self.adopt.is_some() || drawn_at.is_none_or(|t| now <= t) {
+            return self.adoption();
+        }
+        let progress = self.transition.progress_at(now);
+        let speed = self.transition.speed_at(now);
+        let base = self.base(progress);
+        let base_velocity = self.base_velocity(progress, speed);
+        let (rect, velocity) = match &self.carry {
+            Some(carry) => {
+                let c = carry.velocity(now);
+                (plus(base, carry.rect_at(now)), [base_velocity[0] + c[0], base_velocity[1] + c[1], base_velocity[2] + c[2], base_velocity[3] + c[3]])
+            }
+            None => (base, base_velocity),
+        };
+        let (mix, mix_velocity) = match &self.mix_carry {
+            Some(c) => (progress + c.value(now) / UNITS, speed + c.velocity(now) / UNITS),
+            None => (progress, speed),
+        };
+        Adopt { rect, velocity, mix: mix.clamp(0.0, 1.0), mix_velocity }
+    }
+
+    /// How fast its base moves at `progress`, the progress changing by `speed` per
+    /// second.
+    fn base_velocity(&self, progress: f64, speed: f64) -> [f64; 4] {
+        if speed == 0.0 {
+            return [0.0; 4];
+        }
+        const STEP: f64 = 1e-3;
+        let (a, b) = (self.base(progress), self.base(progress + STEP));
+        let k = speed / STEP;
+        [(b.x - a.x) * k, (b.y - a.y) * k, (b.w - a.w) * k, (b.h - a.h) * k]
     }
 
     /// How far open a container transform is when it looks `mix` like its target: the
@@ -1656,7 +1704,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
                 .flatten();
             let flight = &mut shared.flights[n];
             let flying = flight.stage == Stage::Flying && flight.drawn.is_some();
-            let from = flight.adoption();
+            let from = flight.adoption_at(now);
             let Some(end) = (if is_target { flight.target.as_mut() } else { Some(&mut flight.source) }) else { continue };
             match found {
                 Some(element) => {
@@ -1698,9 +1746,13 @@ pub(crate) fn frame(layer: &TransitionLayer) {
             let base = flight.base(progress);
             if let Some(adopt) = flight.adopt.take() {
                 let curve = flight.transition.curve();
-                flight.carry = Some(BoxChannels::moving(curve, now, Rect::default(), minus(adopt.rect, base), adopt.velocity));
+                // (What it carries is the difference to its base: so is its speed.)
+                let speed = flight.transition.speed_at(now);
+                let v = flight.base_velocity(progress, speed);
+                let velocity = [adopt.velocity[0] - v[0], adopt.velocity[1] - v[1], adopt.velocity[2] - v[2], adopt.velocity[3] - v[3]];
+                flight.carry = Some(BoxChannels::moving(curve, now, Rect::default(), minus(adopt.rect, base), velocity));
                 // (The look never overshoots: a fade has nowhere to go beyond its end.)
-                flight.mix_carry = Some(Channel::moving(curve.for_fading(), now, 0.0, (adopt.mix - progress) * UNITS, adopt.mix_velocity * UNITS));
+                flight.mix_carry = Some(Channel::moving(curve.for_fading(), now, 0.0, (adopt.mix - progress) * UNITS, (adopt.mix_velocity - speed) * UNITS));
             }
             let rect = match &flight.carry {
                 Some(carry) => plus(base, carry.rect_at(now)),
@@ -2349,6 +2401,8 @@ fn draw_container(
 /// drawn in place again, what ended is told.
 fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
     let imp = layer.imp();
+    // (The time of this frame, for what the answers start.)
+    imp.shared.borrow_mut().clock.tick(frame_clock);
     // Before this frame is laid out: a list that is scrolled now has its row in it.
     answer(layer);
     let idle = {
@@ -2652,6 +2706,7 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
     };
     let mut guard = imp.shared.borrow_mut();
     let shared = &mut *guard;
+    let now = shared.clock.now();
     let place = |like: &End, page: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>| {
         let mut end = End::place(rect, anchor.as_ref(), like);
         end.page = page;
@@ -2680,7 +2735,7 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
         }
         Case::Waiting | Case::Midway => {
             let Some(flight) = shared.flights.iter_mut().find(|f| f.key == request.key) else { return };
-            let from = flight.adoption();
+            let from = flight.adoption_at(now);
             let mut end = place(&flight.source, request.page.clone());
             if let Some(old) = flight.target.take() {
                 // What it was flying to is what it looks like on the rest of the way.

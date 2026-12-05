@@ -546,7 +546,8 @@ impl AnimationClock {
     pub fn tick_at(&mut self, frame_time: i64, frame_interval: i64) -> f64 {
         if let Some(last) = self.last_frame {
             let mut elapsed = (frame_time - last).max(0);
-            if self.guard > 0 {
+            // (A second tick in the same frame is not the next frame.)
+            if self.guard > 0 && elapsed > 0 {
                 self.guard -= 1;
                 if PACING_GUARD.load(Ordering::Relaxed) {
                     elapsed = elapsed.min(frame_interval.max(1));

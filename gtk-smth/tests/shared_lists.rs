@@ -690,8 +690,8 @@ fn a_row_given_another_item_mid_flight() {
 /// leave). It draws that item at once, in place; the element goes on, over the edge
 /// its own row left by.
 fn a_row_widget_is_not_its_item() {
-    for kind in [Kind::List, Kind::Grid] {
-        let s = Scene::new(kind, false, SharedMode::Element);
+    for (kind, mode) in [(Kind::List, SharedMode::Element), (Kind::Grid, SharedMode::Element), (Kind::List, SharedMode::Bounds)] {
+        let s = Scene::new(kind, false, mode);
         let item = s.item(4);
         let widget = s.row_of(&item).unwrap();
         s.opened(&item);
@@ -705,8 +705,13 @@ fn a_row_widget_is_not_its_item() {
             Some(list) => list.scroll_to(1500, gtk::ListScrollFlags::NONE, None),
             None => s.list.downcast_ref::<gtk::GridView>().unwrap().scroll_to(1500, gtk::ListScrollFlags::NONE, None),
         }
-        no_jump(&s, before, "scrolled away");
+        // (It goes on in the frame that takes up the new place: it doesn't stand still
+        // there, where the frame before drew it, and then rush on.)
+        let step = apart(before.0, before.1);
         frames(&s.layer, 1);
+        let moved = apart(before.1, s.flight().rect);
+        assert!(moved > 0.25 * step, "{kind:?} {mode:?}: it stood still: {moved} after {step}");
+        no_jump(&s, (before.1, s.flight().rect), "scrolled away");
         assert!(s.binds.get() > binds, "{kind:?}: rows were bound to other items");
         assert!(s.row_of(&item).is_none(), "{kind:?}");
         assert!(widget.key_item().as_ref() != Some(&item), "{kind:?}: the widget is another item's, or nobody's");
@@ -716,6 +721,12 @@ fn a_row_widget_is_not_its_item() {
         let view = s.view();
         let to = f.target.unwrap();
         assert!(f.to_place && !f.lost && (to.y + to.h - view.y).abs() < 0.5, "{kind:?}: over the top edge: {f:?}");
+        // (Never turned inside out on the rest of the way.)
+        while !s.layer.shared_flights().is_empty() {
+            let r = s.flight().rect;
+            assert!(r.w >= 0.0 && r.h >= 0.0, "{kind:?} {mode:?}: {r:?}");
+            frames(&s.layer, 1);
+        }
         s.landed();
         assert!(s.all_in_place());
         s.window.destroy();
