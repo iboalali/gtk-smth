@@ -134,11 +134,15 @@ pub enum Preset {
     ExpressiveSpatialDefault,
     /// Material 3 expressive, spatial, slow: damping 0.8, stiffness 200.
     ExpressiveSpatialSlow,
+    /// libadwaita's page transition (`AdwNavigationView`): critically damped, stiffness
+    /// 1000. The default of a [`SharedTransition`](crate::SharedTransition), so shared
+    /// elements move like a navigation.
+    Navigation,
 }
 
 impl Preset {
     /// Every preset, in the order above.
-    pub const ALL: [Preset; 12] = [
+    pub const ALL: [Preset; 13] = [
         Preset::Layout,
         Preset::Reorder,
         Preset::Smooth,
@@ -151,6 +155,7 @@ impl Preset {
         Preset::ExpressiveSpatialFast,
         Preset::ExpressiveSpatialDefault,
         Preset::ExpressiveSpatialSlow,
+        Preset::Navigation,
     ];
 
     /// The spring (mass 1).
@@ -168,6 +173,7 @@ impl Preset {
             Preset::ExpressiveSpatialFast => (0.6, 800.0),
             Preset::ExpressiveSpatialDefault => (0.8, 380.0),
             Preset::ExpressiveSpatialSlow => (0.8, 200.0),
+            Preset::Navigation => (1.0, 1000.0),
         };
         SpringParams::new(damping, 1.0, stiffness)
     }
@@ -187,6 +193,7 @@ impl Preset {
             Preset::ExpressiveSpatialFast => "Expressive spatial fast",
             Preset::ExpressiveSpatialDefault => "Expressive spatial default",
             Preset::ExpressiveSpatialSlow => "Expressive spatial slow",
+            Preset::Navigation => "Navigation",
         }
     }
 }
