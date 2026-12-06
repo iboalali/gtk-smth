@@ -1721,9 +1721,13 @@ this round, so not caused by it):
           `TransitionLayer::snapshot_window`; followed like the navigation view, Escape,
           the close button and a swipe down included). Other windows: nothing flies
           (Wayland gives no positions). See the design's as built
-    - [ ] A bottom sheet swiped down with a real finger on a touchscreen (the check
+    - [x] A bottom sheet swiped down with a real finger on a touchscreen (the check
           drags it with the mouse, the drag handle shown: the same swipe for
-          libadwaita), and a dialog opened with a long press on a tile
+          libadwaita), and a dialog opened with a long press on a tile; checked
+          by the owner on the ThinkPad on 2026-12-06 (`gallery-sheet`): half way
+          springs back, all the way flies the photo into its tile, long press opens
+          the details: all fine. `springs` the same day: a box opened and swiped back
+          half way and all the way, after a pinch too: all fine
     - [ ] With Cairo, libadwaita's floating dialog alone costs ~43 ms a frame at
           900 × 700 (22 frames a second on screen; 6 with every core busy). The flight
           adds nothing there; look at where the dialog's frame goes (its scale over the
@@ -1849,7 +1853,8 @@ Five interleaved rounds each, median (range), CPU ms per frame:
 - [ ] The gallery's frames reach the screen late with shared elements in flight: 37–39
       frames a second instead of 60, on real hardware too (ThinkPad, 2026-12-06), GPU
       and Cairo alike, while the CPU cost is at most +0.13 ms. Find where the frames
-      wait (presentation, not drawing). See the design's "On real hardware"
+      wait (presentation, not drawing). See the design's "On real hardware". The owner
+      saw no stutter by eye on the ThinkPad on 2026-12-06, so not urgent
 
 ## Deferred
 
