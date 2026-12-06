@@ -51,6 +51,7 @@ use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 use crate::channel::Channel;
 use crate::container_transform::ContainerTransform;
 use crate::flight::BoxChannels;
+use crate::adw_runtime::SheetKind;
 use crate::layout_manager::Rect;
 use crate::motion::{self, AnimationClock, Curve, MotionLevel, Preset};
 use crate::resolve::{self, Resolve};
@@ -172,8 +173,11 @@ mod imp {
         pub(super) keys: RefCell<Vec<SharedKey>>,
         /// When it began (monotonic µs), for the postpone timeout.
         pub(super) begun: Cell<i64>,
-        /// It follows a navigation view's own transition.
+        /// Its progress is read from outside every frame: a navigation view's own
+        /// transition, or a dialog's sheet (`dialog`).
         pub(super) followed: Cell<bool>,
+        /// It follows a dialog's sheet as it opens or closes.
+        pub(super) dialog: Cell<bool>,
     }
 
     impl Default for SharedTransition {
@@ -192,6 +196,7 @@ mod imp {
                 keys: RefCell::default(),
                 begun: Cell::new(0),
                 followed: Cell::new(false),
+                dialog: Cell::new(false),
             }
         }
     }
@@ -316,7 +321,16 @@ impl SharedTransition {
     /// `navigation-view`): a push, a pop or a swipe. Its progress is the view's, so
     /// [`seek`](Self::seek), [`finish`](Self::finish) and [`skip`](Self::skip) do nothing.
     pub fn follows_navigation(&self) -> bool {
-        self.imp().followed.get()
+        self.imp().followed.get() && !self.imp().dialog.get()
+    }
+
+    /// Whether it follows a dialog as it opens or closes (an `AdwDialog` presented in a
+    /// window with the window hook, see [`TransitionLayer::snapshot_window`]): its
+    /// progress is how far the dialog's sheet is open (closed, for one that closes), so
+    /// [`seek`](Self::seek), [`finish`](Self::finish) and [`skip`](Self::skip) do
+    /// nothing.
+    pub fn follows_dialog(&self) -> bool {
+        self.imp().dialog.get()
     }
 
     /// Whether it has ended.
@@ -666,6 +680,12 @@ impl Flight {
         Some(lerp(source.unwrap_or(layer_bounds), target.unwrap_or(layer_bounds), self.mix_now().clamp(0.0, 1.0)))
     }
 
+    /// Whether one of its ends is in a dialog: the window's hook draws it, above the
+    /// dialogs ([`draw_in_window`]).
+    fn in_dialog(&self) -> bool {
+        std::iter::once(&self.source).chain(self.target.as_ref()).any(|end| end.element.upgrade().and_then(|e| e.tree_widget()).is_some_and(|w| crate::adw_runtime::dialog_of(&w).is_some()))
+    }
+
     /// Where it is drawn (before its first frame: at its source).
     fn drawn_rect(&self) -> Rect {
         self.drawn.map_or(self.source.rect, |(r, _)| r)
@@ -808,6 +828,8 @@ pub struct FlightInfo {
     pub lost: bool,
     /// What it is cut off by in this frame (layer coordinates), if anything.
     pub clip: Option<Rect>,
+    /// One of its ends is in a dialog: the window's hook draws it, above the dialogs.
+    pub in_window: bool,
 }
 
 /// A key with nowhere to fly to: in its next update the layer asks where it goes (its
@@ -838,6 +860,7 @@ pub(crate) struct Shared {
     /// Counts changes of the registry (an element registered or gone).
     generation: u64,
     pub(crate) nav: Nav,
+    pub(crate) dialogs: Dialogs,
     pub(crate) pictures: Pictures,
     /// Keys to ask about in the next update, and keys of a navigation whose target was
     /// said to come (until when it is waited for, µs).
@@ -1279,6 +1302,7 @@ impl Shared {
                 to_place: f.target.as_ref().is_some_and(|t| t.place_only),
                 lost: f.lost.is_some(),
                 clip: f.clip(Rect::new(0.0, 0.0, f64::MAX / 4.0, f64::MAX / 4.0)),
+                in_window: f.in_dialog(),
             })
             .collect()
     }
@@ -1307,10 +1331,11 @@ impl Shared {
         // (A navigation's is over when the navigation is: an element may join it late,
         // when the list has been scrolled to its row.)
         let followed = self.nav.run.as_ref().map(|run| &run.transition);
+        let dialogs = &self.dialogs.runs;
         let mut done = Vec::new();
         self.transitions.retain(|t| {
             let imp = t.imp();
-            if imp.phase.get() != Phase::Running || flights.iter().any(|f| &f.transition == t) || followed == Some(t) {
+            if imp.phase.get() != Phase::Running || flights.iter().any(|f| &f.transition == t) || followed == Some(t) || dialogs.iter().any(|r| &r.transition == t) {
                 return true;
             }
             // Still in the app's hands with nothing to move: it ends when the app says.
@@ -1359,6 +1384,13 @@ fn is_outgoing(element: &SharedElement, layer: &TransitionLayer) -> bool {
         widget = parent;
     }
     false
+}
+
+/// Whether a flight can be drawn to or from `element`: anywhere but in a dialog, and in a
+/// dialog when its window has the hook ([`TransitionLayer::snapshot_window`]).
+fn reachable(element: &SharedElement, layer: &TransitionLayer) -> bool {
+    let Some(widget) = element.tree_widget() else { return true };
+    crate::adw_runtime::dialog_of(&widget).is_none() || layer.root().is_some_and(|r| TransitionLayer::has_window_hook(r.upcast_ref()))
 }
 
 impl TransitionLayer {
@@ -1502,7 +1534,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
         let there: Vec<SharedElement> = shared.elements(&key);
         let before: Vec<&Capture> = captured.iter().filter(|c| c.key == key).collect();
         let was_captured = |e: &SharedElement| before.iter().any(|c| c.element.upgrade().as_ref() == Some(e));
-        let incoming = |e: &&SharedElement| !is_outgoing(e, layer);
+        let incoming = |e: &&SharedElement| !is_outgoing(e, layer) && reachable(e, layer);
         let old = interrupted.iter().find(|i| i.key == key);
 
         // The source: what was flying (it carries on from where it is drawn), else an
@@ -1574,6 +1606,10 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             (source, None, target)
         };
         let Some(source) = source else { continue };
+        // (Out of a dialog only with the window's hook to draw it.)
+        if source.element.upgrade().is_some_and(|e| !reachable(&e, layer)) {
+            continue;
+        }
         // No target: only a key that was asked for by name waits for one.
         if target.is_none() && !asked.as_ref().is_some_and(|a| a.contains(&key)) {
             continue;
@@ -1615,7 +1651,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
     let imp = layer.imp();
     let following = {
         let mut shared = imp.shared.borrow_mut();
-        let following = shared.nav.run.is_some() || (shared.nav.widget.upgrade().is_some() && shared.nav.in_transition());
+        let following = shared.nav.run.is_some() || (shared.nav.widget.upgrade().is_some() && shared.nav.in_transition()) || shared.dialogs.busy();
         if !following {
             // The page that rests now is where the next navigation starts from.
             if shared.nav.widget.upgrade().is_some()
@@ -1640,6 +1676,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
     let now = shared.clock.now();
     if following {
         nav_frame(shared, layer, now);
+        dialog_frame(shared, layer, now);
     }
     let pending: Vec<SharedTransition> = shared.transitions.iter().filter(|t| t.imp().phase.get() == Phase::Capturing).cloned().collect();
     for transition in &pending {
@@ -1655,7 +1692,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
         let key = shared.flights[n].key.clone();
         if shared.flights[n].target.is_none() {
             let source = shared.flights[n].source.element.upgrade();
-            let found = shared.elements(&key).into_iter().find(|e| Some(e) != source.as_ref() && !is_outgoing(e, layer));
+            let found = shared.elements(&key).into_iter().find(|e| Some(e) != source.as_ref() && !is_outgoing(e, layer) && reachable(e, layer));
             if let Some(element) = found {
                 let rect = element.bounds_in(layer).unwrap_or(shared.flights[n].source.rect);
                 shared.flights[n].target = Some(End::of(&element, rect));
@@ -1913,7 +1950,7 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &mut NavRun, view
     let mut orphans = Vec::new();
     for (key, list) in &shared.elements {
         // Keys of an app's own transition are its own; keys this run flies stay.
-        if shared.flights.iter().any(|f| &f.key == key && (!f.transition.imp().followed.get() || f.transition == run.transition)) {
+        if shared.flights.iter().any(|f| &f.key == key && (!f.transition.imp().followed.get() || f.transition.imp().dialog.get() || f.transition == run.transition)) {
             continue;
         }
         let on = |page: &gtk::Widget| list.iter().filter_map(|e| e.upgrade()).find(|e| e.is_there() && e.is_under(page));
@@ -2026,6 +2063,271 @@ fn nav_interrupted(shared: &mut Shared, run: NavRun, now: f64) {
                 !gone
             });
         }
+    }
+}
+
+/// The dialogs with shared elements in them, and the ones opening or closing now.
+///
+/// **Following a dialog.** An `AdwDialog` is shown in a sheet that libadwaita opens and
+/// closes on a spring of its own: a floating sheet scales the dialog from 0.8 and fades
+/// it in, a bottom sheet slides it up (and down under the fingers). Whatever closes it
+/// (its close button, Escape, `close()`, a swipe down) goes through that sheet, so the
+/// layer doesn't need to be told: it reads how far open the sheet is in every frame
+/// ([`crate::adw_runtime::openness`]), and while the sheet moves, keys with an element in
+/// the dialog and one outside it fly between them on that progress, as with a followed
+/// navigation view. The dialog's own movement (the scale, the overshoot) is the target's:
+/// it is measured where it is drawn. A dialog turned around in the middle (opened again
+/// as it closes, or a swipe let go early) goes back the way it came, as a cancelled
+/// swipe does.
+///
+/// A dialog is watched once one of its elements is shown (registered with the layer of
+/// its window, see [`TransitionLayer::above`]); its `closed` signal (emitted as the
+/// sheet starts to close) and the window's hook (a sheet that moves under the fingers)
+/// make the layer look at it in the next frame.
+#[derive(Default)]
+pub(crate) struct Dialogs {
+    watched: Vec<DialogWatch>,
+    runs: Vec<DialogRun>,
+}
+
+struct DialogWatch {
+    dialog: glib::WeakRef<gtk::Widget>,
+    sheet: glib::WeakRef<gtk::Widget>,
+    kind: SheetKind,
+    /// How it was when it last didn't move: open, or closed.
+    rest_open: bool,
+    closed: Option<glib::SignalHandlerId>,
+}
+
+/// One opening or closing of a dialog.
+struct DialogRun {
+    dialog: gtk::Widget,
+    sheet: gtk::Widget,
+    /// Opening: the progress is how far open the sheet is. Otherwise how far closed.
+    to_upper: bool,
+    transition: SharedTransition,
+    /// The registry as it was when the keys were last paired.
+    generation: Option<u64>,
+    frames: u32,
+}
+
+/// Where a sheet is at rest: open, or closed (it moves otherwise). Open from the moment
+/// it is all the way open: what its spring does beyond that (the floating sheet's
+/// overshoot, a bottom sheet springing back after a swipe let go) is the dialog's own
+/// movement, which its elements, drawn in place by then, make with it.
+fn sheet_rest(open: bool, openness: f64, sheet: &gtk::Widget) -> Option<bool> {
+    if !sheet.is_mapped() || (!open && openness.abs() < 1e-6) {
+        Some(false)
+    } else if open && openness >= 1.0 - 1e-6 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// How far from open a sheet that is open must be pulled before that is a swipe to
+/// follow, not its spring settling (libadwaita's springs dip below open by under 1%).
+const SHEET_SETTLE: f64 = 0.03;
+
+/// Whether a sheet that was at rest (`rest_open`) starts to move: one that was closed
+/// opens; one that was open closes (its close button, Escape, `close()`) or is pulled
+/// away by a swipe.
+fn sheet_starts(rest_open: bool, open: bool, openness: f64) -> bool {
+    if rest_open { !open || openness < 1.0 - SHEET_SETTLE } else { open }
+}
+
+impl Dialogs {
+    /// Whether a dialog moves, followed or not yet.
+    fn busy(&self) -> bool {
+        !self.runs.is_empty() || self.watched.iter().any(|w| w.moves_unfollowed())
+    }
+}
+
+impl DialogWatch {
+    /// Its sheet moves away from where it was at rest.
+    fn moves_unfollowed(&self) -> bool {
+        let Some(sheet) = self.sheet.upgrade() else { return false };
+        let (open, openness) = (crate::adw_runtime::is_open(&sheet), crate::adw_runtime::openness(&sheet, self.kind));
+        let rest = sheet_rest(open, openness, &sheet);
+        rest.is_some_and(|at| at != self.rest_open) || (rest.is_none() && sheet_starts(self.rest_open, open, openness))
+    }
+}
+
+/// `element` is in a dialog and was just shown: the dialog is watched from now on.
+pub(crate) fn watch_dialog(layer: &TransitionLayer, element: &SharedElement) {
+    let Some(widget) = element.tree_widget() else { return };
+    let Some(dialog) = crate::adw_runtime::dialog_of(&widget) else { return };
+    let Some((sheet, kind)) = crate::adw_runtime::sheet_of(&widget, &dialog) else { return };
+    {
+        let mut shared = layer.imp().shared.borrow_mut();
+        let dialogs = &mut shared.dialogs;
+        // (Dialogs closed and gone from their windows are let go of.)
+        let (keep, gone): (Vec<DialogWatch>, Vec<DialogWatch>) = std::mem::take(&mut dialogs.watched)
+            .into_iter()
+            .partition(|w| w.dialog.upgrade().is_some_and(|d| d.parent().is_some()) && w.sheet.upgrade().is_some() || dialogs.runs.iter().any(|r| w.sheet.upgrade().as_ref() == Some(&r.sheet)));
+        dialogs.watched = keep;
+        for w in gone {
+            if let (Some(d), Some(h)) = (w.dialog.upgrade(), w.closed) {
+                d.disconnect(h);
+            }
+        }
+        if !dialogs.watched.iter().any(|w| w.sheet.upgrade().as_ref() == Some(&sheet)) {
+            let open = crate::adw_runtime::is_open(&sheet);
+            let rest_open = sheet_rest(open, crate::adw_runtime::openness(&sheet, kind), &sheet) == Some(true);
+            let l = layer.downgrade();
+            let closed = glib::subclass::signal::SignalId::lookup("closed", dialog.type_()).map(|_| {
+                dialog.connect_local("closed", false, move |_| {
+                    if let Some(layer) = l.upgrade() {
+                        layer.queue_draw();
+                    }
+                    None
+                })
+            });
+            dialogs.watched.push(DialogWatch { dialog: dialog.downgrade(), sheet: sheet.downgrade(), kind, rest_open, closed });
+        }
+    }
+    layer.queue_draw();
+}
+
+/// Follow the watched dialogs for one frame: begin a transition when one starts to open
+/// or close, set its progress from how far open the sheet is, end it when the sheet is
+/// at rest again.
+fn dialog_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
+    let level = motion::level(layer);
+    let hook = layer.root().is_some_and(|r| TransitionLayer::has_window_hook(r.upcast_ref()));
+    let mut n = 0;
+    while n < shared.dialogs.watched.len() {
+        let w = &shared.dialogs.watched[n];
+        let (Some(dialog), Some(sheet)) = (w.dialog.upgrade(), w.sheet.upgrade()) else {
+            let w = shared.dialogs.watched.remove(n);
+            if let (Some(d), Some(h)) = (w.dialog.upgrade(), w.closed) {
+                d.disconnect(h);
+            }
+            continue;
+        };
+        let kind = w.kind;
+        let rest_open = w.rest_open;
+        let open = crate::adw_runtime::is_open(&sheet);
+        let openness = crate::adw_runtime::openness(&sheet, kind);
+        let rest = sheet_rest(open, openness, &sheet);
+        let shown = openness.clamp(0.0, 1.0);
+        match shared.dialogs.runs.iter().position(|r| r.sheet == sheet) {
+            Some(r) => {
+                let run = &mut shared.dialogs.runs[r];
+                let progress = if run.to_upper { shown } else { 1.0 - shown };
+                run.transition.imp().driver.replace(Driver::Followed(progress));
+                run.frames += 1;
+                match rest {
+                    Some(at) => {
+                        let run = shared.dialogs.runs.remove(r);
+                        shared.dialogs.watched[n].rest_open = at;
+                        dialog_end(shared, run, at, now);
+                    }
+                    None => {
+                        if run.generation != Some(shared.generation) {
+                            let mut run = shared.dialogs.runs.remove(r);
+                            run.generation = Some(shared.generation);
+                            dialog_pair(shared, layer, &mut run);
+                            shared.dialogs.runs.push(run);
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(at) = rest {
+                    shared.dialogs.watched[n].rest_open = at;
+                } else if level == MotionLevel::Full && hook && sheet_starts(rest_open, open, openness) {
+                    // It starts to open (it was closed) or to close (the close button,
+                    // Escape, a swipe down).
+                    let to_upper = !rest_open;
+                    let transition = SharedTransition::new(layer, level);
+                    let imp = transition.imp();
+                    imp.followed.set(true);
+                    imp.dialog.set(true);
+                    imp.sought.set(true);
+                    imp.phase.set(Phase::Running);
+                    imp.keys.replace(Vec::new());
+                    let progress = if to_upper { shown } else { 1.0 - shown };
+                    imp.driver.replace(Driver::Followed(progress));
+                    shared.transitions.push(transition.clone());
+                    shared.events.push(Event::Started(transition.clone()));
+                    shared.clock.started();
+                    // (A swipe has pulled it some way already: the elements start where
+                    // they are. Opened or closed, the first frame may be a step in, and
+                    // they are in step with the sheet from it, as with a navigation.)
+                    let pulled = rest_open && open;
+                    let mut run = DialogRun { dialog, sheet, to_upper, transition, generation: Some(shared.generation), frames: if pulled { 2 } else { 0 } };
+                    dialog_pair(shared, layer, &mut run);
+                    shared.dialogs.runs.push(run);
+                }
+                // (With reduced motion libadwaita fades the dialog in and out, and with
+                // animations off it is there at once: nothing flies. Without the hook a
+                // flight couldn't be drawn above the dialog: the same.)
+            }
+        }
+        n += 1;
+    }
+}
+
+/// Pair the keys that have an element in `run`'s dialog and one outside it (on the
+/// screen the dialog opens over) and don't fly with it yet.
+fn dialog_pair(shared: &mut Shared, layer: &TransitionLayer, run: &mut DialogRun) {
+    let mut pairs = Vec::new();
+    for (key, list) in &shared.elements {
+        // Keys of an app's own transition are its own; keys this run flies stay.
+        if shared.flights.iter().any(|f| &f.key == key && (!f.transition.imp().followed.get() || f.transition == run.transition)) {
+            continue;
+        }
+        let elements: Vec<SharedElement> = list.iter().filter_map(|e| e.upgrade()).filter(|e| e.is_there()).collect();
+        let inside = elements.iter().find(|e| e.is_under(&run.dialog)).cloned();
+        let outside = elements.iter().find(|e| e.tree_widget().is_some_and(|w| crate::adw_runtime::dialog_of(&w).is_none()) && !is_outgoing(e, layer)).cloned();
+        if let (Some(inside), Some(outside)) = (inside, outside) {
+            pairs.push((key.clone(), inside, outside));
+        }
+    }
+    let late = run.frames > 1;
+    for (key, inside, outside) in pairs {
+        let (from, to) = if run.to_upper { (outside, inside) } else { (inside, outside) };
+        let Some(rect) = from.bounds_in(layer) else { continue };
+        let source = End::of(&from, rect);
+        // (A target that isn't laid out yet is waited for, and measured when it takes off.)
+        let target = End::of(&to, source.rect);
+        let adopt = shared.take_flight(&key).map(|old| {
+            old.transition.imp().committed.set(false);
+            let mut adopt = old.adoption();
+            if old.target.as_ref().is_some_and(|t| t.element.upgrade().as_ref() == Some(&from)) {
+                adopt.mix = 1.0 - adopt.mix;
+                adopt.mix_velocity = -adopt.mix_velocity;
+            } else if old.source.element.upgrade().as_ref() != Some(&from) {
+                adopt.mix = 0.0;
+                adopt.mix_velocity = 0.0;
+            }
+            adopt
+        });
+        let adopt = adopt.or_else(|| late.then_some(Adopt { rect, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0 }));
+        let flight = Flight::new(key.clone(), run.transition.clone(), source, Some(target), adopt);
+        flight.hold();
+        shared.flights.push(flight);
+        run.transition.imp().keys.borrow_mut().push(key);
+    }
+}
+
+/// The sheet is at rest again, open (`open`) or closed: the transition is over, at its
+/// targets if that is where it was heading.
+fn dialog_end(shared: &mut Shared, run: DialogRun, open: bool, now: f64) {
+    let committed = open == run.to_upper;
+    let imp = run.transition.imp();
+    imp.committed.set(committed);
+    let _ = now;
+    imp.driver.replace(Driver::Running(Channel::at_rest(if committed { UNITS } else { 0.0 })));
+    if !committed {
+        shared.flights.retain(|f| {
+            let waiting = f.transition == run.transition && f.stage == Stage::Waiting;
+            if waiting {
+                f.release();
+            }
+            !waiting
+        });
     }
 }
 
@@ -2155,18 +2457,76 @@ fn draw_in_place(snapshot: &gtk::Snapshot, content: &Content, rect: Rect, opacit
 
 /// The last step of the layer's snapshot: the flights, above the content.
 pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
-    let imp = layer.imp();
-    if imp.shared.borrow().flights.is_empty() {
+    if layer.imp().shared.borrow().flights.is_empty() {
         warm(layer);
         return;
     }
+    draw_flights(layer, snapshot, None);
+}
+
+/// The window hook's part ([`TransitionLayer::snapshot_window`]): the flights into and
+/// out of the window's dialogs, above them (in `window`'s coordinates). And a dialog
+/// that starts to move without the layer knowing (a sheet under the fingers) makes the
+/// layer look at it in the next frame.
+pub(crate) fn draw_in_window(layer: &TransitionLayer, window: &gtk::Widget, snapshot: &gtk::Snapshot) {
+    let (unfollowed, any) = {
+        let shared = layer.imp().shared.borrow();
+        let dialogs = &shared.dialogs;
+        let unfollowed = dialogs.watched.iter().any(|w| !dialogs.runs.iter().any(|r| w.sheet.upgrade().as_ref() == Some(&r.sheet)) && w.moves_unfollowed());
+        (unfollowed, shared.flights.iter().any(|f| f.in_dialog()))
+    };
+    if unfollowed {
+        // (Not from here: the window's snapshot ends by marking it drawn, and a layer
+        // marked for drawing under it would never ask the window for a frame again. In
+        // the next frame's update instead.)
+        layer.add_tick_callback(|layer, _| {
+            layer.queue_draw();
+            glib::ControlFlow::Break
+        });
+    }
+    if !any {
+        return;
+    }
+    let Some(m) = layer.compute_transform(window) else { return };
+    snapshot.save();
+    snapshot.transform(Some(&transform_2d(&m)));
+    draw_flights(layer, snapshot, Some(window));
+    snapshot.restore();
+}
+
+/// `m` as a transform GTK's Cairo renderer draws: a translation, a scale or a 2D matrix
+/// (a 3D matrix it can't draw; one made from a `graphene::Matrix` counts as that, even a
+/// plain translation).
+pub(crate) fn transform_2d(m: &graphene::Matrix) -> gsk::Transform {
+    if let Some((xx, yx, xy, yy, x0, y0)) = m.to_2d() {
+        let t = gsk::Transform::new().translate(&graphene::Point::new(x0 as f32, y0 as f32));
+        if xy == 0.0 && yx == 0.0 {
+            return if xx == 1.0 && yy == 1.0 { t } else { t.scale(xx as f32, yy as f32) };
+        }
+        if let Ok(t2) = gsk::Transform::parse(format!("matrix({xx}, {yx}, {xy}, {yy}, {x0}, {y0})")) {
+            return t2;
+        }
+    }
+    gsk::Transform::new().matrix(m)
+}
+
+/// The flights the layer draws (`window`: `None`), or the window's hook (the ones with
+/// an end in a dialog), in the layer's coordinates.
+fn draw_flights(layer: &TransitionLayer, snapshot: &gtk::Snapshot, window: Option<&gtk::Widget>) {
+    let imp = layer.imp();
     let mut guard = imp.shared.borrow_mut();
     let now = guard.clock.now();
-    let bounds = graphene::Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32);
+    // (Above a dialog, the flight may go anywhere in the window: it is cut off there.)
+    let bounds = match window {
+        Some(window) => window.compute_bounds(layer).unwrap_or_else(|| graphene::Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32)),
+        None => graphene::Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32),
+    };
     snapshot.push_clip(&bounds);
     let Shared { flights, pictures, nav, .. } = &mut *guard;
-    pictures.new_frame();
-    if let Some((view, page, origin, upper)) = backdrop(nav, flights, layer) {
+    if window.is_none() {
+        pictures.new_frame();
+    }
+    if let Some((view, page, origin, upper)) = backdrop(nav, flights, layer).filter(|_| window.is_none()) {
         snapshot.push_clip(&upper);
         snapshot.save();
         snapshot.translate(&origin);
@@ -2174,7 +2534,7 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
         snapshot.restore();
         snapshot.pop();
     }
-    let layer_rect = Rect::new(0.0, 0.0, layer.width() as f64, layer.height() as f64);
+    let layer_rect = Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64);
     let rise = imp.fallback.get().rise();
     // (Software rendering on whole device pixels: shadows the cheaper way.)
     let grid = crate::software::grid(layer.upcast_ref());
@@ -2182,6 +2542,9 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
     let software = Software { grid, device, light: device.is_some() && imp.software_effects.get() == crate::SharedEffects::Light };
     for flight in flights.iter_mut() {
         let Some((rect, _)) = flight.drawn else { continue };
+        if flight.in_dialog() != window.is_some() {
+            continue;
+        }
         // One that has nothing to fly to any more goes on, a little larger and fainter
         // in every frame, until it is gone (it stays out of sight then: its source has
         // a hole until the transition is over).
@@ -2202,7 +2565,8 @@ pub(crate) fn draw(layer: &TransitionLayer, snapshot: &gtk::Snapshot) {
             snapshot.push_opacity(1.0 - gone);
         }
         if let Some(look) = look {
-            draw_container(snapshot, flight, &look, rect, &bounds, clip, pictures, layer, software, gone.is_none());
+            // (A dialog dims the window itself: no scrim of the transform's above it.)
+            draw_container(snapshot, flight, &look, rect, &bounds, clip, pictures, layer, software, gone.is_none(), window.is_none());
         } else {
             if let Some(clip) = clip {
                 snapshot.push_clip(&to_graphene(clip));
@@ -2357,6 +2721,7 @@ fn draw_container(
     layer: &TransitionLayer,
     software: Software,
     opaque: bool,
+    scrim: bool,
 ) {
     let grid = software.grid;
     let opens = flight.content_from_target;
@@ -2370,7 +2735,7 @@ fn draw_container(
         ((&mut *target, frozen_target, looked_target), (source, frozen_source, looked_source))
     };
     let radius = look.radius(closed.0.radius, open.0.radius, openness).min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
-    if let Some(scrim) = look.scrim_at(openness) {
+    if let Some(scrim) = look.scrim_at(openness).filter(|_| scrim) {
         // (With software rendering, not under a box that covers it: its colour is
         // opaque, so are the pixels inside its corners.)
         let inside = software.device.filter(|_| (software.light || crate::software::is_on()) && opaque && look.color.is_some_and(|c| c.alpha() >= 1.0)).map(|device| {

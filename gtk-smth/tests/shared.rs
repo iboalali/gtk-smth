@@ -1736,6 +1736,49 @@ fn container_transform_text_from_pictures() {
     window.destroy();
 }
 
+/// The window hook's windows without libadwaita (this test doesn't load it): GTK's
+/// window and application window with the hook, the content set as their child, named
+/// in a `.ui` file; a layer in one flies its elements as in any window, and the hook
+/// draws nothing of them (none is in a dialog).
+fn windows_with_the_hook() {
+    let window = gtk_smth::SmthWindow::new();
+    assert!(window.is::<gtk::Window>() && !window.is_adwaita(), "GTK's window, libadwaita isn't here");
+    assert_eq!(window.type_().name(), "SmthWindow");
+    assert_eq!(gtk_smth::SmthApplicationWindow::static_type().parent(), Some(gtk::ApplicationWindow::static_type()));
+    let builder = gtk::Builder::from_string(r#"<interface><object class="SmthWindow" id="w"><property name="title">From a .ui</property></object></interface>"#);
+    let built: gtk_smth::SmthWindow = builder.object("w").expect("built");
+    assert_eq!(built.title().as_deref(), Some("From a .ui"));
+    built.destroy();
+
+    let layer = TransitionLayer::new();
+    let stack = gtk::Stack::builder().transition_type(gtk::StackTransitionType::None).build();
+    let small = SharedElement::new("box");
+    small.set_child(Some(gtk::Box::builder().width_request(40).height_request(40).css_classes(["card"]).build()));
+    small.set_halign(gtk::Align::Start);
+    small.set_valign(gtk::Align::Start);
+    let large = SharedElement::new("box");
+    large.set_child(Some(gtk::Box::builder().width_request(200).height_request(160).css_classes(["card"]).build()));
+    large.set_halign(gtk::Align::End);
+    large.set_valign(gtk::Align::End);
+    stack.add_named(&small, Some("a"));
+    stack.add_named(&large, Some("b"));
+    layer.set_child(Some(&stack));
+    window.set_content(Some(&layer));
+    assert_eq!(window.content().as_ref(), Some(layer.upcast_ref::<gtk::Widget>()));
+    assert_eq!(window.child().as_ref(), Some(layer.upcast_ref::<gtk::Widget>()), "the content is the child");
+    window.set_default_size(500, 400);
+    window.present();
+    wait_for("shown", || small.is_mapped() && small.width() > 0);
+    frames(&layer, 2);
+    layer.begin_transition();
+    stack.set_visible_child_name("b");
+    wait_for("flying", || layer.shared_flights().first().is_some_and(|f| f.stage == "flying" && f.progress > 0.2));
+    let flight = layer.shared_flights()[0].clone();
+    assert!(!flight.in_window, "drawn by the layer: no dialog in it");
+    wait_for("landed", || layer.shared_flights().is_empty());
+    window.destroy();
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the shared element tests");
@@ -1750,7 +1793,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 18] = [
+    let tests: [(&str, fn()); 19] = [
         ("flies_from_the_source_and_lands", flies_from_the_source_and_lands),
         ("back_through_a_stack_transition", back_through_a_stack_transition),
         ("scale_never_lays_out_on_the_way", scale_never_lays_out_on_the_way),
@@ -1769,6 +1812,7 @@ fn main() {
         ("container_transform_properties", container_transform_properties),
         ("container_transform_turned_around", container_transform_turned_around),
         ("container_transform_on_material_motion", container_transform_on_material_motion),
+        ("windows_with_the_hook", windows_with_the_hook),
     ];
     for (name, test) in tests {
         if only.as_ref().is_some_and(|o| o != name) {

@@ -547,6 +547,8 @@ mod imp {
             self.layer.set(Some(&layer));
             self.registered.replace(Some(key));
             crate::shared::picture_policy_changed(&layer, &obj);
+            // (In a dialog: the layer follows it as it opens and closes.)
+            crate::shared::watch_dialog(&layer, &obj);
         }
 
         pub(super) fn unregister(&self) {

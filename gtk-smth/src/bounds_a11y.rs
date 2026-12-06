@@ -392,7 +392,7 @@ fn update_platform_state(accessible: &gtk::Accessible, state: gtk::AccessiblePla
         if gtk::check_version(4, 18, 0).is_some() {
             return None;
         }
-        lookup("gtk_accessible_update_platform_state\0")
+        crate::adw_runtime::lookup("gtk_accessible_update_platform_state\0")
             // SAFETY: the symbol is GTK's function of this signature (4.18's header).
             .map(|f| unsafe { std::mem::transmute::<*mut std::ffi::c_void, Update>(f) })
     });
@@ -400,20 +400,4 @@ fn update_platform_state(accessible: &gtk::Accessible, state: gtk::AccessiblePla
         // SAFETY: a live accessible object and a state GTK knows.
         unsafe { update(accessible.to_glib_none().0, state.into_glib()) };
     }
-}
-
-/// A function of the libraries loaded in the process, by its name (ending in a nul).
-#[cfg(target_os = "linux")]
-fn lookup(name: &str) -> Option<*mut std::ffi::c_void> {
-    unsafe extern "C" {
-        fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
-    }
-    // SAFETY: `RTLD_DEFAULT` (a null handle on Linux) and a nul-terminated name.
-    let f = unsafe { dlsym(std::ptr::null_mut(), name.as_ptr().cast()) };
-    (!f.is_null()).then_some(f)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn lookup(_name: &str) -> Option<*mut std::ffi::c_void> {
-    None
 }

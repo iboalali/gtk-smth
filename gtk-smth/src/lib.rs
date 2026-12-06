@@ -153,6 +153,7 @@
 #![warn(missing_docs)]
 
 mod a11y;
+mod adw_runtime;
 mod animated_container;
 mod animated_container_item;
 mod bounds_a11y;
@@ -183,6 +184,7 @@ mod tab_strip;
 mod tile_layouts;
 pub mod timed;
 mod transition_layer;
+mod window;
 
 pub use animated_container::{AnimatedContainer, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
@@ -206,6 +208,7 @@ pub use shared_element::{SharedBounds, SharedElement, SharedKey, SharedPicture, 
 pub use tab_strip::{TabGroup, TabStripLayout};
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
 pub use transition_layer::TransitionLayer;
+pub use window::{SmthApplicationWindow, SmthWindow};
 
 /// Registers every GObject type of this crate, so a `GtkBuilder` (a `.ui` file, a
 /// template) can name them. Call it after `gtk::init()`; calling it again is harmless.
@@ -227,6 +230,8 @@ pub fn init() {
     ListAnimator::static_type();
     ListAnimatorModel::static_type();
     TransitionLayer::static_type();
+    SmthWindow::static_type();
+    SmthApplicationWindow::static_type();
     SharedElement::static_type();
     SharedTransition::static_type();
     SharedResize::static_type();

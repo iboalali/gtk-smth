@@ -28,6 +28,15 @@ use crate::shared_element::{SharedBounds, SharedKey};
 /// The default of `postpone-timeout` (ms).
 const DEFAULT_POSTPONE_TIMEOUT: u32 = 300;
 
+/// The qdata key a window that calls the window hook is marked with.
+const HOOK_KEY: &str = "smth-window-hook";
+
+thread_local! {
+    /// The mapped layers, in the order they were mapped: what a window's hook draws, and
+    /// where an element in a dialog (which has no layer above it) registers.
+    static LAYERS: RefCell<Vec<glib::WeakRef<TransitionLayer>>> = const { RefCell::new(Vec::new()) };
+}
+
 mod imp {
     use super::*;
 
@@ -163,9 +172,20 @@ mod imp {
     }
 
     impl WidgetImpl for TransitionLayer {
+        fn map(&self) {
+            self.parent_map();
+            let obj = self.obj();
+            LAYERS.with_borrow_mut(|layers| {
+                layers.retain(|l| l.upgrade().is_some_and(|l| l != *obj));
+                layers.push(obj.downgrade());
+            });
+        }
+
         fn unmap(&self) {
             // Nothing is drawn any more: shared elements land where they are.
             shared::stop(&self.obj());
+            let obj = self.obj();
+            LAYERS.with_borrow_mut(|layers| layers.retain(|l| l.upgrade().is_some_and(|l| l != *obj)));
             self.parent_unmap();
         }
 
@@ -184,7 +204,7 @@ mod imp {
                 let Some(widget) = widget.upgrade() else { continue };
                 let Some(m) = widget.compute_transform(&*obj) else { continue };
                 snapshot.save();
-                snapshot.transform(Some(&gsk::Transform::new().matrix(&m)));
+                snapshot.transform(Some(&shared::transform_2d(&m)));
                 snapshot.append_node(node);
                 snapshot.restore();
             }
@@ -557,9 +577,68 @@ impl TransitionLayer {
         self.imp().shared.borrow().n_registered(&key.into())
     }
 
-    /// The nearest layer above `widget`.
+    /// The nearest layer above `widget`; for a widget in an `AdwDialog` with none above
+    /// it in the dialog, the layer around the content of the dialog's window (the
+    /// outermost one there, not in a dialog itself).
     pub(crate) fn above(widget: &gtk::Widget) -> Option<TransitionLayer> {
-        widget.ancestor(Self::static_type()).and_downcast()
+        if let Some(layer) = widget.ancestor(Self::static_type()).and_downcast() {
+            return Some(layer);
+        }
+        let dialog = crate::adw_runtime::dialog_of(widget)?;
+        let root = dialog.root()?;
+        // (`ancestor` counts the widget itself: the outermost has none above its parent.)
+        Self::in_window(root.upcast_ref()).into_iter().find(|l| l.parent().is_none_or(|p| p.ancestor(Self::static_type()).is_none()) && crate::adw_runtime::dialog_of(l.upcast_ref()).is_none())
+    }
+
+    /// The mapped layers in `window`.
+    pub(crate) fn in_window(window: &gtk::Widget) -> Vec<TransitionLayer> {
+        LAYERS.with_borrow(|layers| layers.iter().filter_map(|l| l.upgrade()).filter(|l| l.root().is_some_and(|r| r.upcast_ref::<gtk::Widget>() == window)).collect())
+    }
+
+    /// Whether `window` calls the window hook ([`snapshot_window`](Self::snapshot_window)):
+    /// flights into and out of its dialogs can be drawn above them.
+    pub(crate) fn has_window_hook(window: &gtk::Widget) -> bool {
+        // SAFETY: only `snapshot_window` sets the key, always to a `bool`.
+        unsafe { window.data::<bool>(HOOK_KEY).is_some() }
+    }
+
+    /// The window hook: draws the shared elements that fly into or out of the window's
+    /// dialogs (`AdwDialog`, `AdwAlertDialog`, as a floating dialog or a bottom sheet),
+    /// above the dialogs and their dimming. A window draws its dialogs above its
+    /// content, so a layer around the content can't draw there, nor can one in the
+    /// dialog (its sheet cuts off what is drawn in it): only the window's own snapshot,
+    /// after its parent's.
+    ///
+    /// [`SmthWindow`](crate::SmthWindow) and
+    /// [`SmthApplicationWindow`](crate::SmthApplicationWindow) call it; an app with a
+    /// window subclass of its own calls it from its snapshot, after its parent's:
+    ///
+    /// ```no_run
+    /// # use gtk::{glib, subclass::prelude::*};
+    /// # #[derive(Default)] pub struct MyWindow;
+    /// # #[glib::object_subclass] impl ObjectSubclass for MyWindow { const NAME: &'static str = "MyWindow"; type Type = W; type ParentType = gtk::ApplicationWindow; }
+    /// # glib::wrapper! { pub struct W(ObjectSubclass<MyWindow>) @extends gtk::ApplicationWindow, gtk::Window, gtk::Widget; }
+    /// # impl ObjectImpl for MyWindow {} impl WindowImpl for MyWindow {} impl ApplicationWindowImpl for MyWindow {}
+    /// impl WidgetImpl for MyWindow {
+    ///     fn snapshot(&self, snapshot: &gtk::Snapshot) {
+    ///         self.parent_snapshot(snapshot);
+    ///         gtk_smth::TransitionLayer::snapshot_window(&*self.obj(), snapshot);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Without the hook, nothing flies into or out of a dialog: the dialog opens and
+    /// closes as it does by itself, and its elements and theirs on the page stay where
+    /// they are.
+    pub fn snapshot_window(window: &impl IsA<gtk::Window>, snapshot: &gtk::Snapshot) {
+        let window: &gtk::Widget = window.as_ref().upcast_ref();
+        if !Self::has_window_hook(window) {
+            // SAFETY: see `has_window_hook`.
+            unsafe { window.set_data(HOOK_KEY, true) };
+        }
+        for layer in Self::in_window(window) {
+            shared::draw_in_window(&layer, window, snapshot);
+        }
     }
 
     /// The bounds (layer coordinates) of what is drawn in flight, for tests.
