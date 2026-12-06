@@ -12,6 +12,13 @@
 //!   the elements follow the fingers; let go early and they run back to the page.
 //! - **Slow photos** makes the large photo take a moment to load (`postponed`): the
 //!   element waits at the tile, then catches up.
+//! - **Details** (the photo page's button, or a right click or a long press on a tile)
+//!   opens the photo's details in an `AdwDialog`: the photo flies into the dialog as it
+//!   opens and back as it closes (its close button, Escape, a swipe down on a bottom
+//!   sheet), drawn above the dialog by the window's hook (the window is a
+//!   `SmthApplicationWindow`). `SMTH_DIALOG=floating|sheet|alert` picks the dialog.
+//!   `SMTH_GALLERY_DIALOG=<file.mp4>` (or `-`) is its tour, `SMTH_GALLERY_DIALOG_PROBE=1`
+//!   is for `demos/scripts/drive-dialog.py`, `SMTH_DIALOG_BENCH=<seconds>` its benchmark.
 //!
 //! `SMTH_GALLERY_STACK=1` holds the pages in a `GtkStack` instead, and the app begins
 //! each transition itself (`begin_transition_for`, then it switches the page). There,
@@ -255,6 +262,73 @@ enum Pages {
     Stack { stack: gtk::Stack, back: gtk::Button, title: adw::WindowTitle },
 }
 
+/// How the details dialog is shown (`SMTH_DIALOG`).
+#[derive(Clone, Copy, PartialEq)]
+enum DialogKind {
+    /// libadwaita's choice: floating, or a bottom sheet in a narrow window.
+    Auto,
+    Floating,
+    Sheet,
+    /// An `AdwAlertDialog` with the photo as its extra child.
+    Alert,
+}
+
+impl DialogKind {
+    fn from_env() -> Self {
+        match std::env::var("SMTH_DIALOG").as_deref() {
+            Ok("floating") => Self::Floating,
+            Ok("sheet") | Ok("bottom") => Self::Sheet,
+            Ok("alert") => Self::Alert,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// The details dialog: the photo (its element keyed like the photo's on the grid and the
+/// page, so it flies into the dialog and back), its title and credits.
+struct Details {
+    dialog: adw::Dialog,
+    parts: Parts,
+}
+
+impl Details {
+    fn new(kind: DialogKind) -> Details {
+        let parts = Parts::new(false);
+        parts.picture.set_size_request(320, 240);
+        parts.elements[0].set_child(Some(parts.picture.clone()));
+        let credits = gtk::Box::builder().spacing(6).halign(gtk::Align::Center).build();
+        credits.append(&parts.elements[3]);
+        credits.append(&parts.elements[4]);
+        let dialog: adw::Dialog = if kind == DialogKind::Alert {
+            let alert = adw::AlertDialog::new(None, None);
+            alert.add_response("close", "Close");
+            let column = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
+            column.append(&parts.elements[0]);
+            column.append(&credits);
+            alert.set_extra_child(Some(&column));
+            alert.upcast()
+        } else {
+            let column = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_start(24).margin_end(24).margin_bottom(24).build();
+            parts.elements[0].set_halign(gtk::Align::Center);
+            column.append(&parts.elements[0]);
+            parts.elements[1].set_halign(gtk::Align::Center);
+            column.append(&parts.elements[1]);
+            column.append(&credits);
+            let view = adw::ToolbarView::new();
+            view.add_top_bar(&adw::HeaderBar::new());
+            view.set_content(Some(&column));
+            let dialog = adw::Dialog::builder().child(&view).title("Details").build();
+            match kind {
+                DialogKind::Floating => dialog.set_presentation_mode(adw::DialogPresentationMode::Floating),
+                DialogKind::Sheet => dialog.set_presentation_mode(adw::DialogPresentationMode::BottomSheet),
+                _ => {}
+            }
+            dialog
+        };
+        Details { dialog, parts }
+    }
+}
+
 struct Gallery {
     window: adw::ApplicationWindow,
     layer: TransitionLayer,
@@ -276,6 +350,7 @@ struct Gallery {
     drag: RefCell<Option<Drag>>,
     /// Transitions that ended at their targets, and back at their sources.
     finished: Cell<(u32, u32)>,
+    details: Details,
 }
 
 impl Gallery {
@@ -407,6 +482,43 @@ impl Gallery {
         transition.finish(commit, velocity);
     }
 
+    /// Show photo `n`'s details in a dialog: its photo flies into the dialog (from the
+    /// tile, or from the page if that is open) and back when the dialog closes.
+    fn show_details(self: &Rc<Self>, n: usize) {
+        if self.details.dialog.parent().is_some() {
+            return;
+        }
+        // (The photo only: the title and the credits are the dialog's own.)
+        self.details.parts.show(n, &self.textures[n], n.is_multiple_of(3), self.shared.min(1));
+        if let Some(alert) = self.details.dialog.downcast_ref::<adw::AlertDialog>() {
+            alert.set_heading(Some(PHOTOS[n].0));
+        }
+        self.details.dialog.set_title(PHOTOS[n].0);
+        self.details.dialog.present(Some(&self.window));
+    }
+
+    /// The details dialog's sheet: how far open it is (its dimming's opacity, which
+    /// libadwaita sets to that), 0 when it isn't shown.
+    fn details_open(&self) -> f64 {
+        fn find(w: &gtk::Widget) -> Option<gtk::Widget> {
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                if child.css_name() == "dimming" && child.parent().is_some_and(|p| matches!(p.css_name().as_str(), "floating-sheet" | "bottom-sheet")) {
+                    return Some(child);
+                }
+                if let Some(found) = find(&child) {
+                    return Some(found);
+                }
+                c = child.next_sibling();
+            }
+            None
+        }
+        if self.details.dialog.parent().is_none() {
+            return 0.0;
+        }
+        find(self.details.dialog.upcast_ref()).map_or(0.0, |d| if d.is_child_visible() { d.opacity() } else { 0.0 })
+    }
+
     /// Where `widget` is, in the layer.
     fn rect(&self, widget: &impl IsA<gtk::Widget>) -> Rect {
         let b = widget.as_ref().compute_bounds(&self.layer).unwrap_or_else(gtk::graphene::Rect::zero);
@@ -506,6 +618,7 @@ fn build(app: &adw::Application) {
     gtk_smth_demos::toggles::software_effects_from_env(&layer);
     let slow = gtk::ToggleButton::builder().label("Slow photos").tooltip_text("The large photo takes a moment to load: its element waits at the tile").build();
     let stack_mode = std::env::var_os("SMTH_GALLERY_STACK").is_some();
+    let info = gtk::Button::builder().icon_name("dialog-information-symbolic").tooltip_text("Details").build();
     let (pages, content): (Pages, gtk::Widget) = if stack_mode {
         let stack = gtk::Stack::builder().transition_duration(200).vexpand(true).build();
         stack.add_named(&grid_scroll, Some("grid"));
@@ -516,6 +629,7 @@ fn build(app: &adw::Application) {
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         header.pack_start(&back);
         header.pack_end(&slow);
+        header.pack_end(&info);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         view.set_content(Some(&layer));
@@ -530,7 +644,9 @@ fn build(app: &adw::Application) {
         let header = adw::HeaderBar::new();
         header.pack_end(&slow);
         let root = page("Gallery", "grid", header, &grid_scroll);
-        let detail = page("Photo", "detail", adw::HeaderBar::new(), &detail_page);
+        let detail_header = adw::HeaderBar::new();
+        detail_header.pack_end(&info);
+        let detail = page("Photo", "detail", detail_header, &detail_page);
         let view = adw::NavigationView::new();
         view.add(&root);
         layer.set_child(Some(&view));
@@ -538,7 +654,12 @@ fn build(app: &adw::Application) {
         layer.set_navigation_view(Some(&view));
         (Pages::Nav { view, root, detail }, layer.clone().upcast())
     };
-    let window = adw::ApplicationWindow::builder().application(app).title("Gallery").default_width(900).default_height(700).content(&content).build();
+    // A window with the hook that draws the photo flying into the details dialog above
+    // the dialog (it is an `AdwApplicationWindow`).
+    let window = gtk_smth::SmthApplicationWindow::new(app).dynamic_cast::<adw::ApplicationWindow>().expect("libadwaita's window");
+    window.set_title(Some("Gallery"));
+    window.set_default_size(900, 700);
+    window.set_content(Some(&content));
 
     let gallery = Rc::new(Gallery {
         window: window.clone(),
@@ -555,7 +676,32 @@ fn build(app: &adw::Application) {
         slow: Cell::new(Duration::ZERO),
         drag: RefCell::default(),
         finished: Cell::new((0, 0)),
+        details: Details::new(DialogKind::from_env()),
     });
+    // The details of the open photo, or of a tile (right click, or a long press).
+    let g = gallery.clone();
+    info.connect_clicked(move |_| {
+        if let Some(n) = g.current.get().filter(|_| g.on_detail()) {
+            g.show_details(n);
+        }
+    });
+    for (n, tile) in gallery.tiles.iter().enumerate() {
+        let Some(tile) = tile.elements[0].parent() else { continue };
+        let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+        let g = gallery.clone();
+        click.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            g.show_details(n);
+        });
+        tile.add_controller(click);
+        let press = gtk::GestureLongPress::builder().touch_only(true).build();
+        let g = gallery.clone();
+        press.connect_pressed(move |gesture, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            g.show_details(n);
+        });
+        tile.add_controller(press);
+    }
     let g = gallery.clone();
     grid.connect_child_activated(move |_, child| g.open(child.index() as usize));
     if let Pages::Stack { back, .. } = &gallery.pages {
@@ -585,6 +731,12 @@ fn build(app: &adw::Application) {
         bench(app, &gallery, &stats, seconds);
     } else if std::env::var_os("SMTH_GALLERY_PROBE").is_some() {
         probe(&gallery);
+    } else if let Some(seconds) = std::env::var("SMTH_DIALOG_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
+        dialog_bench(app, &gallery, seconds);
+    } else if let Some(path) = std::env::var_os("SMTH_GALLERY_DIALOG") {
+        dialog_script(app, &gallery, path.into());
+    } else if std::env::var_os("SMTH_GALLERY_DIALOG_PROBE").is_some() {
+        dialog_probe(&gallery);
     }
     window.present();
 }
@@ -663,6 +815,45 @@ fn bench(app: &adw::Application, gallery: &Rc<Gallery>, stats: &Rc<FrameStats>, 
                 takes - pictures.0,
                 hits - pictures.1,
             );
+            println!("{}", st.phases_summary());
+            println!("{}", st.presented_summary());
+            a.quit();
+        });
+    });
+}
+
+/// `SMTH_DIALOG_BENCH=<seconds>`: opens photo 7's details dialog from the grid and closes
+/// it every 700 ms for that long, and prints the frame stats of the frames in which the
+/// dialog moves. With `SMTH_GALLERY_ELEMENTS=0` the photo isn't shared: the same dialog
+/// without a flight.
+fn dialog_bench(app: &adw::Application, gallery: &Rc<Gallery>, seconds: u64) {
+    let g = Rc::downgrade(gallery);
+    let stats = FrameStats::attach(&gallery.window, move || g.upgrade().is_some_and(|g| (0.02..0.98).contains(&g.details_open())));
+    // (`SMTH_DIALOG_METER=1`: the window's content's snapshot apart from the rest.)
+    if std::env::var_os("SMTH_DIALOG_METER").is_some()
+        && let Some(content) = gallery.window.content()
+    {
+        gallery.window.set_content(None::<&gtk::Widget>);
+        gallery.window.set_content(Some(&stats.meter(&content)));
+    }
+    let (g, s, a) = (gallery.clone(), stats.clone(), app.clone());
+    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+        s.reset();
+        let g2 = g.clone();
+        let opened = Rc::new(Cell::new(0_u32));
+        let o = opened.clone();
+        glib::timeout_add_local(Duration::from_millis(700), move || {
+            if g2.details.dialog.parent().is_some() {
+                g2.details.dialog.close();
+            } else {
+                g2.show_details(7);
+                o.set(o.get() + 1);
+            }
+            glib::ControlFlow::Continue
+        });
+        glib::timeout_add_local_once(Duration::from_secs(seconds), move || {
+            let st = s.get();
+            println!("dialog, shared {}: {} · {} openings · finished {:?}", g.shared.min(1), st.summary(), opened.get(), g.finished.get());
             println!("{}", st.phases_summary());
             println!("{}", st.presented_summary());
             a.quit();
@@ -1174,8 +1365,332 @@ fn probe(gallery: &Rc<Gallery>) {
     });
 }
 
+/// One painted frame around the details dialog: the photo's flight, how far open the
+/// dialog's sheet was, and whether a photo was drawn in place (the tile's, the page's
+/// or the dialog's).
+#[derive(Clone)]
+struct DialogFrame {
+    flight: Option<gtk_smth::__private::FlightInfo>,
+    open: f64,
+    in_place: bool,
+}
+
+/// Record every painted frame around the dialog (for photo `n` as `current`).
+fn record_dialog_frames(gallery: &Rc<Gallery>, current: Rc<Cell<usize>>) -> Rc<RefCell<Vec<DialogFrame>>> {
+    let frames: Rc<RefCell<Vec<DialogFrame>>> = Rc::default();
+    let (g, f) = (gallery.clone(), frames.clone());
+    gallery.window.connect_realize(move |window| {
+        let Some(clock) = window.frame_clock() else { return };
+        let (g, f, current) = (g.clone(), f.clone(), current.clone());
+        clock.connect_after_paint(move |_| {
+            let n = current.get();
+            let shows = |e: &SharedElement| e.is_mapped() && !e.is_hidden_in_place();
+            let flight = g.layer.shared_flights().into_iter().find(|f| f.key.as_name() == Some(key(0, n).as_str()));
+            let in_place = shows(&g.tiles[n].elements[0]) || shows(&g.details.parts.elements[0]) || (g.current.get() == Some(n) && shows(&g.detail.elements[0]));
+            f.borrow_mut().push(DialogFrame { flight, open: g.details_open(), in_place });
+        });
+    });
+    frames
+}
+
+/// What the frames of one opening or closing of the dialog show: (drawn by the window's
+/// hook in every frame it flew, in step with the sheet in every frame, no frame without
+/// the photo and none with two, how many frames it flew in the middle).
+fn judge_dialog_frames(frames: &[DialogFrame], opening: bool) -> (bool, bool, bool, usize) {
+    let flown: Vec<&DialogFrame> = frames.iter().filter(|f| f.flight.as_ref().is_some_and(|f| f.stage == "flying")).collect();
+    let above = flown.iter().all(|f| f.flight.as_ref().unwrap().in_window);
+    let in_step = flown.iter().all(|f| {
+        let want = if opening { f.open.clamp(0.0, 1.0) } else { 1.0 - f.open.clamp(0.0, 1.0) };
+        (f.flight.as_ref().unwrap().progress - want).abs() < 0.02
+    });
+    let gaps = frames.iter().filter(|f| f.flight.is_none() && !f.in_place).count();
+    let twice = frames.iter().filter(|f| f.flight.is_some() && f.in_place).count();
+    let middle = flown.iter().filter(|f| (0.1..0.9).contains(&f.flight.as_ref().unwrap().progress)).count();
+    (above, in_step, gaps == 0 && twice == 0, middle)
+}
+
+/// `SMTH_GALLERY_DIALOG`: the details dialog's tour. A photo opens into the dialog from
+/// its tile and closes back into it, is closed while it opens (it turns around to the
+/// tile), and opens from the photo's page (from the page's photo); every frame of each
+/// is checked: the photo drawn by the window's hook above the dialog, in step with the
+/// dialog's sheet, never missing and never twice. And the keyboard focus is where it was
+/// before the dialog opened. `SMTH_DIALOG=floating|sheet|alert` picks the dialog,
+/// `SMTH_REDUCED_MOTION=1` (nothing flies) and `SMTH_RTL=1` work with it; exit status 1
+/// on a failure.
+fn dialog_script(app: &adw::Application, gallery: &Rc<Gallery>, path_out: std::path::PathBuf) {
+    use gtk_smth_demos::record::Recorder;
+    let tour = Tour::new(1500);
+    let flies = level(&gallery.layer) == MotionLevel::Full;
+    let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
+    if path_out.as_os_str() != "-" {
+        let (r, window) = (recorder.clone(), gallery.window.clone());
+        tour.at(0, move || match Recorder::start(&window, &path_out) {
+            Ok(rec) => *r.borrow_mut() = Some(rec),
+            Err(err) => eprintln!("can't start ffmpeg: {err}"),
+        });
+    }
+    let current = Rc::new(Cell::new(2usize));
+    let frames = record_dialog_frames(gallery, current.clone());
+    // The dialog's transitions as they end: committed or not.
+    let ended: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let e = ended.clone();
+    gallery.layer.connect_transition_finished(move |_, t, committed| {
+        if t.follows_dialog() {
+            e.borrow_mut().push(committed);
+        }
+    });
+    let calm = |g: &Gallery| g.layer.shared_flights().is_empty() && !g.pages_busy();
+    let open_done = |g: &Gallery| g.details_open() >= 1.0 - 1e-6 && g.layer.shared_flights().is_empty();
+    let closed_done = |g: &Gallery| g.details.dialog.parent().is_none() && g.layer.shared_flights().is_empty();
+    let judge = {
+        let (t, f) = (tour.clone(), frames.clone());
+        move |what: &'static str, opening: bool| {
+            let frames = f.borrow().clone();
+            let (above, in_step, seamless, middle) = judge_dialog_frames(&frames, opening);
+            if flies {
+                t.report(&format!("{what}: the photo flies above the dialog (the window's hook) in every frame"), above && middle >= 1);
+                t.report(&format!("{what}: in step with the dialog's sheet in every frame"), in_step);
+            } else {
+                t.report(&format!("{what}: nothing flies (reduced motion: the dialog fades)"), frames.iter().all(|f| f.flight.is_none()));
+            }
+            t.report(&format!("{what}: no frame without the photo, none with two"), seamless);
+        }
+    };
+
+    // From a tile: open, close.
+    let (g, f, c) = (gallery.clone(), frames.clone(), current.clone());
+    tour.at(0, move || {
+        c.set(2);
+        if let Some(child) = g.grid.child_at_index(2) {
+            child.grab_focus();
+        }
+        f.borrow_mut().clear();
+        g.show_details(2);
+    });
+    let j = judge.clone();
+    tour.wait_then(300, "the dialog is open", { let g = gallery.clone(); move || open_done(&g) }, move || j("from the tile, opening", true));
+    let (g, t) = (gallery.clone(), tour.clone());
+    tour.at(320, move || t.report("open: the dialog's photo is shown, the tile's too", !g.details.parts.elements[0].is_hidden_in_place() && !g.tiles[2].elements[0].is_hidden_in_place()));
+    let (g, f) = (gallery.clone(), frames.clone());
+    tour.at(500, move || {
+        f.borrow_mut().clear();
+        g.details.dialog.close();
+    });
+    let (g, j, t, e) = (gallery.clone(), judge.clone(), tour.clone(), ended.clone());
+    tour.wait_then(800, "the dialog is closed", { let g = gallery.clone(); move || closed_done(&g) }, move || {
+        j("from the tile, closing", false);
+        t.report("closed: the tile shows its photo", !g.tiles[2].elements[0].is_hidden_in_place());
+        let focus = gtk::prelude::GtkWindowExt::focus(&g.window);
+        t.report("closed: the focus is back on the tile", focus.is_some_and(|f| g.grid.child_at_index(2).is_some_and(|c| f == *c.upcast_ref::<gtk::Widget>() || f.is_ancestor(&c))));
+        if flies {
+            t.report("both ended where they were going", *e.borrow() == [true, true]);
+        }
+    });
+
+    // Closed while it opens: it turns around to the tile.
+    let (g, f, c) = (gallery.clone(), frames.clone(), current.clone());
+    tour.at(1000, move || {
+        c.set(5);
+        f.borrow_mut().clear();
+        g.show_details(5);
+    });
+    let g = gallery.clone();
+    tour.wait_then(1100, "the dialog is on its way", { let g = gallery.clone(); move || !flies || g.layer.shared_flights().first().is_some_and(|f| f.stage == "flying" && f.progress > 0.3) || g.details_open() > 0.5 }, move || {
+        g.details.dialog.close();
+    });
+    let (g, j, t, e) = (gallery.clone(), judge.clone(), tour.clone(), ended.clone());
+    tour.wait_then(1400, "the dialog is closed again", { let g = gallery.clone(); move || closed_done(&g) }, move || {
+        j("turned around", true);
+        t.report("turned around: the tile shows its photo", !g.tiles[5].elements[0].is_hidden_in_place());
+        if flies {
+            t.report("turned around: ended back at the tile", e.borrow().last() == Some(&false));
+        }
+    });
+
+    // From the photo's page: the page's photo flies into the dialog.
+    let (g, c) = (gallery.clone(), current.clone());
+    tour.at(1700, move || {
+        c.set(7);
+        g.open(7);
+    });
+    let (g, f) = (gallery.clone(), frames.clone());
+    let info: Rc<RefCell<Option<gtk::Widget>>> = Rc::default();
+    let i = info.clone();
+    tour.wait_then(1800, "the photo's page is open", { let g = gallery.clone(); move || g.on_detail() && calm(&g) }, move || {
+        // The Details button has the focus, as when it is pressed.
+        let button = find_button(g.window.upcast_ref(), "dialog-information-symbolic");
+        if let Some(b) = &button {
+            b.grab_focus();
+        }
+        *i.borrow_mut() = button.clone();
+        f.borrow_mut().clear();
+        if let Some(b) = button.and_downcast::<gtk::Button>() {
+            b.emit_clicked();
+        }
+    });
+    let (g, t, f) = (gallery.clone(), tour.clone(), frames.clone());
+    tour.wait_then(1900, "the dialog is open over the page", { let g = gallery.clone(); move || open_done(&g) }, move || {
+        // (It flew from the page's photo: where that is, the first frame drew it.)
+        let page_photo = g.rect(&g.detail.elements[0]);
+        let first = f.borrow().iter().find_map(|f| f.flight.as_ref().map(|f| f.source));
+        t.report("from the page: it flew from the page's photo", !flies || first.is_some_and(|r| close_to(r, page_photo, 1.0)));
+    });
+    let j = judge.clone();
+    tour.at(1950, move || j("from the page, opening", true));
+    let (g, f) = (gallery.clone(), frames.clone());
+    tour.at(2150, move || {
+        f.borrow_mut().clear();
+        g.details.dialog.close();
+    });
+    let (g, j, t, i) = (gallery.clone(), judge.clone(), tour.clone(), info.clone());
+    tour.wait_then(2300, "the dialog over the page is closed", { let g = gallery.clone(); move || closed_done(&g) }, move || {
+        j("from the page, closing", false);
+        t.report("closed over the page: the page shows its photo", !g.detail.elements[0].is_hidden_in_place());
+        let focus = gtk::prelude::GtkWindowExt::focus(&g.window);
+        t.report("closed over the page: the focus is back on the Details button", focus.is_some() && focus == *i.borrow());
+    });
+    let (g, t) = (gallery.clone(), tour.clone());
+    tour.at(2500, move || {
+        t.report("nothing is left hidden", g.tiles.iter().chain([&g.detail, &g.details.parts]).flat_map(|p| p.elements.iter()).all(|e| !e.is_hidden_in_place() && !e.is_in_flight()));
+    });
+    let (a, r, w, t) = (app.clone(), recorder.clone(), gallery.window.clone(), tour.clone());
+    tour.at(2700, move || {
+        if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
+            rec.finish(clock.frame_time());
+        }
+        t.summary();
+        FAILED.set(t.results().1 > 0);
+        a.quit();
+    });
+    tour.start();
+}
+
+/// The first button under `widget` showing the icon `icon`.
+fn find_button(widget: &gtk::Widget, icon: &str) -> Option<gtk::Widget> {
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(b) = c.downcast_ref::<gtk::Button>()
+            && b.icon_name().as_deref() == Some(icon)
+            && b.is_mapped()
+        {
+            return Some(c);
+        }
+        if let Some(found) = find_button(&c, icon) {
+            return Some(found);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+/// `SMTH_GALLERY_DIALOG_PROBE`: for closing the details dialog with real input from
+/// outside (`demos/scripts/drive-dialog.py`: Escape, the close button, a bottom sheet
+/// swiped down). Maximized, it opens photo 4's details from the grid and prints
+/// `probe: ready close=X,Y photo=X,Y` (the close button's and the photo's centres in the
+/// window) when the dialog is open, and `probe: pointer X,Y` as the pointer moves; it checks every frame of each opening and closing and prints how it ended, and
+/// opens the dialog again a moment after it has closed.
+fn dialog_probe(gallery: &Rc<Gallery>) {
+    const N: usize = 4;
+    gallery.window.maximize();
+    // Where the pointer is in the window, for the script to find the window on screen.
+    // (On the window, and on the dialog: a modal dialog's events don't pass the window.)
+    for on in [gallery.window.upcast_ref::<gtk::Widget>(), gallery.details.dialog.upcast_ref()] {
+        let motion = gtk::EventControllerMotion::new();
+        motion.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let window = gallery.window.clone();
+        motion.connect_motion(move |m, x, y| {
+            let p = m.widget().and_then(|w| w.compute_point(&window, &gtk::graphene::Point::new(x as f32, y as f32)));
+            if let Some(p) = p {
+                println!("probe: pointer {:.0},{:.0}", p.x(), p.y());
+            }
+        });
+        on.add_controller(motion);
+    }
+    let current = Rc::new(Cell::new(N));
+    let frames = record_dialog_frames(gallery, current);
+    let f = frames.clone();
+    gallery.layer.connect_transition_started(move |_, t| {
+        if t.follows_dialog() {
+            f.borrow_mut().clear();
+            println!("probe: started");
+        }
+    });
+    let ready = |g: &Rc<Gallery>| {
+        let g = g.clone();
+        glib::timeout_add_local(Duration::from_millis(20), move || {
+            if g.details_open() >= 1.0 - 1e-6 && g.layer.shared_flights().is_empty() {
+                // A bottom sheet is swiped down with a finger on a touchscreen; with its
+                // drag handle shown (a dialog hides it) the mouse can drag it too, the same
+                // swipe for libadwaita. The script has a mouse.
+                if let Some(sheet) = g.details.parts.elements[0].ancestor(adw::BottomSheet::static_type()) {
+                    sheet.set_property("show-drag-handle", true);
+                }
+                let close = Some(())
+                    .and_then(|_| {
+                        // (The header bar's close button, or an alert dialog's Close
+                        // response.)
+                        fn find(w: &gtk::Widget) -> Option<gtk::Widget> {
+                            let mut c = w.first_child();
+                            while let Some(child) = c {
+                                if child.downcast_ref::<gtk::Button>().is_some_and(|b| b.label().as_deref() == Some("Close") || b.has_css_class("close")) && child.is_mapped() {
+                                    return Some(child);
+                                }
+                                if let Some(f) = find(&child) {
+                                    return Some(f);
+                                }
+                                c = child.next_sibling();
+                            }
+                            None
+                        }
+                        find(g.details.dialog.upcast_ref())
+                    })
+                    .and_then(|b| b.compute_bounds(&g.window));
+                let (x, y) = close.map_or((-1.0, -1.0), |b| (b.x() + b.width() / 2.0, b.y() + b.height() / 2.0));
+                let photo = g.details.parts.elements[0].compute_bounds(&g.window);
+                let (px, py) = photo.map_or((-1.0, -1.0), |b| (b.x() + b.width() / 2.0, b.y() + b.height() / 2.0));
+                println!("probe: ready close={x:.0},{y:.0} photo={px:.0},{py:.0}");
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    };
+    let (g, f) = (gallery.clone(), frames.clone());
+    gallery.layer.connect_transition_finished(move |_, t, committed| {
+        if !t.follows_dialog() {
+            return;
+        }
+        let frames = f.borrow().clone();
+        let open = g.details.dialog.parent().is_some();
+        // (Closing, or a swipe let go early: from the dialog. Opening: to it.)
+        let opening = t.keys().is_empty() || frames.first().is_some_and(|f| f.open < 0.5) && open;
+        let (above, in_step, seamless, middle) = judge_dialog_frames(&frames, opening);
+        let check = |what: &str, ok: bool| println!("check dialog: {what}: {}", if ok { "ok" } else { "FAILED" });
+        let furthest = frames.iter().filter_map(|f| f.flight.as_ref()).map(|f| f.progress).fold(0.0, f64::max);
+        // (A finger that hardly moves the sheet before it lets go is a short way too.)
+        check("drawn above the dialog in every frame it flew", above && (middle >= 1 || furthest < 0.1));
+        check("in step with the dialog's sheet in every frame", in_step);
+        check("no frame without the photo, none with two", seamless);
+        println!("probe: finished committed={committed} open={open} frames={} furthest={furthest:.2}", frames.len());
+        if !open {
+            let g = g.clone();
+            glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                g.show_details(N);
+                ready(&g);
+            });
+        }
+    });
+    let g = gallery.clone();
+    glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+        if let Some(child) = g.grid.child_at_index(N as i32) {
+            child.grab_focus();
+        }
+        g.show_details(N);
+        ready(&g);
+    });
+}
+
 fn main() -> glib::ExitCode {
-    let scripted = std::env::var_os("SMTH_GALLERY").is_some() || std::env::var_os("SMTH_BENCH").is_some();
+    let scripted = ["SMTH_GALLERY", "SMTH_BENCH", "SMTH_DIALOG_BENCH", "SMTH_GALLERY_DIALOG", "SMTH_GALLERY_DIALOG_PROBE", "SMTH_GALLERY_PROBE"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Gallery").flags(flags).build();
     app.connect_activate(build);
