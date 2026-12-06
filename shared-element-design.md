@@ -610,7 +610,7 @@ condition, clippy and docs clean, and a commit series.
 6. **Dialogs** (done, see [as built](#as-built)). The window hook, `SmthApplicationWindow` / `SmthWindow`, flights into and
    out of `adw::Dialog` (floating and bottom sheet). Demo: a photo opening into a details
    dialog. Tests: drawn above the dialog, measured through the sheet's open animation.
-7. **`.ui` and relm4.** Builder tests for every property, a relm4 factory test, README
+7. **`.ui` and relm4** (done, see [as built](#as-built)). Builder tests for every property, a relm4 factory test, README
    section with the snippets above.
 8. **Benchmark and docs.** The `gallery` benchmark, numbers here and in the README,
    CHANGELOG, then the release decision.
@@ -1585,6 +1585,139 @@ too; 3 interleaved rounds of 8 s):
   presented. Open.
 - **libadwaita's dialog with Cairo**: 19.7 ms a frame without the flight, 47–48 frames a
   second (22 on the other machine); the flight adds nothing measurable.
+
+**Phase 7, `.ui` and relm4** (2026-12-06): shared elements declared the way apps
+declare stock widgets, from `GtkBuilder` (`.ui` files, composite templates, list item
+templates; Blueprint writes the same XML) and from relm4 (`view!`, factory components,
+typed views, components' messages).
+
+- **What was there already.** Phases 1–6 had made every setting a GObject property,
+  `SharedElement` and `TransitionLayer` `GtkBuildable` (`<child>`), the layer's
+  `navigation-view` an object property (so a `.ui` file names the view by `id`, even
+  before it is built), and `gtk_smth::init()` the one call that registers every type
+  for a builder (the design's "`ensure_types()`-style init"; no second name was added).
+  Phase 7 checked all of it and filled the gaps below.
+- **API added.** Eight properties on `SharedElement`, the container transform's
+  progress ranges (`fade-range-start`, `fade-range-end`, `scale-range-start`,
+  `scale-range-end`, `scale-mask-range-start`, `scale-mask-range-end`,
+  `shape-mask-range-start`, `shape-mask-range-end`), with their own notifications and
+  `container`'s; `SharedElement::bind_list_item(list_item)`; `SmthWindow` and
+  `SmthApplicationWindow` subclassable (class and instance structs of their own),
+  `prelude::SmthWindowExt` and `SmthApplicationWindowExt` (`set_content`, `content`
+  for subclasses), `Default` for `SmthApplicationWindow`; with the `relm4` feature,
+  relm4's `ContainerChild` and `RelmSetChildExt` for `SharedElement`, `TransitionLayer`
+  and the two windows.
+- **Deviations from the design, and why:**
+  - *The container transform's look as flat properties only, not a custom tag.* The
+    sketch had a boxed property plus flat properties "for the common fields". Built:
+    every field is a property (the ranges were the missing ones), and there is no
+    buildable custom tag (`<container-transform>…`). GTK's convention for a widget's
+    settings is properties, which `.ui` files, Blueprint, bindings and relm4's `view!`
+    (a setter per property) all reach; a custom tag (like `GtkLabel`'s
+    `<attributes>`) reaches only GtkBuilder XML: Blueprint has custom-tag syntax for a
+    fixed set of GTK and libadwaita types and none for an extern type such as
+    `$SmthSharedElement`. The boxed `container` stays for code.
+  - *No colour is `rgba(0,0,0,0)`.* A `.ui` file can't unset a boxed property:
+    GtkBuilder parses a colour with `gdk_rgba_parse`, which takes neither an empty value
+    nor `transparent`. So a scrim or container colour with no alpha is stored as none
+    (`set_container` normalizes it, from code too): it draws nothing either way, and
+    `scrim()` then says `None`.
+  - *The windows had to become real classes for templates.* They are registered at run
+    time as subclasses of libadwaita's windows (phase 6); a composite template needs to
+    subclass them, which needs the class and instance sizes on the Rust side. They are
+    libadwaita's layouts (`AdwWindowClass` is `GtkWindowClass` plus four pointers; the
+    instance adds nothing), and the registered size is never smaller than that, so a
+    subclass fits with or without libadwaita. A subclass's snapshot goes through the
+    hook (tested in `shared_builder.rs` without libadwaita, and by the `declarative`
+    tour's dialog, drawn by the hook of a template window). Template callbacks get the
+    template as `&self` when the signal is connected `swapped` in the file (GTK's rule;
+    the demo's file shows it).
+  - *relm4 needed two trait impls, not nothing.* The sketch said nothing relm4-specific
+    was needed. Properties are (every setter is a `view!` line, `#[watch]` included),
+    but nesting a widget in an element (`gtk_smth::SharedElement { gtk::Picture {…} }`)
+    needs relm4's `RelmSetChildExt`, which relm4 implements for its own list of GTK and
+    libadwaita bins; the library implements it for its bins and windows (the windows'
+    child is their `content`, as for `adw::ApplicationWindow`). `#[wrap(Some)] set_child`
+    works as well.
+  - *Keys in relm4 factories follow the model.* The sketch had a factory component set
+    its key in `init_widgets` from its item's id. Built (and tested): `#[watch] set_key`
+    in the component's `view!`, so a component whose model changes takes the new key;
+    a `FactoryVecDeque` doesn't recycle widgets (a removed component's root is
+    destroyed, which unregisters it). relm4's typed views do recycle: a row keys itself
+    in `RelmListItem::setup` with `bind_list_item`, whose key is relm4's own item (the
+    `BoxedAnyObject` in the view's model), so `Resolve::Auto` finds it there and the way
+    back to a row without a widget goes over the edge (tested).
+  - *A `SharedTransition` isn't put in messages.* The brief asked for a transition
+    "reachable from component messages". relm4 wants messages that can cross threads
+    (a `FactoryVecDeque`'s forwarded output and commands require `Send`), and a
+    `SharedTransition` is a main-thread object (`!Send`); the first demo did put one in
+    a message and didn't compile once a factory was forwarded to the same component.
+    Built: the transition is begun in `update_with_view` (the widgets are at hand
+    there) before the change, kept in the model, sought and finished by the messages
+    that follow, and its end is sent back by `connect_finished` as a plain message
+    (`Msg::ZoomFinished(committed)`). No helper: it is three lines (tested in
+    `relm4_shared.rs`, `a_transition_through_messages`).
+  - *Lists from a `.ui` file bind `key-item` to the item.* As the sketch said:
+    `<binding name="key-item"><lookup name="item">GtkListItem</lookup></binding>`; an
+    unbound row's key is none, a recycled one's the new item's. A string key looked up
+    from the item would work for pairing but not for `Resolve::Auto`, which looks for
+    the key's item in the list's model. From code, `bind_list_item` does the same
+    binding (the phase 4 way, setting the key in `bind` and clearing it in `unbind`,
+    still works).
+- **Not verified here: Blueprint.** No `blueprint-compiler` on this machine. The XML the
+  tests and the demo use is what Blueprint writes for extern types (`$SmthSharedElement`
+  with properties and `bind`), but no `.blp` file was compiled (in TODO.md).
+- **Tests.** `gtk-smth/tests/shared_builder.rs` (6): every writable property of both
+  types from one `.ui` file (and a check that a new property can't be left out of it),
+  `<child>` and `child`, the view by `id`, the ranges' notifications; no colour from a
+  file; a composite template on `SmthWindow` that flies its elements and draws through
+  the hook; a `.ui`-only list (a `GtkBuilderListItemFactory` template keyed by item, the
+  page's element bound to the selection's item, the `resolve` signal connected in the
+  file through a `GtkBuilderRustScope`) that opens and closes as one content and as a
+  container, goes back over the edge with nothing scrolled after the rows were recycled
+  (each recycled row keyed with its new item), and into the row when the file's handler
+  says `Reveal`; `bind_list_item` in a signal factory. `demos/tests/relm4_shared.rs` (4):
+  a component's `view!` with the window, the layer around a navigation view (named),
+  nested children and properties, a push and a pop in step; factory components keyed by
+  their model (a changed id, a removed card, an explicit transition from a card); a
+  `TypedListView` keyed with `bind_list_item`, back over the edge after scrolling; a
+  transition begun, sought, let go (not committed, the old page back) and committed
+  through messages.
+- **Demo.** `declarative`: one photo app (a grid of 60 photos, three album cards, a
+  photo page with a zoom, a details dialog) built three ways, the same on screen:
+  `SMTH_BUILD=ui` (a composite template on `SmthApplicationWindow`, everything about
+  the elements in `window.ui`), `relm4` (a component; the grid a `TypedGridView`, the
+  albums a factory, the zoom from messages) and `rust` (the reference). One tour
+  (`SMTH_TOUR`, 44 checks, each transition checked on every painted frame: flown, landed
+  where its end is, never missing, never twice; the look each build declared; over the
+  grid's edge with the recycled tiles keyed; the dialog drawn by the hook; the app told
+  of the zoom's end) passes for all three builds with GL, Cairo, right to left, and at
+  reduced motion (33 checks: nothing flies on the view or into the dialog).
+- **Budget: no cost per frame.** Nothing of a builder or of relm4 runs while a flight
+  moves: a binding or a `#[watch]` sets a key when the app changes what is open, before
+  the transition, and the layer's work per frame is the same whoever made the elements.
+  Measured with `declarative`'s `SMTH_BENCH` (a photo opened and closed every 700 ms; an
+  album, a container transform into the whole page; the details dialog), the three
+  builds interleaved, four rounds of 8 s, CPU per frame of the frames that move, in the
+  headless session on the development machine (which reads 3–4× higher than real
+  hardware, see "On real hardware": compare within the table only). The difference to
+  the Rust build is counted per round:
+
+  | Case | Rust | `.ui` − Rust (median) | relm4 − Rust (median) |
+  |---|---|---|---|
+  | GL, a photo | 2.29–2.56 ms | −0.14…+0.17 (+0.08) | −0.28…+0.15 (−0.04) |
+  | GL, an album (container transform) | 2.13–2.33 | −0.05…+0.03 (+0.02) | −0.15…+0.08 (−0.02) |
+  | GL, the details dialog | 2.42–3.41 | −0.22…+0.27 (+0.10) | −0.23…+0.54 (−0.04) |
+  | Cairo, a photo | 17.35–18.48 | −0.15…+0.95 (+0.08) | −0.41…−0.01 (−0.11) |
+  | Cairo, an album | 20.02–20.93 | −0.18…+0.04 (−0.17) | −0.23…+0.43 (+0.10) |
+  | Cairo, the dialog (eight rounds) | 9.81–13.21 | −2.91…+0.84 (−0.30) | −2.98…+1.34 (+0.13) |
+
+  Every spread straddles zero; the frames presented are the same for the three (GL: a
+  photo 39 a second on screen, the album and the dialog 59–60; Cairo: 28, 42–43 and
+  59–61). With a photo's page open and nothing moving, no frame is drawn in 5 s and the
+  process spends 0.09–0.16 ms of CPU a second in every build (relm4's runtime adds
+  nothing measurable while idle). The photo's 39 frames a second on screen are the
+  gallery's late frames (open since phase 5), the same in every build.
 
 ## Spike results
 
