@@ -617,7 +617,7 @@ impl TransitionLayer {
     /// # use gtk::{glib, subclass::prelude::*};
     /// # #[derive(Default)] pub struct MyWindow;
     /// # #[glib::object_subclass] impl ObjectSubclass for MyWindow { const NAME: &'static str = "MyWindow"; type Type = W; type ParentType = gtk::ApplicationWindow; }
-    /// # glib::wrapper! { pub struct W(ObjectSubclass<MyWindow>) @extends gtk::ApplicationWindow, gtk::Window, gtk::Widget; }
+    /// # glib::wrapper! { pub struct W(ObjectSubclass<MyWindow>) @extends gtk::ApplicationWindow, gtk::Window, gtk::Widget, @implements gtk::gio::ActionGroup, gtk::gio::ActionMap, gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Native, gtk::Root, gtk::ShortcutManager; }
     /// # impl ObjectImpl for MyWindow {} impl WindowImpl for MyWindow {} impl ApplicationWindowImpl for MyWindow {}
     /// impl WidgetImpl for MyWindow {
     ///     fn snapshot(&self, snapshot: &gtk::Snapshot) {
