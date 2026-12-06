@@ -54,3 +54,7 @@ harness = false
 [[test]]
 name = "shared_canvas"
 harness = false
+
+[[test]]
+name = "shared_builder"
+harness = false
