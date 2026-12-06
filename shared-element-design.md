@@ -1517,6 +1517,42 @@ the dialog and its dimming.
     6 frames a second either way. **A miss of libadwaita's dialog with software
     rendering, not of the flight**, which costs nothing there.
 
+**Every demo again, after phase 6** (2026-12-06; CPU per frame of the navigation,
+interleaved rounds, the difference with shared elements counted per round):
+
+| Case | GPU idle (3 rounds): without | With | Cairo idle (3 rounds): without | With |
+|---|---|---|---|---|
+| Gallery, one element | 2.50–2.64 ms | +0.15–0.38 | 18.79–19.41 ms | −0.88–−0.23 |
+| Gallery, five elements | 2.50–2.64 | +0.36–0.64 | 18.79–19.41 | −1.01–−0.17 |
+| `mail`, the message as a container | 2.16–2.30 | **+0.50–0.66** | 8.06–8.37 | **+2.56–2.90** |
+| `long-list`, a row's number | 1.84–1.89 | +0.16–0.22 | 5.96–6.50 | −0.59–+0.05 |
+| `long-list`, the row as a container | 1.84–1.89 | **+0.40–0.55** | 5.96–6.50 | +0.33–0.62 |
+| `columns`, a cell | 2.01–2.24 | +0.03–0.22 | 5.83–6.61 | +0.01–1.01 |
+| `springs`, a box into its page | 4.67–4.82 | **+0.26–0.85** | 6.71–6.90 | **+0.94–1.34** |
+
+- **Over the 0.3 ms budget on GPU: `mail`, `springs` and `long-list`'s row**, the
+  three whole-page container transforms (`columns`' is a cell into a narrower pane).
+  `long-list`'s row was over before (as profiled above). `mail` and `springs` measured
+  within it on 2026-12-05; to see whether phase 6 made them dearer, the build before it
+  (a3bf9e3) and this one ran interleaved in one session (four rounds): `mail` +0.12–0.48
+  before, +0.28–0.53 after (2.46–2.83 ms against 2.61–2.72 with the message flying);
+  `springs` +0.38–0.81 before, +0.45–0.97 after (5.02–5.68 against 5.09–5.64). The same
+  within the spread: this session measures every container transform higher than
+  yesterday's, and phase 6 adds nothing measurable to a navigation. **Still a miss**:
+  container transforms on GPU sit at the budget's edge, over it in some sessions.
+- **Cairo** is as after phase 5: `mail` and `springs` over (the scrim and the shadow
+  making the renderer draw the whole window, see above), the rest within or near it.
+- **Every core busy** (two rounds, frames a second on screen): GPU, every case 50–60
+  either way (`springs` 51.8–52.4 without, 50.2–51.0 with; CPU +0.6–0.8 for `mail`,
+  +2.1–2.3 for `springs`, five gallery elements +0.80–1.11). Cairo: `mail` 37–40
+  without, 28–30 with; `springs` 50 without, 37–38 with; `long-list`'s row 54–55
+  without, 41–45 with: **the same three misses as after phase 5**; a row's number,
+  `columns` and the gallery keep their rate (the gallery 9–10 either way).
+- **The gallery's late frames, again**: on screen 59–60 frames a second without shared
+  elements, 37.5–37.8 with (GPU), and 47 against 28 with Cairo. As found after phase 5
+  (40 then, older than that round's changes), not looked into further; on the to-do
+  list for real hardware.
+
 ## Spike results
 
 Two throwaway experiments, run in a headless GNOME Shell (1280 × 800,
