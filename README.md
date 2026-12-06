@@ -28,7 +28,7 @@ feature levels your app uses (the library itself asks only for GTK 4.14):
 
 ```toml
 [dependencies]
-gtk-smth = { git = "https://github.com/iboalali/gtk-smth", tag = "v0.1.0" }
+gtk-smth = { git = "https://github.com/iboalali/gtk-smth", tag = "v0.2.0" }
 # with relm4: features = ["relm4"]
 gtk = { package = "gtk4", version = "0.11", features = ["gnome_50"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }

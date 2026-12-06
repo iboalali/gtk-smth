@@ -4,13 +4,13 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.2.0 — 2026-12-06
 
 Shared element transitions (between screens, with libadwaita's navigation view and
 dialogs, container transforms, in lists and on canvases, from `.ui` files and relm4),
 `ListAnimator` for stock list views, a tab strip layout, timed curves, children moving
 between containers, drag out and drop in. Three changes break code written for 0.1
-(marked **Breaking** under Changed), so the next release is 0.2.0.
+(marked **Breaking** under Changed), hence 0.2.0.
 
 ### Added
 
