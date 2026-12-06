@@ -1,7 +1,8 @@
 # Shared element transitions: design
 
 Drafted 2026-12-04, decided by the owner 2026-12-05 (see [Decisions](#decisions)); built
-in phases, see the [plan](#phased-plan) for what is done. The research
+in phases 0–8, all done by 2026-12-06 (see the [plan](#phased-plan) and
+[as built](#as-built)). How to use it: the [user guide](docs/shared-elements.md). The research
 behind it is in [shared-elements.md](shared-elements.md) (Android Views, Jetpack Compose,
 GTK 4.22 / libadwaita 1.9); the to-do item is in [TODO.md](TODO.md#animation-features).
 Two throwaway spikes checked the riskiest assumptions before anything was built; their
@@ -495,6 +496,16 @@ for 6 s, in a headless GNOME Shell, GL and Cairo, three interleaved rounds): CPU
 frame, fps, element layouts per frame, for no shared element, `Element`/`Scale` live,
 `Element`/`Scale` as picture, `Bounds` with the container transform, and five elements at
 once. Like the existing benchmarks, the numbers go into this document and the README.
+Built: each demo with shared elements has such a run (`SMTH_BENCH`, `SMTH_OPEN_BENCH`,
+`SMTH_DIALOG_BENCH`), and `demos/scripts/bench-all.py` (phase 8) runs all of them in
+interleaved rounds, GPU and Cairo, idle or with every core busy, and prints one table
+with the verdicts against this budget and the renderer that drew it.
+
+**In short**: on real hardware (the ThinkPad, see [as built](#as-built)) every case is
+within the budget with the GPU renderer idle; under full load `springs` and
+`long-list`'s row go up to 0.15 ms over; with Cairo the whole-page container transforms
+cost about 1 ms a frame more, over the budget while the frame rate holds. The history
+below is from the development machine's session, which reads 3–4 times higher.
 
 Measured (see [as built](#as-built) for each phase's numbers): one element and five
 are within the budget with the default picture policy; a container transform is within
@@ -573,7 +584,25 @@ The owner accepted every recommendation of the draft's open questions as written
 13. **The source's place while it flies**: a hole by default, `keep-source-visible` to opt
     out.
 14. **Release**: the shared modules and phases 0–2 (explicit transitions and the
-    navigation view) go into 0.2; the rest after.
+    navigation view) go into 0.2; the rest after. (In the event every phase was built
+    before a release; what 0.2 holds is the owner's call, see phase 8.)
+
+Settled later, while building (each was an open item in [TODO.md](TODO.md)):
+
+15. **Blueprint isn't checked** (2026-12-06): the owner's apps build their UI in Rust. The
+    XML is what Blueprint writes for extern types; compile one `.blp` file if an app ever
+    uses Blueprint.
+16. **No backdrop picture for now** (2026-12-06): drawing what lies under a container
+    transform's scrim from a picture is the one fix behind the remaining budget misses
+    (Cairo whole-page transforms, GPU under full load), but it cost more than it saved in
+    the development machine's session. Deferred; measure on real hardware first.
+17. **The gallery's late frames aren't urgent** (2026-12-06): real on the ThinkPad too
+    (37–39 frames a second on screen with a photo flying), but not seen by eye there.
+    Stays open.
+18. **Real hardware is the reference for the budget** (2026-12-06): the development
+    machine's headless session measures 3–4 times the CPU per frame, so its numbers are
+    compared within one table only; the verdicts come from the real-hardware table,
+    measured with `demos/scripts/bench-all.py`.
 
 ## Phased plan
 
@@ -612,8 +641,10 @@ condition, clippy and docs clean, and a commit series.
    dialog. Tests: drawn above the dialog, measured through the sheet's open animation.
 7. **`.ui` and relm4** (done, see [as built](#as-built)). Builder tests for every property, a relm4 factory test, README
    section with the snippets above.
-8. **Benchmark and docs.** The `gallery` benchmark, numbers here and in the README,
-   CHANGELOG, then the release decision.
+8. **Benchmark and docs** (done, see [as built](#as-built)). One command for every
+   benchmark (`demos/scripts/bench-all.py`), the user guide
+   ([docs/shared-elements.md](docs/shared-elements.md)), crate docs, CHANGELOG, then the
+   release decision (the owner's).
 
 ### As built
 
@@ -1571,7 +1602,9 @@ too; 3 interleaved rounds of 8 s):
 
 - **GPU idle: every case within the budget.** The misses measured above on GPU came
   from the other machine's test session, whose CPU time per frame is 3–4 times higher
-  in every case (likely a CPU-side rasterizer there; inferred, not checked).
+  in every case. (Checked in phase 8: not a software rasterizer. That session renders
+  on its Intel HD Graphics 630, GTK with Vulkan and the shell with GL; the machine is a
+  2017 quad-core i7 on a power-saving governor, shared with a VM.)
 - **GPU, every core busy**: `mail` +0.11–0.19; `springs` **+0.24–0.44** (over in two
   rounds of three); `long-list`'s row **+0.30–0.49** (at or over in all three). 58–60
   frames a second on screen in every case. Small misses under load only.
@@ -1718,6 +1751,90 @@ typed views, components' messages).
   process spends 0.09–0.16 ms of CPU a second in every build (relm4's runtime adds
   nothing measurable while idle). The photo's 39 frames a second on screen are the
   gallery's late frames (open since phase 5), the same in every build.
+
+**Phase 8, benchmark and docs** (2026-12-06):
+
+- **One command for every benchmark**: `demos/scripts/bench-all.py` (see
+  [demos/README.md](demos/README.md#the-shared-element-benchmark)). It runs the 14 cases
+  measured in phases 1–7 (23 runs: the gallery with none, one and five elements, its
+  dialog, `mail`, `long-list`'s number and row, `columns`, `springs`, `declarative`'s
+  photo, album and dialog in three builds), each with the GPU renderer and with Cairo,
+  in interleaved rounds whose order flips every round, idle or with a busy loop on every
+  hardware thread (`--busy`; killed by signal handlers and by the kernel, through
+  `PR_SET_PDEATHSIG`, however the script ends). One table: without, the difference per
+  round (min–max, median), the budget, the verdict, the frames a second on screen; above
+  it the CPU and power profile, the GPU the headless shell renders on (from its log) and
+  the renderer and device GTK picked (from `GSK_DEBUG=renderer`, `GDK_DEBUG=vulkan`),
+  with software rendering flagged. Started outside the test session it builds the demos
+  and runs itself through `headless.sh`. The idle set takes 23 minutes (3 rounds of 8 s;
+  `--quick` is one round of 4 s). In Python, like the `drive-*.py` scripts, for the table.
+- **What the development machine's session renders with** (the open question from "On
+  real hardware"): not software. GNOME Shell composites with GL on `renderD128` (i915,
+  the "boot VGA" GPU it picks of two), and GTK picks its Vulkan renderer on the Intel HD
+  Graphics 630 (llvmpipe is listed third and not used). Its higher CPU per frame is the
+  machine: a 2017 quad-core i7-7700HQ on the `powersave` governor and the balanced
+  profile, with a VM and other work running. Choosing the NVIDIA GTX 1050 Ti for GTK
+  (`MESA_VK_DEVICE_SELECT=10de:1c8c`; GTK has no device variable of its own) is far
+  slower (37 ms a frame for `mail`: every frame crosses to the Intel GPU the shell
+  composites on), so the wrapper is left as it is. The verdicts come from real hardware
+  (decision 18).
+- **One run here**, idle, at 63d26d5 (the machine shared with a VM and another
+  project's benchmark, so the spread is wide):
+
+  | Case | Renderer | Without | With (difference) | Budget | Verdict | On screen |
+  |---|---|---|---|---|---|---|
+  | Gallery, one element | GPU | 2.63–2.96 ms | −0.93–+0.54 (+0.14) | 0.3 | over in 1 of 3 | 59.9 → 37.8 (fewer) |
+  | Gallery, one element | Cairo | 16.28–20.58 ms | −0.59–−0.22 (−0.58) | 0.3 | within | 50.9 → 30.5 (fewer) |
+  | Gallery, five elements | GPU | 2.63–2.96 ms | −0.79–+0.88 (+0.57) | 1.0 | within | 59.9 → 37.6 (fewer) |
+  | Gallery, five elements | Cairo | 16.28–20.58 ms | −1.21–−0.02 (−0.48) | 1.0 | within | 50.9 → 30.4 (fewer) |
+  | Gallery dialog | GPU | 2.32–4.81 ms | +0.03–+0.34 (+0.07) | 0.3 | over in 1 of 3 | 60.0 → 60.0 |
+  | Gallery dialog | Cairo | 34.82–42.97 ms | −0.87–+0.15 (−0.36) | 0.3 | within | 27.8 → 28.3 |
+  | mail, the message as a container | GPU | 1.94–2.62 ms | +0.45–+0.86 (+0.75) | 0.3 | **over** | 59.9 → 58.8 |
+  | mail, the message as a container | Cairo | 7.10–8.68 ms | +1.26–+3.07 (+1.83) | 0.3 | **over** | 61.6 → 59.7 |
+  | long-list, a row's number | GPU | 1.20–2.28 ms | +0.00–+0.22 (+0.14) | 0.3 | within | 60.0 → 60.0 |
+  | long-list, a row's number | Cairo | 6.30–6.54 ms | +0.04–+0.54 (+0.07) | 0.3 | over in 1 of 3 | 59.9 → 60.0 |
+  | long-list, the row as a container | GPU | 1.20–2.28 ms | +0.11–+0.50 (+0.48) | 0.3 | over in 2 of 3 | 60.0 → 60.0 |
+  | long-list, the row as a container | Cairo | 6.30–6.54 ms | −0.14–+0.16 (+0.15) | 0.3 | within | 59.9 → 59.7 |
+  | columns, a cell | GPU | 1.29–2.54 ms | −0.27–+1.47 (+0.18) | 0.3 | over in 1 of 3 | 59.8 → 59.7 |
+  | columns, a cell | Cairo | 5.51–6.10 ms | +0.39–+0.94 (+0.76) | 0.3 | **over** | 60.0 → 59.9 |
+  | springs, a box into its page | GPU | 3.46–5.19 ms | +0.52–+1.04 (+0.75) | 0.3 | **over** | 59.9 → 59.9 |
+  | springs, a box into its page | Cairo | 6.34–7.25 ms | −0.23–+0.55 (+0.44) | 0.3 | over in 2 of 3 | 60.0 → 59.7 |
+  | declarative, a photo: .ui − Rust | GPU | 1.36–2.63 ms | +0.00–+0.17 (+0.06) | 0.3 | within | 39.1 → 38.9 |
+  | declarative, a photo: .ui − Rust | Cairo | 16.77–18.00 ms | −0.47–+0.17 (−0.45) | 0.3 | within | 28.5 → 29.0 |
+  | declarative, a photo: relm4 − Rust | GPU | 1.36–2.63 ms | −0.04–+0.71 (+0.01) | 0.3 | over in 1 of 3 | 39.1 → 39.1 |
+  | declarative, a photo: relm4 − Rust | Cairo | 16.77–18.00 ms | −0.35–+1.42 (−0.05) | 0.3 | over in 1 of 3 | 28.5 → 28.8 |
+  | declarative, an album: .ui − Rust | GPU | 2.41–2.75 ms | −0.18–+0.19 (+0.01) | 0.3 | within | 59.9 → 59.8 |
+  | declarative, an album: .ui − Rust | Cairo | 17.91–21.54 ms | −0.28–+0.62 (+0.59) | 0.3 | over in 2 of 3 | 46.1 → 45.9 |
+  | declarative, an album: relm4 − Rust | GPU | 2.41–2.75 ms | −1.39–−0.08 (−0.59) | 0.3 | within | 59.9 → 59.9 |
+  | declarative, an album: relm4 − Rust | Cairo | 17.91–21.54 ms | −0.19–+3.18 (+0.80) | 0.3 | over in 2 of 3 | 46.1 → 45.3 |
+  | declarative, the dialog: .ui − Rust | GPU | 2.13–3.59 ms | −0.37–−0.19 (−0.28) | 0.3 | within | 59.8 → 59.7 |
+  | declarative, the dialog: .ui − Rust | Cairo | 8.48–12.82 ms | +0.25–+3.54 (+0.42) | 0.3 | over in 2 of 3 | 60.0 → 60.0 |
+  | declarative, the dialog: relm4 − Rust | GPU | 2.13–3.59 ms | −0.65–−0.20 (−0.30) | 0.3 | within | 59.8 → 59.8 |
+  | declarative, the dialog: relm4 − Rust | Cairo | 8.48–12.82 ms | −0.05–+2.44 (+1.76) | 0.3 | over in 2 of 3 | 60.0 → 59.5 |
+
+  The same picture as after phase 6 on this machine: whole-page container transforms
+  (`mail`, `springs`, `long-list`'s row) over on GPU here and within on the ThinkPad;
+  Cairo over for `mail` (and `columns`, `springs` in some rounds); the gallery's late frames on screen (37.8 against 59.9);
+  `declarative`'s builds within the spread of each other. The final table comes from
+  the ThinkPad with this script (in TODO).
+- **Docs**: the user guide [docs/shared-elements.md](docs/shared-elements.md) (concepts,
+  a how-to per case with Rust and relm4 first and `.ui` briefly, motion levels,
+  pictures, software rendering, the budget with the real-hardware table, known limits,
+  requirements); the README's long section became a summary pointing to it; the crate
+  docs have a compiled quick start for shared elements; every public item was already
+  documented (`#![warn(missing_docs)]`, `cargo doc -D warnings` clean with and without
+  `relm4`).
+- **Release readiness** (no release made): CHANGELOG's Unreleased is one Added, one
+  Changed and one Fixed section (it had two of the latter two), with a summary and the
+  three breaking changes called out, so the next version is 0.2.0. MSRV holds: `cargo
+  +1.92 check -p gtk-smth --all-targets`, `cargo +1.93 check` with `relm4` and the whole
+  workspace pass, and 1.92 with `relm4` is refused by relm4 as documented. Clippy is clean
+  on both feature sets. `cargo package -p gtk-smth --list` has the 38 sources, the 10
+  test files, `README.md`, `Cargo.lock`, and the package builds from its tarball;
+  `cargo publish --dry-run` is refused because the crate has `publish = false` (releases
+  are git tags, on purpose). The package has no licence text (`COPYING` is at the
+  workspace root); only matters if it is ever published. The crate description now
+  names shared element transitions and list animations.
 
 ## Spike results
 

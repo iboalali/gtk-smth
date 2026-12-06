@@ -1750,6 +1750,17 @@ this round, so not caused by it):
     - [ ] relm4: a `SharedTransition` can't travel in a message (relm4 wants messages
           that cross threads; GObjects of the main thread aren't `Send`); kept in the
           model, its end reported by `connect_finished`. A helper only if apps ask
+  - [x] Benchmark and docs (phase 8, 2026-12-06): `demos/scripts/bench-all.py` runs
+        every shared-element benchmark (GPU and Cairo, interleaved rounds, `--busy`) in
+        the headless shell and prints one table with the verdicts and the renderer in
+        use; the user guide [docs/shared-elements.md](docs/shared-elements.md); a quick
+        start in the crate docs; CHANGELOG's Unreleased in one piece. The development
+        machine's headless session renders on its GPU (Intel HD 630, Vulkan), not in
+        software; it reads 3–4× higher because of the machine. See the design's as built
+  - [ ] Run `demos/scripts/bench-all.py` (and `--busy`) on the ThinkPad for the final
+        real-hardware table; put it in the design's as built and the guide
+  - [ ] The release decision (the owner's): 0.2.0 with everything since 0.1.0, see the
+        design's phase 8 for what was checked
 
 ## Performance
 

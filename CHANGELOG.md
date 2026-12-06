@@ -6,23 +6,25 @@ bumps the patch version.
 
 ## Unreleased
 
-### Fixed
-
-- With GTK's Cairo renderer and the lighter shadow (`SharedEffects::Light`), a box
-  narrower than the shadow's corners no longer overflows working out the size of a
-  piece it then leaves out (a panic in debug builds).
-
-- With GTK's Cairo renderer, what the layer draws for a container's flying children is
-  drawn through a 2D transform: a transform from a 3D matrix is one the Cairo renderer
-  can't draw.
-
-### Changed
-
-- A picture kept for a shared element whose content draws the same again is compared
-  by its nodes from then on, not by value in every frame (54–106 node comparisons a
-  frame in `long-list` with the row as the container → 15; −0.08 ms a frame).
+Shared element transitions (between screens, with libadwaita's navigation view and
+dialogs, container transforms, in lists and on canvases, from `.ui` files and relm4),
+`ListAnimator` for stock list views, a tab strip layout, timed curves, children moving
+between containers, drag out and drop in. Three changes break code written for 0.1
+(marked **Breaking** under Changed), so the next release is 0.2.0.
 
 ### Added
+
+- A user guide for shared element transitions,
+  [docs/shared-elements.md](docs/shared-elements.md): the concepts, a how-to for each
+  case with Rust and relm4 examples (and `.ui` briefly), the motion levels, software
+  rendering, the performance budget with the numbers on real hardware, and the known
+  limits. The crate docs start shared elements with a quick start.
+
+- `demos/scripts/bench-all.py`: every shared-element benchmark in one command (the
+  gallery, its dialog, `mail`, `long-list`, `columns`, `springs`, `declarative`; GPU and
+  Cairo; interleaved rounds without and with shared elements; `--busy` for every core
+  busy), run in a headless GNOME Shell, printing one table with the verdicts against the
+  budget, the frames a second on screen and the renderer and GPU in use.
 
 - Shared elements from `.ui` files and relm4 as from code. Every part of the container
   transform is a property of `SharedElement` now, its progress ranges included
@@ -377,6 +379,10 @@ bumps the patch version.
 
 ### Changed
 
+- A picture kept for a shared element whose content draws the same again is compared
+  by its nodes from then on, not by value in every frame (54–106 node comparisons a
+  frame in `long-list` with the row as the container → 15; −0.08 ms a frame).
+
 - A shared element's picture is kept while its content draws the same, not only while
   it is the same render node: a widget drawn anew to the same values (styled again,
   shown again) keeps it, and so does an element that is unrealized (a page a
@@ -440,6 +446,14 @@ bumps the patch version.
   bound container is refused with a critical (use `finish_drop_with`).
 
 ### Fixed
+
+- With GTK's Cairo renderer and the lighter shadow (`SharedEffects::Light`), a box
+  narrower than the shadow's corners no longer overflows working out the size of a
+  piece it then leaves out (a panic in debug builds).
+
+- With GTK's Cairo renderer, what the layer draws for a container's flying children is
+  drawn through a 2D transform: a transform from a 3D matrix is one the Cairo renderer
+  can't draw.
 
 - A shared element flight that takes up a new target between two frames (a list
   scrolled away under the way back) no longer stands still for a frame and then
