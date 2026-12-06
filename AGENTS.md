@@ -77,7 +77,11 @@ changes per version in `CHANGELOG.md`.
   floating dialog, a bottom sheet, an alert dialog, a container transform, drawn above
   the dialog on the pixels, turned around, without the window hook, right to left, the
   focus after closing, reduced motion and off; `demos/tests/shared_dialog.rs`; the
-  windows with the hook without libadwaita in `gtk-smth/tests/shared.rs`). The widget tests need a display (they
+  windows with the hook without libadwaita in `gtk-smth/tests/shared.rs`), and from `GtkBuilder`: every property of the element and the layer from a `.ui`
+  file, a composite template on `SmthWindow`, a `.ui`-only list going back to its rows
+  and over the edge, `bind_list_item` (`gtk-smth/tests/shared_builder.rs`), and in relm4
+  (`view!`, factory components, a `TypedListView`, a transition through messages;
+  `demos/tests/relm4_shared.rs`). The widget tests need a display (they
   skip themselves without one) and fail on any GTK warning or critical.
 - Tests, tours, benchmarks and the `drive-*.py` scripts run through
   `demos/scripts/headless.sh <command>`: a headless GNOME Shell of its own with its
@@ -98,9 +102,9 @@ changes per version in `CHANGELOG.md`.
 - The display is 60 Hz. The frame stats count frames drawn and, separately, frames
   presented (the rate on screen and the refreshes without a new frame); the CPU time per
   frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
-- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`) use
+- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`, `declarative`'s `SMTH_TOUR`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
-  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR` and `long-list`'s `SMTH_LIST_TOUR` exit with 1
+  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR` and `long-list`'s `SMTH_LIST_TOUR` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
   board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
   `demos/README.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's

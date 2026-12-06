@@ -432,8 +432,96 @@ details dialog above the dialog, in step with the dialog's own opening, closing 
 swipe down. Nothing else is needed: an element in the dialog with the key of one on the
 page.
 
-The `gallery`, `mail`, `long-list`, `columns` and `springs` demos show all of it; the
-design, and what was built and measured, is in
+**In a `.ui` file.** Every setting is a property, so a `.ui` file (or Blueprint, which
+writes the same XML) declares shared elements like any widget. Call `gtk_smth::init()`
+once before building one (it registers the `Smth` types). The layer names its
+navigation view by `id`; a list item template binds each row's `key-item` to its item
+(a recycled row takes the new item's key, an unbound one has none), and the page's
+element is bound to whatever says which item is open:
+
+```xml
+<object class="SmthTransitionLayer">
+  <property name="navigation-view">nav</property>
+  <child>
+    <object class="AdwNavigationView" id="nav">
+      <!-- In the grid's GtkBuilderListItemFactory template: -->
+      <!--   <object class="SmthSharedElement">                                     -->
+      <!--     <binding name="key-item"><lookup name="item">GtkListItem</lookup></binding> -->
+      <child>
+        <object class="AdwNavigationPage">
+          <property name="tag">photo</property>
+          <property name="child">
+            <object class="SmthSharedElement">
+              <property name="scale-fit">cover</property>
+              <binding name="key-item"><lookup name="opened" type="MyWindow"/></binding>
+              <child><object class="GtkPicture"/></child>
+            </object>
+          </property>
+        </object>
+      </child>
+    </object>
+  </child>
+</object>
+```
+
+The container transform's whole look is properties too (`mode`, `fade-mode`, `fit-mode`,
+`radius`, `scrim`, `elevation`, `container-color`, and its progress ranges,
+`fade-range-start` to `shape-mask-range-end`); a colour can't be unset in a `.ui` file,
+so `rgba(0,0,0,0)` is none (no scrim). `SmthApplicationWindow` and `SmthWindow` can be
+named in a file and be the parent of an app's composite template
+(`<template class="MyWindow" parent="SmthApplicationWindow">`, `ParentType =
+SmthApplicationWindow`; `prelude::SmthApplicationWindowExt` has `set_content` for the
+subclass), so flights into dialogs need nothing else.
+
+**With relm4.** The widgets fit `view!` as they are, and with the `relm4` feature a
+widget nested in an element, the layer or the windows is their child (their content),
+as for `adw::Bin`:
+
+```rust
+view! {
+    gtk_smth::SmthApplicationWindow {
+        #[name = "layer"]
+        gtk_smth::TransitionLayer {
+            set_navigation_view: Some(&nav),
+            #[name = "nav"]
+            adw::NavigationView {
+                add = &adw::NavigationPage {
+                    set_tag: Some("photo"),
+                    #[wrap(Some)]
+                    set_child = &gtk_smth::SharedElement {
+                        set_scale_fit: ScaleFit::Cover,
+                        #[watch]
+                        set_key_item: model.opened.as_ref(),   // keyed before the push
+                        gtk::Picture { #[watch] set_paintable: Some(&model.texture) },
+                    },
+                },
+            },
+        },
+    }
+}
+```
+
+A factory component keys its root from its model (`#[watch] set_key:
+Some(format!("card-{}", self.id))`); a `TypedListView` or `TypedGridView` row keys
+itself in `RelmListItem::setup` with `element.bind_list_item(list_item)`, which follows
+the rows as they are recycled and makes relm4's item (in the view's model) the key, so
+the way back to a row that has no widget goes over the list's edge as for any list. An
+app's own transition is begun in `update_with_view` before the change it animates, kept
+in the model for the messages that drive it (`seek`, `finish`), and its end comes back
+as a message from `connect_finished`. (The transition itself doesn't go into a message:
+relm4 wants messages that can cross threads, a factory's forwarded output for one, and
+a `SharedTransition` lives on the main thread.)
+
+Neither costs anything per frame: a binding or a `#[watch]` sets a key when the app
+changes what is open, and the layer's work in a flight is the same whoever built the
+elements. The `declarative` demo, one app built from a `.ui` file, with relm4 and in
+Rust, measures the same for the three (CPU per frame of a photo opening, an album
+opening as a container transform and the details dialog, GL and Cairo, interleaved
+rounds: the median difference to the Rust build between −0.3 and +0.13 ms, inside the
+spread between rounds; nothing drawn and 0.1–0.2 ms of CPU a second while idle).
+
+The `gallery`, `mail`, `long-list`, `columns`, `springs` and `declarative` demos show all
+of it; the design, and what was built and measured, is in
 [shared-element-design.md](shared-element-design.md).
 
 ## Research

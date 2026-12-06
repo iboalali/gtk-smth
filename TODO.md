@@ -1737,6 +1737,18 @@ this round, so not caused by it):
     - [x] Container transform: an element (thumbnail, button, row) grows into a card
           or detail page and shrinks back (below), into a dialog too (phase 6)
   - [x] Build it into the demo (a tile opening into a detail view and back): `gallery`
+  - [x] From `.ui` files and relm4 (phase 7, 2026-12-06): every property from XML (the
+        container transform's progress ranges too; `rgba(0,0,0,0)` for no colour),
+        list item templates binding `key-item`, `bind_list_item` for factories in code
+        and relm4's typed views, the windows as composite template parents, relm4's
+        `view!` nesting children in the elements, the layer and the windows. Demo:
+        `declarative` (`SMTH_BUILD=ui|relm4|rust`). See the design's as built
+    - [ ] Blueprint: the XML is what Blueprint writes for extern types
+          (`$SmthSharedElement`), but no Blueprint file was compiled here (no
+          `blueprint-compiler` on the machine); check a `.blp` by hand once
+    - [ ] relm4: a `SharedTransition` can't travel in a message (relm4 wants messages
+          that cross threads; GObjects of the main thread aren't `Send`); kept in the
+          model, its end reported by `connect_finished`. A helper only if apps ask
 
 ## Performance
 

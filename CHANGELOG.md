@@ -8,6 +8,10 @@ bumps the patch version.
 
 ### Fixed
 
+- With GTK's Cairo renderer and the lighter shadow (`SharedEffects::Light`), a box
+  narrower than the shadow's corners no longer overflows working out the size of a
+  piece it then leaves out (a panic in debug builds).
+
 - With GTK's Cairo renderer, what the layer draws for a container's flying children is
   drawn through a 2D transform: a transform from a 3D matrix is one the Cairo renderer
   can't draw.
@@ -19,6 +23,22 @@ bumps the patch version.
   frame in `long-list` with the row as the container → 15; −0.08 ms a frame).
 
 ### Added
+
+- Shared elements from `.ui` files and relm4 as from code. Every part of the container
+  transform is a property of `SharedElement` now, its progress ranges included
+  (`fade-range-start`, `fade-range-end`, `scale-range-start`, `scale-range-end`,
+  `scale-mask-range-start`, `scale-mask-range-end`, `shape-mask-range-start`,
+  `shape-mask-range-end`), so a `.ui` file (or Blueprint) declares the whole look; a
+  scrim or container colour with no alpha (`rgba(0,0,0,0)`) is none, since a `.ui` file
+  can't unset a colour. `SharedElement::bind_list_item` keys a row's element to its list
+  item's item from code (a signal factory's `setup`, relm4's `RelmListItem::setup`), as
+  a list item template's `<binding name="key-item">` does. `SmthWindow` and
+  `SmthApplicationWindow` can be subclassed (the parent of an app's composite
+  template), with `prelude::SmthWindowExt` and `SmthApplicationWindowExt` for their
+  `set_content` and `content`; `SmthApplicationWindow` has a `Default`. With the `relm4`
+  feature, `SharedElement`, `TransitionLayer` and the two windows are containers of one
+  child for `view!` (a nested widget is their child, the windows' content). The
+  `declarative` demo builds one app from a `.ui` file, with relm4 and in Rust.
 
 - Shared elements into and out of libadwaita's dialogs (`AdwDialog`, `AdwAlertDialog`,
   floating or as a bottom sheet): an element in a dialog with the key of one on the page
