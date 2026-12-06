@@ -64,9 +64,16 @@ impl Stats {
         self.per_frame(self.cpu_us)
     }
 
-    /// Frames on screen per second while animating.
-    pub fn presented_fps(&self) -> f64 {
-        if self.presented_span_us == 0 { 0.0 } else { self.presented_intervals as f64 * 1e6 / self.presented_span_us as f64 }
+    /// Frames on screen per second while animating: the intervals between presented
+    /// frames drawn one after the other, over the time they span. `None` when no two
+    /// presented frames followed each other (a very slow run that draws one frame per
+    /// animation), since there is no interval to measure a rate from.
+    ///
+    /// It is not presented frames over the whole benchmark: the benchmarks pause between
+    /// animations, and that time would count as frames not shown.
+    pub fn presented_fps(&self) -> Option<f64> {
+        (self.presented_intervals > 0 && self.presented_span_us > 0)
+            .then(|| self.presented_intervals as f64 * 1e6 / self.presented_span_us as f64)
     }
 
     pub fn summary(&self) -> String {
@@ -84,10 +91,10 @@ impl Stats {
     /// new frame.
     pub fn presented_summary(&self) -> String {
         format!(
-            "presented {} of {} reported frames · {:.1} fps on screen · {} refreshes without a new frame",
+            "presented {} of {} reported frames · {} fps on screen · {} refreshes without a new frame",
             self.presented,
             self.reported,
-            self.presented_fps(),
+            self.presented_fps().map_or_else(|| "n/a".to_owned(), |fps| format!("{fps:.1}")),
             self.missed_refreshes
         )
     }
@@ -108,6 +115,27 @@ impl Stats {
             ));
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_consecutive_presented_frames_is_not_zero_fps() {
+        // Eight frames presented, none right after another: no rate, not 0.0.
+        let s = Stats { frames: 8, reported: 8, presented: 8, ..Stats::default() };
+        assert_eq!(s.presented_fps(), None);
+        assert!(s.presented_summary().contains("· n/a fps on screen ·"), "{}", s.presented_summary());
+        assert_eq!(Stats::default().presented_fps(), None);
+    }
+
+    #[test]
+    fn presented_fps_is_intervals_over_their_span() {
+        let s = Stats { presented: 61, presented_intervals: 60, presented_span_us: 1_000_000, ..Stats::default() };
+        assert_eq!(s.presented_fps(), Some(60.0));
+        assert!(s.presented_summary().contains("· 60.0 fps on screen ·"));
     }
 }
 
