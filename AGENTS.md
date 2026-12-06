@@ -4,7 +4,8 @@ Smooth GTK: animation and performance work for GTK4 / libadwaita / relm4 apps. A
 workspace: the library in `gtk-smth/` (crate `gtk-smth`), the demo apps, Pango benchmarks
 and scripted runs in `demos/` (crate `gtk-smth-demos`). The research is in `README.md`, the
 Pango shaping cache in `shaping-cache.md` and `pango-patches/`, what's left in `TODO.md`,
-changes per version in `CHANGELOG.md`.
+changes per version in `CHANGELOG.md`, the shared-element user guide in
+`docs/shared-elements.md` (keep it in step with the API).
 
 ## Rules
 
@@ -99,6 +100,14 @@ changes per version in `CHANGELOG.md`.
 - MSRV: Rust 1.92 (gtk4-rs 0.11), 1.93 with the `relm4` feature (relm4 0.11).
 - A locked screen stops frame callbacks: run benchmarks and recordings in a headless GNOME
   Shell (see `demos/README.md`).
+- `demos/scripts/bench-all.py` runs every shared-element benchmark (GPU and Cairo,
+  interleaved rounds without and with shared elements, `--busy` for every core busy) in
+  the headless shell (it runs itself through `headless.sh`) and prints one table with the
+  verdicts against the budget and the renderer in use; `--quick` for a smoke test,
+  `--list` for the cases. New shared-element benchmarks go into its `RUNS` and `CASES`.
+  This machine's headless session renders on the Intel GPU (Vulkan) and reads 3–4× the
+  CPU per frame of the ThinkPad: compare within one table, take verdicts from real
+  hardware.
 - The display is 60 Hz. The frame stats count frames drawn and, separately, frames
   presented (the rate on screen and the refreshes without a new frame); the CPU time per
   frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
