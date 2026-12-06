@@ -18,7 +18,8 @@ A Cargo workspace:
 | [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer`, a container that animates its children to wherever its layout puts them, with the stock-container behaviour of `GtkFlowBox` ([parity table](#prototype-results)); the layout objects (`AnimatedLayoutManager` and the built-in `GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, `TabStripLayout`); children that fly from one container to another (`Departure`, `move_child_to`, `TransitionLayer` to draw them above every clip); shared element transitions between screens (`SharedElement`, `SharedTransition`), container transforms among them (a row or a button opening into a page: `SharedMode::Bounds`, `ContainerTransform`), and children with expensive layout moved laid out once and scaled (`SizeMode::Scale`, `move-as-picture`); `ListAnimator`, which animates a stock `GtkListView` / `GtkGridView` from outside for long lists; the springs on their own (`gtk_smth::spring`) and timed curves next to them (`gtk_smth::timed`: Material 3's easing, the emphasized path, additive retargeting); motion presets, reduced motion (crossfades) and the frame-pacing clock (`gtk_smth::motion`); relm4 support behind the `relm4` feature; `FastLabel`, a measuring stick for text cost |
 | [demos/](demos/) | Crate `gtk-smth-demos`: the tile demos (stock libadwaita vs `AnimatedContainer`, relm4, a list model), the panes demo, a board whose cards fly between columns, a photo gallery with shared element transitions, a mail list whose rows open into pages (container transforms), a page of expensive children (long documents) with a mode switch, the springs-and-curves demo (every easing preset plotted and played, slow first frames on purpose), a long list (5000 rows) in an animated stock list or grid view, the Pango benchmarks and the scripted runs. How to run them, the container's features and the layout interface in detail: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
-| [shared-elements.md](shared-elements.md), [shared-element-design.md](shared-element-design.md) | Research for shared element transitions, and the design, with what was built and how it differs (phases 0 to 3: explicit transitions, following a navigation view, the container transform) |
+| [docs/shared-elements.md](docs/shared-elements.md) | The user guide for shared element transitions |
+| [shared-elements.md](shared-elements.md), [shared-element-design.md](shared-element-design.md) | Research for shared element transitions, and the design, with what was built, how it differs and what it measured (phases 0 to 8) |
 
 ## Using it in an app
 
@@ -246,9 +247,9 @@ and `gtk_smth::__private` are for this repository's demos and tests, not part of
 
 ### Shared element transitions
 
-An element (a photo, a title) that is on two screens moves from its place on one to its
-place on the other instead of the old view cutting to the new one. Wrap each end in a
-`SharedElement` with the same key, under one `TransitionLayer`. With libadwaita's
+An element (a photo, a title, a row) that is on two screens moves from its place on one
+to its place on the other instead of the old view cutting to the new one. Wrap each end
+in a `SharedElement` with the same key, under one `TransitionLayer`. With libadwaita's
 `AdwNavigationView`, tell the layer which view to follow and push:
 
 ```rust
@@ -259,270 +260,30 @@ layer.set_child(Some(&nav_view));            // both pages are under it
 layer.set_navigation_view(Some(&nav_view));
 
 let tile = SharedElement::new("photo-42");   // in the grid, on the root page
-tile.set_child(Some(thumbnail));
+tile.set_child(Some(&thumbnail));
 let hero = SharedElement::new("photo-42");   // on the detail page: the same key
-hero.set_child(Some(picture));
+hero.set_child(Some(&picture));
 hero.set_scale_fit(ScaleFit::Cover);
 
 nav_view.push(&detail_page);                 // the photo flies with the page
 ```
 
-The elements move on the view's own progress: in step with the page sliding in, under
-the fingers of a swipe back, back to the detail page if the swipe is let go early. (The
-library doesn't link libadwaita: the view is found by its type name, and its progress is
-read from how far it has slid its page.) Anywhere else (a `GtkStack`, a revealer, a
-panel), begin the transition yourself, then change what is shown:
+The elements move on the view's own progress: in step with the page, under the fingers
+of a swipe back, back to the page if the swipe is let go early. Anywhere else (a
+`GtkStack`, a revealer, a panel), `layer.begin_transition_for(["photo-42"])`, then change
+what is shown. Also: container transforms (a row or a button that opens into a page,
+`SharedMode::Bounds`, with Material's fades, scrim and shadow), rows of list, grid and
+column views (back to a row that was scrolled away, over the list's edge or scrolled to
+it), boxes a canvas draws itself (`register_bounds`), libadwaita's dialogs
+(`SmthApplicationWindow`), `.ui` files and relm4, reduced motion (crossfades) and
+interruptions with speed.
 
-```rust
-let transition = layer.begin_transition_for(["photo-42"]); // remembers where it is…
-stack.set_visible_child_name("detail");                    // …and flies to where it is now
-```
-
-The element is laid out once, at its final size, and scaled into the moving box (or
-clipped: `SharedResize::Clip`), drawn above both pages by the layer, live; content with
-text is drawn from a picture of it whenever the layer has one that is up to date, and
-`picture` set to `always` flies a picture from the start (`never`: always live). Beginning another transition mid-flight (or the
-navigation view turning around) turns the elements around from where they are, with
-their speed. `transition.seek(progress)` follows an app's own gesture,
-`finish(commit, velocity)` lets go of it. A target that isn't there yet, or is
-`postponed` (its picture still loading), is waited for. Keys can be names, model items
-(`key-item`, for list rows) or both. Reduced motion crossfades in place.
-
-What it costs (the `gallery` demo's benchmark on the reference laptop, GTK's GPU
-renderer, CPU time per frame of a navigation, four interleaved rounds, the machine
-shared with a VM): 2.5–3.0 ms without shared elements, 0–0.2 ms more with the photo
-flying, and never a layout of the flying content. Text is what costs: each label scaled
-live is drawn again at every size, so all five of the gallery's elements (three labels)
-always live are 0.7–1.3 ms more. Pictures take that away: a picture of an element is one
-rendering (1–2.5 ms) and stays good until the element is drawn again, so the way back
-costs none. By default text flies from a picture only when one is there: taken after
-the element has landed, or on the way a little per frame, never in a frame that would
-wait for it (five elements: 0.4–0.6 ms more than no elements). With `picture` `always`
-five elements are 0.2–0.4 ms more. With the Cairo renderer the navigation costs the
-same with and without the elements (17–20 ms a frame).
-
-**Container transforms.** A list row that opens into its page, or a button that becomes
-an editor, isn't one thing in two places: the two ends look nothing alike. Put both in
-`Bounds` mode and one rounded box goes from the row's box to the page's with both
-contents in it, the one fading into the other, above a scrim and with a shadow around
-it:
-
-```rust
-use gtk_smth::{ContainerTransform, FadeMode, SharedElement, SharedMode};
-
-let row = SharedElement::new("message-42");     // the row's card, in the list
-row.set_mode(SharedMode::Bounds);
-row.set_radius(12.0);                           // its corners, as its CSS draws them
-
-let page = SharedElement::new("message-42");    // around the whole page it opens
-page.set_mode(SharedMode::Bounds);
-page.set_container(ContainerTransform::default().with_fade(FadeMode::Through));
-
-nav_view.push(&message_page);                   // the row opens into the page
-```
-
-The look is the larger end's `container`: the fade (`in`, `out`, `cross`, `through`),
-how the contents are fitted into the box (by `width`, by `height`, `auto`), the scrim
-(`clear_scrim()` for none),
-the shadow, a colour of its own behind the contents, and the part of the way each of
-them takes (`ProgressRanges`); the defaults are Material's. All of it is a function of
-how far open the box is: a pop is the push in reverse, a swipe back scrubs it, and a
-turn in the middle goes on from the look it has. Following a navigation view, a
-transform that is the whole page takes the place of the view's slide (the list stays
-where it is under the scrim). For an app's own transitions
-(`begin_transition_for`), `ContainerTransform::material_curve()` is Material's motion,
-300 ms on the emphasized curve; the screen that opens has to be shown above the one it
-opens from (an overlay, not a stack page that replaces it) for the list to be seen
-under the scrim. Text in the two contents is drawn from pictures taken in the first
-frame. What it costs (the `mail` demo's benchmark, same machine, four interleaved
-rounds; the navigation without shared elements 2.3–2.4 ms a frame): 0.0–0.3 ms more,
-0.2–0.5 with both contents drawn all the way (`in`), and 2.7–3.5 ms more with
-`picture` `never` (two screens of text scaled live). With the Cairo renderer the
-shadow costs: 9.5–10.1 ms a frame against 7.2–7.9 without the transform, and 7.0–7.5
-with the scrim and the shadow left out.
-
-**In a list.** A row of a `GtkListView` or `GtkGridView` (with or without a
-`ListAnimator`), or a cell of a `GtkColumnView` (made by a column's factory), is an end
-like any other, with its model item for a key: set it when the factory binds the row
-and clear it when it unbinds, because the list view uses the
-row's widget for another item as soon as it is scrolled away. Pairing is by key in
-every frame, never by widget.
-
-```rust
-use gtk_smth::{Resolve, SharedElement};
-
-factory.connect_setup(|_, item| {
-    let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-    let element = SharedElement::unkeyed();
-    element.set_child(Some(gtk::Picture::new()));
-    item.set_child(Some(&element));
-});
-factory.connect_bind(|_, item| {
-    let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-    let element = item.child().and_downcast::<SharedElement>().unwrap();
-    element.set_key_item(item.item().as_ref());        // the item, not the row
-});
-factory.connect_unbind(|_, item| {
-    let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-    item.child().and_downcast::<SharedElement>().unwrap().clear_shared_key();
-});
-// On the page: hero.set_key_item(Some(&photo)) for the item it shows.
-
-// Optional: where an element goes when its row has no widget.
-layer.connect_resolve(|_, _key| Resolve::Reveal);      // scroll the list to the row
-```
-
-Going back, the element flies to where its row is *now*: scrolled, another widget,
-sorted somewhere else. A row that has no widget (the list was scrolled far, the page
-went on to another item) is flown to anyway: the layer finds the item in the list's
-model, works out from the rows that are built which side and column it is in, and the
-element leaves over that edge of the list, cut off by it. Nothing is scrolled.
-`Resolve::Reveal` from the layer's `resolve` signal scrolls the list to the row instead
-and lands in it (`ScrollTo { list, position }` when the app knows where; `Wait` when it
-scrolls itself; `Widget` and `Bounds` for a place that isn't an element; `Lost` for
-nowhere). An item that is gone from the list doesn't fly: following a navigation view
-the page leaves with it as it would without shared elements, and in an app's own
-transition it fades out (`TransitionLayer::set_fallback`: `RiseAndFade` or `Fade`). A
-row widget that is given another item in the middle of a flight draws that item at
-once and the flight goes on to the key's new place. The keyboard focus is where
-libadwaita puts it, with or without the layer. What it costs (the `long-list` demo,
-5000 rows, same machine, four interleaved rounds, the frames of the navigation; 1.8–1.9
-ms without shared elements): 0.1–0.4 ms more for an element of a row, 0.1–0.5 over the
-edge to a row that isn't built, 0.2–0.7 and one long frame with `Reveal` (the list
-view builds its rows), 0.3–0.6 for a row that opens as a container.
-
-**On a canvas.** An item a widget draws itself (a shape on a canvas, a bar of a chart)
-is an end too: `TransitionLayer::register_bounds` takes its box in the widget and a
-drawing of it (a render node, its top left corner at 0, 0; without one the box is a
-place the other end's content flies into) and gives a handle. Keep the handle while
-the item is there, `update` it when the item moves or changes, and leave the item out
-of the drawing while the layer draws it elsewhere (`element-hidden`, or the handle's
-`is_hidden`). The flight follows the box wherever it moves in the meantime.
-
-```rust
-use gtk_smth::{Rect, SharedMode};
-
-let shape = layer.register_bounds("shape-7", &canvas, Rect::new(40.0, 60.0, 64.0, 64.0), Some(&drawing));
-shape.element().set_mode(SharedMode::Bounds);       // it opens into a page
-shape.element().set_radius(12.0);
-let c = canvas.clone();
-layer.connect_element_hidden(move |_, _key, _hidden| c.queue_draw());
-// In the canvas's draw: skip the item while shape.is_hidden().
-// When it moves: shape.update(new_rect, Some(&new_drawing)). Dropping it takes it away.
-```
-
-The signal comes while the layer draws, before the canvas is drawn, so the canvas
-leaves the item out of the very frame the flight starts in: queue a draw there and
-nothing else. What it costs (`springs`, a box opening into a whole page): what any
-container transform costs (within the budget with the GPU renderer; over with Cairo,
-the scrim and the shadow); keeping the handles up to date as the items move costs
-nothing measurable.
-
-With software rendering (GTK's Cairo renderer) a container transform that opens into
-a whole page costs more than with a GPU: its scrim and shadow change pixels all over
-the window in every frame, so the whole window is drawn again each frame.
-`layer.set_software_effects(SharedEffects::Light)` keeps the shadow from frame to frame
-instead of blurring it again (a few pixels differ by a few steps of 255); it changes
-nothing with a GPU renderer, and the full look is the default.
-
-Into and out of libadwaita's dialogs too: a window made with `SmthApplicationWindow`
-(or `SmthWindow`, or a window subclass of the app's own that calls
-`TransitionLayer::snapshot_window` after its snapshot) draws a photo flying into a
-details dialog above the dialog, in step with the dialog's own opening, closing and
-swipe down. Nothing else is needed: an element in the dialog with the key of one on the
-page.
-
-**In a `.ui` file.** Every setting is a property, so a `.ui` file (or Blueprint, which
-writes the same XML) declares shared elements like any widget. Call `gtk_smth::init()`
-once before building one (it registers the `Smth` types). The layer names its
-navigation view by `id`; a list item template binds each row's `key-item` to its item
-(a recycled row takes the new item's key, an unbound one has none), and the page's
-element is bound to whatever says which item is open:
-
-```xml
-<object class="SmthTransitionLayer">
-  <property name="navigation-view">nav</property>
-  <child>
-    <object class="AdwNavigationView" id="nav">
-      <!-- In the grid's GtkBuilderListItemFactory template: -->
-      <!--   <object class="SmthSharedElement">                                     -->
-      <!--     <binding name="key-item"><lookup name="item">GtkListItem</lookup></binding> -->
-      <child>
-        <object class="AdwNavigationPage">
-          <property name="tag">photo</property>
-          <property name="child">
-            <object class="SmthSharedElement">
-              <property name="scale-fit">cover</property>
-              <binding name="key-item"><lookup name="opened" type="MyWindow"/></binding>
-              <child><object class="GtkPicture"/></child>
-            </object>
-          </property>
-        </object>
-      </child>
-    </object>
-  </child>
-</object>
-```
-
-The container transform's whole look is properties too (`mode`, `fade-mode`, `fit-mode`,
-`radius`, `scrim`, `elevation`, `container-color`, and its progress ranges,
-`fade-range-start` to `shape-mask-range-end`); a colour can't be unset in a `.ui` file,
-so `rgba(0,0,0,0)` is none (no scrim). `SmthApplicationWindow` and `SmthWindow` can be
-named in a file and be the parent of an app's composite template
-(`<template class="MyWindow" parent="SmthApplicationWindow">`, `ParentType =
-SmthApplicationWindow`; `prelude::SmthApplicationWindowExt` has `set_content` for the
-subclass), so flights into dialogs need nothing else.
-
-**With relm4.** The widgets fit `view!` as they are, and with the `relm4` feature a
-widget nested in an element, the layer or the windows is their child (their content),
-as for `adw::Bin`:
-
-```rust
-view! {
-    gtk_smth::SmthApplicationWindow {
-        #[name = "layer"]
-        gtk_smth::TransitionLayer {
-            set_navigation_view: Some(&nav),
-            #[name = "nav"]
-            adw::NavigationView {
-                add = &adw::NavigationPage {
-                    set_tag: Some("photo"),
-                    #[wrap(Some)]
-                    set_child = &gtk_smth::SharedElement {
-                        set_scale_fit: ScaleFit::Cover,
-                        #[watch]
-                        set_key_item: model.opened.as_ref(),   // keyed before the push
-                        gtk::Picture { #[watch] set_paintable: Some(&model.texture) },
-                    },
-                },
-            },
-        },
-    }
-}
-```
-
-A factory component keys its root from its model (`#[watch] set_key:
-Some(format!("card-{}", self.id))`); a `TypedListView` or `TypedGridView` row keys
-itself in `RelmListItem::setup` with `element.bind_list_item(list_item)`, which follows
-the rows as they are recycled and makes relm4's item (in the view's model) the key, so
-the way back to a row that has no widget goes over the list's edge as for any list. An
-app's own transition is begun in `update_with_view` before the change it animates, kept
-in the model for the messages that drive it (`seek`, `finish`), and its end comes back
-as a message from `connect_finished`. (The transition itself doesn't go into a message:
-relm4 wants messages that can cross threads, a factory's forwarded output for one, and
-a `SharedTransition` lives on the main thread.)
-
-Neither costs anything per frame: a binding or a `#[watch]` sets a key when the app
-changes what is open, and the layer's work in a flight is the same whoever built the
-elements. The `declarative` demo, one app built from a `.ui` file, with relm4 and in
-Rust, measures the same for the three (CPU per frame of a photo opening, an album
-opening as a container transform and the details dialog, GL and Cairo, interleaved
-rounds: the median difference to the Rust build between −0.3 and +0.13 ms, inside the
-spread between rounds; nothing drawn and 0.1–0.2 ms of CPU a second while idle).
-
-The `gallery`, `mail`, `long-list`, `columns`, `springs` and `declarative` demos show all
-of it; the design, and what was built and measured, is in
-[shared-element-design.md](shared-element-design.md).
+**[The user guide](docs/shared-elements.md)** has the concepts, a how-to for each case
+with Rust and relm4 examples, the motion levels, software rendering, the performance
+budget with the numbers on real hardware, and the known limits. The `gallery`, `mail`,
+`long-list`, `columns`, `springs` and `declarative` demos show all of it, and
+`demos/scripts/bench-all.py` measures it. The design, and what was built and measured
+phase by phase, is in [shared-element-design.md](shared-element-design.md).
 
 ## Research
 

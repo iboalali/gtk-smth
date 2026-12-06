@@ -1,0 +1,519 @@
+# Shared element transitions: user guide
+
+An element that is on two screens (a photo, a title, a list row) moves from its place on
+one to its place on the other, drawn above both, instead of the old screen cutting or
+sliding to the new one. Going back runs it in reverse. This guide is how to use it in an
+app built with `gtk-smth`; the reasons behind it are in the
+[design](../shared-element-design.md), the research in
+[shared-elements.md](../shared-elements.md), and every type and method is in the crate's
+rustdoc (`cargo doc -p gtk-smth --open`).
+
+Examples are Rust first, then relm4; `.ui` files come last and briefly (every setting is
+a GObject property, so a `.ui` file or Blueprint can say all of it).
+
+- [Requirements](#requirements)
+- [Concepts](#concepts)
+- [Quick start](#quick-start)
+- How-tos: [a navigation view](#following-an-adwnavigationview) ·
+  [your own transition](#your-own-transition-a-stack-a-revealer-a-panel) ·
+  [container transform](#container-transform-a-row-that-opens-into-a-page) ·
+  [lists](#in-lists) · [canvases](#on-a-canvas) · [dialogs](#into-and-out-of-dialogs) ·
+  [relm4](#relm4) · [`.ui` files](#ui-files-and-blueprint)
+- [Motion levels](#motion-levels) · [Text and pictures](#text-and-pictures) ·
+  [Software rendering](#software-rendering)
+- [Performance](#performance) · [Known limits](#known-limits)
+
+## Requirements
+
+- GTK ≥ 4.14 (the crate builds with gtk4-rs 0.11's `v4_14`; an app may enable any later
+  feature level). GTK ≥ 4.18 for a screen reader to be told the box of a
+  [canvas](#on-a-canvas) a page closed into (looked up at run time; older GTK works,
+  without that announcement). GTK ≥ 4.20 for the reduced-motion setting.
+- libadwaita is optional and found at run time: the library doesn't link it. With it, the
+  layer follows `AdwNavigationView` and libadwaita's dialogs, and `SmthWindow` /
+  `SmthApplicationWindow` are libadwaita's windows; without it they are GTK's.
+  Developed and tested against libadwaita 1.9.
+- Rust ≥ 1.92; ≥ 1.93 with the `relm4` feature (relm4 0.11).
+- Wayland or X11. Flights stay inside one window (see [limits](#known-limits)).
+
+## Concepts
+
+- **Layer** (`TransitionLayer`): the scope. A bin around everything an element can fly
+  between: the navigation view, a stack, the whole window content. It keeps the registry
+  of elements by key, runs the transitions and draws the flights above its content,
+  outside every clip (scrolled windows, the navigation view's pages). One per window is
+  usual.
+- **Element** (`SharedElement`): a bin around one end, like `AdwBin`. It has a key. While
+  it flies its own place is a hole (`keep-source-visible` to keep it drawn) and the
+  layer draws it moving; it is never laid out again on the way.
+- **Key** (`SharedKey`): what pairs two elements. A name (the `key` property, a string),
+  a model item (`key-item`, for list rows) or both. Pairing is by key in every frame,
+  never by widget, so a recycled list row never flies the wrong item.
+- **Transition** (`SharedTransition`): one change of screens. Begun before the change, it
+  remembers where every element is; after the change, in the layer's next frame, it finds
+  where each key is now and flies it there on one progress from 0 to 1. It can be
+  turned around mid-flight (from where the elements are drawn, keeping their speed),
+  sought by a gesture, finished or cancelled. Following a navigation view or a dialog,
+  transitions begin by themselves.
+- **Mode** (`SharedMode`): `Element` (the default) draws one content moving and scaled:
+  the larger end's, laid out once at its size and scaled into the moving box
+  (`SharedResize::Scale` with a `ScaleFit`, or `Clip`). `Bounds` is the **container
+  transform**: one rounded box grows from one end's box to the other's with both
+  contents in it, one fading into the other, with a scrim behind and a shadow
+  (`ContainerTransform`, Material's motion).
+- **Resolve** (`Resolve`, the layer's `resolve` signal): what happens when the other end
+  of a key has no widget (a list row scrolled away). By default the element flies over
+  the list's edge towards where the row is; the app can have the list scrolled to it,
+  name a widget or a box, wait, or call it lost (it fades out: `SharedFallback`).
+- **Canvases** (`TransitionLayer::register_bounds`): a box a widget draws itself (a
+  shape on a canvas, a bar of a chart) is an end too, with a render node of it for its
+  content. The widget leaves the item out while the layer draws it (`element-hidden`).
+- **Dialogs**: libadwaita draws its dialogs above the window's content, so a layer
+  around the content would be drawn under them. The window's own snapshot draws the
+  flight above the dialog: `SmthWindow`, `SmthApplicationWindow`, or
+  `TransitionLayer::snapshot_window` in an app's own window class.
+- **Motion levels** (`motion::level`): full motion flies; reduced motion crossfades in
+  place; animations off changes at once.
+
+## Quick start
+
+A photo grid whose tiles open into a detail page, on libadwaita's `AdwNavigationView`:
+
+```rust
+use gtk_smth::{ScaleFit, SharedElement, SmthApplicationWindow, TransitionLayer};
+
+let window = SmthApplicationWindow::new(app);   // or any window, if no dialogs are involved
+let layer = TransitionLayer::new();
+layer.set_child(Some(&nav_view));               // both pages are under the layer
+layer.set_navigation_view(Some(&nav_view));     // follow its pushes, pops and swipes
+window.set_content(Some(&layer));
+
+let tile = SharedElement::new("photo-42");      // in the grid, on the root page
+tile.set_child(Some(&thumbnail));            // a &gtk::Widget
+let hero = SharedElement::new("photo-42");      // on the detail page: the same key
+hero.set_child(Some(&picture));
+hero.set_scale_fit(ScaleFit::Cover);            // a photo: cover, centred
+hero.set_scale_xalign(0.5);
+hero.set_scale_yalign(0.5);
+
+nav_view.push(&detail_page);                    // the photo flies with the page
+```
+
+That is all: keys present on both pages fly with every push and pop, in step with the
+page's slide, under the fingers of a swipe back (let go early, the photo goes back to the
+page). The header bar, the back button, the shortcuts and the keyboard focus are
+libadwaita's, as without the layer.
+
+The same in relm4 (with the `relm4` feature, a widget nested in an element or the layer
+is its child):
+
+```rust
+view! {
+    gtk_smth::SmthApplicationWindow {
+        #[name = "layer"]
+        gtk_smth::TransitionLayer {
+            set_navigation_view: Some(&nav),
+            #[name = "nav"]
+            adw::NavigationView {
+                add = &adw::NavigationPage {
+                    set_tag: Some("photo"),
+                    #[wrap(Some)]
+                    set_child = &gtk_smth::SharedElement {
+                        set_scale_fit: ScaleFit::Cover,
+                        #[watch]
+                        set_key_item: model.opened.as_ref(),   // the open photo's item,
+                                                               // keyed before the push
+                        gtk::Picture { #[watch] set_paintable: model.texture.as_ref() },
+                    },
+                },
+            },
+        },
+    }
+}
+```
+
+## Following an `AdwNavigationView`
+
+`layer.set_navigation_view(Some(&view))` (or the `navigation-view` property) is the whole
+setup. What happens:
+
+- **Push and pop**: the elements with a key on both the page that leaves and the page that
+  comes fly directly to their resting place while the pages slide under them (set
+  `ride-page` on an element to have it ride its page instead). The progress is the
+  view's own, read from how far it has slid the page, so the elements are where the page
+  is in every frame, also when a pop interrupts a push.
+- **Swipe back**: the elements follow the fingers; let go early and they go back with the
+  page; all the way and they land.
+- **A target that isn't ready**: an element with `postponed` set (its picture still
+  loading) is waited for, for the layer's `postpone-timeout` (300 ms by default); then it
+  catches up with the page. The page itself is never held back (libadwaita has no way
+  to postpone a push).
+- **Opting out**: an element without a key doesn't fly; `clear_navigation_view()` stops
+  following.
+- **Right to left, split views**: followed as they are (a collapsed `AdwNavigationSplitView`
+  is a navigation view).
+
+`SharedTransition::follows_navigation()` tells these transitions apart in
+`connect_transition_started`.
+
+## Your own transition: a stack, a revealer, a panel
+
+Anywhere else, begin the transition, then change what is shown:
+
+```rust
+let transition = layer.begin_transition_for(["photo-42"]); // remembers where it is…
+stack.set_visible_child_name("detail");                    // …and flies to where it is now
+```
+
+`begin_transition()` takes every registered element; `begin_transition_for(keys)` only
+those keys, and waits for a named key that isn't shown yet. It runs on libadwaita's
+navigation spring by default (damping 1, stiffness 1000), so it feels like a page push;
+`transition.set_curve(...)` takes any spring or timed curve from `gtk_smth::motion` /
+`gtk_smth::timed`. Its clock starts with the first frame that shows the change, so a
+slow first frame (a big picture decoded) doesn't make the element jump.
+
+- **A gesture of your own**: `transition.seek(progress)` while the fingers move,
+  `transition.finish(commit, velocity)` when they let go (`commit: false` runs it back).
+- **Interrupting**: beginning another transition mid-flight turns the elements around
+  from where they are drawn, with their speed. `skip()` lands at once.
+- **The end**: `connect_finished(|t, committed| …)` on the transition, or the layer's
+  `connect_transition_finished`.
+
+The screen that comes has to be drawn somewhere under the layer in the frame after the
+change (a stack page, a revealed child, a pane); a crossfading `GtkStack` that keeps both
+pages mapped works too (the element under the visible page is the target).
+
+## Container transform: a row that opens into a page
+
+When the two ends look nothing alike (a list row and the message page, a Compose button
+and the editor), put both in `Bounds` mode: one rounded box grows from the row's box to
+the page's, the row's content fading into the page's, above a scrim, with a shadow.
+
+```rust
+use gtk_smth::{ContainerTransform, FadeMode, SharedElement, SharedMode};
+
+let row = SharedElement::new("message-42");     // the row's card, in the list
+row.set_mode(SharedMode::Bounds);
+row.set_radius(12.0);                           // its corners, as its CSS draws them
+
+let page = SharedElement::new("message-42");    // around the whole page it opens
+page.set_mode(SharedMode::Bounds);
+page.set_container(ContainerTransform::default().with_fade(FadeMode::Through));
+
+nav_view.push(&message_page);                   // the row opens into the page
+```
+
+The look is the larger end's `container` (`ContainerTransform`), each part also a
+property of its own:
+
+| Part | Property | Default |
+|---|---|---|
+| How the contents cross (`FadeMode`: `In`, `Out`, `Cross`, `Through`) | `fade-mode` | `In` |
+| How the contents are fitted (`FitMode`: `Width`, `Height`, `Auto`) | `fit-mode` | `Auto` |
+| The scrim behind the box (`clear_scrim()` for none) | `scrim` | Material's (black, 32 %) |
+| The shadow that lifts the box | `elevation` | on |
+| A colour of its own behind the contents | `container-color` | none |
+| The part of the way each takes (`ProgressRanges`) | `fade-range-start` … `shape-mask-range-end` | Material's |
+| The corner radius at this end | `radius` | 0 |
+
+All of it is a function of how far open the box is: a pop is the push in reverse, a
+swipe back scrubs it, a turn in the middle goes on from the look it has. Following a
+navigation view, a transform that is the whole page takes the place of the view's slide
+(the list stays where it is under the scrim). For your own transitions,
+`ContainerTransform::material_curve()` is Material's motion (300 ms on the emphasized
+curve); the screen that opens has to be drawn above the one it opens from (an overlay,
+not a stack page that replaces it) for the list to be seen under the scrim.
+
+## In lists
+
+A row of a `GtkListView` or `GtkGridView` (with or without a `ListAnimator`), a cell of a
+`GtkColumnView` (made by a column's factory), or a child of an `AnimatedContainer` is an
+end like any other, keyed by its model item. List views give a row's widget to another
+item as soon as it scrolls away, so the key follows the binding:
+
+```rust
+use gtk_smth::{Resolve, SharedElement};
+
+factory.connect_setup(|_, item| {
+    let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+    let element = SharedElement::unkeyed();
+    element.set_child(Some(gtk::Picture::new().upcast_ref::<gtk::Widget>()));
+    element.bind_list_item(item);                      // key-item = the item, always
+    item.set_child(Some(&element));
+});
+// On the page: hero.set_key_item(Some(&photo)) for the item it shows.
+
+// Optional: where an element goes when its row has no widget.
+layer.connect_resolve(|_, _key| Resolve::Reveal);      // scroll the list to the row
+```
+
+(`bind_list_item` is the same as setting `key-item` in `bind` and clearing it in
+`unbind`, which works too.)
+
+Going back, the element flies to where its row is *now*: scrolled, another widget,
+sorted elsewhere. What the `resolve` answers do when the row has no widget:
+
+| Answer | What happens |
+|---|---|
+| `Auto` (nobody answers) | The layer finds the item in the list's model, works out which edge and column it is beyond, and the element leaves over that edge, cut off by the list. Nothing is scrolled. |
+| `Reveal` | The list is scrolled (by the least it takes) to the row, and the element lands in it. |
+| `ScrollTo { list, position }` | The same for a position the app knows (very long lists). |
+| `Wait` | The app brings the row itself; waited for up to `postpone-timeout`. |
+| `Widget(w)` / `Bounds(rect)` | Fly to a place that isn't an element. |
+| `Lost` | Nothing to fly to: it stays with its page (navigation), or fades out (`set_fallback`: `RiseAndFade`, `Fade`). |
+
+An item removed from the list doesn't fly. A row widget given another item mid-flight
+draws that item at once and the flight goes on to the key's new place. In a column view
+an element is a cell's content (a `GtkColumnViewRow` has no child), cut off below the
+header and by the columns.
+
+## On a canvas
+
+An item a widget draws itself is an end through `register_bounds`: its box in the
+widget's coordinates and a render node of it (top left at 0, 0; without one the box is
+a place the other end's content flies into). Keep the handle while the item exists:
+
+```rust
+use gtk_smth::{Rect, SharedMode};
+
+let shape = layer.register_bounds("shape-7", &canvas, Rect::new(40.0, 60.0, 64.0, 64.0), Some(&drawing));
+shape.element().set_mode(SharedMode::Bounds);       // it opens into a page
+shape.element().set_radius(12.0);
+let c = canvas.clone();
+layer.connect_element_hidden(move |_, _key, _hidden| c.queue_draw());
+// In the canvas's draw: skip the item while shape.is_hidden().
+// When it moves or changes: shape.update(new_rect, Some(&new_drawing)).
+// Dropping the handle takes the box away.
+```
+
+`element-hidden` comes while the layer draws, before the canvas does, so the canvas
+leaves the item out of the very frame the flight starts in. The box is measured in every
+frame: a flight follows an item that moves meanwhile.
+
+**Accessibility**: each handle has an accessible object of its own
+(`shape.accessible()`, a button by default, `set_accessible_role` for another), with the
+box as its bounds; label it with GTK's accessible API. The box a page closes into
+becomes the canvas's current one (`set_current`), so a screen reader is on it after the
+return, as on a list row (announced with GTK ≥ 4.18).
+
+## Into and out of dialogs
+
+An element in an `AdwDialog` (or `AdwAlertDialog`, floating or as a bottom sheet) with the
+key of one on the page flies between them as the dialog opens and closes (its close
+button, Escape, a swipe down, `close()`), in step with the dialog's own animation, drawn
+above the dialog and its dimming. It needs the window hook, because only the window's
+snapshot is drawn above a dialog:
+
+- use `SmthApplicationWindow` or `SmthWindow` (libadwaita's windows with the hook; GTK's
+  without libadwaita), or subclass them (they can be a composite template's parent;
+  `prelude::SmthApplicationWindowExt` has `set_content` / `content`), or
+- call `TransitionLayer::snapshot_window(window, snapshot)` after the parent's snapshot
+  in your own window class.
+
+Nothing else: the layer around the window's content does the rest.
+`SharedTransition::follows_dialog()` tells these transitions apart.
+
+## relm4
+
+The widgets fit `view!` as they are: every setting is a property setter, `#[watch]`
+included. With the `relm4` feature a widget nested in a `SharedElement`, a
+`TransitionLayer`, `SmthWindow` or `SmthApplicationWindow` is its child (the windows'
+content), as for `adw::Bin`; `#[wrap(Some)] set_child = …` works too. See the
+[quick start](#quick-start) for a layer that follows a navigation view.
+
+**Factory components** key their root from the model, so a changed id takes the new key
+(a `FactoryVecDeque` destroys a removed component's widgets, which unregisters them):
+
+```rust
+view! {
+    #[root]
+    gtk_smth::SharedElement {
+        #[watch]
+        set_key: Some(format!("album-{}", self.id)),
+        set_mode: SharedMode::Bounds,
+        set_radius: 12.0,
+        gtk::Button { set_label: &self.title },
+    }
+}
+```
+
+**Typed views** (`TypedListView`, `TypedGridView`) recycle rows: key each row in
+`RelmListItem::setup` with `bind_list_item`. The key is relm4's own item in the view's
+model, so the way back to a row without a widget goes over the list's edge like any list:
+
+```rust
+impl RelmGridItem for PhotoItem {
+    type Root = SharedElement;
+    type Widgets = gtk::Picture;
+
+    fn setup(list_item: &gtk::ListItem) -> (SharedElement, gtk::Picture) {
+        relm4::view! {
+            root = gtk_smth::SharedElement {
+                set_scale_fit: ScaleFit::Cover,
+                #[name = "picture"]
+                gtk::Picture { set_content_fit: gtk::ContentFit::Cover },
+            }
+        }
+        root.bind_list_item(list_item);   // follows every rebind
+        (root, picture)
+    }
+    // bind(): set the picture as usual.
+}
+// The page's element: set_key_item with self.photos.selection_model.item(position).
+```
+
+**Your own transition from messages**: begin it in `update_with_view` (the widgets are at
+hand there) before the change, keep it in the model for the messages that seek and
+finish it, and send its end back as a plain message:
+
+```rust
+fn update_with_view(&mut self, widgets: &mut Self::Widgets, msg: Msg, sender: ComponentSender<Self>, _: &Self::Root) {
+    match msg {
+        Msg::Zoom(on) => {
+            let t = widgets.layer.begin_transition_for(widgets.hero.shared_key());
+            let input = sender.input_sender().clone();
+            t.connect_finished(move |_, committed| input.emit(Msg::ZoomFinished(committed)));
+            self.zoom = Some(t);
+            self.zoomed = on;               // the change, made by the update below
+        }
+        Msg::ZoomFinished(_) => self.zoom = None,
+    }
+    self.update_view(widgets, sender);
+}
+```
+
+A `SharedTransition` doesn't go into a message itself: relm4 wants messages that can
+cross threads (a factory's forwarded output, commands) and the transition lives on the
+main thread.
+
+## `.ui` files and Blueprint
+
+Call `gtk_smth::init()` once before building a file (it registers the `Smth` types). The
+layer names its navigation view by `id`; a list item template binds each row's
+`key-item` to its item; the page's element is bound to whatever says which item is open:
+
+```xml
+<object class="SmthTransitionLayer">
+  <property name="navigation-view">nav</property>
+  <child>
+    <object class="AdwNavigationView" id="nav">
+      <!-- In the grid's GtkBuilderListItemFactory template:
+           <object class="SmthSharedElement">
+             <binding name="key-item"><lookup name="item">GtkListItem</lookup></binding> -->
+      <child>
+        <object class="AdwNavigationPage">
+          <property name="tag">photo</property>
+          <property name="child">
+            <object class="SmthSharedElement">
+              <property name="scale-fit">cover</property>
+              <binding name="key-item"><lookup name="opened" type="MyWindow"/></binding>
+              <child><object class="GtkPicture"/></child>
+            </object>
+          </property>
+        </object>
+      </child>
+    </object>
+  </child>
+</object>
+```
+
+A colour can't be unset in a `.ui` file, so `rgba(0,0,0,0)` means none (no scrim). The
+`resolve` signal can be connected in the file through a `GtkBuilderRustScope`.
+`<template class="MyWindow" parent="SmthApplicationWindow">` gives a template window the
+dialog hook. Blueprint writes the same XML (`$SmthSharedElement`); no `.blp` file has
+been compiled in this repository.
+
+## Motion levels
+
+The library follows GTK's settings (`gtk_smth::motion::level`, `connect_level_changed`):
+
+| Level | Setting | Shared elements |
+|---|---|---|
+| `Full` | default | fly |
+| `Reduced` | `gtk-interface-reduced-motion` = `reduce` (GTK ≥ 4.20) | crossfade in place: the source fades out where it is, the target in where it is; a swipe back still follows the fingers, as libadwaita's page does |
+| `Off` | `gtk-enable-animations` = false | nothing is drawn; the change is instant |
+
+Nothing to do in the app. (The demos take `SMTH_REDUCED_MOTION=1` to try it without
+touching the desktop's settings.)
+
+## Text and pictures
+
+Live text scaled in flight is drawn again at every size, which costs. The `picture`
+property (`SharedPicture`) chooses:
+
+- `Auto` (the default): live, and content with text from a picture of it when the layer
+  has one that is up to date (taken after the element landed, or on the way a little per
+  frame, never in a frame it would make late). A picture stays good while the content
+  draws the same, so the way back costs nothing.
+- `Always`: a picture from the start (cheapest for five labels at once).
+- `Never`: always live (content that changes while it flies).
+
+The first picture a renderer ever makes is slow (50–230 ms with GTK's GPU renderers), so
+it is taken while nothing moves.
+
+## Software rendering
+
+With GTK's Cairo renderer (`GSK_RENDERER=cairo`, or a machine without a GPU driver), a
+container transform that opens into a whole page costs more than with a GPU: its scrim
+and shadow change pixels all over the window, so the window is drawn again every frame.
+`layer.set_software_effects(SharedEffects::Light)` keeps the shadow from frame to frame
+instead of blurring it again (a few pixels differ by a few steps of 255). With a GPU
+renderer it changes nothing, so an app can set it once without looking at the renderer.
+`Full` (the default) is the look as designed. Other flights are drawn the cheaper way
+with software rendering by themselves, with the same pixels.
+
+## Performance
+
+**Budget**, per frame of a transition, on top of the same navigation without shared
+elements, CPU time on the GTK thread:
+
+- at most 0.3 ms for one element (or one container transform) with a GPU renderer, at
+  most 1 ms for five;
+- no layout of the flying content in any frame;
+- with software rendering on a weak machine, the same frame rate as without.
+
+**On real hardware** (a ThinkPad with an AMD Radeon 860M, 16 threads, performance
+profile; GTK's Vulkan renderer on the GPU; 3 interleaved rounds of 8 s; 2026-12-06):
+
+| Case | GPU: without | With | Cairo: without | With |
+|---|---|---|---|---|
+| Gallery, one element | 0.68–0.75 ms | +0.00–0.05 | 7.61–7.76 ms | −0.20–+0.11 |
+| Gallery, five elements | 0.68–0.75 | +0.08–0.13 | 7.61–7.76 | −0.16–+0.36 |
+| `mail`, the message as a container | 0.65–0.66 | −0.03–+0.12 | 2.86–2.97 | **+1.06–1.12** |
+| `long-list`, a row's number | 0.54–0.67 | −0.06–+0.08 | 1.78–1.91 | −0.01–+0.03 |
+| `long-list`, the row as a container | 0.54–0.67 | −0.03–+0.06 | 1.78–1.91 | **+0.94–1.16** |
+| `columns`, a cell | 0.48–0.54 | +0.06–0.21 | 1.85–1.98 | −0.26–+0.06 |
+| `springs`, a box into its page | 1.18–1.28 | +0.16–0.25 | 2.13–2.24 | **+0.92–1.10** |
+| Gallery dialog | 0.72–1.02 | −0.23–+0.23 | 19.63–19.76 | −0.58–+1.01 |
+
+With a GPU every case is within the budget idle. With every core busy, `springs`
+(+0.24–0.44 ms) and `long-list`'s row (+0.30–0.49) go slightly over; the frame rate on
+screen holds (58–60). With Cairo, whole-page container transforms cost about 1 ms a
+frame more, over the budget, while the frame rate holds (60 idle; 54–60 with every core
+busy). Nothing of a `.ui` file or relm4 runs per frame: the three ways of building the
+same app measure the same.
+
+To measure on your machine: `demos/scripts/bench-all.py` runs the whole set in a headless
+GNOME Shell and prints this table with the verdicts (see
+[demos/README.md](../demos/README.md#the-shared-element-benchmark)).
+
+## Known limits
+
+- **Other windows**: nothing flies between top-level windows (Wayland gives a client no
+  window positions). An element in a window of its own simply isn't a target.
+- **The gallery's frames reach the screen late**: with a photo flying, the gallery demo
+  presents 37–39 frames a second instead of 60, on real hardware too, with GPU and Cairo,
+  while its CPU cost is within the budget. Not seen by eye on real hardware; open.
+- **Whole-page container transforms with Cairo** cost about 1 ms a frame more (the scrim
+  and shadow make the renderer draw the whole window), over the budget though the frame
+  rate holds. `SharedEffects::Light` helps a little; the fix (drawing what lies under the
+  scrim from a picture while it doesn't change) is deferred.
+- **GPU with every core busy**: `springs` and `long-list`'s row as a container go up to
+  0.15 ms over the budget. Same deferred fix.
+- **`Resolve::Reveal`** makes one long frame while the list view builds the rows it
+  scrolled to.
+- **libadwaita's own floating dialog with Cairo** costs ~20–43 ms a frame by itself
+  (scaling the sheet over the dimmed window); the flight adds nothing measurable.
+- **libadwaita internals**: following the navigation view reads the page's slide (an
+  allocation transform), not a public progress. A self-check falls back to the layer's
+  own timing, and a test fails if libadwaita changes it.
