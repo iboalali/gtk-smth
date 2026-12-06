@@ -256,6 +256,7 @@ pub mod prelude {
     pub use crate::layout_manager::AnimatedLayoutManagerExt;
     pub use crate::spring::Animatable;
     pub use crate::tile_layouts::TileLayoutExt;
+    pub use crate::window::{SmthApplicationWindowExt, SmthWindowExt};
 }
 
 /// Traits for subclassing this crate's objects.

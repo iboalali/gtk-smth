@@ -74,14 +74,20 @@ fn window_type(kind: usize) -> glib::Type {
             let mut query = std::mem::MaybeUninit::<glib::gobject_ffi::GTypeQuery>::zeroed();
             glib::gobject_ffi::g_type_query(parent.into_glib(), query.as_mut_ptr());
             let query = query.assume_init();
+            // (Never smaller than the Rust side says, so that subclasses fit.)
+            let (class_size, instance_size) = if kind == 0 {
+                (std::mem::size_of::<ffi::SmthWindowClass>(), std::mem::size_of::<ffi::SmthWindow>())
+            } else {
+                (std::mem::size_of::<ffi::SmthApplicationWindowClass>(), std::mem::size_of::<ffi::SmthApplicationWindow>())
+            };
             let info = glib::gobject_ffi::GTypeInfo {
-                class_size: query.class_size as u16,
+                class_size: (query.class_size as usize).max(class_size) as u16,
                 base_init: None,
                 base_finalize: None,
                 class_init: Some(class_init),
                 class_finalize: None,
                 class_data: kind as glib::ffi::gconstpointer,
-                instance_size: query.instance_size as u16,
+                instance_size: (query.instance_size as usize).max(instance_size) as u16,
                 n_preallocs: 0,
                 instance_init: None,
                 value_table: std::ptr::null(),
@@ -91,15 +97,32 @@ fn window_type(kind: usize) -> glib::Type {
     })
 }
 
-/// The C side of the wrappers: opaque (the instance is the parent window's).
-mod ffi {
+/// The C side of the wrappers: the instance is the parent window's (libadwaita's windows
+/// add nothing to GTK's), the class is libadwaita's (GTK's with four pointers of padding:
+/// what `AdwWindowClass` and `AdwApplicationWindowClass` are), so that a subclass (an
+/// app's composite template) has room for its parent's class either way.
+pub mod ffi {
+    /// The instance of [`SmthWindow`](super::SmthWindow).
     #[repr(C)]
     pub struct SmthWindow {
-        _private: [u8; 0],
+        parent: gtk::ffi::GtkWindow,
     }
+    /// The class of [`SmthWindow`](super::SmthWindow).
+    #[repr(C)]
+    pub struct SmthWindowClass {
+        parent_class: gtk::ffi::GtkWindowClass,
+        padding: [gtk::glib::ffi::gpointer; 4],
+    }
+    /// The instance of [`SmthApplicationWindow`](super::SmthApplicationWindow).
     #[repr(C)]
     pub struct SmthApplicationWindow {
-        _private: [u8; 0],
+        parent: gtk::ffi::GtkApplicationWindow,
+    }
+    /// The class of [`SmthApplicationWindow`](super::SmthApplicationWindow).
+    #[repr(C)]
+    pub struct SmthApplicationWindowClass {
+        parent_class: gtk::ffi::GtkApplicationWindowClass,
+        padding: [gtk::glib::ffi::gpointer; 4],
     }
 }
 
@@ -113,7 +136,7 @@ glib::wrapper! {
     /// It *is* an `AdwWindow`: downcast it (`window.dynamic_cast::<adw::Window>()`) to use
     /// libadwaita's API, or set its content with [`set_content`](Self::set_content).
     /// In a `.ui` file it is `SmthWindow` (after [`crate::init`]).
-    pub struct SmthWindow(Object<ffi::SmthWindow>) @extends gtk::Window, gtk::Widget,
+    pub struct SmthWindow(Object<ffi::SmthWindow, ffi::SmthWindowClass>) @extends gtk::Window, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Native, gtk::Root, gtk::ShortcutManager;
 
     match fn {
@@ -140,7 +163,7 @@ glib::wrapper! {
     /// window.present();
     /// # }
     /// ```
-    pub struct SmthApplicationWindow(Object<ffi::SmthApplicationWindow>) @extends gtk::ApplicationWindow, gtk::Window, gtk::Widget,
+    pub struct SmthApplicationWindow(Object<ffi::SmthApplicationWindow, ffi::SmthApplicationWindowClass>) @extends gtk::ApplicationWindow, gtk::Window, gtk::Widget,
         @implements gio::ActionGroup, gio::ActionMap, gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Native, gtk::Root, gtk::ShortcutManager;
 
     match fn {
@@ -190,6 +213,20 @@ impl SmthWindow {
     }
 }
 
+impl Default for SmthApplicationWindow {
+    /// A window without an application yet (relm4's `RelmApp` and `GtkApplication::add_window`
+    /// give it one).
+    fn default() -> Self {
+        glib::Object::new()
+    }
+}
+
+// Subclassing them (an app's window with a composite template, `ParentType =
+// SmthApplicationWindow`): the class is libadwaita's (or GTK's), set up by its own
+// class_init; nothing of this crate needs a subclass's methods.
+unsafe impl<T: gtk::subclass::window::WindowImpl> glib::subclass::types::IsSubclassable<T> for SmthWindow {}
+unsafe impl<T: gtk::subclass::application_window::ApplicationWindowImpl> glib::subclass::types::IsSubclassable<T> for SmthApplicationWindow {}
+
 impl SmthApplicationWindow {
     /// A new window of `application`.
     pub fn new(application: &impl IsA<gtk::Application>) -> Self {
@@ -212,3 +249,35 @@ impl SmthApplicationWindow {
         self.type_().parent().is_some_and(|p| p.name() == "AdwApplicationWindow")
     }
 }
+
+/// [`SmthWindow`]'s methods for its subclasses (an app's window with a composite
+/// template): `use gtk_smth::prelude::*;`.
+pub trait SmthWindowExt: IsA<SmthWindow> + 'static {
+    /// Sets what the window shows (its `content`, below its dialogs).
+    fn set_content(&self, content: Option<&impl IsA<gtk::Widget>>) {
+        set_content(self.upcast_ref::<SmthWindow>().upcast_ref(), content.map(|c| c.as_ref()));
+    }
+
+    /// See [`set_content`](Self::set_content).
+    fn content(&self) -> Option<gtk::Widget> {
+        content(self.upcast_ref::<SmthWindow>().upcast_ref())
+    }
+}
+
+impl<O: IsA<SmthWindow>> SmthWindowExt for O {}
+
+/// [`SmthApplicationWindow`]'s methods for its subclasses (an app's window with a
+/// composite template): `use gtk_smth::prelude::*;`.
+pub trait SmthApplicationWindowExt: IsA<SmthApplicationWindow> + 'static {
+    /// Sets what the window shows (its `content`, below its dialogs).
+    fn set_content(&self, content: Option<&impl IsA<gtk::Widget>>) {
+        set_content(self.upcast_ref::<SmthApplicationWindow>().upcast_ref(), content.map(|c| c.as_ref()));
+    }
+
+    /// See [`set_content`](Self::set_content).
+    fn content(&self) -> Option<gtk::Widget> {
+        content(self.upcast_ref::<SmthApplicationWindow>().upcast_ref())
+    }
+}
+
+impl<O: IsA<SmthApplicationWindow>> SmthApplicationWindowExt for O {}
