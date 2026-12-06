@@ -184,23 +184,50 @@ mod imp {
         /// in one moving rounded box).
         #[property(get, set = Self::set_mode, explicit_notify, builder(SharedMode::Element))]
         pub(super) mode: Cell<SharedMode>,
-        /// The look of the container transform (`mode` `bounds`), as one value; its
-        /// common parts are properties of their own: `fade-mode`, `fit-mode`, `scrim`,
-        /// `elevation` and `container-color`.
+        /// The look of the container transform (`mode` `bounds`), as one value; every
+        /// part of it is a property of its own too, for `.ui` files: `fade-mode`,
+        /// `fit-mode`, `scrim`, `elevation`, `container-color` and the progress ranges
+        /// (`fade-range-start`, `fade-range-end`, `scale-range-…`, `scale-mask-range-…`,
+        /// `shape-mask-range-…`).
         #[property(get, set = Self::set_container, explicit_notify)]
         /// How the two contents of the container transform fade into each other.
         #[property(name = "fade-mode", get = |imp: &Self| imp.container.get().fade, set = Self::set_fade_mode, type = FadeMode, explicit_notify, builder(FadeMode::In))]
         /// How the two contents of the container transform are scaled into the box.
         #[property(name = "fit-mode", get = |imp: &Self| imp.container.get().fit, set = Self::set_fit_mode, type = FitMode, explicit_notify, builder(FitMode::Auto))]
         /// What darkens everything behind the box of the container transform (32 %
-        /// black by default); unset for no scrim.
+        /// black by default); unset (in a `.ui` file, where a colour can't be unset:
+        /// `rgba(0,0,0,0)`) for no scrim.
         #[property(name = "scrim", get = |imp: &Self| imp.container.get().scrim, set = Self::set_scrim, type = Option<gdk::RGBA>, nullable, explicit_notify)]
         /// Whether the box of the container transform has a shadow on the way (it has by
         /// default).
         #[property(name = "elevation", get = |imp: &Self| imp.container.get().elevation, set = Self::set_elevation, type = bool, default = true, explicit_notify)]
         /// The background of the box of the container transform, under both contents
-        /// (none by default).
+        /// (none by default; a colour with no alpha, `rgba(0,0,0,0)`, is none).
         #[property(name = "container-color", get = |imp: &Self| imp.container.get().color, set = Self::set_container_color, type = Option<gdk::RGBA>, nullable, explicit_notify)]
+        /// Where in the container transform's way (its openness: 0 closed, 1 open) the two
+        /// contents start fading into each other (0 by default, Material's).
+        #[property(name = "fade-range-start", get = |imp: &Self| imp.container.get().ranges.fade.start, set = Self::set_fade_range_start, type = f64, minimum = 0.0, maximum = 1.0, default = 0.0, explicit_notify)]
+        /// Where the two contents of the container transform have faded into each other
+        /// (0.25 by default, Material's).
+        #[property(name = "fade-range-end", get = |imp: &Self| imp.container.get().ranges.fade.end, set = Self::set_fade_range_end, type = f64, minimum = 0.0, maximum = 1.0, default = 0.25, explicit_notify)]
+        /// Where the box of the container transform starts going from the closed end's
+        /// width to the open end's (its height with `fit-mode` `height`; 0 by default).
+        #[property(name = "scale-range-start", get = |imp: &Self| imp.container.get().ranges.scale.start, set = Self::set_scale_range_start, type = f64, minimum = 0.0, maximum = 1.0, default = 0.0, explicit_notify)]
+        /// Where the box of the container transform has the open end's width (its height
+        /// with `fit-mode` `height`; 1 by default).
+        #[property(name = "scale-range-end", get = |imp: &Self| imp.container.get().ranges.scale.end, set = Self::set_scale_range_end, type = f64, minimum = 0.0, maximum = 1.0, default = 1.0, explicit_notify)]
+        /// Where the box of the container transform starts letting go of the closed end's
+        /// proportions (0 by default).
+        #[property(name = "scale-mask-range-start", get = |imp: &Self| imp.container.get().ranges.scale_mask.start, set = Self::set_scale_mask_range_start, type = f64, minimum = 0.0, maximum = 1.0, default = 0.0, explicit_notify)]
+        /// Where the box of the container transform has the open end's proportions (1 by
+        /// default).
+        #[property(name = "scale-mask-range-end", get = |imp: &Self| imp.container.get().ranges.scale_mask.end, set = Self::set_scale_mask_range_end, type = f64, minimum = 0.0, maximum = 1.0, default = 1.0, explicit_notify)]
+        /// Where the corner radius of the container transform's box starts going from the
+        /// closed end's to the open end's (0 by default).
+        #[property(name = "shape-mask-range-start", get = |imp: &Self| imp.container.get().ranges.shape_mask.start, set = Self::set_shape_mask_range_start, type = f64, minimum = 0.0, maximum = 1.0, default = 0.0, explicit_notify)]
+        /// Where the corner radius of the container transform's box is the open end's (0.75
+        /// by default, Material's).
+        #[property(name = "shape-mask-range-end", get = |imp: &Self| imp.container.get().ranges.shape_mask.end, set = Self::set_shape_mask_range_end, type = f64, minimum = 0.0, maximum = 1.0, default = 0.75, explicit_notify)]
         pub(super) container: Cell<ContainerTransform>,
         /// The corner radius of the element's box, in pixels: what the container
         /// transform's box starts from, or ends with, at this end (0 by default).
@@ -418,7 +445,11 @@ mod imp {
             }
         }
 
-        fn set_container(&self, container: ContainerTransform) {
+        fn set_container(&self, mut container: ContainerTransform) {
+            // A colour that draws nothing is none: how a `.ui` file, where a colour
+            // can't be unset, says "no scrim" or "no colour" (`rgba(0,0,0,0)`).
+            container.scrim = container.scrim.filter(|c| c.alpha() > 0.0);
+            container.color = container.color.filter(|c| c.alpha() > 0.0);
             let old = self.container.replace(container);
             if old == container {
                 return;
@@ -441,6 +472,30 @@ mod imp {
             if old.color != container.color {
                 obj.notify_container_color();
             }
+            if old.ranges.fade.start != container.ranges.fade.start {
+                obj.notify_fade_range_start();
+            }
+            if old.ranges.fade.end != container.ranges.fade.end {
+                obj.notify_fade_range_end();
+            }
+            if old.ranges.scale.start != container.ranges.scale.start {
+                obj.notify_scale_range_start();
+            }
+            if old.ranges.scale.end != container.ranges.scale.end {
+                obj.notify_scale_range_end();
+            }
+            if old.ranges.scale_mask.start != container.ranges.scale_mask.start {
+                obj.notify_scale_mask_range_start();
+            }
+            if old.ranges.scale_mask.end != container.ranges.scale_mask.end {
+                obj.notify_scale_mask_range_end();
+            }
+            if old.ranges.shape_mask.start != container.ranges.shape_mask.start {
+                obj.notify_shape_mask_range_start();
+            }
+            if old.ranges.shape_mask.end != container.ranges.shape_mask.end {
+                obj.notify_shape_mask_range_end();
+            }
         }
 
         fn set_fade_mode(&self, fade: FadeMode) {
@@ -461,6 +516,54 @@ mod imp {
 
         fn set_container_color(&self, color: Option<gdk::RGBA>) {
             self.set_container(self.container.get().with_color(color));
+        }
+
+        fn set_fade_range_start(&self, value: f64) {
+            let mut ranges = self.container.get().ranges;
+            ranges.fade.start = value.clamp(0.0, 1.0);
+            self.set_container(self.container.get().with_ranges(ranges));
+        }
+
+        fn set_fade_range_end(&self, value: f64) {
+            let mut ranges = self.container.get().ranges;
+            ranges.fade.end = value.clamp(0.0, 1.0);
+            self.set_container(self.container.get().with_ranges(ranges));
+        }
+
+        fn set_scale_range_start(&self, value: f64) {
+            let mut ranges = self.container.get().ranges;
+            ranges.scale.start = value.clamp(0.0, 1.0);
+            self.set_container(self.container.get().with_ranges(ranges));
+        }
+
+        fn set_scale_range_end(&self, value: f64) {
+            let mut ranges = self.container.get().ranges;
+            ranges.scale.end = value.clamp(0.0, 1.0);
+            self.set_container(self.container.get().with_ranges(ranges));
+        }
+
+        fn set_scale_mask_range_start(&self, value: f64) {
+            let mut ranges = self.container.get().ranges;
+            ranges.scale_mask.start = value.clamp(0.0, 1.0);
+            self.set_container(self.container.get().with_ranges(ranges));
+        }
+
+        fn set_scale_mask_range_end(&self, value: f64) {
+            let mut ranges = self.container.get().ranges;
+            ranges.scale_mask.end = value.clamp(0.0, 1.0);
+            self.set_container(self.container.get().with_ranges(ranges));
+        }
+
+        fn set_shape_mask_range_start(&self, value: f64) {
+            let mut ranges = self.container.get().ranges;
+            ranges.shape_mask.start = value.clamp(0.0, 1.0);
+            self.set_container(self.container.get().with_ranges(ranges));
+        }
+
+        fn set_shape_mask_range_end(&self, value: f64) {
+            let mut ranges = self.container.get().ranges;
+            ranges.shape_mask.end = value.clamp(0.0, 1.0);
+            self.set_container(self.container.get().with_ranges(ranges));
         }
 
         fn set_radius(&self, radius: f64) {
@@ -728,6 +831,33 @@ impl SharedElement {
     /// needs its type written out.
     pub fn clear_container_color(&self) {
         self.set_container_color(None::<gdk::RGBA>);
+    }
+
+    /// Keys the element to the item `list_item` shows, from now on: its `key-item` follows
+    /// the list item's `item`, so it is the new item's when the list view binds the row to
+    /// another one and none while the row shows nothing. For a list item factory that
+    /// builds its rows in code (`GtkSignalListItemFactory`'s `setup`, relm4's
+    /// `RelmListItem::setup`, a column view's cells); in a `.ui` list item template the
+    /// same is `<binding name="key-item"><lookup name="item">GtkListItem</lookup></binding>`.
+    ///
+    /// The other end (the page the row opens) is keyed with the same item
+    /// (`set_key_item`, or [`SharedKey::item`]). Returns the binding: dropping it does
+    /// nothing, [`glib::Binding::unbind`] ends it.
+    ///
+    /// ```no_run
+    /// # use gtk::prelude::*;
+    /// # use gtk_smth::SharedElement;
+    /// let factory = gtk::SignalListItemFactory::new();
+    /// factory.connect_setup(|_, list_item| {
+    ///     let list_item = list_item.downcast_ref::<gtk::ListItem>().unwrap();
+    ///     let element = SharedElement::unkeyed();
+    ///     element.set_child(Some(&gtk::Picture::new()));
+    ///     element.bind_list_item(list_item);
+    ///     list_item.set_child(Some(&element));
+    /// });
+    /// ```
+    pub fn bind_list_item(&self, list_item: &impl IsA<gtk::ListItem>) -> glib::Binding {
+        list_item.as_ref().bind_property("item", self, "key-item").sync_create().build()
     }
 
     /// Whether a transition is drawing this element somewhere else right now (as its
