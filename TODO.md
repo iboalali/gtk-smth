@@ -1743,9 +1743,10 @@ this round, so not caused by it):
         and relm4's typed views, the windows as composite template parents, relm4's
         `view!` nesting children in the elements, the layer and the windows. Demo:
         `declarative` (`SMTH_BUILD=ui|relm4|rust`). See the design's as built
-    - [ ] Blueprint: the XML is what Blueprint writes for extern types
-          (`$SmthSharedElement`), but no Blueprint file was compiled here (no
-          `blueprint-compiler` on the machine); check a `.blp` by hand once
+    - [x] Blueprint: the XML is what Blueprint writes for extern types
+          (`$SmthSharedElement`), but no Blueprint file was compiled here. Not
+          checked on purpose (2026-12-06): the owner's apps build their UI in Rust;
+          check a `.blp` once if an app ever uses Blueprint
     - [ ] relm4: a `SharedTransition` can't travel in a message (relm4 wants messages
           that cross threads; GObjects of the main thread aren't `Send`); kept in the
           model, its end reported by `connect_finished`. A helper only if apps ask
