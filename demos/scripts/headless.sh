@@ -26,6 +26,9 @@ if [ $# -eq 0 ]; then
     exit 2
 fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/smth-headless.XXXXXX") || exit 1
+# (Removed however this ends, an interrupt included.)
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM HUP
 name="smth-test-$$"
 # Nothing of the session this is started from: not its displays, not its settings.
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
@@ -68,5 +71,4 @@ while :; do
     echo "headless.sh: trying again" >&2
     sleep 1
 done
-rm -rf "$tmp"
 exit $status
