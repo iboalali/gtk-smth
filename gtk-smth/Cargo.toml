@@ -1,7 +1,7 @@
 [package]
 name = "gtk-smth"
 version = "0.1.0"
-description = "Smooth layout animation for GTK 4, libadwaita and relm4: an animated container with pluggable layouts, and springs"
+description = "Smooth layout animation for GTK 4, libadwaita and relm4: an animated container with pluggable layouts, shared element transitions, list animations and springs"
 edition.workspace = true
 rust-version = "1.92"
 license.workspace = true

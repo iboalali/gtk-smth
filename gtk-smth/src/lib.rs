@@ -80,6 +80,47 @@
 //! }
 //! ```
 //!
+//! # Shared elements
+//!
+//! Wrap each end in a [`SharedElement`] with the same key, under one [`TransitionLayer`].
+//! Following libadwaita's `AdwNavigationView` takes one call
+//! ([`TransitionLayer::set_navigation_view`]); anywhere else, begin a transition and then
+//! change what is shown:
+//!
+//! ```no_run
+//! use gtk::prelude::*;
+//! use gtk_smth::{ScaleFit, SharedElement, TransitionLayer};
+//!
+//! fn build(window: &gtk::ApplicationWindow) {
+//!     let stack = gtk::Stack::new();
+//!     let layer = TransitionLayer::new();
+//!     layer.set_child(Some(&stack)); // both screens are under the layer
+//!     window.set_child(Some(&layer));
+//!
+//!     let thumbnail = gtk::Picture::for_filename("photo-42.jpg");
+//!     let tile = SharedElement::new("photo-42"); // in the grid
+//!     tile.set_child(Some(thumbnail.upcast_ref::<gtk::Widget>()));
+//!     let picture = gtk::Picture::for_filename("photo-42.jpg");
+//!     let hero = SharedElement::new("photo-42"); // on the detail screen: the same key
+//!     hero.set_child(Some(picture.upcast_ref::<gtk::Widget>()));
+//!     hero.set_scale_fit(ScaleFit::Cover);
+//!     stack.add_named(&tile, Some("grid"));
+//!     stack.add_named(&hero, Some("detail"));
+//!
+//!     // Later, on a click: remember where the photo is, change the screen, and it
+//!     // flies from the tile to the hero.
+//!     let transition = layer.begin_transition_for(["photo-42"]);
+//!     stack.set_visible_child_name("detail");
+//!     transition.connect_finished(|_, committed| println!("landed: {committed}"));
+//! }
+//! ```
+//!
+//! The [user guide](https://github.com/iboalali/gtk-smth/blob/main/docs/shared-elements.md)
+//! covers each case: navigation views, container transforms ([`SharedMode::Bounds`]),
+//! rows of list views ([`Resolve`]), boxes of a canvas
+//! ([`TransitionLayer::register_bounds`]), libadwaita's dialogs ([`SmthApplicationWindow`]),
+//! relm4 and `.ui` files, the motion levels, software rendering and what it costs.
+//!
 //! # relm4
 //!
 //! With the `relm4` cargo feature, `AnimatedContainer` is a factory view: the order of a
