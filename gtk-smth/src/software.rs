@@ -276,8 +276,12 @@ pub(crate) fn light_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, d
         .zip(reference.parts(sw, sh))
         .filter_map(|(texture, [dl, dt, dr, db])| {
             let texture = texture.as_ref()?;
-            let rect = graphene::Rect::new(((ox + dl as f64 - device.offset.0) / s) as f32, ((oy + dt as f64 - device.offset.1) / s) as f32, ((dr - dl) as f64 / s) as f32, ((db - dt) as f64 / s) as f32);
-            (dr > dl && db > dt).then(|| gsk::TextureNode::new(texture, &rect).upcast())
+            // (An empty piece is left out before its size is worked out: it would be
+            // negative.)
+            (dr > dl && db > dt).then(|| {
+                let rect = graphene::Rect::new(((ox + dl as f64 - device.offset.0) / s) as f32, ((oy + dt as f64 - device.offset.1) / s) as f32, ((dr - dl) as f64 / s) as f32, ((db - dt) as f64 / s) as f32);
+                gsk::TextureNode::new(texture, &rect).upcast()
+            })
         })
         .collect();
     Some(gsk::ContainerNode::new(&nodes).upcast())
