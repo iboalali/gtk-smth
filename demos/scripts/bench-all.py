@@ -9,7 +9,7 @@
 #
 #   demos/scripts/bench-all.py [options]
 #
-#   demos/scripts/bench-all.py                    # everything, idle: about 25 minutes
+#   demos/scripts/bench-all.py                    # everything, idle: about 24 minutes
 #   demos/scripts/bench-all.py --busy             # the same with every core busy
 #   demos/scripts/bench-all.py --quick            # one round of 4 s: a smoke test
 #   demos/scripts/bench-all.py --cases gallery,mail --renderers gpu
@@ -22,6 +22,8 @@
 #                     unless --gpu-renderer names one (vulkan, gl)
 #   --cases LIST      case names or their prefixes (gallery, long-list, declarative, …)
 #   --busy            a busy loop on every core while it measures (killed on any exit)
+#   --wait-idle [S]   before measuring, wait until the 1-minute load average is below
+#                     one per four threads, for at most S seconds (default 600)
 #   --quick           --rounds 1 --seconds 4
 #   --out DIR         where the raw numbers, each run's output and the table go
 #                     (default captures/bench/<date>-<time>, ignored by git)
@@ -36,6 +38,18 @@
 # CPU time per frame is the demos' own meter (the GTK thread, the frames that move);
 # "with" is the difference to "without" in the same round, so the spread between rounds
 # doesn't hide in it. Exit status: 0 when every run gave numbers, 1 otherwise.
+#
+# The verdict per case and renderer (verdict() below), with B the budget:
+#   within    every round's difference is at most B
+#   **over**  every round's difference is above B
+#   noisy     some rounds above B, some not, and the rounds spread by more than B
+#             (max − min of "without", or of the difference): the run can't tell
+#   otherwise (mixed, spread at most B) the median decides: within or **over**
+# With one round there is no spread: that round decides. A case whose runs drew fewer
+# than MIN_FRAMES frames that move is "few frames": its CPU per frame isn't reliable.
+#
+# The 1-minute load average is printed at the start and the end; an idle run that
+# starts above one per four hardware threads gets a warning (stderr and the table).
 import argparse, atexit, ctypes, datetime, os, re, shutil, signal, statistics
 import subprocess, sys, time
 
@@ -85,6 +99,14 @@ for what, title in (('photo', 'a photo'), ('album', 'an album'), ('dialog', 'the
                       f'decl-rust-{what}', f'decl-{build}-{what}', 0.3))
 
 
+# Fewer frames that move than this in a run, and its CPU time per frame is not reliable.
+MIN_FRAMES = 30
+# A run's time beyond its --seconds (start, the 1.5 s before it measures, quitting):
+# 2.2 s a run on the ThinkPad (23–24 min for the 138 runs of 8 s). The estimate at the
+# start uses it; the progress lines then use the measured time a run.
+RUN_OVERHEAD_S = 2.2
+
+
 def parse_args():
     p = argparse.ArgumentParser(description='The shared-element benchmark set.')
     p.add_argument('--rounds', type=int, default=3)
@@ -93,6 +115,7 @@ def parse_args():
     p.add_argument('--gpu-renderer', default=None)
     p.add_argument('--cases', default=None)
     p.add_argument('--busy', action='store_true')
+    p.add_argument('--wait-idle', type=int, nargs='?', const=600, default=None, metavar='S')
     p.add_argument('--quick', action='store_true')
     p.add_argument('--out', default=None)
     p.add_argument('--no-build', action='store_true')
@@ -118,6 +141,40 @@ def parse_args():
 def in_test_session():
     s = os.environ.get('SMTH_TEST_SESSION')
     return bool(s) and os.environ.get('WAYLAND_DISPLAY') == s
+
+
+def idle_threshold(threads):
+    """The 1-minute load average below which a run counts as idle: one per four threads."""
+    return max(threads, 1) / 4
+
+
+def load_now():
+    try:
+        return os.getloadavg()[0]
+    except OSError:
+        return None
+
+
+def wait_idle(timeout, threads):
+    limit = idle_threshold(threads)
+    end = time.monotonic() + timeout
+    while True:
+        load = load_now()
+        if load is None or load < limit:
+            return load
+        if time.monotonic() >= end:
+            print(f'bench-all.py: still not idle after {timeout} s (load {load:.2f}, '
+                  f'threshold {limit:.2f}); measuring anyway', file=sys.stderr, flush=True)
+            return load
+        print(f'waiting for the machine to be idle: load {load:.2f}, threshold {limit:.2f}',
+              flush=True)
+        time.sleep(10)
+
+
+def estimate_minutes(runs, seconds, per_run_s=None):
+    """Minutes for `runs` runs of `seconds` each (plus the renderer probe)."""
+    per_run = per_run_s if per_run_s is not None else seconds + RUN_OVERHEAD_S
+    return (runs * per_run + 5) / 60
 
 
 def build():
@@ -272,7 +329,8 @@ def machine_info():
 # --- runs -----------------------------------------------------------------------------
 
 CPU = re.compile(r'cpu ([\d.]+) ms/frame')
-FPS = re.compile(r'([\d.]+) fps on screen')
+FPS = re.compile(r'([\d.]+|n/a) fps on screen')
+FRAMES = re.compile(r'(\d+) animated frames')
 
 
 def run_once(name, renderer, args, log):
@@ -293,11 +351,13 @@ def run_once(name, renderer, args, log):
             out, status = str(e.stdout or '') + '\n(timed out)', -1
         log.write(f'### {name} {renderer} (attempt {attempt + 1}, exit {status})\n{out}\n')
         log.flush()
-        cpu, fps = CPU.search(out), FPS.search(out)
+        cpu, fps, frames = CPU.search(out), FPS.search(out), FRAMES.search(out)
         if status == 0 and cpu:
-            return float(cpu.group(1)), (float(fps.group(1)) if fps else None)
+            return (float(cpu.group(1)),
+                    float(fps.group(1)) if fps and fps.group(1) != 'n/a' else None,
+                    int(frames.group(1)) if frames else None)
         print(f'  {name} ({renderer}) gave no numbers (exit {status}), again', flush=True)
-    return None, None
+    return None, None, None
 
 
 def fmt_range(xs, signed=False):
@@ -309,13 +369,20 @@ def fmt_range(xs, signed=False):
     return f(lo) if abs(hi - lo) < 0.005 else f'{f(lo)}–{f(hi)}'
 
 
-def verdict(diffs, budget):
+def spread(xs):
+    return max(xs) - min(xs) if xs else 0.0
+
+
+def verdict(without, diffs, budget):
+    """within, **over** or noisy; see the rule at the top of this file."""
     over = sum(1 for d in diffs if d > budget)
     if over == 0:
         return 'within'
     if over == len(diffs):
         return '**over**'
-    return f'over in {over} of {len(diffs)}'
+    if spread(without) > budget or spread(diffs) > budget:
+        return 'noisy'
+    return '**over**' if statistics.median(diffs) > budget else 'within'
 
 
 def main():
@@ -344,7 +411,20 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     log = open(os.path.join(out_dir, 'runs.log'), 'w')
     raw = open(os.path.join(out_dir, 'raw.tsv'), 'w')
-    raw.write('round\trenderer\trun\tcpu_ms_per_frame\tfps_on_screen\n')
+    raw.write('round\trenderer\trun\tcpu_ms_per_frame\tfps_on_screen\tframes\n')
+
+    # Before the renderer probe and the runs: the load the machine had of its own.
+    threads = os.cpu_count() or 1
+    limit = idle_threshold(threads)
+    if args.wait_idle is not None:
+        wait_idle(args.wait_idle, threads)
+    load_start = load_now()
+    not_idle = ''
+    if load_start is not None and load_start > limit:
+        not_idle = (f'the machine was not idle at the start: load {load_start:.2f} on '
+                    f'{threads} threads, above {limit:.2f} (one per four threads); other '
+                    f'programs take CPU and the numbers spread more (--wait-idle waits)')
+        print('\n*** WARNING: ' + not_idle + ' ***\n', file=sys.stderr, flush=True)
 
     info = machine_info()
     shell, shell_soft = compositor_info()
@@ -362,7 +442,7 @@ def main():
     total = len(runs) * len(args.renderers) * args.rounds
     print(f'{len(args.case_list)} cases, {len(runs)} runs × {len(args.renderers)} renderers × '
           f'{args.rounds} rounds of {args.seconds} s = {total} runs'
-          f' (about {total * (args.seconds + 3) // 60 + 1} min)', flush=True)
+          f' (about {estimate_minutes(total, args.seconds):.0f} min)', flush=True)
 
     busy = ''
     if args.busy:
@@ -371,7 +451,7 @@ def main():
         print(busy, flush=True)
         time.sleep(1)
 
-    results = {}  # (renderer, run) -> [(cpu, fps) per round]
+    results = {}  # (renderer, run) -> [(round, cpu, fps, frames)]
     failed = []
     started = time.monotonic()
     done = 0
@@ -381,19 +461,28 @@ def main():
             for renderer in args.renderers:
                 for run in order:
                     done += 1
-                    cpu, fps = run_once(run, renderer, args, log)
+                    cpu, fps, frames = run_once(run, renderer, args, log)
+                    left = estimate_minutes(total - done, args.seconds,
+                                            (time.monotonic() - started) / done)
+                    fps_s = f'{fps:5.1f}' if fps is not None else '  n/a'
                     print(f'[{done}/{total}] round {rnd + 1} {renderer:5} {run:18} '
-                          + (f'{cpu:6.2f} ms/frame  {fps or 0:5.1f} fps on screen'
-                             if cpu is not None else 'FAILED'), flush=True)
+                          + (f'{cpu:6.2f} ms/frame  {fps_s} fps on screen  {frames or "?"} frames'
+                             if cpu is not None else 'FAILED')
+                          + f'  (~{left:.0f} min left)', flush=True)
                     raw.write(f'{rnd + 1}\t{renderer}\t{run}\t{cpu if cpu is not None else ""}\t'
-                              f'{fps if fps is not None else ""}\n')
+                              f'{fps if fps is not None else ""}\t'
+                              f'{frames if frames is not None else ""}\n')
                     raw.flush()
-                    results.setdefault((renderer, run), []).append((rnd, cpu, fps))
+                    results.setdefault((renderer, run), []).append((rnd, cpu, fps, frames))
                     if cpu is None:
                         failed.append(f'{run} ({renderer}, round {rnd + 1})')
     finally:
         stop_loads()
     minutes = (time.monotonic() - started) / 60
+    load_end = load_now()
+
+    def fmt_load(x):
+        return f'{x:.2f}' if x is not None else '?'
 
     lines = []
     lines.append(f'Shared-element benchmark, {datetime.date.today()} at {info["head"]}: '
@@ -401,6 +490,10 @@ def main():
                  + (busy if busy else 'idle') + f', {minutes:.0f} min.')
     lines.append('')
     lines.append(f'- Machine: {info["cpu"]}; kernel {info["kernel"]}; {info["libs"]}')
+    lines.append(f'- Load (1 min): {fmt_load(load_start)} at the start, {fmt_load(load_end)} at '
+                 f'the end, on {threads} threads (idle below {limit:.2f})')
+    if not_idle:
+        lines.append(f'- **Warning: {not_idle}**')
     lines.append('- Headless GNOME Shell renders on: ' + shell +
                  (' — **software**' if shell_soft else ''))
     for r, (desc, soft) in renderers.items():
@@ -409,14 +502,19 @@ def main():
     lines.append('')
     lines.append('CPU time per frame of the frames that move (the GTK thread); "with" is the '
                  'difference to "without" in the same round (min–max over the rounds, median); '
-                 'on screen: frames presented a second, median, without → with.')
+                 'on screen: frames presented a second, median, without → with ("n/a": no two '
+                 'presented frames in a row). Verdict, B the budget: within (every round ≤ B), '
+                 '**over** (every round > B), noisy (mixed, and "without" or the difference '
+                 'spreads by more than B over the rounds), else the median against B; '
+                 f'few frames: fewer than {MIN_FRAMES} frames that move in a run, the CPU time '
+                 'is not reliable.')
     lines.append('')
     lines.append('| Case | Renderer | Without | With (difference) | Budget | Verdict | On screen |')
     lines.append('|---|---|---|---|---|---|---|')
     for cid, title, wo, w, budget in args.case_list:
         for renderer in args.renderers:
-            a = {rnd: (c, f) for rnd, c, f in results.get((renderer, wo), []) if c is not None}
-            b = {rnd: (c, f) for rnd, c, f in results.get((renderer, w), []) if c is not None}
+            a = {rnd: (c, f, n) for rnd, c, f, n in results.get((renderer, wo), []) if c is not None}
+            b = {rnd: (c, f, n) for rnd, c, f, n in results.get((renderer, w), []) if c is not None}
             rounds = sorted(set(a) & set(b))
             name = 'GPU' if renderer == 'gpu' else 'Cairo'
             if not rounds:
@@ -427,13 +525,19 @@ def main():
             med = statistics.median(diffs)
             fa = [a[r][1] for r in rounds if a[r][1] is not None]
             fb = [b[r][1] for r in rounds if b[r][1] is not None]
-            screen = '—'
-            if fa and fb:
-                ma, mb = statistics.median(fa), statistics.median(fb)
-                screen = f'{ma:.1f} → {mb:.1f}' + (' (fewer)' if mb < ma - 3 else '')
+            ma = statistics.median(fa) if fa else None
+            mb = statistics.median(fb) if fb else None
+            screen = (f'{ma:.1f}' if ma is not None else 'n/a') + ' → ' + \
+                     (f'{mb:.1f}' if mb is not None else 'n/a')
+            if ma is not None and mb is not None and mb < ma - 3:
+                screen += ' (fewer)'
+            frames = [x[r][2] for x in (a, b) for r in rounds if x[r][2] is not None]
+            v = verdict(without, diffs, budget)
+            if frames and min(frames) < MIN_FRAMES:
+                v = f'few frames ({min(frames)}), {v}'
             lines.append(f'| {title} | {name} | {fmt_range(without)} ms | '
                          f'{fmt_range(diffs, True)} ({fmt_range([med], True)}) | {budget} | '
-                         f'{verdict(diffs, budget)} | {screen} |')
+                         f'{v} | {screen} |')
     if failed:
         lines.append('')
         lines.append('Runs that gave no numbers (three tries each): ' + ', '.join(failed))
