@@ -491,7 +491,7 @@ With a GPU every case is within the budget idle, and the frame rate on screen is
 (the gallery's photo excepted, see the known limits). With every core busy (16 busy
 loops), every case keeps 59–60 frames a second on screen; `springs` costs +0.58–0.73 ms
 (over the budget; +0.24–0.44 in an earlier run, so not yet confirmed) and `columns`
-+0.21–0.47 (over in one round of three); the rest is within. With Cairo, whole-page
++0.21–0.47 (over the budget in one round of three); the rest is within. With Cairo, whole-page
 container transforms cost about 1 ms a frame more, over the budget, while the frame rate
 holds idle (60); with every core busy they cost 2–5 ms more, and `mail` drops to 44
 frames a second against 61 without (`springs` and `long-list`'s row hold 59–60).
@@ -500,8 +500,11 @@ same app measure within ±0.1 ms of each other with a GPU, and within the noise 
 Cairo.
 
 To measure on your machine: `demos/scripts/bench-all.py` runs the whole set in a headless
-GNOME Shell and prints this table with the verdicts (see
-[demos/README.md](../demos/README.md#the-shared-element-benchmark)).
+GNOME Shell and prints this table with a verdict per case: within, over, or noisy when
+the rounds spread by more than the budget and can't tell (see
+[demos/README.md](../demos/README.md#the-shared-element-benchmark)). Run it on an idle
+machine: it prints the load average and warns when the machine isn't idle
+(`--wait-idle` waits for it).
 
 ## Known limits
 

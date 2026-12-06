@@ -330,18 +330,21 @@ GSK_RENDERER=cairo systemd-run --user --scope -q -p CPUQuota=50% taskset -c 1 \
 one go, in interleaved rounds without and with shared elements, and prints one table:
 CPU time per frame without, the difference with shared elements per round (min–max and
 median), the budget from the [design](../shared-element-design.md#performance-budget-and-benchmark),
-the verdict (`within`, `over in k of n`, `**over**`) and the frames a second on screen.
-Above the table it says what drew the frames: the CPU and power profile, the GPU the
-headless GNOME Shell renders on (from its log) and the GSK renderer and device GTK picked
-(from `GSK_DEBUG=renderer`), and it flags software rendering. Started anywhere, it builds
-the demos and runs itself through `headless.sh`, so nothing shows on the desktop:
+the verdict (below) and the frames a second on screen. Above the table it says what drew
+the frames: the CPU and power profile, the 1-minute load average at the start and the end
+of the run, the GPU the headless GNOME Shell renders on (from its log) and the GSK
+renderer and device GTK picked (from `GSK_DEBUG=renderer`), and it flags software
+rendering. Started anywhere, it builds the demos and runs itself through `headless.sh`,
+so nothing shows on the desktop:
 
 ```sh
-demos/scripts/bench-all.py                 # every case, GPU and Cairo, 3 rounds of 8 s: ~25 min
+demos/scripts/bench-all.py                 # every case, GPU and Cairo, 3 rounds of 8 s: ~24 min
 demos/scripts/bench-all.py --busy          # the same with a busy loop on every core
 demos/scripts/bench-all.py --quick         # 1 round of 4 s: a smoke test (~5 min)
 demos/scripts/bench-all.py --cases gallery,mail --renderers gpu --rounds 5
+demos/scripts/bench-all.py --wait-idle     # wait (up to 10 min) for the machine to be idle first
 demos/scripts/bench-all.py --list          # the cases and the runs behind them
+python3 demos/scripts/test_bench_all.py    # unit tests of the verdict and the estimate
 ```
 
 | Option | What |
@@ -352,6 +355,7 @@ demos/scripts/bench-all.py --list          # the cases and the runs behind them
 | `--gpu-renderer vulkan\|gl` | force a GPU renderer for the `gpu` runs |
 | `--cases LIST` | case names or prefixes: `gallery`, `mail`, `long-list`, `columns`, `springs`, `declarative`, … |
 | `--busy` | a busy loop on every hardware thread while it measures; killed on any exit (signal handlers, and the kernel kills them if the script dies) |
+| `--wait-idle [S]` | before measuring, wait until the 1-minute load average is below one per four hardware threads, for at most S seconds (default 600), then measure anyway |
 | `--out DIR` | where `raw.tsv`, every run's output (`runs.log`) and `table.md` go (default `captures/bench/<date>-<time>/`) |
 | `--no-build` | skip `cargo build --release -p gtk-smth-demos` |
 
@@ -363,6 +367,28 @@ album and dialog, where "without" is the Rust build and "with" the `.ui` or relm
 (budget: nothing more than Rust). A run that gives no numbers is tried three times; the
 exit status is 1 if any still didn't. The environment is passed on (GTK's and Mesa's
 variables, e.g. `MESA_VK_DEVICE_SELECT=<vendor>:<device>` for another Vulkan device).
+
+The verdict for a case and renderer, with B the budget and one difference per round:
+
+| Verdict | When |
+|---|---|
+| `within` | every round's difference is at most B |
+| `**over**` | every round's difference is above B |
+| `noisy` | some rounds above B and some not, and the rounds spread by more than B: max − min of "without", or of the difference. The run can't tell; measure again idle, or with more `--rounds` |
+| `within` / `**over**` | some above and some not, the spread at most B: the median against B |
+
+With one round (`--quick`) that round decides. `few frames (n)` in front of the verdict:
+a run drew fewer than 30 frames that move (e.g. the gallery dialog with Cairo under load,
+8–9 frames in 8 s), so its CPU time per frame isn't reliable. On screen shows `n/a` when a
+run presented no two frames in a row: there is no interval to take a rate from. (The rate
+isn't frames over the whole run, which would count the pauses between animations.)
+
+Idle or not: an idle run (no `--busy`) that starts with a 1-minute load average above one
+per four hardware threads gets a warning on stderr and in the table's header; other
+programs then take CPU and the rounds spread more. `--wait-idle` waits for the load to fall
+first. The time estimate is the runs times `--seconds` plus 2.2 s each (start, the
+1.5 s before measuring, quitting; measured on the ThinkPad: 23–24 min for the full set);
+each progress line shows the time left from the measured time a run.
 
 On the development machine (a 2017 quad-core i7 with Intel HD Graphics 630 and an NVIDIA
 GTX 1050 Ti) the headless session renders on the Intel GPU: GNOME Shell with GL on

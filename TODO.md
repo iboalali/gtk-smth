@@ -1884,11 +1884,13 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       Performance section): with every core busy `springs` on GPU measured +0.58–0.73 ms,
       about twice c318d98's +0.24–0.44. Re-run `--cases springs --busy --rounds 5` to see
       whether it is real, and if so find what changed
-- [ ] `bench-all.py` fixes found on the ThinkPad: print "n/a" when a run presents fewer
-      than two frames in a row (`stats.rs` `presented_fps` returns 0.0; the Cairo dialog
-      under load showed "0.0 → 0.0"); make the verdict say "noise" when the without
-      spread is larger than the budget instead of "over in k of n"; print the load
-      average at the start and warn when the machine isn't idle; fix the time estimate
+- [x] `bench-all.py` fixes found on the ThinkPad (2026-12-06): "n/a" on screen when a
+      run presents no two frames in a row (`presented_fps` returns `None`), "few frames"
+      when a run draws fewer than 30 frames that move; the verdict is within, over or
+      noisy (mixed, and the rounds spread by more than the budget), else the median
+      decides; the load average at the start and the end, a warning when the start isn't
+      idle, `--wait-idle`; the estimate from 2.2 s a run plus the measured time left.
+      Unit tests in `stats.rs` and `demos/scripts/test_bench_all.py`
 
 ## Deferred
 
