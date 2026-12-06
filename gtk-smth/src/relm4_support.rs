@@ -1,4 +1,7 @@
-//! relm4 support: `AnimatedContainer` as a factory parent, so a `FactoryVecDeque` can drive it.
+//! relm4 support: `AnimatedContainer` as a factory parent, so a `FactoryVecDeque` can drive
+//! it; and the bins (`SharedElement`, `TransitionLayer`) and windows (`SmthWindow`,
+//! `SmthApplicationWindow`) as containers of one child for the `view!` macro, like
+//! `adw::Bin` and `adw::ApplicationWindow` in relm4 itself.
 //!
 //! The factory's order becomes the layout order (inserts and moves animate, removals fade
 //! out), and the factory "position" is the child's `ChildLayout` (span, featured), the same
@@ -9,8 +12,39 @@
 
 use gtk::prelude::*;
 use relm4::factory::FactoryView;
+use relm4::{ContainerChild, RelmSetChildExt};
 
 use crate::animated_container::{AnimatedContainer, AnimatedContainerItem, ChildLayout};
+use crate::{SharedElement, SmthApplicationWindow, SmthWindow, TransitionLayer};
+
+// A widget nested in one of these in `view!` (without a method) is its child: the
+// element's content, the layer's content, the window's `content`.
+macro_rules! one_child {
+    ($($type:ty: $set:ident, $get:ident);+ $(;)?) => {
+        $(
+            impl ContainerChild for $type {
+                type Child = gtk::Widget;
+            }
+
+            impl RelmSetChildExt for $type {
+                fn container_set_child(&self, widget: Option<&impl AsRef<gtk::Widget>>) {
+                    self.$set(widget.map(|w| w.as_ref()));
+                }
+
+                fn container_get_child(&self) -> Option<gtk::Widget> {
+                    self.$get()
+                }
+            }
+        )+
+    };
+}
+
+one_child! {
+    SharedElement: set_child, child;
+    TransitionLayer: set_child, child;
+    SmthWindow: set_content, content;
+    SmthApplicationWindow: set_content, content;
+}
 
 impl FactoryView for AnimatedContainer {
     type ReturnedWidget = AnimatedContainerItem;
