@@ -422,8 +422,15 @@ the window in every frame, so the whole window is drawn again each frame.
 instead of blurring it again (a few pixels differ by a few steps of 255); it changes
 nothing with a GPU renderer, and the full look is the default.
 
+Into and out of libadwaita's dialogs too: a window made with `SmthApplicationWindow`
+(or `SmthWindow`, or a window subclass of the app's own that calls
+`TransitionLayer::snapshot_window` after its snapshot) draws a photo flying into a
+details dialog above the dialog, in step with the dialog's own opening, closing and
+swipe down. Nothing else is needed: an element in the dialog with the key of one on the
+page.
+
 The `gallery`, `mail`, `long-list`, `columns` and `springs` demos show all of it; the
-design, what was built and measured, and what is still to come (dialogs), is in
+design, and what was built and measured, is in
 [shared-element-design.md](shared-element-design.md).
 
 ## Research

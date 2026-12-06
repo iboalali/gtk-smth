@@ -607,7 +607,7 @@ condition, clippy and docs clean, and a commit series.
 5. **Canvases** (done, see [as built](#as-built)). `register_bounds`, `element-hidden`,
    canvas as source and as target. Demo: the `springs` canvas, a box opening into a
    detail page.
-6. **Dialogs.** The window hook, `SmthApplicationWindow` / `SmthWindow`, flights into and
+6. **Dialogs** (done, see [as built](#as-built)). The window hook, `SmthApplicationWindow` / `SmthWindow`, flights into and
    out of `adw::Dialog` (floating and bottom sheet). Demo: a photo opening into a details
    dialog. Tests: drawn above the dialog, measured through the sheet's open animation.
 7. **`.ui` and relm4.** Builder tests for every property, a relm4 factory test, README
@@ -1380,6 +1380,143 @@ is announced). Each `SharedBounds` now has an accessible object of its own.
   itself, and GTK reports no focus in an inactive window, so the script clicks on the
   page's text first.
 
+**Phase 6, dialogs** (2026-12-06): shared elements into and out of libadwaita's
+dialogs (`AdwDialog`, `AdwAlertDialog`; floating, and as a bottom sheet), drawn above
+the dialog and its dimming.
+
+- **API.** `SmthWindow` and `SmthApplicationWindow` (libadwaita's `AdwWindow` and
+  `AdwApplicationWindow` with the window hook; `set_content`, `content`, `is_adwaita`;
+  they *are* those windows: `dynamic_cast` to `adw::ApplicationWindow` for the rest of
+  libadwaita's API; `.ui` names them after `gtk_smth::init()`), and
+  `TransitionLayer::snapshot_window(window, snapshot)`, the hook itself, for an app whose
+  window is a subclass of its own (called after the parent's snapshot).
+  `SharedTransition::follows_dialog()` tells a dialog's transitions apart (their progress
+  is the sheet's, so `seek`, `finish` and `skip` do nothing, as for a navigation). An
+  element in a dialog needs nothing else: it has the same key as the one on the page.
+- **How it draws.** As the spike found: a layer around the window's content is drawn
+  under the dialogs, one inside a dialog is cut off by the sheet, and only the window's
+  own snapshot draws above both. A flight with an end in a dialog is drawn by the hook,
+  in the window's coordinates (the layer's transform to the window), and left out of the
+  layer's snapshot; everything else about it (measuring, the content, pictures, the
+  container transform) is the layer's as before. An element in a dialog has no layer
+  above it: it registers with the window's outermost layer (the mapped layers are known
+  by window).
+- **How it follows the dialog.** libadwaita opens and closes a dialog's sheet on a
+  spring of its own, and whatever closes it (the close button, Escape, `close()`, a
+  click on the dimming, a swipe down on a bottom sheet) goes through that sheet. So, like
+  the navigation view, the dialog is followed, not driven: the layer reads how far open
+  the sheet is in every frame (a floating sheet: its scale, 0.8 to 1, or its opacity
+  with reduced motion; a bottom sheet: `adw_swipeable_get_progress`, looked up at run
+  time) and keys with an element in the dialog and one outside it fly between them on
+  that progress. The sheet's own movement (the scale and its overshoot, the slide up)
+  is the target's: it is measured where the sheet draws it in every frame. A dialog is
+  watched once one of its elements is shown; its `closed` signal (emitted as it starts
+  to close) and the hook (a sheet under a finger) make the layer look at it in the next
+  frame.
+- **Deviations from the design, and why:**
+  - *Automatic, not explicit.* The design's decision 5 makes transitions automatic for
+    the navigation view only. A dialog's dismissals (Escape, the close button, a
+    swipe, the dimming) happen inside libadwaita with no hook for the app before they
+    start, so an explicit transition could only follow `close()`. Dialogs are followed
+    like the navigation view instead. An app's own `begin_transition` before
+    `present` still works (its flight is drawn by the hook, on its own spring); keys of
+    an app's own transition are left to it.
+  - *The windows are made at run time.* The library doesn't link libadwaita, and a
+    dialog only opens inside an `AdwWindow` or `AdwApplicationWindow` (in any other
+    window it is a window of its own). So `SmthWindow` and `SmthApplicationWindow` are
+    registered when first needed, as subclasses of libadwaita's windows found by their
+    `get_type` functions in the process (their class and instance sizes copied, the
+    snapshot chained). Without libadwaita they are GTK's windows with the hook.
+  - *No scrim above a dialog.* A container transform into a dialog doesn't draw its
+    scrim: the dialog dims the window itself, and a second scrim above the dialog
+    would darken the dialog it opens into. Its shadow and rounded box are drawn.
+  - *Reduced motion: nothing flies, a swipe included.* The brief: libadwaita's own
+    animation (the dialog fades in and out; the elements fade with it). The design's
+    decision 11 (a swipe at reduced motion follows the fingers) is for the navigation
+    view; on a bottom sheet the elements ride the sheet under the finger as they are.
+    Animations off: the dialog is there at once, nothing flies.
+  - *Where a run ends.* At the moment the sheet is all the way open, not when its
+    spring has settled: the floating sheet overshoots (its damping is 0.62) and that is
+    the dialog's own movement, which its elements make with it, drawn in place by then.
+    A new run starts when the sheet's `open` changes or it is pulled more than 3% from
+    open (libadwaita's springs dip below open by under 1% as they settle; without the
+    threshold each dip was a transition of its own). A run that starts with the sheet
+    already pulled starts where the element is drawn.
+  - *Other windows.* The design: no flight, "a fade at both ends". As built nothing is
+    added: a dialog in a window without libadwaita, or a separate window, opens and
+    closes as GTK and the window manager do, and its elements and theirs on the page
+    stay where they are. Wayland gives no window positions to fly between, and a fade
+    of our own on top of the window manager's would be a second animation.
+  - *Without the hook* nothing flies into or out of a dialog (an explicit transition
+    included: its target in a dialog isn't paired and the source falls back), as the
+    design says.
+- **What GTK and libadwaita forced** (found on the way):
+  - GTK marks a window drawn at the end of its snapshot. A draw queued on the layer from
+    inside the window's snapshot (the hook seeing a sheet under a finger) left the layer
+    marked under a window that wasn't, and every later `queue_draw` stopped at the
+    layer: the window never drew again (the reduced motion test froze). The hook asks
+    for the layer's draw from a tick callback in the next frame.
+  - GTK keeps a widget's opacity in 8 bits, so a floating sheet's progress is read from
+    its scale where it has one (to 1/255 otherwise).
+  - GSK's Cairo renderer can't draw a 3D matrix transform (it draws the node hot pink),
+    and a transform made from a `graphene::Matrix` counts as one even for a plain
+    translation. The hook's transform, and the layer's for containers' flying children,
+    are made 2D (a translation, a scale, or a 2D matrix).
+  - A modal dialog is a grab: events start their propagation at the dialog, so a
+    window's own controllers don't see them (the demo's pointer report listens on the
+    dialog too).
+  - A bottom sheet takes swipes from a finger on a touchscreen only: libadwaita gives
+    touchpad swipes no swipe area, and a dialog hides the sheet's drag handle, which
+    also turns off mouse drags. The swipe check shows the handle (a public property)
+    and drags with the mouse: the same swipe for libadwaita. A real touchscreen swipe is
+    a hand check.
+- **Focus and accessibility.** The layer doesn't move the focus: libadwaita gives it
+  back to what had it before the dialog opened (the tile, the Details button), with the
+  hook and without it alike (tested). Flights add nothing to the accessibility tree.
+- **Tests.** `demos/tests/shared_dialog.rs` (10): a floating dialog, a bottom sheet, an
+  alert dialog and a container transform, each opened and closed with every frame
+  checked (drawn by the hook, in step with the sheet to 0.02, between the thumbnail and
+  the dialog's element measured where the sheet draws it in that frame); drawn above
+  the dialog, checked on the window's pixels (the photo's own blue, not dimmed); closed
+  while it opens (turns around, in step every frame, ends at the thumbnail, not
+  committed); a window without the hook (nothing flies, an explicit transition
+  included); right to left; the focus after the dialog closes compared with a window
+  without the hook; reduced motion and animations off. Five runs each with GL and Cairo,
+  no failure. `gtk-smth/tests/shared.rs` `windows_with_the_hook`: the windows without
+  libadwaita (GTK's, `.ui`, content, a flight in one drawn by the layer).
+- **Demo.** `gallery`: a photo's page has a Details button, and a right click or a long
+  press on a tile opens the details too: an `AdwDialog` (`SMTH_DIALOG=floating`,
+  `sheet`, `alert`; libadwaita's choice by default) with the photo, keyed like the
+  tile's and the page's, which flies into it. The window is a `SmthApplicationWindow`.
+  Tour `SMTH_GALLERY_DIALOG` (25 checks: from a tile and back, the focus back on the
+  tile, closed while it opens, from the page and back with the focus on the Details
+  button, every frame drawn above the dialog, in step, never missing, never twice):
+  passes floating, as a sheet and as an alert, right to left (floating and sheet), with
+  Cairo (all three, and right to left), and at reduced motion (18 checks: nothing
+  flies). `demos/scripts/drive-dialog.py` (`SMTH_GALLERY_DIALOG_PROBE`): Escape on the
+  keyboard and a click on the close button through the headless shell's remote desktop,
+  and on a bottom sheet a swipe half way and back (let go: open again, not committed)
+  and all the way; every frame checked by the demo. Passes floating, as a sheet and as
+  an alert, right to left and with Cairo (sheet and alert).
+- **Budget** (`gallery`, `SMTH_DIALOG_BENCH`: photo 7's details opened from the grid and
+  closed every 700 ms, CPU per frame while the dialog's sheet moves; without:
+  `SMTH_GALLERY_ELEMENTS=0`, the same dialog with nothing shared; interleaved):
+  - *GPU, idle*: six rounds of 12 s: without 3.94–4.56 ms, with **−0.26–+0.32**
+    (median +0.09; within 0.3 in five rounds of six). An earlier session of four
+    rounds of 8 s: without 3.74–4.02, with +0.25–1.05 (over in three of four). With a
+    meter around the window's content: the layer's snapshot (following the dialog,
+    measuring, drawing the flight) is 0.09–0.10 ms a frame; the rest is GPU rendering,
+    whose spread between rounds is as large as the budget. **Within the budget, with
+    one session that says otherwise**: worth a look on real hardware.
+  - *GPU, every core busy* (three rounds): CPU 2.63–3.52 ms without, +0.35, −0.02,
+    +0.63 with; 57–60 frames a second on screen without, 60 with.
+  - *Cairo*: the dialog itself is the cost. Without shared elements 43.7–44.1 ms a frame
+    (21.5–22.1 frames a second on screen: the floating sheet's scale and dimming over
+    the whole window, with GTK's software renderer); with the flight 42.2–42.6 (22.4–23.3
+    on screen; the dialog's photo isn't drawn in place meanwhile). With every core busy,
+    6 frames a second either way. **A miss of libadwaita's dialog with software
+    rendering, not of the flight**, which costs nothing there.
+
 ## Spike results
 
 Two throwaway experiments, run in a headless GNOME Shell (1280 × 800,
@@ -1390,9 +1527,9 @@ navigation view is gone now that phase 2 is built: what it found is pinned by
 of a push and a pop, the jump when a pop interrupts a push, the crossfade at reduced
 motion), and its real swipe is
 [`demos/scripts/drive-gallery.py`](demos/scripts/drive-gallery.py) on the `gallery`
-demo (let go early, and all the way). The one for dialogs is still there until phase 6
-replaces it:
-[`demos/examples/spike_dialog_layer.rs`](demos/examples/spike_dialog_layer.rs).
+demo (let go early, and all the way). The one for dialogs is gone too since phase 6:
+what it found is how the window hook draws (above), pinned by
+`demos/tests/shared_dialog.rs`.
 
 **Following the navigation view** (a wrapper around an `AdwNavigationView` reads, in its
 snapshot, the detail page's offset and the hero's and the tile's bounds, and draws an

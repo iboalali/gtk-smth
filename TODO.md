@@ -1715,12 +1715,23 @@ this round, so not caused by it):
           or gets recycled mid-flight; fall back (rise and fade) when the target is lost
     - [x] The source can be a rectangle plus a picture from a custom-drawn widget (a
           cairo canvas), not only a widget (phase 5, below)
-    - [ ] Into and out of dialogs (`adw::Dialog`) and, if possible, other windows; drawn
-          on a layer above both
+    - [x] Into and out of dialogs (`adw::Dialog`, `adw::AlertDialog`, floating and as
+          a bottom sheet), drawn above the dialog by the window's hook (phase 6,
+          2026-12-06: `SmthWindow`, `SmthApplicationWindow`,
+          `TransitionLayer::snapshot_window`; followed like the navigation view, Escape,
+          the close button and a swipe down included). Other windows: nothing flies
+          (Wayland gives no positions). See the design's as built
+    - [ ] A bottom sheet swiped down with a real finger on a touchscreen (the check
+          drags it with the mouse, the drag handle shown: the same swipe for
+          libadwaita), and a dialog opened with a long press on a tile
+    - [ ] With Cairo, libadwaita's floating dialog alone costs ~43 ms a frame at
+          900 × 700 (22 frames a second on screen; 6 with every core busy). The flight
+          adds nothing there; look at where the dialog's frame goes (its scale over the
+          dimmed window) and whether upstream wants to hear of it
     - [ ] Re-measure the target every frame (it may still be moving or revealing), and
           never re-wrap the flying text
     - [x] Container transform: an element (thumbnail, button, row) grows into a card
-          or detail page and shrinks back (below; into a dialog comes with dialogs)
+          or detail page and shrinks back (below), into a dialog too (phase 6)
   - [x] Build it into the demo (a tile opening into a detail view and back): `gallery`
 
 ## Performance

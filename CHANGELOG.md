@@ -6,6 +6,12 @@ bumps the patch version.
 
 ## Unreleased
 
+### Fixed
+
+- With GTK's Cairo renderer, what the layer draws for a container's flying children is
+  drawn through a 2D transform: a transform from a 3D matrix is one the Cairo renderer
+  can't draw.
+
 ### Changed
 
 - A picture kept for a shared element whose content draws the same again is compared
@@ -13,6 +19,16 @@ bumps the patch version.
   frame in `long-list` with the row as the container → 15; −0.08 ms a frame).
 
 ### Added
+
+- Shared elements into and out of libadwaita's dialogs (`AdwDialog`, `AdwAlertDialog`,
+  floating or as a bottom sheet): an element in a dialog with the key of one on the page
+  flies between them as the dialog opens and closes (its close button, Escape, a swipe
+  down, `close()`), in step with the dialog's own animation, drawn above the dialog.
+  This needs the window hook: `SmthWindow` and `SmthApplicationWindow` (libadwaita's
+  windows with it, or GTK's without libadwaita), or
+  `TransitionLayer::snapshot_window` called from an app's own window subclass.
+  `SharedTransition::follows_dialog` tells those transitions apart. The `gallery`
+  demo opens a photo's details in a dialog.
 
 - Accessible boxes on a canvas: each `SharedBounds` has an accessible object of its
   own (`accessible()`, a child of the canvas through a group the library adds and

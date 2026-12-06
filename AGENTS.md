@@ -73,7 +73,11 @@ changes per version in `CHANGELOG.md`.
   cut off and dropped, interrupted, the boxes' accessible objects;
   `gtk-smth/tests/shared_canvas.rs`; on a real
   navigation view, checked on the pixels, turned around, taken away;
-  `demos/tests/shared_canvas_nav.rs`). The widget tests need a display (they
+  `demos/tests/shared_canvas_nav.rs`), and into and out of libadwaita's dialogs (a
+  floating dialog, a bottom sheet, an alert dialog, a container transform, drawn above
+  the dialog on the pixels, turned around, without the window hook, right to left, the
+  focus after closing, reduced motion and off; `demos/tests/shared_dialog.rs`; the
+  windows with the hook without libadwaita in `gtk-smth/tests/shared.rs`). The widget tests need a display (they
   skip themselves without one) and fail on any GTK warning or critical.
 - Tests, tours, benchmarks and the `drive-*.py` scripts run through
   `demos/scripts/headless.sh <command>`: a headless GNOME Shell of its own with its
@@ -94,7 +98,7 @@ changes per version in `CHANGELOG.md`.
 - The display is 60 Hz. The frame stats count frames drawn and, separately, frames
   presented (the rate on screen and the refreshes without a new frame); the CPU time per
   frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
-- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`) use
+- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
   checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR` and `long-list`'s `SMTH_LIST_TOUR` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
@@ -105,8 +109,13 @@ changes per version in `CHANGELOG.md`.
   `demos/scripts/drive-long-list.py` to a row's page in `long-list` (back into a row,
   or over the list's edge), and `demos/scripts/drive-springs.py` to a box's page in
   `springs` (back into a box of the canvas), and `demos/scripts/check-springs-a11y.py`
-  checks the canvas's boxes over AT-SPI (the focus on the box after the return).
+  checks the canvas's boxes over AT-SPI (the focus on the box after the return), and
+  `demos/scripts/drive-dialog.py` closes the gallery's details dialog with Escape, its
+  close button and (`SMTH_DIALOG=sheet`) a swipe down.
 - The library doesn't link libadwaita: `TransitionLayer` follows an `AdwNavigationView`
-  by type name and properties (and leaves out the view's shade and edge shadow, found
-  by their CSS names, while a container transform takes the place of a slide). Keep it that way; tests that need libadwaita live in
+  and a dialog's sheet by type name and properties (and leaves out the view's shade and
+  edge shadow, found by their CSS names, while a container transform takes the place of
+  a slide), looks up libadwaita's public functions in the process where it needs one
+  (`adw_swipeable_get_progress`), and `SmthWindow` / `SmthApplicationWindow` subclass
+  libadwaita's windows at run time. Keep it that way; tests that need libadwaita live in
   `demos/tests/`.
