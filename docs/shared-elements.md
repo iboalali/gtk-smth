@@ -489,8 +489,8 @@ a54cbe4, 3 interleaved rounds of 8 s; 2026-12-06; median in brackets):
 
 With a GPU every case is within the budget idle, and the frame rate on screen is 60
 (the gallery's photo excepted, see the known limits). With every core busy (16 busy
-loops), every case keeps 59–60 frames a second on screen; `springs` costs +0.58–0.73 ms
-(over the budget; +0.24–0.44 in an earlier run, so not yet confirmed) and `columns`
+loops), every case keeps 59–60 frames a second on screen; `springs` costs about +0.4–0.6 ms
+(over the budget; single rounds swing from −0.2 to +1.2 ms under load) and `columns`
 +0.21–0.47 (over the budget in one round of three); the rest is within. With Cairo, whole-page
 container transforms cost about 1 ms a frame more, over the budget, while the frame rate
 holds idle (60); with every core busy they cost 2–5 ms more, and `mail` drops to 44
@@ -517,8 +517,8 @@ machine: it prints the load average and warns when the machine isn't idle
   and shadow make the renderer draw the whole window), over the budget though the frame
   rate holds. `SharedEffects::Light` helps a little; the fix (drawing what lies under the
   scrim from a picture while it doesn't change) is deferred.
-- **GPU with every core busy**: `springs` goes over the budget (+0.58–0.73 ms in the
-  latest run, +0.24–0.44 in the one before; being checked), `columns` now and then; the
+- **GPU with every core busy**: `springs` goes over the budget (about +0.4–0.6 ms;
+  the same since c318d98, measured side by side), `columns` now and then; the
   frame rate holds. **Cairo with every core busy**: `mail` drops to 44 frames a second.
   Same deferred fix.
 - **`Resolve::Reveal`** makes one long frame while the list view builds the rows it

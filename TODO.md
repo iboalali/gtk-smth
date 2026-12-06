@@ -1880,10 +1880,13 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       wait (presentation, not drawing). See the design's "On real hardware". The owner
       saw no stutter by eye on the ThinkPad on 2026-12-06, so not urgent
 
-- [ ] Final ThinkPad run of `bench-all.py` (a54cbe4, 2026-12-06; in the guide's
+- [x] Final ThinkPad run of `bench-all.py` (a54cbe4, 2026-12-06; in the guide's
       Performance section): with every core busy `springs` on GPU measured +0.58–0.73 ms,
-      about twice c318d98's +0.24–0.44. Re-run `--cases springs --busy --rounds 5` to see
-      whether it is real, and if so find what changed
+      about twice c318d98's +0.24–0.44. Checked the same day: no regression. c318d98 and
+      a54cbe4 side by side in one session, every core busy, interleaved: +0.39–0.57 and
+      +0.44–0.47 medians, the same; the earlier figure came from a different harness.
+      Under load `springs` is steadily about +0.4–0.6 ms (over the budget; part of the
+      deferred backdrop fix), single rounds swinging from −0.2 to +1.2
 - [x] `bench-all.py` fixes found on the ThinkPad (2026-12-06): "n/a" on screen when a
       run presents no two frames in a row (`presented_fps` returns `None`), "few frames"
       when a run draws fewer than 30 frames that move; the verdict is within, over or
