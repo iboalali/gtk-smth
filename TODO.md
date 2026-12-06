@@ -1846,6 +1846,11 @@ Five interleaved rounds each, median (range), CPU ms per frame:
 - [x] No clip on moving tiles unless needed: card and drag shadows no longer pop in
 - [x] Pango shaping cache, local patch (see above)
 
+- [ ] The gallery's frames reach the screen late with shared elements in flight: 37–39
+      frames a second instead of 60, on real hardware too (ThinkPad, 2026-12-06), GPU
+      and Cairo alike, while the CPU cost is at most +0.13 ms. Find where the frames
+      wait (presentation, not drawing). See the design's "On real hardware"
+
 ## Deferred
 
 - [ ] Draw what lies under a container transform's scrim from a picture while it

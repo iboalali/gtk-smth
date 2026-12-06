@@ -1553,6 +1553,39 @@ interleaved rounds, the difference with shared elements counted per round):
   (40 then, older than that round's changes), not looked into further; on the to-do
   list for real hardware.
 
+**On real hardware** (2026-12-06, c318d98; a ThinkPad with an AMD Radeon 860M,
+performance profile, 16 cores; in the same headless wrapper, where GTK picked its
+Vulkan renderer on the GPU (RADV) and the headless GNOME Shell rendered on the GPU
+too; 3 interleaved rounds of 8 s):
+
+| Case | GPU idle: without | With | Cairo idle: without | With |
+|---|---|---|---|---|
+| Gallery, one element | 0.68–0.75 ms | +0.00–0.05 | 7.61–7.76 ms | −0.20–+0.11 |
+| Gallery, five elements | 0.68–0.75 | +0.08–0.13 | 7.61–7.76 | −0.16–+0.36 |
+| `mail`, the message as a container | 0.65–0.66 | −0.03–+0.12 | 2.86–2.97 | **+1.06–1.12** |
+| `long-list`, a row's number | 0.54–0.67 | −0.06–+0.08 | 1.78–1.91 | −0.01–+0.03 |
+| `long-list`, the row as a container | 0.54–0.67 | −0.03–+0.06 | 1.78–1.91 | **+0.94–1.16** |
+| `columns`, a cell | 0.48–0.54 | +0.06–0.21 | 1.85–1.98 | −0.26–+0.06 |
+| `springs`, a box into its page | 1.18–1.28 | +0.16–0.25 | 2.13–2.24 | **+0.92–1.10** |
+| Gallery dialog | 0.72–1.02 | −0.23–+0.23 | 19.63–19.76 | −0.58–+1.01 |
+
+- **GPU idle: every case within the budget.** The misses measured above on GPU came
+  from the other machine's test session, whose CPU time per frame is 3–4 times higher
+  in every case (likely a CPU-side rasterizer there; inferred, not checked).
+- **GPU, every core busy**: `mail` +0.11–0.19; `springs` **+0.24–0.44** (over in two
+  rounds of three); `long-list`'s row **+0.30–0.49** (at or over in all three). 58–60
+  frames a second on screen in every case. Small misses under load only.
+- **Cairo**: the whole-page container transforms cost about 1 ms a frame more, over
+  the 0.3 ms budget, but the frame rate holds: 60 idle; with every core busy `mail` 54–56
+  (59 without), `springs` 58.6 (60), `long-list`'s row 60 (58–59). The other machine's
+  28–45 came mostly from its session.
+- **The gallery's late frames are real**: 59.8–60.1 frames a second on screen without
+  shared elements, 37.7–39.0 with one or five (GPU) and 37.3–37.6 (Cairo), while the CPU
+  cost is at most +0.13 ms. Not GL speed nor CPU: how the frames with a flight are
+  presented. Open.
+- **libadwaita's dialog with Cairo**: 19.7 ms a frame without the flight, 47–48 frames a
+  second (22 on the other machine); the flight adds nothing measurable.
+
 ## Spike results
 
 Two throwaway experiments, run in a headless GNOME Shell (1280 × 800,
