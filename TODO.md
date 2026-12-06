@@ -1880,6 +1880,16 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       wait (presentation, not drawing). See the design's "On real hardware". The owner
       saw no stutter by eye on the ThinkPad on 2026-12-06, so not urgent
 
+- [ ] Final ThinkPad run of `bench-all.py` (a54cbe4, 2026-12-06; in the guide's
+      Performance section): with every core busy `springs` on GPU measured +0.58–0.73 ms,
+      about twice c318d98's +0.24–0.44. Re-run `--cases springs --busy --rounds 5` to see
+      whether it is real, and if so find what changed
+- [ ] `bench-all.py` fixes found on the ThinkPad: print "n/a" when a run presents fewer
+      than two frames in a row (`stats.rs` `presented_fps` returns 0.0; the Cairo dialog
+      under load showed "0.0 → 0.0"); make the verdict say "noise" when the without
+      spread is larger than the budget instead of "over in k of n"; print the load
+      average at the start and warn when the machine isn't idle; fix the time estimate
+
 ## Deferred
 
 - [ ] Draw what lies under a container transform's scrim from a picture while it

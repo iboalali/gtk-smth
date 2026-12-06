@@ -472,26 +472,32 @@ elements, CPU time on the GTK thread:
 - no layout of the flying content in any frame;
 - with software rendering on a weak machine, the same frame rate as without.
 
-**On real hardware** (a ThinkPad with an AMD Radeon 860M, 16 threads, performance
-profile; GTK's Vulkan renderer on the GPU; 3 interleaved rounds of 8 s; 2026-12-06):
+**On real hardware** (a ThinkPad with an AMD Ryzen AI 7 PRO 350 and Radeon 860M, 16
+threads, performance profile; GTK's Vulkan renderer on the GPU; `bench-all.py` at
+a54cbe4, 3 interleaved rounds of 8 s; 2026-12-06; median in brackets):
 
 | Case | GPU: without | With | Cairo: without | With |
 |---|---|---|---|---|
-| Gallery, one element | 0.68–0.75 ms | +0.00–0.05 | 7.61–7.76 ms | −0.20–+0.11 |
-| Gallery, five elements | 0.68–0.75 | +0.08–0.13 | 7.61–7.76 | −0.16–+0.36 |
-| `mail`, the message as a container | 0.65–0.66 | −0.03–+0.12 | 2.86–2.97 | **+1.06–1.12** |
-| `long-list`, a row's number | 0.54–0.67 | −0.06–+0.08 | 1.78–1.91 | −0.01–+0.03 |
-| `long-list`, the row as a container | 0.54–0.67 | −0.03–+0.06 | 1.78–1.91 | **+0.94–1.16** |
-| `columns`, a cell | 0.48–0.54 | +0.06–0.21 | 1.85–1.98 | −0.26–+0.06 |
-| `springs`, a box into its page | 1.18–1.28 | +0.16–0.25 | 2.13–2.24 | **+0.92–1.10** |
-| Gallery dialog | 0.72–1.02 | −0.23–+0.23 | 19.63–19.76 | −0.58–+1.01 |
+| Gallery, one element | 0.70–0.75 ms | −0.01–+0.04 (+0.04) | 7.61–8.23 ms | −0.13–+0.08 (−0.04) |
+| Gallery, five elements | 0.70–0.75 | +0.08–+0.15 (+0.13) | 7.61–8.23 | −0.12–+0.05 (−0.01) |
+| Gallery dialog | 0.75–0.96 | −0.12–+0.13 (+0.10) | 19.44–20.87 | −0.44–−0.19 (−0.22) |
+| `mail`, the message as a container | 0.62–0.66 | +0.01–+0.02 (+0.02) | 2.99 | **+0.95–+1.14 (+1.02)** |
+| `long-list`, a row's number | 0.53–0.58 | +0.05–+0.16 (+0.06) | 1.67–1.81 | +0.08–+0.13 (+0.10) |
+| `long-list`, the row as a container | 0.53–0.58 | +0.03–+0.10 (+0.07) | 1.67–1.81 | **+1.12–+1.28 (+1.16)** |
+| `columns`, a cell | 0.45–0.58 | +0.10–+0.18 (+0.16) | 1.82–1.97 | −0.16–+0.04 (−0.01) |
+| `springs`, a box into its page | 1.16–1.27 | +0.15–+0.25 (+0.25) | 2.14–2.25 | **+0.83–+1.21 (+1.03)** |
 
-With a GPU every case is within the budget idle. With every core busy, `springs`
-(+0.24–0.44 ms) and `long-list`'s row (+0.30–0.49) go slightly over; the frame rate on
-screen holds (58–60). With Cairo, whole-page container transforms cost about 1 ms a
-frame more, over the budget, while the frame rate holds (60 idle; 54–60 with every core
-busy). Nothing of a `.ui` file or relm4 runs per frame: the three ways of building the
-same app measure the same.
+With a GPU every case is within the budget idle, and the frame rate on screen is 60
+(the gallery's photo excepted, see the known limits). With every core busy (16 busy
+loops), every case keeps 59–60 frames a second on screen; `springs` costs +0.58–0.73 ms
+(over the budget; +0.24–0.44 in an earlier run, so not yet confirmed) and `columns`
++0.21–0.47 (over in one round of three); the rest is within. With Cairo, whole-page
+container transforms cost about 1 ms a frame more, over the budget, while the frame rate
+holds idle (60); with every core busy they cost 2–5 ms more, and `mail` drops to 44
+frames a second against 61 without (`springs` and `long-list`'s row hold 59–60).
+Nothing of a `.ui` file or relm4 runs per frame: `declarative`'s three builds of the
+same app measure within ±0.1 ms of each other with a GPU, and within the noise with
+Cairo.
 
 To measure on your machine: `demos/scripts/bench-all.py` runs the whole set in a headless
 GNOME Shell and prints this table with the verdicts (see
@@ -508,8 +514,10 @@ GNOME Shell and prints this table with the verdicts (see
   and shadow make the renderer draw the whole window), over the budget though the frame
   rate holds. `SharedEffects::Light` helps a little; the fix (drawing what lies under the
   scrim from a picture while it doesn't change) is deferred.
-- **GPU with every core busy**: `springs` and `long-list`'s row as a container go up to
-  0.15 ms over the budget. Same deferred fix.
+- **GPU with every core busy**: `springs` goes over the budget (+0.58–0.73 ms in the
+  latest run, +0.24–0.44 in the one before; being checked), `columns` now and then; the
+  frame rate holds. **Cairo with every core busy**: `mail` drops to 44 frames a second.
+  Same deferred fix.
 - **`Resolve::Reveal`** makes one long frame while the list view builds the rows it
   scrolled to.
 - **libadwaita's own floating dialog with Cairo** costs ~20–43 ms a frame by itself
