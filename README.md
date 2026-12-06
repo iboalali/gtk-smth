@@ -234,6 +234,9 @@ and both examples in full. In `.ui` files the types are `SmthAnimatedContainer`,
 Requirements: GTK ≥ 4.14 and gtk4-rs 0.11 (any feature level up to `v4_22` / `gnome_50`);
 libadwaita isn't needed by the library; relm4 0.11 with the `relm4` feature. Rust ≥ 1.92
 (gtk4-rs 0.11's minimum), ≥ 1.93 with the `relm4` feature (relm4 0.11's).
+One behaviour needs a newer GTK: a screen reader is told that focus moved to a canvas
+box (`SharedBounds`) only with GTK ≥ 4.18; with 4.14–4.16 the box is still reachable
+but the move isn't announced (the function is looked up at run time).
 
 **Versions.** Releases are git tags (`v0.1.0`, ...), listed in [CHANGELOG.md](CHANGELOG.md).
 While the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2) and

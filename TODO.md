@@ -1848,6 +1848,13 @@ Five interleaved rounds each, median (range), CPU ms per frame:
 
 ## Deferred
 
+- [ ] Draw what lies under a container transform's scrim from a picture while it
+      doesn't change, so the renderer stops drawing the whole window again every frame.
+      This is the one fix behind the remaining budget misses: `long-list` with the row
+      as the container on GPU, and whole-page transforms with Cairo (`mail`, `springs`).
+      Deferred by the owner on 2026-12-06; measure on real hardware first (a picture
+      taken once cost 2.8–10 ms in the headless session, more than it saved there)
+
 - [ ] Re-check the possible ~2 % (~0.1 ms) `tiles-prototype` cost of the curve enum
       (b0763f0 against the timed-curves commit; see "Findings from timed curves") on an
       idle machine, in the same session as the Pango benchmark below, and the possible
@@ -1864,13 +1871,20 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       leaves a `GtkListView` blank until it is scrolled 1 px (reproduces without
       gtk-smth; reproduction kept locally), and a request for an official hook for item
       animations in `GtkListView` / `GtkGridView`, so `ListAnimator` needn't allocate
-      GTK's private row widgets from outside
+      GTK's private row widgets from outside. Also, as facts with no patch: GSK's Cairo
+      renderer draws a transform node hot pink when the transform came from a
+      `graphene_matrix_t` (`gsk_transform_matrix`), even when the matrix is a plain 2D
+      translation or scale, because such a transform is counted as 3D; and with
+      4.22 a `GtkColumnView` sorted while scrolled to the very top shows no rows
 - [ ] Let libadwaita know (a note, no merge request, written by hand like the Pango
       note): a request for a public transition progress on `AdwNavigationView` (push, pop
       and the swipe; today a follower has to read the moving page's allocation offset) and
       a way to postpone a transition until the incoming page is ready (Android's
       `postponeEnterTransition`), for shared element transitions (see
-      [shared-element-design.md](shared-element-design.md#binding-to-adwnavigationview))
+      [shared-element-design.md](shared-element-design.md#binding-to-adwnavigationview)). Also, as a fact
+      with no patch: with GTK's Cairo renderer a floating `AdwDialog` alone costs about
+      43 ms a frame at 900 × 700 (22 frames a second; 6 with every core busy), from
+      scaling the sheet over the dimmed window, with or without gtk-smth
 - [ ] Let upstream know: once the open items are done, post a short note on GNOME/pango
       (an issue or a comment) that the fork exists, what it changes and the numbers,
       disclosing AI assistance. No merge request (decided 2026-12-01): GTK's rules expect
