@@ -138,7 +138,11 @@
 //! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthSharedPicture`,
 //! `SmthSharedMode`, `SmthSharedEffects`, `SmthFadeMode`, `SmthFitMode`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
-//! a `.ui` file that names them. The CSS nodes are `animatedcontainer`,
+//! a `.ui` file that names them. Every setting of a shared element is a property (a list
+//! item template keys its rows with `<binding name="key-item"><lookup name="item">GtkListItem</lookup></binding>`),
+//! and `SmthWindow` / `SmthApplicationWindow` can be a composite template's parent. With
+//! the `relm4` feature, a widget nested in a [`SharedElement`], a [`TransitionLayer`] or
+//! one of the windows in `view!` is its child. The CSS nodes are `animatedcontainer`,
 //! `animatedcontaineritem`, `listanimator`, `transitionlayer` and `sharedelement`.
 //!
 //! # Versions
