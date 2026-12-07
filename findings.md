@@ -137,7 +137,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
           `ListAnimator`; relying on allocating GTK's row widgets from outside is
           accepted. Revisit only if an app needs a virtualized custom layout, drag to
           reorder in a long list, or builder-factory rows
-    - *(Open, in [TODO.md](TODO.md).)* No release for this yet (decided 2026-12-03): more implementation first, then
+    - [x] No release for this yet (decided 2026-12-03): more implementation first, then
           `v0.2.0`
 
 - [x] **Springs on their own.** `gtk_smth::spring`: `Spring` (one number),
@@ -1856,3 +1856,13 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       decides; the load average at the start and the end, a warning when the start isn't
       idle, `--wait-idle`; the estimate from 2.2 s a run plus the measured time left.
       Unit tests in `stats.rs` and `demos/scripts/test_bench_all.py`
+
+## Done: release
+
+- [x] Run `demos/scripts/bench-all.py` (and `--busy`) on the ThinkPad for the final
+      real-hardware table; put it in the design's as built and the guide. The 2026-12-07
+      table is in [demos/benchmarks.md](demos/benchmarks.md#shared-element-results), the
+      guide has its summary
+- [x] The release decision (the owner's): 0.2.0 with everything since 0.1.0, see the
+      design's phase 8 for what was checked. Released as 0.2.0 (2026-12-06), then 0.3.0
+      (2026-12-07); see [CHANGELOG.md](CHANGELOG.md)

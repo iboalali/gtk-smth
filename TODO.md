@@ -118,15 +118,6 @@ Behaviour:
       cross threads; GObjects of the main thread aren't `Send`); kept in the model, its end
       reported by `connect_finished`. A helper only if apps ask
 
-Release:
-
-- [ ] Run `demos/scripts/bench-all.py` (and `--busy`) on the ThinkPad for the final
-      real-hardware table; put it in the design's as built and the guide (a run at a54cbe4
-      is in the guide's Performance section, see [findings](findings.md#done-earlier-items))
-- [ ] The release decision (the owner's): 0.2.0 with everything since 0.1.0, see the
-      design's phase 8 for what was checked. No release before more implementation
-      (decided 2026-12-03)
-
 ## Performance
 
 - [ ] Exact mode on the low end: the children that resize every frame redraw their blurred
