@@ -489,6 +489,11 @@ fn tour(app: &adw::Application, handles: &Rc<Handles>, which: Build, path_out: s
             "the photo's elements as declared".into(),
             [hero, &h.full, &h.dialog_element].iter().all(|e| e.scale_fit() == gtk_smth::ScaleFit::Cover && e.scale_xalign() == 0.5 && e.scale_yalign() == 0.5),
         );
+        // (The `.ui` build's window is a subclass of `SmthApplicationWindow`.)
+        r(
+            "the window is libadwaita's".into(),
+            h.window.downcast_ref::<gtk_smth::SmthApplicationWindow>().is_some_and(|w| w.is_adwaita()) || h.window.downcast_ref::<gtk_smth::SmthWindow>().is_some_and(|w| w.is_adwaita()),
+        );
         r("the layer follows the navigation view".into(), h.layer.navigation_view().as_ref() == Some(h.nav.upcast_ref::<gtk::Widget>()));
         let tiles = h.tiles();
         r(format!("every tile is keyed with its item ({} tiles)", tiles.len()), tiles.len() > 6 && tiles.iter().filter(|t| t.is_mapped()).all(|t| t.key_item().is_some()));

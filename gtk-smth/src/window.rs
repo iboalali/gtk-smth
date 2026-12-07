@@ -209,7 +209,9 @@ impl SmthWindow {
     /// Whether this is libadwaita's window (otherwise GTK's: libadwaita isn't in the
     /// process).
     pub fn is_adwaita(&self) -> bool {
-        self.type_().parent().is_some_and(|p| p.name() == "AdwWindow")
+        // (The class this crate registered, not the object's: an app's subclass has
+        // this one as its parent.)
+        Self::static_type().parent().is_some_and(|p| p.name() == "AdwWindow")
     }
 }
 
@@ -246,7 +248,9 @@ impl SmthApplicationWindow {
     /// Whether this is libadwaita's application window (otherwise GTK's: libadwaita
     /// isn't in the process).
     pub fn is_adwaita(&self) -> bool {
-        self.type_().parent().is_some_and(|p| p.name() == "AdwApplicationWindow")
+        // (The class this crate registered, not the object's: an app's subclass has
+        // this one as its parent.)
+        Self::static_type().parent().is_some_and(|p| p.name() == "AdwApplicationWindow")
     }
 }
 
