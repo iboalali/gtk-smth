@@ -137,6 +137,29 @@ mod tests {
         assert_eq!(s.presented_fps(), Some(60.0));
         assert!(s.presented_summary().contains("· 60.0 fps on screen ·"));
     }
+
+    #[test]
+    fn pause_between_bursts_is_not_missed_refreshes() {
+        let mut s = Stats::default();
+        let mut p = PresentedFrames::default();
+        for (burst, at) in [(1, 1_000_000), (1, 1_016_667), (1, 1_033_333), (2, 1_420_000), (2, 1_436_667)] {
+            p.add(&mut s, burst, at, 16_667);
+        }
+        assert_eq!((s.presented, s.presented_intervals, s.missed_refreshes), (5, 3, 0));
+        assert_eq!(s.presented_fps().map(f64::round), Some(60.0));
+    }
+
+    #[test]
+    fn late_frame_within_a_burst_is_missed_refreshes() {
+        let mut s = Stats::default();
+        let mut p = PresentedFrames::default();
+        // The third frame isn't presented, the fourth comes three refreshes after the second.
+        for at in [1_000_000, 1_016_667, 0, 1_066_667, 1_083_333] {
+            p.add(&mut s, 1, at, 16_667);
+        }
+        assert_eq!((s.reported, s.presented, s.presented_intervals, s.missed_refreshes), (5, 4, 3, 2));
+        assert_eq!(s.presented_span_us, 83_333);
+    }
 }
 
 /// CPU time this thread has run, in µs.
@@ -158,14 +181,48 @@ struct FrameMarks {
     cpu_mark: u64,
 }
 
+/// Counts reported frames into the presented-frame stats.
+#[derive(Default, Clone, Copy)]
+struct PresentedFrames {
+    /// The last presented frame: its burst and presentation time.
+    last: Option<(u64, i64)>,
+}
+
+impl PresentedFrames {
+    /// A reported frame of `burst`, presented at `presented` (0 if it wasn't).
+    ///
+    /// Only frames of the same burst are compared: the frame clock idles between
+    /// animations without advancing its counter, so a pause would otherwise count as
+    /// missed refreshes.
+    fn add(&mut self, s: &mut Stats, burst: u64, presented: i64, refresh_interval: i64) {
+        s.reported += 1;
+        if presented == 0 {
+            return;
+        }
+        s.presented += 1;
+        if let Some((last_burst, last_time)) = self.last
+            && last_burst == burst
+            && presented > last_time
+        {
+            let interval = if refresh_interval > 0 { refresh_interval as f64 } else { 16_667.0 };
+            let gap = (presented - last_time) as f64;
+            s.missed_refreshes += ((gap / interval).round() as u64).saturating_sub(1);
+            s.presented_span_us += (presented - last_time) as u64;
+            s.presented_intervals += 1;
+        }
+        self.last = Some((burst, presented));
+    }
+}
+
 pub struct FrameStats {
     stats: Cell<Stats>,
     frame: Cell<Option<FrameMarks>>,
     last_frame_time: Cell<Option<i64>>,
-    /// Frame counters of measured frames whose timings aren't complete yet.
-    pending: RefCell<VecDeque<i64>>,
-    /// The last presented measured frame: its counter and presentation time.
-    last_presented: Cell<Option<(i64, i64)>>,
+    /// Number of the current run of active frames.
+    burst: Cell<u64>,
+    /// Burst and frame counter of measured frames whose timings aren't complete yet.
+    pending: RefCell<VecDeque<(u64, i64)>>,
+    presented: Cell<PresentedFrames>,
     /// Snapshot CPU time from the meter, added to the frame being painted.
     snapshot_us: Rc<Cell<u64>>,
     /// Render nodes the meter keeps for [`render_profile`](crate::render_profile).
@@ -190,8 +247,9 @@ impl FrameStats {
             stats: Cell::default(),
             frame: Cell::new(None),
             last_frame_time: Cell::new(None),
+            burst: Cell::new(0),
             pending: RefCell::default(),
-            last_presented: Cell::new(None),
+            presented: Cell::default(),
             snapshot_us: Rc::default(),
             samples: Rc::default(),
         });
@@ -206,6 +264,9 @@ impl FrameStats {
                     this.last_frame_time.set(None);
                     this.frame.set(None);
                     return;
+                }
+                if this.last_frame_time.get().is_none() {
+                    this.burst.set(this.burst.get() + 1);
                 }
                 let cpu = thread_cpu_us();
                 this.frame.set(Some(FrameMarks { start: Instant::now(), cpu_start: cpu, cpu_mark: cpu }));
@@ -258,7 +319,7 @@ impl FrameStats {
                     s.cpu_us += thread_cpu_us().saturating_sub(marks.cpu_start);
                     s.snapshot_us += this.snapshot_us.take();
                     this.stats.set(s);
-                    this.pending.borrow_mut().push_back(clock.frame_counter());
+                    this.pending.borrow_mut().push_back((this.burst.get(), clock.frame_counter()));
                 }
                 this.collect_presented(clock);
             });
@@ -270,7 +331,8 @@ impl FrameStats {
     fn collect_presented(&self, clock: &gtk::gdk::FrameClock) {
         let mut pending = self.pending.borrow_mut();
         let mut s = self.stats.get();
-        while let Some(&counter) = pending.front() {
+        let mut frames = self.presented.get();
+        while let Some(&(burst, counter)) = pending.front() {
             // The clock keeps the timings of the last few frames only; an older frame
             // that fell out of that history is not counted.
             let Some(timings) = clock.timings(counter) else {
@@ -281,28 +343,9 @@ impl FrameStats {
                 break;
             }
             pending.pop_front();
-            s.reported += 1;
-            let presented = timings.presentation_time();
-            if presented == 0 {
-                continue;
-            }
-            s.presented += 1;
-            if let Some((last_counter, last_time)) = self.last_presented.get() {
-                // Only frames drawn one after the other: a pause between animations is not
-                // a missed refresh.
-                if counter - last_counter <= 2 && presented > last_time {
-                    let interval = match timings.refresh_interval() {
-                        i if i > 0 => i as f64,
-                        _ => 16_667.0,
-                    };
-                    let gap = (presented - last_time) as f64;
-                    s.missed_refreshes += ((gap / interval).round() as u64).saturating_sub(1);
-                    s.presented_span_us += (presented - last_time) as u64;
-                    s.presented_intervals += 1;
-                }
-            }
-            self.last_presented.set(Some((counter, presented)));
+            frames.add(&mut s, burst, timings.presentation_time(), timings.refresh_interval());
         }
+        self.presented.set(frames);
         self.stats.set(s);
     }
 
@@ -345,7 +388,7 @@ impl FrameStats {
     pub fn reset(&self) {
         self.stats.set(Stats::default());
         self.pending.borrow_mut().clear();
-        self.last_presented.set(None);
+        self.presented.set(PresentedFrames::default());
     }
 }
 

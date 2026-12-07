@@ -8,6 +8,9 @@ bumps the patch version.
 
 ### Fixed
 
+- Demos: the frame stats no longer count the pause between two animations as refreshes
+  without a new frame. The gallery's 37-39 frames a second on screen with shared
+  elements were this counting error; it presents 60.
 - `DragReturn`: a cancel with no target over the window the drag started in is no longer
   taken for a drop on nothing (it compared with the drag's origin surface, not its
   icon).

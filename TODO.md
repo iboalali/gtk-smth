@@ -1884,11 +1884,16 @@ Five interleaved rounds each, median (range), CPU ms per frame:
 - [x] No clip on moving tiles unless needed: card and drag shadows no longer pop in
 - [x] Pango shaping cache, local patch (see above)
 
-- [ ] The gallery's frames reach the screen late with shared elements in flight: 37–39
-      frames a second instead of 60, on real hardware too (ThinkPad, 2026-12-06), GPU
-      and Cairo alike, while the CPU cost is at most +0.13 ms. Find where the frames
-      wait (presentation, not drawing). See the design's "On real hardware". The owner
-      saw no stutter by eye on the ThinkPad on 2026-12-06, so not urgent
+- [x] The gallery's frames reach the screen late with shared elements in flight: 37-39
+      frames a second instead of 60 (ThinkPad, 2026-12-06). A measuring error in
+      `demos/src/stats.rs`, not late frames (2026-12-07): the frame clock's counter
+      doesn't advance while it idles, so a pause between two benchmark switches with
+      only two counters in between counted as about 22 missed refreshes; the gallery's
+      stats count one more frame per switch than the other demos, which put it there.
+      The stats now compare only frames of the same run of active frames. On the
+      ThinkPad: 60.0 frames a second on screen with one or five elements, GPU and Cairo,
+      0 refreshes without a new frame (37.5-37.8 with the old stats, same session);
+      `bench-all.py` 59.9-60.0 for every gallery and `declarative` photo case
 
 - [x] Final ThinkPad run of `bench-all.py` (a54cbe4, 2026-12-06; in the guide's
       Performance section): with every core busy `springs` on GPU measured +0.58–0.73 ms,

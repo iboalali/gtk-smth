@@ -473,23 +473,25 @@ elements, CPU time on the GTK thread:
 - with software rendering on a weak machine, the same frame rate as without.
 
 **On real hardware** (a ThinkPad with an AMD Ryzen AI 7 PRO 350 and Radeon 860M, 16
-threads, performance profile; GTK's Vulkan renderer on the GPU; `bench-all.py` at
-a54cbe4, 3 interleaved rounds of 8 s; 2026-12-06; median in brackets):
+threads, performance profile; GTK's Vulkan renderer on the GPU; `bench-all.py`, 3
+interleaved rounds of 8 s, idle (load 1.05-1.13); 2026-12-07; median in brackets):
 
 | Case | GPU: without | With | Cairo: without | With |
 |---|---|---|---|---|
-| Gallery, one element | 0.70–0.75 ms | −0.01–+0.04 (+0.04) | 7.61–8.23 ms | −0.13–+0.08 (−0.04) |
-| Gallery, five elements | 0.70–0.75 | +0.08–+0.15 (+0.13) | 7.61–8.23 | −0.12–+0.05 (−0.01) |
-| Gallery dialog | 0.75–0.96 | −0.12–+0.13 (+0.10) | 19.44–20.87 | −0.44–−0.19 (−0.22) |
-| `mail`, the message as a container | 0.62–0.66 | +0.01–+0.02 (+0.02) | 2.99 | **+0.95–+1.14 (+1.02)** |
-| `long-list`, a row's number | 0.53–0.58 | +0.05–+0.16 (+0.06) | 1.67–1.81 | +0.08–+0.13 (+0.10) |
-| `long-list`, the row as a container | 0.53–0.58 | +0.03–+0.10 (+0.07) | 1.67–1.81 | **+1.12–+1.28 (+1.16)** |
-| `columns`, a cell | 0.45–0.58 | +0.10–+0.18 (+0.16) | 1.82–1.97 | −0.16–+0.04 (−0.01) |
-| `springs`, a box into its page | 1.16–1.27 | +0.15–+0.25 (+0.25) | 2.14–2.25 | **+0.83–+1.21 (+1.03)** |
+| Gallery, one element | 0.86–0.94 ms | +0.02–+0.09 (+0.02) | 7.70–7.99 ms | −0.11–+0.25 (−0.03) |
+| Gallery, five elements | 0.86–0.94 | +0.00–+0.15 (+0.09) | 7.70–7.99 | −0.19–+0.14 (+0.09) |
+| Gallery dialog | 0.76–1.02 | −0.05–+0.19 (+0.17) | 19.60–21.49 | +0.07–+0.55 (+0.23) |
+| `mail`, the message as a container | 0.70–0.90 | +0.00–+0.17 (+0.02) | 2.94–3.58 | **+0.83–+1.36 (+1.22)** |
+| `long-list`, a row's number | 0.56–0.79 | −0.08–+0.15 (+0.01) | 1.80–1.96 | +0.00–+0.11 (+0.08) |
+| `long-list`, the row as a container | 0.56–0.79 | −0.07–+0.17 (+0.16) | 1.80–1.96 | **+1.03–+1.08 (+1.03)** |
+| `columns`, a cell | 0.61–0.72 | +0.12–+0.16 (+0.13) | 1.79–1.98 | +0.11–+0.17 (+0.13) |
+| `springs`, a box into its page | 1.26–1.40 | +0.19–+0.43 (+0.28) | 2.20–2.32 | **+0.86–+1.13 (+1.13)** |
 
-With a GPU every case is within the budget idle, and the frame rate on screen is 60
-(the gallery's photo excepted, see the known limits). With every core busy (16 busy
-loops), every case keeps 59–60 frames a second on screen; `springs` costs about +0.4–0.6 ms
+With a GPU every case is within the budget idle, and the frame rate on screen is 60 in
+every case, with and without shared elements (the gallery dialog with Cairo excepted:
+47 either way, from its 20 ms of software rendering a frame). With every core busy (16
+busy loops; measured 2026-12-06), every case keeps 59–60 frames a second on screen;
+`springs` costs about +0.4–0.6 ms
 (over the budget; single rounds swing from −0.2 to +1.2 ms under load) and `columns`
 +0.21–0.47 (over the budget in one round of three); the rest is within. With Cairo, whole-page
 container transforms cost about 1 ms a frame more, over the budget, while the frame rate
@@ -510,9 +512,6 @@ machine: it prints the load average and warns when the machine isn't idle
 
 - **Other windows**: nothing flies between top-level windows (Wayland gives a client no
   window positions). An element in a window of its own simply isn't a target.
-- **The gallery's frames reach the screen late**: with a photo flying, the gallery demo
-  presents 37–39 frames a second instead of 60, on real hardware too, with GPU and Cairo,
-  while its CPU cost is within the budget. Not seen by eye on real hardware; open.
 - **Whole-page container transforms with Cairo** cost about 1 ms a frame more (the scrim
   and shadow make the renderer draw the whole window), over the budget though the frame
   rate holds. `SharedEffects::Light` helps a little; the fix (drawing what lies under the

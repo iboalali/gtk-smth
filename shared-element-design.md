@@ -596,9 +596,10 @@ Settled later, while building (each was an open item in [TODO.md](TODO.md)):
     transform's scrim from a picture is the one fix behind the remaining budget misses
     (Cairo whole-page transforms, GPU under full load), but it cost more than it saved in
     the development machine's session. Deferred; measure on real hardware first.
-17. **The gallery's late frames aren't urgent** (2026-12-06): real on the ThinkPad too
-    (37–39 frames a second on screen with a photo flying), but not seen by eye there.
-    Stays open.
+17. **The gallery's late frames were a measuring error** (2026-12-07): the 37-39
+    frames a second on screen with a photo flying came from the demos' frame stats
+    counting the pause between animations as missed refreshes; the gallery presents
+    60, as seen by eye on the ThinkPad.
 18. **Real hardware is the reference for the budget** (2026-12-06): the development
     machine's headless session measures 3–4 times the CPU per frame, so its numbers are
     compared within one table only; the verdicts come from the real-hardware table,
@@ -1612,10 +1613,16 @@ too; 3 interleaved rounds of 8 s):
   the 0.3 ms budget, but the frame rate holds: 60 idle; with every core busy `mail` 54–56
   (59 without), `springs` 58.6 (60), `long-list`'s row 60 (58–59). The other machine's
   28–45 came mostly from its session.
-- **The gallery's late frames are real**: 59.8–60.1 frames a second on screen without
-  shared elements, 37.7–39.0 with one or five (GPU) and 37.3–37.6 (Cairo), while the CPU
-  cost is at most +0.13 ms. Not GL speed nor CPU: how the frames with a flight are
-  presented. Open.
+- **The gallery presents 60 frames a second**, with and without shared elements, GPU
+  and Cairo (re-measured 2026-12-07, `bench-all.py`, 3 rounds of 8 s, idle: 59.9-60.0
+  in every gallery and `declarative` photo case). The 37-39 frames a second on screen
+  reported for the gallery and for `declarative`'s photo in this log were a counting
+  error in the demos' frame stats, not late frames: the frame clock's counter doesn't
+  advance while it idles, so the stats took the pause between two benchmark switches
+  for about 22 missed refreshes whenever only two counters lay between the animations.
+  The gallery hit that because its stats count one more frame per switch (the flight
+  ends one tick after the page). The stats now compare only frames of the same run of
+  active frames.
 - **libadwaita's dialog with Cairo**: 19.7 ms a frame without the flight, 47–48 frames a
   second (22 on the other machine); the flight adds nothing measurable.
 
