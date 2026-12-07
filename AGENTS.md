@@ -2,8 +2,9 @@
 
 Smooth GTK: animation and performance work for GTK4 / libadwaita / relm4 apps. A Cargo
 workspace: the library in `gtk-smth/` (crate `gtk-smth`), the demo apps, Pango benchmarks
-and scripted runs in `demos/` (crate `gtk-smth-demos`). The research is in `README.md`, the
-Pango shaping cache in `shaping-cache.md` and `pango-patches/`, what's left in `TODO.md`,
+and scripted runs in `demos/` (crate `gtk-smth-demos`). How to use it is in `README.md`, the
+research and prototype measurements in `research.md`, the drag-and-drop guide in
+`docs/drag-and-drop.md`, the Pango shaping cache in `shaping-cache.md` and `pango-patches/`, what's left in `TODO.md`,
 changes per version in `CHANGELOG.md`, the shared-element user guide in
 `docs/shared-elements.md` (keep it in step with the API).
 
