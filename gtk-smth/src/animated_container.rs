@@ -2804,8 +2804,9 @@ mod imp {
             if rearranged {
                 self.resize_animating.set(true);
             }
-            let changing =
-                last.is_some() && (!external || rearranged || self.resize_animating.get() || (content && mode != gtk::SizeRequestMode::HeightForWidth));
+            // (A content change in the same pass as a width change animates too: a
+            // scrollbar that shows up because of it narrows the container right away.)
+            let changing = last.is_some() && (!external || rearranged || self.resize_animating.get() || content);
             let level = self.level();
             let animate = level == MotionLevel::Full && changing;
             let layout = self.layout.borrow().clone();
@@ -3119,7 +3120,8 @@ mod imp {
                 self.clock.borrow_mut().started();
             }
             let mut ghosts = self.ghosts.borrow_mut();
-            if !animate && !crossfade {
+            // (A resize alone doesn't cut the fading of removed children short.)
+            if level == MotionLevel::Off {
                 ghosts.clear();
             }
             for ghost in ghosts.iter_mut() {

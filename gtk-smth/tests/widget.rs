@@ -1842,6 +1842,59 @@ fn container_timed_curve() {
     window.destroy();
 }
 
+/// A container (tiles, height for width) next to a box whose width the test sets: the
+/// container gets narrower in the same layout pass as the box gets wider.
+fn squeezed_window() -> (gtk::Window, AnimatedContainer, Vec<gtk::Widget>, gtk::Box) {
+    let layout = AnimatedContainer::new();
+    tiles(&layout).set_columns(3);
+    layout.set_hexpand(true);
+    let children: Vec<gtk::Widget> = (0..6).map(|_| block(60, 40)).collect();
+    for c in &children {
+        layout.append(c, span(1, 1));
+    }
+    let side = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    row.append(&layout);
+    row.append(&side);
+    let window = gtk::Window::builder().child(&row).default_width(600).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    iterate(30);
+    (window, layout, children, side)
+}
+
+/// Height for width: a content change in the same layout pass as a width change (a
+/// scrollbar that shows up because of it) animates; a resize doesn't cut the removed
+/// children's fading short.
+fn content_change_with_a_resize() {
+    if !gtk::Settings::default().unwrap().is_gtk_enable_animations() {
+        return;
+    }
+    let (window, layout, children, side) = squeezed_window();
+    let width = layout.width();
+    let before = layout.position_of(&children[5]).unwrap();
+    // Removed and narrower in one go: the others move, the removed one fades.
+    layout.remove(&children[0]);
+    side.set_size_request(40, -1);
+    wait_for("the new width", || layout.width() < width);
+    assert!(layout.is_animating(), "the removal animates");
+    let now = layout.position_of(&children[5]).unwrap();
+    assert!((now.0 - before.0).abs() < 30.0 && (now.1 - before.1).abs() < 30.0, "moving from where it was: {before:?} → {now:?}");
+    wait_for("settled", || !layout.is_animating() && layout.n_fading() == 0);
+    // A fading child, and a resize alone: it goes on fading.
+    layout.remove(&children[1]);
+    assert_eq!(layout.n_fading(), 1);
+    // (The removal's layout pass first.)
+    iterate(30);
+    assert_eq!(layout.n_fading(), 1);
+    let width = layout.width();
+    side.set_size_request(80, -1);
+    wait_for("the new width", || layout.width() < width);
+    assert_eq!(layout.n_fading(), 1, "still fading after the resize");
+    wait_for("faded", || layout.n_fading() == 0);
+    window.destroy();
+}
+
 /// The springs' damping ratios can't be 0: such a spring never settles, and the frame
 /// clock would run for ever.
 fn damping_ratios_are_positive() {
@@ -1865,7 +1918,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 26] = [
+    let tests: [(&str, fn()); 27] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -1892,6 +1945,7 @@ fn main() {
         ("container_timed_curve", container_timed_curve),
         ("sticky_section_headers", sticky_section_headers),
         ("damping_ratios_are_positive", damping_ratios_are_positive),
+        ("content_change_with_a_resize", content_change_with_a_resize),
     ];
     for (name, test) in tests {
         let mut complaints = gtk_complaints(test);
