@@ -4,7 +4,12 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.3.0 — 2026-12-07
+
+Fixes from a full code review (drags, layout, light shadows, list animation, shared
+elements, snapping, dialogs), fewer per-frame costs, single tab-strip shortcuts that can be
+turned off, and a hang with list sections fixed. One change breaks code written for 0.2
+(marked **Breaking** under Changed), hence 0.3.0.
 
 ### Changed
 
