@@ -188,31 +188,105 @@ impl Ghost {
 struct Capture {
     /// Drawn place, position in the model, picture.
     rows: HashMap<Key, (Rect, u32, Option<gdk::Paintable>)>,
-    /// The model's items before the change; `None` for a resize.
-    before: Option<Vec<glib::Object>>,
+    /// The item each row showed.
+    items: HashMap<Key, glib::WeakRef<glib::Object>>,
+    /// The model's changes since, in order; `None` for a resize.
+    steps: Option<Vec<Step>>,
     view: Rect,
+}
+
+/// One change of the model: the items it took out at `position` and the ones it put
+/// in there. (Holding the ones taken out keeps their addresses from going to new items
+/// while they are looked up.)
+struct Step {
+    position: u32,
+    removed: Vec<glib::Object>,
+    added: Vec<glib::Object>,
+    removed_at: OnceCell<HashMap<Ptr, u32>>,
+    added_at: OnceCell<HashMap<Ptr, u32>>,
+}
+
+impl Step {
+    fn new(change: &Change<'_>) -> Self {
+        Self { position: change.position, removed: change.removed.to_vec(), added: change.added.to_vec(), removed_at: OnceCell::new(), added_at: OnceCell::new() }
+    }
+
+    fn removed_index(&self, item: Ptr) -> Option<u32> {
+        index_in(&self.removed, &self.removed_at, item)
+    }
+
+    fn added_index(&self, item: Ptr) -> Option<u32> {
+        index_in(&self.added, &self.added_at, item)
+    }
+}
+
+/// Where `item` is in `items` (the last place if it is there twice), through `index`
+/// once `items` is long.
+fn index_in(items: &[glib::Object], index: &OnceCell<HashMap<Ptr, u32>>, item: Ptr) -> Option<u32> {
+    if items.len() <= 32 {
+        return items.iter().rposition(|o| ptr(o) == item).map(|n| n as u32);
+    }
+    index.get_or_init(|| items.iter().enumerate().map(|(i, o)| (ptr(o), i as u32)).collect()).get(&item).copied()
+}
+
+/// The position before `steps` of `item`, at `position` after them; `None` if they put
+/// it in new.
+fn old_position(steps: &[Step], item: Ptr, position: u32) -> Option<u32> {
+    let mut p = position;
+    let mut i = steps.len();
+    while i > 0 {
+        i -= 1;
+        let s = &steps[i];
+        let (removed, added) = (s.removed.len() as u32, s.added.len() as u32);
+        if p < s.position {
+            continue;
+        }
+        if p >= s.position + added {
+            p = p - added + removed;
+            continue;
+        }
+        // Put in by this step: back from where this one or an earlier one took it out.
+        let (j, k) = (0..=i).rev().find_map(|j| Some((j, steps[j].removed_index(item)?)))?;
+        p = steps[j].position + k;
+        i = j;
+    }
+    Some(p)
+}
+
+/// The position after `steps` of `item`, at `position` before them; `None` if they took
+/// it out.
+fn new_position(steps: &[Step], item: Ptr, position: u32) -> Option<u32> {
+    let mut q = position;
+    let mut i = 0;
+    while i < steps.len() {
+        let s = &steps[i];
+        let (removed, added) = (s.removed.len() as u32, s.added.len() as u32);
+        if q < s.position {
+            i += 1;
+            continue;
+        }
+        if q >= s.position + removed {
+            q = q - removed + added;
+            i += 1;
+            continue;
+        }
+        // Taken out by this step: on from where this one or a later one put it back.
+        let (j, k) = (i..steps.len()).find_map(|j| Some((j, steps[j].added_index(item)?)))?;
+        q = steps[j].position + k;
+        i = j + 1;
+    }
+    Some(q)
 }
 
 /// The last change, kept while its animations run, for rows created mid-flight.
 struct Record {
     generation: u64,
     start: f64,
-    before: Rc<Vec<glib::Object>>,
-    old_index: OnceCell<HashMap<Ptr, u32>>,
+    steps: Vec<Step>,
     lattice: Option<Lattice>,
     /// The list's scroll position right after the change was laid out.
     scroll: (f64, f64),
     view: Rect,
-}
-
-impl Record {
-    fn old_index(&self, item: Ptr) -> Option<u32> {
-        self.old_index.get_or_init(|| index_map(&self.before)).get(&item).copied()
-    }
-}
-
-fn index_map(items: &[glib::Object]) -> HashMap<Ptr, u32> {
-    items.iter().enumerate().map(|(i, o)| (ptr(o), i as u32)).collect()
 }
 
 /// Guesses where an item at a position is (or was) drawn from the rows that are: the rows
@@ -844,35 +918,44 @@ mod imp {
         }
 
         /// Note where every row is drawn (and take its picture, for a model change).
-        fn capture_rows(&self, before: Option<&[glib::Object]>) {
+        fn capture_rows(&self, change: Option<&Change<'_>>) {
             let Some(list) = self.list.borrow().clone() else { return };
             if !list.is_mapped() {
                 return;
             }
             let mut rows = HashMap::new();
+            let mut items = HashMap::new();
             for b in self.bound.borrow().values() {
                 let (Some(key), Some(widget)) = (b.key(), b.widget()) else { continue };
                 if !widget.is_mapped() {
                     continue;
                 }
                 let Some(rect) = self.drawn_rect(b, &widget, &list) else { continue };
-                let image = before.map(|_| gtk::WidgetPaintable::new(Some(&widget)).current_image());
+                let image = change.map(|_| gtk::WidgetPaintable::new(Some(&widget)).current_image());
                 rows.insert(key, (rect, b.position(), image));
+                if let Some(item) = &b.item {
+                    items.insert(key, item.downgrade());
+                }
             }
             let view = Rect::new(0.0, 0.0, list.width() as f64, list.height() as f64);
-            self.capture.replace(Some(Capture { rows, before: before.map(<[glib::Object]>::to_vec), view }));
+            self.capture.replace(Some(Capture { rows, items, steps: change.map(|c| vec![Step::new(c)]), view }));
         }
 
         /// The model is about to change: note where rows are drawn, unless this main loop
         /// turn already did (rows then show other items than where they are drawn).
         fn before_change(&self, change: &Change<'_>) {
-            let _ = (change.position, change.removed, change.added);
             if motion::level(&*self.obj()) == MotionLevel::Off {
                 return;
             }
-            let pending_model_change = self.capture.borrow().as_ref().is_some_and(|c| c.before.is_some());
-            if !pending_model_change {
-                self.capture_rows(Some(change.before));
+            let pending = match self.capture.borrow_mut().as_mut().and_then(|c| c.steps.as_mut()) {
+                Some(steps) => {
+                    steps.push(Step::new(change));
+                    true
+                }
+                None => false,
+            };
+            if !pending {
+                self.capture_rows(Some(change));
             }
             self.obj().queue_allocate();
         }
@@ -979,8 +1062,8 @@ mod imp {
             let scroll = scroll_of(&list);
 
             if let Some(capture) = capture {
-                match capture.before {
-                    Some(before) => self.animate_change(&list, capture.rows, before, capture.view, vertical, rtl, scroll, moves),
+                match capture.steps {
+                    Some(steps) => self.animate_change(&list, capture.rows, capture.items, steps, capture.view, vertical, rtl, scroll, moves),
                     None => self.animate_reflow(&list, &capture.rows, vertical, rtl),
                 }
             } else {
@@ -1004,7 +1087,8 @@ mod imp {
             &self,
             list: &gtk::Widget,
             rows: HashMap<Key, (Rect, u32, Option<gdk::Paintable>)>,
-            before: Vec<glib::Object>,
+            items: HashMap<Key, glib::WeakRef<glib::Object>>,
+            steps: Vec<Step>,
             view: Rect,
             vertical: bool,
             rtl: bool,
@@ -1014,12 +1098,7 @@ mod imp {
             let generation = self.generation.get() + 1;
             self.generation.set(generation);
             let now = self.now();
-            let before = Rc::new(before);
-            // (Every row captured shows an item that was in the model before.)
-            let item_of = |key: Key| {
-                let (Key::Row(p) | Key::Header(p)) = key;
-                before.iter().find(|o| ptr(o) == p).map(|o| o.downgrade()).unwrap_or_default()
-            };
+            let item_of = |key: Key| items.get(&key).cloned().unwrap_or_default();
             let lattice_before = {
                 let points: Vec<(u32, Rect)> =
                     rows.iter().filter(|(k, _)| matches!(k, Key::Row(_))).map(|(_, (r, i, _))| (*i, *r)).collect();
@@ -1028,8 +1107,7 @@ mod imp {
             let record = Record {
                 generation,
                 start: now,
-                before: before.clone(),
-                old_index: OnceCell::new(),
+                steps,
                 lattice: lattice_before.clone(),
                 scroll,
                 view,
@@ -1076,7 +1154,7 @@ mod imp {
                 let item = match key {
                     Key::Row(p) | Key::Header(p) => *p,
                 };
-                match (record.old_index(item), key) {
+                match (old_position(&record.steps, item, *position), key) {
                     // In the model before, but not drawn: it comes from out of view.
                     (Some(old), Key::Row(_)) if moves => {
                         if let Some(lattice) = &lattice_before {
@@ -1114,13 +1192,11 @@ mod imp {
             let gone: Vec<_> = rows.into_iter().filter(|(k, _)| !present.contains(k)).collect();
             if !gone.is_empty() {
                 self.clock.borrow_mut().started();
-                let model = self.model.borrow().clone();
-                let new_index = model.map(|m| index_map(&m.items())).unwrap_or_default();
                 let lattice_after = Lattice::new(&after_points, vertical, rtl);
                 let fade = self.fade_curve();
                 let params = self.curve();
                 let mut ghosts = self.ghosts.borrow_mut();
-                for (key, (rect, _, image)) in gone {
+                for (key, (rect, old, image)) in gone {
                     let Some(image) = image else { continue };
                     let image = to_texture(&image, rect.w, rect.h, 1.0, list).unwrap_or(image);
                     self.anims.borrow_mut().remove(&key);
@@ -1136,7 +1212,7 @@ mod imp {
                         shown: Channel::moving(fade, now, 0.0, SHOWN, 0.0),
                     };
                     if let (Key::Row(item), true, Some(lattice)) = (key, moves, &lattice_after)
-                        && let Some(&index) = new_index.get(&item)
+                        && let Some(index) = new_position(&record.steps, item, old)
                     {
                         // Still there, out of view: slide out towards it.
                         let mut to = lattice.estimate(index);
@@ -1200,7 +1276,7 @@ mod imp {
                     continue;
                 }
                 let Key::Row(item) = key else { continue };
-                match record.old_index(item) {
+                match old_position(&record.steps, item, position) {
                     None => {
                         // New in that change: growing in.
                         if !Channel::moving(self.fade_curve(), record.start, SHOWN, 0.0, 0.0).is_settled(now) {
@@ -1605,6 +1681,50 @@ mod tests {
         let mut p = (0.0, 100.0);
         assert!(!clamp_outside(&mut p, (300.0, 40.0), view, true));
         assert_eq!(p, (0.0, 100.0));
+    }
+
+    #[test]
+    fn positions_follow_the_changes() {
+        // Random splices, some putting back items another one took out: every item's
+        // place before and after, as full lookups of the lists find it.
+        let mut seed = 11_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n.max(1)
+        };
+        for round in 0..200 {
+            let len = 1 + next(80);
+            let start: Vec<glib::Object> = (0..len).map(|_| glib::Object::new::<glib::Object>()).collect();
+            let mut items = start.clone();
+            let mut steps = Vec::new();
+            let mut out: Vec<glib::Object> = Vec::new();
+            for _ in 0..1 + next(4) {
+                let position = next(items.len() + 1);
+                let removed = next(items.len() - position + 1).min(if round % 3 == 0 { 70 } else { 3 });
+                let taken: Vec<glib::Object> = items[position..position + removed].to_vec();
+                let mut added: Vec<glib::Object> = Vec::new();
+                for _ in 0..next(if round % 3 == 0 { 70 } else { 4 }) {
+                    let pool = taken.len() + out.len();
+                    let k = next(pool + 2);
+                    let o = if k < taken.len() { taken[k].clone() } else if k < pool { out[k - taken.len()].clone() } else { glib::Object::new::<glib::Object>() };
+                    if !added.contains(&o) && !items[..position].contains(&o) && !items[position + removed..].contains(&o) {
+                        added.push(o);
+                    }
+                }
+                steps.push(Step::new(&Change { position: position as u32, removed: &taken, added: &added }));
+                out.extend(taken.iter().filter(|o| !added.contains(o)).cloned());
+                out.retain(|o| !added.contains(o));
+                items.splice(position..position + removed, added);
+            }
+            for (i, o) in items.iter().enumerate() {
+                let want = start.iter().position(|s| s == o).map(|n| n as u32);
+                assert_eq!(old_position(&steps, ptr(o), i as u32), want, "round {round}, now at {i}");
+            }
+            for (i, o) in start.iter().enumerate() {
+                let want = items.iter().position(|s| s == o).map(|n| n as u32);
+                assert_eq!(new_position(&steps, ptr(o), i as u32), want, "round {round}, was at {i}");
+            }
+        }
     }
 
     #[test]

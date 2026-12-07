@@ -18,10 +18,9 @@ use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 /// One `items-changed` of the wrapped model, as the animator sees it before the list view
 /// does: the items as they were and the ones that come in.
 pub(crate) struct Change<'a> {
-    /// The items before the change (what the list view still shows).
-    pub(crate) before: &'a [glib::Object],
     pub(crate) position: u32,
-    pub(crate) removed: u32,
+    /// The items it takes out (the list view still shows them).
+    pub(crate) removed: &'a [glib::Object],
     pub(crate) added: &'a [glib::Object],
 }
 
@@ -194,9 +193,11 @@ mod imp {
                 && !self.in_hook.get()
             {
                 self.in_hook.set(true);
-                let before = self.items.borrow();
-                hook(&Change { before: &before, position, removed, added: &added });
-                drop(before);
+                let items = self.items.borrow();
+                let start = (position as usize).min(items.len());
+                let end = (start + removed as usize).min(items.len());
+                hook(&Change { position, removed: &items[start..end], added: &added });
+                drop(items);
                 self.in_hook.set(false);
             }
             let n_added = added.len() as u32;
@@ -233,11 +234,6 @@ impl ListAnimatorModel {
 
     pub(crate) fn set_hook(&self, hook: Option<ChangeHook>) {
         self.imp().hook.replace(hook);
-    }
-
-    /// The items as the list view has them (cheap: the list keeps them).
-    pub(crate) fn items(&self) -> std::cell::Ref<'_, Vec<glib::Object>> {
-        self.imp().items.borrow()
     }
 }
 
