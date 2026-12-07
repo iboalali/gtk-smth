@@ -35,6 +35,21 @@ adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }
 relm4 = { version = "0.11", features = ["gnome_50", "libadwaita", "macros"] }
 ```
 
+The [Pango fork](https://github.com/iboalali/pango) is not part of this dependency. Pango is
+a C library that GTK loads from the system when the app starts, so an app using gtk-smth
+runs on the system's Pango, and everything here works with it. The fork only makes text
+that wraps again during an animation cheaper (a card of labels growing wider with
+`SizeMode::Exact`: about 4.2 → 3.0 ms per frame in the tile benchmark); `SizeMode::Scale`
+and move-as-picture avoid that cost without it. To use the fork anyway:
+
+- **On your own machine:** start the app with `LD_LIBRARY_PATH` set to the fork's build
+  (`LD_LIBRARY_PATH=<pango clone>/build/pango ./your-app`); how to build it is in
+  [shaping-cache.md](shaping-cache.md).
+- **Shipped:** build the fork as a module of the app's Flatpak, so the app gets it and the
+  system keeps its own Pango.
+
+Every GTK app gets it once Pango itself has such a cache.
+
 ```rust
 use gtk::prelude::*;
 use gtk_smth::prelude::*;
