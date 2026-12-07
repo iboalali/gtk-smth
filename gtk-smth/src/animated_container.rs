@@ -818,8 +818,9 @@ mod imp {
         pub(super) can_drag_out: Cell<bool>,
         /// Damping ratio of the spring for children moving while a child is dragged, and
         /// for the drop: by default SwiftUI's `spring(duration: 0.4, bounce: 0.05)`
-        /// ([`Preset::Reorder`](crate::motion::Preset::Reorder)).
-        #[property(get, set = Self::set_reorder_spring_damping_ratio, minimum = 0.0, maximum = 100.0, default = 0.95, explicit_notify)]
+        /// ([`Preset::Reorder`](crate::motion::Preset::Reorder)). At least 0.01: a spring
+        /// without damping never settles.
+        #[property(get, set = Self::set_reorder_spring_damping_ratio, minimum = 0.01, maximum = 100.0, default = 0.95, explicit_notify)]
         pub(super) reorder_spring_damping_ratio: Cell<f64>,
         /// Mass of the reorder spring.
         #[property(get, set = Self::set_reorder_spring_mass, minimum = 0.001, maximum = 10000.0, default = 1.0, explicit_notify)]
@@ -862,8 +863,9 @@ mod imp {
         #[property(get, set = Self::set_accept_arrivals, default = true, explicit_notify)]
         pub(super) accept_arrivals: Cell<bool>,
         /// Damping ratio of the spring for changes from now on (springs already running
-        /// keep theirs), as in `AdwSpringParams`.
-        #[property(get, set = Self::set_spring_damping_ratio, minimum = 0.0, maximum = 100.0, default = 0.75, explicit_notify)]
+        /// keep theirs), as in `AdwSpringParams`. At least 0.01: a spring without damping
+        /// never settles.
+        #[property(get, set = Self::set_spring_damping_ratio, minimum = 0.01, maximum = 100.0, default = 0.75, explicit_notify)]
         pub(super) spring_damping_ratio: Cell<f64>,
         /// Mass of the spring for changes.
         #[property(get, set = Self::set_spring_mass, minimum = 0.001, maximum = 10000.0, default = 1.0, explicit_notify)]

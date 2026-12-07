@@ -68,10 +68,27 @@ pub struct SpringParams {
     stiffness: f64,
 }
 
+/// The range mass and stiffness are kept in: positive and finite, so a spring never
+/// moves on NaN or infinite values.
+const MIN_PART: f64 = 1e-6;
+const MAX_PART: f64 = 1e12;
+
+/// `value` within `[min, max]`; NaN is `default`.
+fn within(value: f64, min: f64, max: f64, default: f64) -> f64 {
+    if value.is_nan() { default } else { value.clamp(min, max) }
+}
+
 impl SpringParams {
     /// A spring from its damping ratio, mass and stiffness, like `AdwSpringParams`.
+    ///
+    /// Mass and stiffness are kept positive and finite and the damping ratio at 0 or
+    /// more (a NaN is 1): values that make no spring would move it on NaN or infinite
+    /// values.
     pub fn new(damping_ratio: f64, mass: f64, stiffness: f64) -> Self {
-        Self { omega0: (stiffness / mass).sqrt(), zeta: damping_ratio, mass, stiffness }
+        let zeta = within(damping_ratio, 0.0, MAX_PART, 1.0);
+        let mass = within(mass, MIN_PART, MAX_PART, 1.0);
+        let stiffness = within(stiffness, MIN_PART, MAX_PART, 1.0);
+        Self { omega0: (stiffness / mass).sqrt(), zeta, mass, stiffness }
     }
 
     /// Damping ratio, mass and stiffness, as given to [`new`](Self::new).
@@ -96,7 +113,7 @@ impl SpringParams {
 
     /// A spring described by how long it feels, like SwiftUI's
     /// `spring(duration:bounce:)`: stiffness = (2π / duration)², damping ratio =
-    /// 1 − bounce, mass 1.
+    /// 1 − bounce, mass 1. A duration of 0 or less is as short as a spring gets.
     pub fn with_duration(duration: f64, bounce: f64) -> Self {
         Self::new(1.0 - bounce, 1.0, Self::stiffness_for(duration))
     }
@@ -104,7 +121,10 @@ impl SpringParams {
     /// The stiffness [`with_duration`](Self::with_duration) uses for a duration (in
     /// seconds) at mass 1.
     pub fn stiffness_for(duration: f64) -> f64 {
-        (2.0 * std::f64::consts::PI / duration).powi(2)
+        // (The shortest is the one at the largest stiffness; NaN is that too.)
+        let shortest = 2.0 * std::f64::consts::PI / MAX_PART.sqrt();
+        let duration = within(duration, shortest, f64::MAX, shortest);
+        (2.0 * std::f64::consts::PI / duration).powi(2).min(MAX_PART)
     }
 }
 
@@ -621,6 +641,37 @@ mod tests {
             assert!(s.is_settled(3.0));
             assert!(!s.is_settled(0.05));
         }
+    }
+
+    /// Parameters that make no spring (no mass, no stiffness, no duration, NaN) are
+    /// made into one that moves on finite values and settles.
+    #[test]
+    fn params_are_positive_and_finite() {
+        let nan = f64::NAN;
+        let given = [
+            SpringParams::new(1.0, 0.0, 300.0),
+            SpringParams::new(1.0, -1.0, 300.0),
+            SpringParams::new(1.0, 1.0, 0.0),
+            SpringParams::new(1.0, 1.0, -5.0),
+            SpringParams::new(nan, 1.0, 300.0),
+            SpringParams::new(1.0, nan, f64::INFINITY),
+            SpringParams::new(-0.5, 1.0, 300.0),
+            SpringParams::with_duration(0.0, 0.0),
+            SpringParams::with_duration(-1.0, 0.0),
+            SpringParams::with_duration(nan, 0.0),
+            SpringParams::with_duration(0.3, 2.0),
+        ];
+        for p in given {
+            let (z, m, k) = p.parts();
+            assert!(z.is_finite() && z >= 0.0 && m.is_finite() && m > 0.0 && k.is_finite() && k > 0.0, "{p:?}");
+            let s = moving(p);
+            for t in [0.0, 0.01, 0.1, 1.0] {
+                assert!(s.value(t).is_finite() && s.velocity(t).is_finite(), "{p:?} at {t}");
+            }
+        }
+        assert!(SpringParams::stiffness_for(0.0).is_finite());
+        // A duration of none is as short as a spring gets: there at once.
+        assert!(moving(SpringParams::with_duration(0.0, 0.0)).is_settled(0.1));
     }
 
     #[test]

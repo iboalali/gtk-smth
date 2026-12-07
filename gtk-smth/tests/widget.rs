@@ -1842,6 +1842,16 @@ fn container_timed_curve() {
     window.destroy();
 }
 
+/// The springs' damping ratios can't be 0: such a spring never settles, and the frame
+/// clock would run for ever.
+fn damping_ratios_are_positive() {
+    let container = AnimatedContainer::new();
+    for name in ["spring-damping-ratio", "reorder-spring-damping-ratio"] {
+        let pspec = container.find_property(name).unwrap().downcast::<glib::ParamSpecDouble>().unwrap();
+        assert!(pspec.minimum() > 0.0, "{name}: minimum {}", pspec.minimum());
+    }
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the widget tests");
@@ -1855,7 +1865,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 25] = [
+    let tests: [(&str, fn()); 26] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -1881,6 +1891,7 @@ fn main() {
         ("container_slow_frame_does_not_jump", container_slow_frame_does_not_jump),
         ("container_timed_curve", container_timed_curve),
         ("sticky_section_headers", sticky_section_headers),
+        ("damping_ratios_are_positive", damping_ratios_are_positive),
     ];
     for (name, test) in tests {
         let mut complaints = gtk_complaints(test);
