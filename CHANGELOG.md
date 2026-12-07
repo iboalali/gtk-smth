@@ -59,6 +59,7 @@ bumps the patch version.
 ### Faster
 
 - Shared elements: a content with a CSS `filter` (a color matrix node) or a scaled texture (a texture scale node) is compared by value, so its picture is kept when the widget is styled again instead of being taken anew.
+- `AnimatedContainer`: `set_order` and a bound model's splice that moves children (a shuffle or a sort) reorder in one pass instead of one move per child: 2000 children in about 2-3 ms instead of 52-54 ms, 500 in 0.3-0.4 ms instead of 2.8-3.0 ms.
 
 ## 0.2.0 — 2026-12-06
 

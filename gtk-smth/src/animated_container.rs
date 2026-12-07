@@ -4256,33 +4256,58 @@ mod imp {
             let new: Vec<glib::Object> = (0..added).filter_map(|k| model.item(position as u32 + k)).collect();
             self.batch.set(Some(false));
 
-            // Pair each re-added model item with a removed child showing it.
+            // Pair each re-added model item with a removed child showing it (the first
+            // place it is re-added at).
             let mut moved: Vec<Option<AnimatedContainerItem>> = vec![None; new.len()];
-            let removed_items: Vec<AnimatedContainerItem> = {
+            let mut kept: std::collections::HashMap<AnimatedContainerItem, usize> = std::collections::HashMap::new();
+            let (start, removed_items): (usize, Vec<AnimatedContainerItem>) = {
+                let mut places: std::collections::HashMap<&glib::Object, std::collections::VecDeque<usize>> = std::collections::HashMap::new();
+                for (k, object) in new.iter().enumerate() {
+                    places.entry(object).or_default().push_back(k);
+                }
                 let slots = self.slots.borrow();
                 let range = position.min(slots.len())..(position + removed as usize).min(slots.len());
                 for slot in &slots[range.clone()] {
                     let Some(mi) = slot.model_item.as_ref() else { continue };
-                    if let Some(k) = (0..new.len()).find(|&k| moved[k].is_none() && &new[k] == mi) {
+                    if let Some(k) = places.get_mut(mi).and_then(|p| p.pop_front()) {
                         moved[k] = Some(slot.item.clone());
+                        kept.insert(slot.item.clone(), k);
                     }
                 }
-                slots[range].iter().map(|s| s.item.clone()).collect()
+                (range.start, slots[range].iter().map(|s| s.item.clone()).collect())
             };
-            for item in removed_items.iter().filter(|i| !moved.contains(&Some((*i).clone()))) {
-                if let Some(index) = self.index_of(item.upcast_ref()) {
+            // (Front to back: each one is where the ones kept before it leave it.)
+            let mut at = start;
+            for item in &removed_items {
+                if kept.contains_key(item) {
+                    at += 1;
+                    continue;
+                }
+                let index = if self.slots.borrow().get(at).is_some_and(|s| &s.item == item) { Some(at) } else { self.index_of(item.upcast_ref()) };
+                if let Some(index) = index {
                     self.remove_index(index);
+                }
+            }
+            // The children kept are in the order they are re-added in, in one pass; the
+            // new ones go in between them.
+            if !kept.is_empty() {
+                let mut order: Vec<usize> = (0..self.slots.borrow().len()).collect();
+                let places: Vec<(usize, usize)> = self.slots.borrow().iter().enumerate().skip(start).filter_map(|(n, s)| Some((*kept.get(&s.item)?, n))).collect();
+                let mut by_k = places.clone();
+                by_k.sort_unstable();
+                for ((_, place), (_, n)) in places.iter().zip(&by_k) {
+                    order[*place] = *n;
+                }
+                if order.iter().enumerate().any(|(k, &n)| k != n) {
+                    self.reorder_slots(&order);
                 }
             }
 
             for (k, object) in new.iter().enumerate() {
-                let at = position + k;
-                if let Some(item) = &moved[k] {
-                    if let Some(from) = self.index_of(item.upcast_ref()) {
-                        self.move_index(from, at);
-                    }
+                if moved[k].is_some() {
                     continue;
                 }
+                let at = position + k;
                 let recent = {
                     let mut recent = self.recent.borrow_mut();
                     recent.iter().position(|r| &r.model_item == object).map(|n| recent.remove(n))
@@ -4446,17 +4471,25 @@ mod imp {
             if order.iter().enumerate().all(|(k, &n)| k == n) {
                 return;
             }
-            {
+            self.reorder_slots(&order);
+        }
+
+        /// Put the slots in `order` (their indices now, each once) in one pass. GTK's
+        /// sibling order (focus order) follows, like `gtk_flow_box_reorder_foreach`.
+        pub(super) fn reorder_slots(&self, order: &[usize]) {
+            let items: Vec<AnimatedContainerItem> = {
                 let mut slots = self.slots.borrow_mut();
                 let mut old: Vec<Option<Slot>> = slots.drain(..).map(Some).collect();
                 *slots = order.iter().filter_map(|&n| old[n].take()).collect();
-            }
-            // GTK's sibling order (focus order) follows, like `gtk_flow_box_reorder_foreach`.
+                slots.iter().map(|s| s.item.clone()).collect()
+            };
             let obj = self.obj();
             let mut previous: Option<&AnimatedContainerItem> = None;
-            for &n in &order {
-                items[n].insert_after(&*obj, previous);
-                previous = Some(&items[n]);
+            for item in &items {
+                if item.prev_sibling().as_ref() != previous.map(|p| p.upcast_ref::<gtk::Widget>()) {
+                    item.insert_after(&*obj, previous);
+                }
+                previous = Some(item);
             }
             self.content_changed();
         }
@@ -5032,10 +5065,32 @@ impl AnimatedContainer {
         if self.imp().bound() || self.imp().sort.borrow().is_some() {
             return;
         }
-        for (to, widget) in order.into_iter().enumerate() {
-            if let Some(from) = self.imp().index_of(widget) {
-                self.imp().move_index(from, to);
+        let imp = self.imp();
+        let order: Vec<&gtk::Widget> = order.into_iter().collect();
+        // Every one a child, once: in one pass, the rest after them as they were.
+        let index: std::collections::HashMap<gtk::Widget, usize> = imp.slots.borrow().iter().enumerate().flat_map(|(n, s)| [(s.widget.clone(), n), (s.item.clone().upcast(), n)]).collect();
+        let n_slots = imp.slots.borrow().len();
+        let mut seen = vec![false; n_slots];
+        let mut placed: Vec<usize> = Vec::with_capacity(order.len());
+        for widget in &order {
+            match index.get(*widget) {
+                Some(&n) if !seen[n] => {
+                    seen[n] = true;
+                    placed.push(n);
+                }
+                _ => {
+                    for (to, widget) in order.iter().enumerate() {
+                        if let Some(from) = imp.index_of(widget) {
+                            imp.move_index(from, to);
+                        }
+                    }
+                    return;
+                }
             }
+        }
+        placed.extend((0..n_slots).filter(|&n| !seen[n]));
+        if placed.iter().enumerate().any(|(k, &n)| k != n) {
+            imp.reorder_slots(&placed);
         }
     }
 
