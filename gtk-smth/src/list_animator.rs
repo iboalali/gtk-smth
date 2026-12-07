@@ -155,6 +155,9 @@ impl Anim {
 /// A picture of a row whose item went away or out of view, drawn above the list.
 struct Ghost {
     key: Key,
+    /// The item it was a row of: the key is its address, which a new item may get once
+    /// this one is freed (that one is another item, which doesn't take the ghost over).
+    item: glib::WeakRef<glib::Object>,
     /// A texture of the row (drawn once, so a fading picture costs one textured quad).
     image: gdk::Paintable,
     /// Where it was, in list coordinates, at scroll position `scroll`.
@@ -926,7 +929,7 @@ mod imp {
         /// Carry on from a ghost: its row is back. Returns where the ghost is drawn.
         fn take_ghost(&self, key: Key) -> Option<(Rect, Channel)> {
             let mut ghosts = self.ghosts.borrow_mut();
-            let n = ghosts.iter().position(|g| g.key == key)?;
+            let n = ghosts.iter().position(|g| g.key == key && g.item.upgrade().is_some())?;
             let ghost = ghosts.remove(n);
             let scroll = self.list.borrow().as_ref().map(scroll_of).unwrap_or_default();
             Some((ghost.drawn(self.now(), scroll), ghost.shown))
@@ -1007,6 +1010,11 @@ mod imp {
             self.generation.set(generation);
             let now = self.now();
             let before = Rc::new(before);
+            // (Every row captured shows an item that was in the model before.)
+            let item_of = |key: Key| {
+                let (Key::Row(p) | Key::Header(p)) = key;
+                before.iter().find(|o| ptr(o) == p).map(|o| o.downgrade()).unwrap_or_default()
+            };
             let lattice_before = {
                 let points: Vec<(u32, Rect)> =
                     rows.iter().filter(|(k, _)| matches!(k, Key::Row(_))).map(|(_, (r, i, _))| (*i, *r)).collect();
@@ -1083,9 +1091,10 @@ mod imp {
                 let mut ghosts = self.ghosts.borrow_mut();
                 for (key, rect, image) in crossfaded {
                     let image = to_texture(&image, rect.w, rect.h, 1.0, list).unwrap_or(image);
-                    ghosts.retain(|g| g.key != key);
+                    ghosts.retain(|g| g.key != key || g.item.upgrade().is_none());
                     ghosts.push(Ghost {
                         key,
+                        item: item_of(key),
                         image,
                         rect,
                         scroll,
@@ -1110,9 +1119,10 @@ mod imp {
                     let Some(image) = image else { continue };
                     let image = to_texture(&image, rect.w, rect.h, 1.0, list).unwrap_or(image);
                     self.anims.borrow_mut().remove(&key);
-                    ghosts.retain(|g| g.key != key);
+                    ghosts.retain(|g| g.key != key || g.item.upgrade().is_none());
                     let mut ghost = Ghost {
                         key,
+                        item: item_of(key),
                         image,
                         rect,
                         scroll,
