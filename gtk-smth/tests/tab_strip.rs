@@ -627,6 +627,62 @@ fn right_to_left() {
     s.window.destroy();
 }
 
+/// The attention marks shown, by where they are on screen: (at the left edge, at the
+/// right edge).
+fn edge_marks_on_screen(s: &Strip) -> (bool, bool) {
+    let area = s.container.visible_area();
+    let middle = area.x + area.w / 2.0;
+    let (mut left, mut right) = (false, false);
+    let mut child = s.container.first_child();
+    while let Some(c) = child {
+        if let Some(r) = c.downcast_ref::<gtk::Revealer>().filter(|r| r.has_css_class("attention") && r.reveals_child()) {
+            let b = r.compute_bounds(&s.container).unwrap();
+            if ((b.x() + b.width() / 2.0) as f64) < middle {
+                left = true;
+            } else {
+                right = true;
+            }
+        }
+        child = c.next_sibling();
+    }
+    (left, right)
+}
+
+/// Right to left, the mark shows at the edge the tab is beyond on screen.
+fn right_to_left_attention() {
+    let s = strip(14, 500);
+    s.container.set_direction(gtk::TextDirection::Rtl);
+    s.settle();
+    let adjustment = s.scrolled.hadjustment();
+    let mut checked = 0;
+    for value in [0.0, adjustment.upper() - adjustment.page_size()] {
+        adjustment.set_value(value);
+        iterate(30);
+        let area = s.container.visible_area();
+        for title in ["0", "13"] {
+            let tab = s.tab(title);
+            let r = s.rect(&tab);
+            let centre = r.x + r.w / 2.0;
+            let want = if centre <= area.x {
+                (true, false)
+            } else if centre >= area.x + area.w {
+                (false, true)
+            } else {
+                continue;
+            };
+            tab.set_needs_attention(true);
+            wait_for("a mark", || edge_marks_on_screen(&s) != (false, false));
+            iterate(30);
+            assert_eq!(edge_marks_on_screen(&s), want, "tab {title} at {centre}, the view shows {area:?}");
+            tab.set_needs_attention(false);
+            wait_for("no mark", || edge_marks_on_screen(&s) == (false, false));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2, "both ends were out of sight once");
+    s.window.destroy();
+}
+
 fn swapping_layouts_and_selectable() {
     let s = strip(4, 900);
     let controllers = |c: &AnimatedContainer| c.observe_controllers().n_items();
@@ -931,7 +987,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 16] = [
+    let tests: [(&str, fn()); 17] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -943,6 +999,7 @@ fn main() {
         ("groups", groups),
         ("selection_passes_on_and_scrolls", selection_passes_on_and_scrolls),
         ("right_to_left", right_to_left),
+        ("right_to_left_attention", right_to_left_attention),
         ("swapping_layouts_and_selectable", swapping_layouts_and_selectable),
         ("timing_like_libadwaita", timing_like_libadwaita),
         ("drop_from_outside", drop_from_outside),
