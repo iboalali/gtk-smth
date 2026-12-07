@@ -1449,9 +1449,21 @@ mod imp {
             self.parent_focus(direction)
         }
 
+        fn map(&self) {
+            self.parent_map();
+            // Hidden while it waited to snap (or snapped): it settles on a child now.
+            let mut snap = self.snap.borrow_mut();
+            if snap.watched.is_some() {
+                self.schedule_snap(&mut snap);
+            }
+        }
+
         fn unmap(&self) {
             self.stop_autoscroll();
             self.land_flights();
+            // Nothing scrolls a view that isn't shown; it may snap again once it is.
+            self.stop_scroll_animation();
+            self.stop_snapping();
             self.parent_unmap();
         }
 
@@ -3293,7 +3305,7 @@ mod imp {
                         #[upgrade_or]
                         glib::Propagation::Proceed,
                         move |_, event| {
-                            obj.imp().snap_press(event.event_type());
+                            obj.imp().snap_press(event);
                             glib::Propagation::Proceed
                         }
                     ));
@@ -3303,10 +3315,25 @@ mod imp {
             }
         }
 
-        /// A button or finger went down or up on the scrolled window.
-        fn snap_press(&self, kind: gdk::EventType) {
+        /// A button or finger went down or up on the scrolled window. (A release that
+        /// never comes, because a grab took the pointer, isn't waited for: a grab broken,
+        /// or the pointer moving with no button down, ends the hold.)
+        fn snap_press(&self, event: &gdk::Event) {
             let mut snap = self.snap.borrow_mut();
-            match kind {
+            let buttons = gdk::ModifierType::BUTTON1_MASK
+                | gdk::ModifierType::BUTTON2_MASK
+                | gdk::ModifierType::BUTTON3_MASK
+                | gdk::ModifierType::BUTTON4_MASK
+                | gdk::ModifierType::BUTTON5_MASK;
+            match event.event_type() {
+                gdk::EventType::GrabBroken if snap.pressed > 0 => {
+                    snap.pressed = 0;
+                    self.schedule_snap(&mut snap);
+                }
+                gdk::EventType::MotionNotify if snap.pressed > 0 && !event.modifier_state().intersects(buttons) => {
+                    snap.pressed = 0;
+                    self.schedule_snap(&mut snap);
+                }
                 gdk::EventType::ButtonPress | gdk::EventType::TouchBegin => {
                     snap.pressed += 1;
                     // The user takes hold: stop settling, and don't start while held.
@@ -3325,6 +3352,20 @@ mod imp {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        /// Stop waiting to snap and settling (the view goes out of sight): no press is
+        /// held any more either.
+        fn stop_snapping(&self) {
+            let mut snap = self.snap.borrow_mut();
+            snap.pressed = 0;
+            snap.setting = None;
+            if let Some(id) = snap.timeout.take() {
+                id.remove();
+            }
+            if let Some((_, tick)) = snap.anim.take() {
+                tick.remove();
             }
         }
 
@@ -3403,17 +3444,27 @@ mod imp {
             }
             let (_, mass, stiffness) = self.params().parts();
             let mut spring = Spring::at_rest(adjustment.value());
-            let start = std::time::Instant::now();
             spring.retarget(SpringParams::new(1.0, mass, stiffness), 0.0, target);
-            let tick = self.obj().add_tick_callback(move |obj, _| {
+            // On frame time, as every animation of the container (a slow first frame
+            // doesn't skip the start).
+            let clock = RefCell::new(AnimationClock::new());
+            clock.borrow_mut().started();
+            let tick = self.obj().add_tick_callback(move |obj, frame_clock| {
                 let imp = obj.imp();
-                let t = start.elapsed().as_secs_f64() * imp.time_scale.get();
+                let t = {
+                    let mut clock = clock.borrow_mut();
+                    clock.set_time_scale(imp.time_scale.get());
+                    clock.tick(frame_clock)
+                };
                 let Some(adjustment) = imp.snap.borrow().watched.as_ref().map(|(a, _)| a.clone()) else {
                     imp.snap.borrow_mut().anim = None;
                     return glib::ControlFlow::Break;
                 };
                 let done = spring.is_settled(t);
+                // (What the adjustment will hold: one that got shorter on the way doesn't
+                // look like the user scrolling.)
                 let value = if done { spring.target() } else { spring.value(t) };
+                let value = value.clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower()));
                 imp.snap.borrow_mut().setting = Some(value);
                 adjustment.set_value(value);
                 if done {

@@ -1508,6 +1508,28 @@ fn panes_become_a_snapping_row_when_narrow() {
         let v = scrolled.hadjustment().value();
         starts.iter().any(|s| (v - s).abs() < 1.5 || (v - (s + PADDING)).abs() < 1.5)
     });
+    // Hidden while it would snap (or snaps): it doesn't scroll the hidden view.
+    let between = rects[1].unwrap().x * 0.8;
+    scrolled.hadjustment().set_value(between);
+    scrolled.set_visible(false);
+    iterate(600);
+    assert_eq!(scrolled.hadjustment().value(), between, "no snapping while hidden");
+    scrolled.set_visible(true);
+    wait_for("snapping once shown", || {
+        let v = scrolled.hadjustment().value();
+        starts.iter().any(|s| (v - s).abs() < 1.5 || (v - (s + PADDING)).abs() < 1.5)
+    });
+    scrolled.hadjustment().set_value(between);
+    wait_for("snapping under way", || {
+        iterate(10);
+        let v = scrolled.hadjustment().value();
+        (v - between).abs() > 2.0
+    });
+    scrolled.set_visible(false);
+    let held = scrolled.hadjustment().value();
+    iterate(400);
+    assert_eq!(scrolled.hadjustment().value(), held, "stopped when hidden");
+    scrolled.set_visible(true);
     // Wide again: side by side.
     scrolled.set_width_request(1200);
     wait_for("side by side", || !panes.narrow() && !layout.is_animating());
