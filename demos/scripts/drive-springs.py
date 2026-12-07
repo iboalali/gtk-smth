@@ -4,7 +4,7 @@
 # (org.gnome.Mutter.RemoteDesktop), which libadwaita's navigation view takes for its
 # swipe-back gesture. The tour (SMTH_SPRINGS_TOUR) has no pointer; this is the check
 # that a box of a canvas (TransitionLayer::register_bounds) closes with a swipe and
-# follows the fingers. Run it inside the headless session (see demos/README.md):
+# follows the fingers. Run it inside the headless session (see demos/testing.md):
 #
 #   drive-springs.py target/release/springs
 #

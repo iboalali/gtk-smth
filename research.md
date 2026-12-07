@@ -537,7 +537,7 @@ scrolling the focus into view, autoscroll), can size by what the scrolling view 
 for snapping, answer keyboard navigation and the accessible roles, and turn tile features
 (selection, rubber band, reordering, spans, positions in a set) on or off. `PaneLayout` and
 the demo's ring are the proof that it isn't only for tiles. The interface, the built-in
-layouts and how to move existing code over are in the [prototype README](demos/README.md).
+layouts and how to move existing code over are in the [container guide](docs/animated-container.md).
 
 **Tab strip** (2026-12-03): `TabStripLayout`, a row of tabs like libadwaita's `AdwTabBar`
 (its behaviour read from libadwaita 1.9's source, not its code), as a test of the layout

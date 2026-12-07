@@ -4,7 +4,7 @@
 # (org.gnome.Mutter.RemoteDesktop), which libadwaita's navigation view takes for its
 # swipe-back gesture. The tour (SMTH_MAIL) has no pointer; this is the check that a
 # container transform closes with a swipe. Run it inside the headless session (see
-# demos/README.md):
+# demos/testing.md):
 #
 #   drive-mail.py target/release/mail
 #

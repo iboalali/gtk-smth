@@ -688,4 +688,4 @@ The first version as a library. Until now everything lived in one research crate
 - The scripting hooks (`script_*`, `child_at_slot`, `n_fading`, `avg_snapshot_ms`) are
   hidden from the docs and not covered by versioning; they stay for the demos and tests.
 
-The full old → new table is in [demos/README.md](demos/README.md#moving-to-the-library-010).
+The full old → new table is in [docs/animated-container.md](docs/animated-container.md#moving-to-the-library-010).

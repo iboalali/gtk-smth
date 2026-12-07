@@ -1,0 +1,218 @@
+# Scripted runs and tests
+
+The environment variables that turn the demos into benchmarks, recorded tours and checks,
+how they run in a headless GNOME Shell, the scripts that drive them with real input, and
+what the test suites cover. How to build and start the demos: [README.md](README.md).
+
+## Variables
+
+| Variable | Effect |
+|---|---|
+| `SMTH_BENCH=<seconds>` | Adds 20 cards (34 in total), then every 120 ms shuffles, resizes a card, or changes the column count or layout, so most changes land mid-animation. Prints the frame stats, the CPU time per frame by phase (update, layout, paint, and paint split into snapshot and rendering) and the frames presented (how many, the rate on screen, the refreshes without a new frame), and quits. `tiles-prototype` also prints the time spent snapshotting the cards per frame and how many moving cards were drawn from cached images (software rendering). |
+| `SMTH_RENDER_PROFILE=1` | With `SMTH_BENCH` in the tile demos and `mail` (or `SMTH_OPEN_BENCH` in `long-list` and `springs`, a few frames of each opening while the page is on its way): keeps a few frames' render nodes and, at the end, draws them again with Cairo, printing the whole frame's time and what each render node type costs (the time saved when it is left out). |
+| `SMTH_SOFTWARE_EFFECTS=light` | In the demos with shared elements: the layer draws the container transform's scrim and shadow the lighter way with software rendering (`TransitionLayer:software-effects`); `full`, the default, is the full look. `springs`' `SMTH_OPEN_BENCH_AB=1` measures both in turn in one run. |
+| `SMTH_RASTER_CACHE=0` | With software rendering, draw moving children live instead of from cached images (`AnimatedContainer`), to compare. |
+| `SMTH_DRAG=1` | Drags the first card along a path across the grid for 2.4 s, drops it, prints the stats and quits. |
+| `SMTH_SHOWCASE=<file.mp4>` | Records a scripted ~13 s run (shuffle, resize, column changes, List, Masonry, Featured, back to Grid, drag and drop) into a video and quits; needs `ffmpeg`. Every painted frame is rendered inside the app onto a 60 fps timeline, so the video plays at real speed. Recording costs frame time: judge motion from the video and speed from `SMTH_BENCH`. |
+| `SMTH_CAPTURE=<dir>` | With a bench or drag run, saves a few mid-animation frames as PNGs. |
+| `SMTH_FEATURES=<file.mp4>` | `tiles-prototype`: records the container features (removal and Undo mid-fade, hiding and showing mid-animation, keyboard reordering, scrolling a focused card into view, right to left), then switches to the unscrolled window and prints the measured sizes. With `SMTH_CAPTURE`, saves PNGs of each step. The relm4 showcase also removes two cards and moves one with the keyboard at the end, then selects with a rubber band and Ctrl+click, shuffles and removes the selected. |
+| `SMTH_SELECTION=<file.mp4>` | `tiles-prototype`: records selection (Ctrl and Shift clicks, rubber bands with and without Shift, the selection riding along through a shuffle, a drag and keyboard reordering, keyboard selection, Ctrl+A, removing a selected card and Undo, right to left, a rubber band that autoscrolls). With `SMTH_CAPTURE`, saves PNGs of each step. |
+| `SMTH_FLOWBOX=<file.mp4>` | `tiles-prototype`: records what came from `GtkFlowBox`: filtering (and turning around mid-fade), sorting by number and size and back, homogeneous Masonry, spacing, children per line, a drag to reorder that autoscrolls and is cancelled with Escape. With `SMTH_CAPTURE`, saves PNGs of each step. The `tiles-model` and `tiles-relm4` scripted runs also filter, sort, and change homogeneous and spacing. |
+| `SMTH_LAYOUTS=<file.mp4>` | `tiles-prototype`: swaps the container through every layout in the drop-down (Flow and the ring included), selecting three cards in turn on the ring so it turns (once mid-turn), and prints each layout's roles and features. With `SMTH_CAPTURE`, saves each swap mid-animation and settled. |
+| `SMTH_PANES=<file.mp4>` | `panes`: opens and closes panes, reorders one, squeezes the view into the row, scrolls to a focused pane, lets go between two (it snaps), swaps to Grid and back and widens again, printing the boxes and the scroll position after each step. With `SMTH_CAPTURE`, saves PNGs of each step. |
+| `SMTH_SPRINGS=<file.mp4>` | `springs`: clicks (the second one mid-flight), zooms in and back out mid-flight, sends the boxes while zoomed out, printing box 1's position and velocity around each retarget, and quits. With `SMTH_CAPTURE`, saves PNGs. `SMTH_SPRINGS=-` runs it without a video: the recorder writes an idle stretch's frames in one go when drawing resumes, which stalls the frame clock for a moment, so take PNGs from a run without it. |
+| `SMTH_CURVES=<file.mp4>` | `springs`: the curves page; plays every curve, sends the emphasized one back at about 40 % of its time, prints the linear curve's progress after the first frames (the time that counted) and value and speed around the retarget, and quits. `-` for no video; `SMTH_CAPTURE` saves PNGs. |
+| `SMTH_REDUCED_MOTION=1` | Asks GTK for reduced motion first (GTK ≥ 4.20): in `springs` everything jumps; in the tile demos and `long-list` the container and the list animator crossfade instead of moving. |
+| `SMTH_TIMED=<ms>[,<easing>]` | The tile demos (`AnimatedContainer`) and `long-list` (`ListAnimator`) run on a timed curve instead of their springs; the easing is a preset's label in lower case with dashes (`emphasized`, the default, `standard`, `standard-decelerate`, `ease-in-out`, ...). |
+| `SMTH_SLOW_FIRST_FRAME=<ms>` | The first frame of each animation sleeps that long after painting (`springs`, the tile demos, `long-list`), like a frame that builds many widgets; `SMTH_PACING_GUARD=0` turns the frame-pacing guard off to see the jump it prevents. Not for benchmarks. |
+| `SMTH_BOARD=<file.mp4>` | `board`: moves a card on by its button (checks that it flies, starts where it was, is drawn by the layer and lands), one with Ctrl+→ (focus follows), one on mid-flight into the next column (no jump), one out of a scrolled column, drags one down its column (the container's own drag), drags one out of Doing (`drag-out`: it leaves, no picture is left) into To do (`begin_drop`, `drop_motion`, `finish_drop`, as the drop target does; it settles from where it is let go and gets the right position in the set), drags one out and cancels (it flies back from where it was let go, and is back where it was), with Scale on moves one into the narrow column (laid out at its final width while it flies), and drags one into a second window, printing `check ...: ok` lines and `checks: N ok, M failed` (exit status 1 if one failed). `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs; works with `SMTH_BOARD_MODEL`, `SMTH_RTL`, `SMTH_REDUCED_MOTION` and `SMTH_TIMED`. |
+| `SMTH_GALLERY=<file.mp4>` | `gallery`: opens a photo (checks that every shared element flies, that the photo's progress is the page's and its box in step with the page in every frame, that it is drawn by the layer and not in place, grows all the way and ends in the large photo's box), goes back, turns around mid-flight (libadwaita's page jumps there, the photo doesn't), opens one that loads slowly (held at the tile, then catches up), and opens the last tile of the scrolled grid; for every step it checks on every painted frame that the photo was drawn exactly once (never missing, never twice). With `SMTH_GALLERY_STACK=1` it runs on the stack (the photo starts in its tile's box) and also drags the photo down and lets go early (it follows the drag, then runs back to the detail page), then drags it far (it closes). Prints `check ...: ok` lines and `checks: N ok, M failed` (exit status 1 if one failed). `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs; works with `SMTH_RTL` and `SMTH_REDUCED_MOTION` (the checks of the path are left out then; on the navigation view nothing flies then, the pages crossfade). |
+| `SMTH_MAIL=<file.mp4>` | `mail`: opens a message (checks in every frame that one container transform is drawn by the layer, that it is as far open as the page is in, that neither end draws itself in place meanwhile, that it starts in the row's box and ends in the page's), goes back, turns around mid-way (the look goes on from where it was at its speed, no jump), opens the editor out of the Compose button and closes it, and opens a row far down the scrolled list. With `SMTH_MAIL_EXPLICIT=1` the same on the app's own transitions. Prints `check ...: ok` lines and `checks: N ok, M failed` (exit status 1 if one failed). `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs; works with `SMTH_RTL` and `SMTH_REDUCED_MOTION` (the checks of the way are left out then: on the navigation view nothing flies, the pages crossfade; the app's own transitions crossfade in place). |
+| `SMTH_MAIL_PROBE=1` | `mail`, for [scripts/drive-mail.py](scripts/drive-mail.py): maximized, opens a message, prints `probe: ready`, then checks every frame of each navigation transition it sees and prints how it ended. |
+| `SMTH_BENCH=<seconds>` (`mail`) | Opens and closes a message every 700 ms for that long, prints the CPU time per frame (by phase) and how many pictures were taken and used, and quits. `SMTH_MAIL_SHARED=0` is the same navigation without shared elements, `SMTH_MAIL_FADE=in\|out\|cross\|through` sets the fade mode, `SMTH_MAIL_PICTURE=always\|never` the picture policy, `SMTH_MAIL_PLAIN=1` leaves out the scrim and the shadow (`scrim` or `shadow`: only that one). |
+| `SMTH_GALLERY_DIALOG=<file.mp4>` (`gallery`) | The details dialog's tour (`-` for no video): a photo opens into the dialog from its tile and closes back into it, is closed while it opens (it turns around), and opens from the photo's page; every frame checked (drawn by the window's hook above the dialog, in step with the dialog's sheet, never missing, never twice), and the focus back where it was. `checks: N ok, M failed`, exit status 1 on a failure. Works with `SMTH_DIALOG=floating\|sheet\|alert`, `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` (nothing flies) and `GSK_RENDERER=cairo`. |
+| `SMTH_GALLERY_DIALOG_PROBE=1` | `gallery`, for [scripts/drive-dialog.py](scripts/drive-dialog.py): maximized, opens photo 4's details from the grid and prints `probe: ready close=X,Y photo=X,Y` when the dialog is open (with a bottom sheet, its drag handle shown, so the mouse can swipe it), `probe: pointer X,Y` as the pointer moves, checks every frame of each opening and closing (`check dialog: ...`) and prints how it ended (`probe: finished committed=... open=...`); it opens the dialog again after it has closed. |
+| `SMTH_DIALOG_BENCH=<seconds>` (`gallery`) | Opens photo 7's details from the grid and closes them every 700 ms, prints the CPU per frame of the frames in which the dialog moves. `SMTH_GALLERY_ELEMENTS=0`: the same dialog with nothing shared. `SMTH_DIALOG_METER=1` splits the window's content's snapshot from the rest. |
+| `SMTH_GALLERY_PROBE=1` | `gallery`, for [scripts/drive-gallery.py](scripts/drive-gallery.py): maximized, opens a photo, prints `probe: ready`, then checks every frame of each navigation transition it sees (`check swipe: ...`) and prints how it ended (`probe: finished committed=... on_detail=...`). |
+| `SMTH_BENCH=<seconds>` (`gallery`) | Opens and closes a photo every 700 ms for that long, prints the CPU time per frame (by phase) and the large photo's layouts per frame, and quits. `SMTH_GALLERY_ELEMENTS=<0..5>` sets how many of the five elements are shared (0: the same page switch without shared elements), `SMTH_GALLERY_PICTURE=always` flies them as pictures and `never` live (the default, `auto`: live, and text from a picture when one is there; the line printed says how many pictures were taken and how many frames drew from one that was there), `SMTH_GALLERY_RESIZE=clip` clips instead of scaling. The frames per second it prints count the pauses between two switches as dropped frames: compare the CPU time. |
+| `SMTH_BOARD_MODEL=1` | `board`: each column bound to a `GListStore`. |
+| `SMTH_BOARD_PROBE=1` | `board`: maximized, printing `probe:` lines with every card's place (window coordinates), the pointer, and the drag and drop's events (`drag-begin`, `drop-enter`, `drop column … taken`, `cancel`, `put-back … flying`), for driving it with real input from outside, such as a headless GNOME Shell's remote desktop pointer (see below); with `SMTH_CAPTURE` it saves frames after a cancel. |
+| `SMTH_BENCH=<seconds>` (`expensive`) | Switches the columns every 700 ms for that long, prints the frame stats (with the CPU per phase and the frames presented), the document layouts and measures per frame, and quits. `SMTH_SIZE_MODE=exact\|text\|clip\|scale\|picture\|documents` picks the mode (default exact), `SMTH_LABELS=<n>` the labels per document (default 150). |
+| `SMTH_TABS_PROBE=1` | `tabs`: the first window maximized, printing `probe:` lines with its tabs' places (window coordinates), the pointer, every window's tab count and the drag and drop's start and end (`drag-out`, `drag-begin`, `cancel` with `on nothing`, `dnd-finished` with `not taken` and `on nothing`, `put-back` with the window coordinates it flies back from, `tear-off`), for driving it with real input from outside, as `SMTH_BOARD_PROBE` does for `board`. `SMTH_TABS_PROBE=2` also opens a second window over the first, which reports the pointer as `pointer2` (`drag-pointer2` during a drag and drop). |
+| `SMTH_TABS_MODEL=1` | `tabs`: every window's strip is bound to a `GListStore`; with `SMTH_TABS` the tour runs on it (the group steps are skipped). |
+| `SMTH_TABS=<file.mp4>` | `tabs`: opens tabs until the strip scrolls, selects the last (it scrolls there), closes two with the pointer held over the strip (widths held) and lets go, pins one, groups two and collapses the group, drags a tab past the group and moves one with the keyboard, scrolls with the pinned tab staying put, marks a tab out of view as needing attention, opens a second window and drags a tab into it (live placeholder) and another one past it, drags a tab out of the first window (the strip scrolls back by half a tab and holds the widths) and cancels (it flies back from where it was let go, and is in view), printing the order, the widths and the scroll position after each step, `check ...: ok` lines and `checks: N ok, M failed` (exit status 1 if one failed). `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs of each step. |
+| `SMTH_A11Y_CYCLE=<seconds>` | `panes`: the next layout every few seconds (Panes, Grid, List, ...), for watching the roles change in an AT-SPI client. |
+| `SMTH_SELECTION_MODE=none\|single\|browse\|multiple` | `tiles-prototype`: start in that selection mode (default multiple). |
+| `SMTH_FEATURES=<file.mp4>` (`tiles-model`) | Selects three cards, then shuffles and sorts (one `splice`), moves the first card to the end (remove + insert), reorders with the keyboard and by dragging, inserts, removes the selected and widens a card through its object; after each step checks that the container matches the store (`check ...: ok`). |
+| `SMTH_BENCH=<seconds>` (`long-list`) | Scrolls up and down continuously (10 px per frame over 6000 px) while inserting, removing, filtering, sorting and shuffling every 150 ms; prints the frame stats (with the CPU per phase and the frames presented) and quits. `SMTH_ANIMATE=0` runs it on the stock list view (no animator in the widget tree), `SMTH_GRID=1` on a grid view, `SMTH_ITEMS=<n>` with another size. |
+| `SMTH_DEMO=<file.mp4>` (`long-list`) | Records a tour (insert, remove, move, filter, sort, shuffle, sections, live changes while scrolling, grid view, removal and reflow in the grid) and prints, two frames after each step, whether rows move and how many pictures of gone rows fade. `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs mid-animation. |
+| `SMTH_COLUMNS_TOUR=<file.mp4>` (`columns`) | Opens a file and closes it into its cell, then with the view sorted by a header, scrolled away, scrolled away in the middle of the way back, the file removed, and `Resolve::Reveal`; every step checked on every painted frame (from and into the cell, or over the edge of the rows below the header and cut off there; drawn once; no jump), and the focus back in the view. `checks: N ok, M failed`, exit status 1 if any failed. Works with `GSK_RENDERER=cairo`, `SMTH_RTL=1`, `SMTH_COLUMNS_OPEN=bounds`, `SMTH_REDUCED_MOTION=1` and `SMTH_ANIMATIONS=0`. `SMTH_OPEN_BENCH=<seconds>` opens and closes a file every 700 ms and prints the CPU per frame while the page is on its way; `SMTH_COLUMNS_SHARED=0` is the same without shared elements. |
+| `SMTH_LIST_TOUR=<file.mp4>` (`long-list`) | The tour of the rows that open into a page (shared elements in a list): opens a row and goes back into it, to the row the page went on to, over the list's bottom edge to a row that isn't built (nothing scrolled), with the list scrolled to the row (`Resolve::Reveal`), with `Resolve::Lost`, after the row was removed, after a sort, with the list scrolled away in the middle of the way back (over the top edge), open-back-open in quick turn, then the same in the grid and with rows that open as containers. Every step is checked on every painted frame (it flew from the row, it is drawn exactly once, where it went, no jump, nothing left hidden); ends with `checks: N ok, M failed`, exit status 1 if any failed. `-` for no video. Works with `GSK_RENDERER=cairo`, `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` and `SMTH_ANIMATIONS=0` (nothing flies then, and the checks say so), `SMTH_ANIMATE=0` (the stock list view), `SMTH_GRID=1`, `SMTH_OPEN=row`. |
+| `SMTH_OPEN_BENCH=<seconds>` (`long-list`) | Opens a row and goes back every 700 ms for that long, prints the CPU time per frame (by phase) of the frames in which the page is on its way, and quits. `SMTH_OPEN=number\|row\|off` picks what is shared (`off`: the same navigation without shared elements), `SMTH_OPEN_FAR=1` has the page go on to the row 1000 further before it goes back (over the edge, or with `SMTH_RETURN=reveal` to the row the list is scrolled to; `SMTH_RETURN=fade`: nothing flies), `SMTH_GRID=1` and `SMTH_ANIMATE=0` as above. |
+| `SMTH_SPRINGS_TOUR=<file.mp4>` (`springs`) | Opens a box of the canvas into its page and closes the page into it: at rest, with the boxes sent elsewhere while the page is open, moving on the way back, opened while they move, zoomed in, and turned around mid-push; every step checked on every painted frame (the flight's closed end where the box is in that frame, its box the container transform's at its openness, the box drawn once: by the canvas or by the layer), and the focus back on the canvas. `-` for no video; `SMTH_CAPTURE=<dir>` saves PNGs of the first opening and closing. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1`, `SMTH_ANIMATIONS=0` and `GSK_RENDERER=cairo`. |
+| `SMTH_TOUR=<file.mp4>` (`declarative`) | The same tour for every `SMTH_BUILD`: the look each build declared (the album's container transform, the photos' fit, the layer following the view, every tile keyed), a photo opened and closed, closed after the grid was scrolled away (over the edge, nothing scrolled, the recycled tiles keyed with their new items), an album opened and closed as a container transform, the details dialog opened and closed (drawn by the window's hook), and the zoom in and out (an explicit transition, its end counted by the app: a template callback, a closure, or a relm4 message); every transition checked on every painted frame (flown, landed where its end is, never missing, never twice). `-` for no video. `checks: N ok, M failed`, exit status 1 on a failure. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` (nothing flies on the navigation view or into the dialog; the zoom crossfades) and `GSK_RENDERER=cairo`. |
+| `SMTH_BENCH=<seconds>` (`declarative`) | Opens and closes photo 8 every 700 ms (`SMTH_BENCH_CASE=album`: album 2, a container transform; `dialog`: photo 8's details dialog from its page), prints the frame stats of the frames that move (with the CPU per phase and the frames presented), and quits; with `SMTH_BUILD`, to compare the three builds. |
+| `SMTH_IDLE_BENCH=<seconds>` (`declarative`) | With a photo's page open and nothing moving: the process's CPU time a second and the frames drawn, and quits. |
+| `SMTH_SPRINGS_PROBE=1` (`springs`) | For [scripts/drive-springs.py](scripts/drive-springs.py) and [scripts/check-springs-a11y.py](scripts/check-springs-a11y.py): maximized, focuses the canvas and opens box 3, prints `probe: ready`, then checks every frame of each navigation transition it sees and prints how it ended. |
+| `SMTH_OPEN_BENCH=<seconds>` (`springs`) | Opens a box and goes back every 700 ms, prints the CPU time per frame of the frames in which the page is on its way. `SMTH_CANVAS_BENCH=<seconds>` sends the boxes around every 700 ms instead, for the frames in which they move. `SMTH_SPRINGS_SHARED=0`: either without shared elements (nothing registered). |
+| `SMTH_LIST_PROBE=1` (`long-list`) | For `scripts/drive-long-list.py`: opens a row (with `SMTH_OPEN_FAR=1` the page then goes on to a row that isn't built), prints `probe: ready`, and checks every frame of each navigation that follows. |
+| `SMTH_ANIMATIONS=0` (`long-list`) | Turns GTK's animations off in this process (no setting is written). |
+| `SMTH_RTL=1` | Starts right to left (`gtk::Widget::set_default_direction`); `SMTH_DRAG` mirrors its path. |
+| `SMTH_SEED=<n>` | Fixes the random cards and choices, so different binaries and Pango builds run the same sequence. |
+| `SMTH_SIZE_MODE=text` or `clip` | Starts `tiles-prototype` in that size mode (default: exact). |
+| `SMTH_TEXT=fast` | Starts with `FastLabel` instead of `GtkLabel`. |
+
+## Tours and the headless session
+
+The scripted tours (`board`, `tabs`, `tiles-model`, `long-list`) run on
+`gtk_smth_demos::tour` ([src/tour.rs](src/tour.rs)): steps keep their order and spacing, and
+each check waits for its condition (an animation settled, a card landed; up to 15 s)
+instead of looking at a fixed time, so a recording or a busy machine makes a tour longer
+rather than failing it. The last line says how long the checks waited in all.
+
+A locked screen stops frame callbacks, and a tour on the desktop opens windows there, so
+tests, tours and benchmarks run in a headless GNOME Shell of their own.
+[scripts/headless.sh](scripts/headless.sh) starts one (its own session bus, its own
+Wayland display, `GSETTINGS_BACKEND=memory` and a throwaway `XDG_CONFIG_HOME`: nothing
+shows on the desktop and no setting of it is read or written), runs a command in it and
+stops it again; the exit status is the command's:
+
+```bash
+demos/scripts/headless.sh cargo test --workspace
+demos/scripts/headless.sh env SMTH_SEED=7 SMTH_BENCH=6 target/release/tiles-prototype
+demos/scripts/headless.sh env SMTH_LIST_TOUR=- target/release/long-list
+demos/scripts/headless.sh env SMTH_COLUMNS_TOUR=- target/release/columns
+demos/scripts/headless.sh env SMTH_SPRINGS_TOUR=- target/release/springs
+demos/scripts/headless.sh env SMTH_BUILD=relm4 SMTH_TOUR=- target/release/declarative
+demos/scripts/headless.sh -s 1920x1080 env SMTH_MAIL=- target/release/mail
+```
+
+Real input in the headless shell: its remote desktop interface
+(`org.gnome.Mutter.RemoteDesktop`, on the session's bus) takes pointer motion, buttons and
+keys, so GTK runs a real `gdk::Drag` (mutter's grab, its drag icon, Escape, drops on other
+surfaces). [scripts/drive-board.py](scripts/drive-board.py) drives `board` that way with
+`SMTH_BOARD_PROBE` (where the cards are, what the drag does): a drop into another column,
+a cancel with Escape, a drop on the header bar and one outside the window, each checked
+(`checks: N ok, M failed`, exit status 1 on a failure); with `a11y` it prints a column's
+AT-SPI children while a drag hovers over it. (It ran on X11 as well, against
+a headless shell started without `--no-x11`; `headless.sh` is Wayland only.) The scripts move
+the pointer of the session they run in, so they run in the test session only and refuse
+to start anywhere else (they look for `SMTH_TEST_SESSION`, which `headless.sh` sets to
+its own display):
+
+```bash
+demos/scripts/headless.sh demos/scripts/drive-board.py target/release/board captures/real
+```
+
+[scripts/drive-dialog.py](scripts/drive-dialog.py) closes the gallery's details dialog
+with real input through the headless shell's remote desktop: Escape, a click on its
+close button, and on a bottom sheet (`SMTH_DIALOG=sheet`) a swipe down half way and
+back (it opens again) and all the way. libadwaita takes a bottom sheet's swipe from a
+finger on a touchscreen, or from the mouse when the sheet shows its drag handle (a
+dialog hides it; the probe shows it); touchpad swipes don't move a bottom sheet. Works
+with `SMTH_DIALOG=alert`, `SMTH_RTL=1` and `GSK_RENDERER=cairo`:
+
+```sh
+demos/scripts/headless.sh env SMTH_DIALOG=sheet demos/scripts/drive-dialog.py target/release/gallery
+```
+
+[scripts/drive-gallery.py](scripts/drive-gallery.py) swipes the gallery's detail page
+back the same way (a touchpad scroll with a finger source, which libadwaita's navigation
+view takes for its swipe gesture): half way and back and let go (the page and the shared
+elements run back), then all the way (the photo lands in its tile). The gallery checks
+every frame of both (the photo's progress is the page's, it is on the straight line
+between its two places, it is drawn exactly once); the script checks how each ended and
+exits with 1 if anything failed. `SMTH_RTL=1` swipes the other way:
+
+```bash
+demos/scripts/headless.sh demos/scripts/drive-gallery.py target/release/gallery
+```
+
+[scripts/drive-mail.py](scripts/drive-mail.py) does the same to an open message in
+`mail` (run it the same way, with `target/release/mail`): the container transform
+closes with the swipe, opens again when it is let go early, and closes into the row
+when it is swiped all the way. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` and
+`GSK_RENDERER=cairo`.
+
+[scripts/drive-springs.py](scripts/drive-springs.py) does the same to a box's page in
+`springs` (`target/release/springs`): the page closes into the box on the canvas (a
+`register_bounds` box) with the fingers, opens again when let go early, and lands in
+the box when swiped all the way; the canvas leaves the box out in every frame the
+layer draws it. Works with `SMTH_RTL=1` and `GSK_RENDERER=cairo`.
+
+[scripts/check-springs-a11y.py](scripts/check-springs-a11y.py) checks what a screen
+reader sees of the boxes of `springs`' canvas, over AT-SPI: the canvas, a group under
+it, six buttons "Box 1" to "Box 6" inside it, and, after going back from box 3's page
+with Alt+Left and with the back button pressed through AT-SPI, box 3 focused with the
+canvas. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1`, `SMTH_ANIMATIONS=0` and
+`GSK_RENDERER=cairo`:
+
+```sh
+demos/scripts/headless.sh demos/scripts/check-springs-a11y.py target/release/springs
+```
+
+[scripts/drive-long-list.py](scripts/drive-long-list.py) swipes back the page of a row
+of `long-list` (`SMTH_LIST_PROBE`): half way and back (the element returns to the
+page), then all the way: the row's number lands in its row, or, with `SMTH_OPEN_FAR=1`,
+leaves over the edge of the list towards a row that isn't built, in step with the
+fingers in every frame. `SMTH_RETURN=reveal` scrolls the list to the row instead,
+`SMTH_OPEN=row` swipes a row that opened as a container, `SMTH_GRID=1` the grid; also
+with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1` and `GSK_RENDERER=cairo`:
+
+```bash
+demos/scripts/headless.sh env SMTH_OPEN_FAR=1 demos/scripts/drive-long-list.py target/release/long-list
+```
+
+What it can't show: the compositor's own drag icon (a window capture doesn't contain it),
+so how GNOME Shell's cancel animation and the card flying back look together needs a real
+session.
+
+A simulated low-end device (software rendering, half of one CPU core):
+
+```bash
+GSK_RENDERER=cairo systemd-run --user --scope -q -p CPUQuota=50% taskset -c 1 \
+  env LD_LIBRARY_PATH=$PANGO target/release/tiles-prototype
+```
+
+## Tests
+
+`ListAnimator` has its own widget tests ([`gtk-smth/tests/list_animator.rs`](../gtk-smth/tests/list_animator.rs):
+removal, insertion, moves by splice and by remove + insert, the selection and sections
+passing through, rows arriving from and leaving out of view, scrolling during a move, rows
+created mid-flight, filter and sort models, grid moves and reflow, keyboard focus on a moved
+row, reduced motion) and a relm4 one ([`tests/relm4_list.rs`](tests/relm4_list.rs)).
+[`tests/relm4_tabs.rs`](tests/relm4_tabs.rs) drops a tab into a `TabStripLayout` driven by
+a relm4 `FactoryVecDeque` (`finish_drop_with`: the factory inserts the tab, which takes
+over the placeholder's place).
+
+Tests: `cargo test --workspace` runs the layout, spring, motion, keyboard-target and
+rubber-band unit tests, `demos/tests/ring.rs` (the ring layout of `tiles-prototype` in a real container) and
+[`gtk-smth/tests/widget.rs`](../gtk-smth/tests/widget.rs), which drives the real widget (measure in a box and a window, a `.ui`
+file, notify and bindings, keyboard reordering with and without a `reorder` handler, right
+to left, removal and re-adding, hidden children; selection in every mode with clicks,
+modifiers and keys, through moves, reordering, removal and right to left; the rubber band
+with each modifier, cancelled, in right to left; model binding with inserts, removals,
+splice moves, remove + insert moves, keyboard reordering into a `GListStore`, a handler
+taking over, another model type, unbinding; filter and sort functions with selection,
+keyboard, accessibility and the warnings with a model; `.ui` properties for
+homogeneous, spacing and children per line; spacing animating; drag to reorder with the
+threshold, Escape, a gap, right to left, a sort set and a bound store; swapping layouts
+animates, one layout per container; a test layout with transforms, opacity, drawing order,
+picking by the drawn shape and its own navigation; features turned off (selection, rubber
+band, reordering); roles changing while shown and after leaving the window; `FlowLayout`
+against a real `GtkFlowBox` at three widths, homogeneous or not; `PaneLayout` turning into
+a row, scrolling to focus sideways, snapping and back; a `SpringAnimation` on a real frame
+clock, retargeted, unmapped and dropped, and the same for a `TimedAnimation`; reduced
+motion making the container crossfade and springs jump, effects still run; the container on
+a linear timed curve, checked against the curve every frame; a 300 ms first frame for
+`SpringAnimation`, `TimedAnimation` and the container, each also run with the guard off to
+show the test would catch the jump; `gtk-smth/tests/list_animator.rs` does the same for
+`ListAnimator`). The unit tests
+also cover the default navigation, transforms (matrix round trip, pivots, mirroring), the
+`GtkFlowBox` port, the pane arithmetic, the easing curves (exact ends, monotonic, against a
+densely sampled Bézier, slopes), additive retargeting (no jump or jolt, on time, folding
+after eight curves), switching between a spring and a timed curve, Material 3's values and
+the animation clock with a simulated slow first frame. Every widget test also fails on any GTK warning
+or critical. Clicks and rubber bands go through the same
+code as the gestures (`script_click`, `script_rubberband_*`; GTK 4 can't synthesize
+pointer events). It needs a display and skips itself without one.

@@ -2,7 +2,7 @@
 # Checks what a screen reader sees of the springs demo's canvas, over AT-SPI: the boxes
 # of the canvas (TransitionLayer::register_bounds) aren't widgets, and each has an
 # accessible object of its own (SharedBounds::accessible). Run it inside the headless
-# session (see demos/README.md):
+# session (see demos/testing.md):
 #
 #   check-springs-a11y.py target/release/springs
 #

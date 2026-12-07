@@ -3,8 +3,8 @@
 Smooth GTK: animation and performance work for GTK4 / libadwaita / relm4 apps. A Cargo
 workspace: the library in `gtk-smth/` (crate `gtk-smth`), the demo apps, Pango benchmarks
 and scripted runs in `demos/` (crate `gtk-smth-demos`). How to use it is in `README.md`, the
-research and prototype measurements in `research.md`, the drag-and-drop guide in
-`docs/drag-and-drop.md`, the Pango shaping cache in `shaping-cache.md` and `pango-patches/`, what's left in `TODO.md`,
+research and prototype measurements in `research.md`, the guides in `docs/`
+(container and layouts, drag and drop), the Pango shaping cache in `shaping-cache.md` and `pango-patches/`, what's left in `TODO.md`,
 changes per version in `CHANGELOG.md`, the shared-element user guide in
 `docs/shared-elements.md` (keep it in step with the API).
 
@@ -100,7 +100,7 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   breaking change bumps the minor version.
 - MSRV: Rust 1.92 (gtk4-rs 0.11), 1.93 with the `relm4` feature (relm4 0.11).
 - A locked screen stops frame callbacks: run benchmarks and recordings in a headless GNOME
-  Shell (see `demos/README.md`).
+  Shell (see `demos/testing.md`).
 - `demos/scripts/bench-all.py` runs every shared-element benchmark (GPU and Cairo,
   interleaved rounds without and with shared elements, `--busy` for every core busy) in
   the headless shell (it runs itself through `headless.sh`) and prints one table with the
@@ -117,7 +117,7 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR` and `long-list`'s `SMTH_LIST_TOUR` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
   board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
-  `demos/README.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's
+  `demos/testing.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's
   navigation view back with it (a real swipe gesture: let go early, and all the way);
   `demos/scripts/drive-mail.py` does the same to a container transform in `mail`, and
   `demos/scripts/drive-long-list.py` to a row's page in `long-list` (back into a row,

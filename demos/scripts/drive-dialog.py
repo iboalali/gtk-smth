@@ -5,7 +5,7 @@
 # down half way and back (let go: it opens again) and then all the way (with the
 # mouse on the sheet's drag handle, which the probe shows: see below). The tour (SMTH_GALLERY_DIALOG) closes it with `close()`; this is the check
 # that what a user does is followed the same way, frame by frame. Run it inside the
-# headless session (see demos/README.md):
+# headless session (see demos/testing.md):
 #
 #   drive-dialog.py target/release/gallery
 #   SMTH_DIALOG=sheet drive-dialog.py target/release/gallery

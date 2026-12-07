@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Drives the `board` demo with a real (simulated) pointer and keyboard: a headless GNOME
 # Shell's remote desktop (org.gnome.Mutter.RemoteDesktop), so GTK sees a real gdk::Drag.
-# Run it inside the headless session (see demos/README.md):
+# Run it inside the headless session (see demos/testing.md):
 #   drive-board.py target/release/board <capture dir> [a11y]
 # It drags a card into another column, cancels one with Escape, drops one on the header
 # bar and one outside the window, printing the board's `probe:` events and a check per

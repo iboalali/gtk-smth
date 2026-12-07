@@ -19,7 +19,7 @@ A Cargo workspace:
 | [gtk-smth/](gtk-smth/) | The library, crate `gtk-smth` (`gtk_smth`): `AnimatedContainer` (children animate to wherever its layout puts them, with `GtkFlowBox`'s stock behaviour) and its layouts (grid, flow, list, masonry, featured, panes, tab strip); children flying between containers; shared element transitions and container transforms; `ListAnimator` for stock list and grid views; springs, timed curves and motion settings; relm4 support behind the `relm4` feature |
 | [demos/](demos/) | Crate `gtk-smth-demos`: a demo for each feature, the benchmarks and the scripted tours. How to run them: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
-| [docs/](docs/) | Guides: [shared element transitions](docs/shared-elements.md), [drag and drop](docs/drag-and-drop.md) |
+| [docs/](docs/) | Guides: [the container, layouts and `ListAnimator`](docs/animated-container.md), [shared element transitions](docs/shared-elements.md), [drag and drop](docs/drag-and-drop.md) |
 | [research.md](research.md), [shared-elements.md](shared-elements.md), [shared-element-design.md](shared-element-design.md) | The research and design logs, with what was built and measured |
 
 ## Using it in an app

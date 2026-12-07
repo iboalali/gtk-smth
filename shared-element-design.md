@@ -1762,7 +1762,7 @@ typed views, components' messages).
 **Phase 8, benchmark and docs** (2026-12-06):
 
 - **One command for every benchmark**: `demos/scripts/bench-all.py` (see
-  [demos/README.md](demos/README.md#the-shared-element-benchmark)). It runs the 14 cases
+  [demos/benchmarks.md](demos/benchmarks.md#the-shared-element-benchmark)). It runs the 14 cases
   measured in phases 1–7 (23 runs: the gallery with none, one and five elements, its
   dialog, `mail`, `long-list`'s number and row, `columns`, `springs`, `declarative`'s
   photo, album and dialog in three builds), each with the GPU renderer and with Cairo,

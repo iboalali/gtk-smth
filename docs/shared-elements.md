@@ -507,7 +507,7 @@ Cairo.
 To measure on your machine: `demos/scripts/bench-all.py` runs the whole set in a headless
 GNOME Shell and prints this table with a verdict per case: within, over, or noisy when
 the rounds spread by more than the budget and can't tell (see
-[demos/README.md](../demos/README.md#the-shared-element-benchmark)). Run it on an idle
+[demos/benchmarks.md](../demos/benchmarks.md#the-shared-element-benchmark)). Run it on an idle
 machine: it prints the load average and warns when the machine isn't idle
 (`--wait-idle` waits for it).
 
