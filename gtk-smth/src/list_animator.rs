@@ -328,6 +328,8 @@ mod imp {
         /// Handlers on the list view, and on its factories (with the factory).
         pub(super) list_handlers: RefCell<Vec<glib::SignalHandlerId>>,
         pub(super) factory_handlers: RefCell<Vec<(glib::Object, Vec<glib::SignalHandlerId>)>>,
+        /// `value-changed` handlers on the list view's adjustments.
+        pub(super) adjustment_handlers: RefCell<Vec<(gtk::Adjustment, glib::SignalHandlerId)>>,
         pub(super) bound: RefCell<HashMap<Ptr, Bound>>,
         pub(super) anims: RefCell<HashMap<Key, Anim>>,
         pub(super) ghosts: RefCell<Vec<Ghost>>,
@@ -357,6 +359,7 @@ mod imp {
                 model: RefCell::default(),
                 list_handlers: RefCell::default(),
                 factory_handlers: RefCell::default(),
+                adjustment_handlers: RefCell::default(),
                 bound: RefCell::default(),
                 anims: RefCell::default(),
                 ghosts: RefCell::default(),
@@ -589,6 +592,7 @@ mod imp {
                     old.disconnect(id);
                 }
                 self.disconnect_factories();
+                self.disconnect_adjustments();
                 // Give the list view its own model back.
                 if let Some(model) = self.model.take() {
                     model.set_hook(None);
@@ -736,16 +740,30 @@ mod imp {
             }
         }
 
+        fn disconnect_adjustments(&self) {
+            for (adj, id) in self.adjustment_handlers.take() {
+                adj.disconnect(id);
+            }
+        }
+
+        /// Watch the list view's adjustments (again, when it got others): the ones it
+        /// no longer has are let go.
         fn watch_adjustments(&self, list: &gtk::Widget) {
-            for name in ["hadjustment", "vadjustment"] {
-                let Some(adj) = list.property::<Option<gtk::Adjustment>>(name) else { continue };
-                // Once per adjustment.
-                if unsafe { adj.data::<()>("smth-list-animator") }.is_some() {
+            let current: Vec<gtk::Adjustment> = ["hadjustment", "vadjustment"].iter().filter_map(|name| list.property::<Option<gtk::Adjustment>>(name)).collect();
+            let mut handlers = self.adjustment_handlers.borrow_mut();
+            let old = std::mem::take(&mut *handlers);
+            let (keep, drop): (Vec<_>, Vec<_>) = old.into_iter().partition(|(adj, _)| current.contains(adj));
+            for (adj, id) in drop {
+                adj.disconnect(id);
+            }
+            *handlers = keep;
+            for adj in current {
+                // Once per adjustment (both can be the same).
+                if handlers.iter().any(|(a, _)| *a == adj) {
                     continue;
                 }
-                unsafe { adj.set_data("smth-list-animator", ()) };
                 let weak = self.obj().downgrade();
-                adj.connect_value_changed(move |_| {
+                let id = adj.connect_value_changed(move |_| {
                     if let Some(obj) = weak.upgrade()
                         && (obj.imp().is_animating() || !obj.imp().ghosts.borrow().is_empty())
                     {
@@ -753,6 +771,7 @@ mod imp {
                         obj.queue_draw();
                     }
                 });
+                handlers.push((adj, id));
             }
         }
 

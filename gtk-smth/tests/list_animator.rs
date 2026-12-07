@@ -587,6 +587,45 @@ fn timed_curve() {
 
 static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// How many handlers `adj`'s `value-changed` has.
+fn value_changed_handlers(adj: &gtk::Adjustment) -> u32 {
+    use glib::translate::{IntoGlib, ToGlibPtr};
+    let id = glib::subclass::signal::SignalId::lookup("value-changed", gtk::Adjustment::static_type()).unwrap();
+    let instance: *mut glib::gobject_ffi::GObject = adj.upcast_ref::<glib::Object>().to_glib_none().0;
+    // SAFETY: the adjustment is alive; every handler blocked is unblocked again.
+    unsafe {
+        let n = glib::gobject_ffi::g_signal_handlers_block_matched(instance, glib::gobject_ffi::G_SIGNAL_MATCH_ID, id.into_glib(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        glib::gobject_ffi::g_signal_handlers_unblock_matched(instance, glib::gobject_ffi::G_SIGNAL_MATCH_ID, id.into_glib(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        n
+    }
+}
+
+/// The animator's scroll handlers go with the list, the list's adjustment and the
+/// animator, and another animator on the same list gets its own.
+fn adjustment_handlers_go_with_the_list() {
+    let store = store_of(&strings(20, "item "));
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(store))), Some(label_factory()));
+    let adj = gtk::Adjustment::new(0.0, 0.0, 100.0, 1.0, 10.0, 10.0);
+    list.set_vadjustment(Some(&adj));
+    let own = value_changed_handlers(&adj);
+    let first = ListAnimator::new();
+    first.set_list(Some(&list));
+    assert_eq!(value_changed_handlers(&adj), own + 1, "the animator watches the scrolling");
+    first.set_list(None::<&gtk::Widget>);
+    assert_eq!(value_changed_handlers(&adj), own, "and stops when the list is taken away");
+    let second = ListAnimator::new();
+    second.set_list(Some(&list));
+    assert_eq!(value_changed_handlers(&adj), own + 1, "another animator on the same list watches it");
+    // A new adjustment: the old one is left alone.
+    let other = gtk::Adjustment::new(0.0, 0.0, 100.0, 1.0, 10.0, 10.0);
+    list.set_vadjustment(Some(&other));
+    let other_own = value_changed_handlers(&other) - 1;
+    assert_eq!(value_changed_handlers(&adj), 0, "nothing left on the old adjustment");
+    drop(second);
+    drop(first);
+    assert_eq!(value_changed_handlers(&other), other_own, "nothing left after the animator is gone");
+}
+
 /// A `<child>` in a `.ui` file is the animator's child, as with `set_child`.
 fn from_a_ui_file() {
     gtk_smth::init();
@@ -641,6 +680,7 @@ fn main() {
         ("slow_frame_does_not_jump", slow_frame_does_not_jump),
         ("timed_curve", timed_curve),
         ("from_a_ui_file", from_a_ui_file),
+        ("adjustment_handlers_go_with_the_list", adjustment_handlers_go_with_the_list),
     ];
     let only = std::env::args().nth(1);
     for (name, test) in tests {
