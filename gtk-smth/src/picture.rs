@@ -180,6 +180,6 @@ fn shrunk(texture: &gdk::Texture) -> Option<gdk::Texture> {
     }
     target.flush();
     let stride = target.stride() as usize;
-    let bytes = glib::Bytes::from_owned(target.take_data().ok()?.to_vec());
+    let bytes = glib::Bytes::from_owned(target.take_data().ok()?);
     Some(gdk::MemoryTexture::new(nw, nh, gdk::MemoryFormat::B8g8r8a8Premultiplied, &bytes, stride).upcast())
 }

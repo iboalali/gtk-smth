@@ -181,7 +181,8 @@ pub(crate) fn shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy: f32
     }
     reference.flush();
     let stride = reference.stride() as usize;
-    let pixels = reference.data().ok()?.to_vec();
+    let data = reference.data().ok()?;
+    let pixels: &[u8] = &data;
     // The cuts, in its pixels: through the middle of each side.
     let a = (((x - shift_x) + (w - kw) / 2.0 - x0) * s).floor() as usize;
     let bb = (((y - shift_y) + (h - kh) / 2.0 - y0) * s).floor() as usize;

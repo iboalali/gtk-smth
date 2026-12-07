@@ -504,14 +504,12 @@ impl<T: Animatable> TimedValue<T> {
 
     /// The value at time `now`.
     pub fn value(&self, now: f64) -> T {
-        let c: Vec<f64> = self.channels.iter().map(|s| s.value(now)).collect();
-        T::from_channels(&c)
+        crate::spring::from_channels(self.channels.iter().map(|s| s.value(now)))
     }
 
     /// The velocity of each channel at time `now` (channel units per second), as a `T`.
     pub fn velocity(&self, now: f64) -> T {
-        let c: Vec<f64> = self.channels.iter().map(|s| s.velocity(now)).collect();
-        T::from_channels(&c)
+        crate::spring::from_channels(self.channels.iter().map(|s| s.velocity(now)))
     }
 
     /// Where it is heading.

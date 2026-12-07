@@ -61,6 +61,7 @@ bumps the patch version.
 - Shared elements: a content with a CSS `filter` (a color matrix node) or a scaled texture (a texture scale node) is compared by value, so its picture is kept when the widget is styled again instead of being taken anew.
 - `AnimatedContainer`: `set_order` and a bound model's splice that moves children (a shuffle or a sort) reorder in one pass instead of one move per child: 2000 children in about 2-3 ms instead of 52-54 ms, 500 in 0.3-0.4 ms instead of 2.8-3.0 ms.
 - `FlowLayout` (not homogeneous): no extra pass that measures every child once `max-children-per-line` is reached.
+- `SpringValue` and `TimedValue`: `value` and `velocity` don't allocate (up to 16 channels). With software rendering, a picture's smaller copies and a flight's full-look shadow are made without copying their pixels once more (a 1024×768 picture's first copy about 0.5 ms instead of 1.7-2.1 ms; a shadow about 102 µs a frame instead of 125-138).
 
 ## 0.2.0 — 2026-12-06
 

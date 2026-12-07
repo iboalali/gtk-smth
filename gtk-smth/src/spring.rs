@@ -296,6 +296,19 @@ pub trait Animatable: Clone + 'static {
     fn from_channels(channels: &[f64]) -> Self;
 }
 
+/// A `T` from its channels, without a heap allocation for up to 16 channels.
+pub(crate) fn from_channels<T: Animatable>(channels: impl ExactSizeIterator<Item = f64>) -> T {
+    let n = channels.len();
+    if n > 16 {
+        return T::from_channels(&channels.collect::<Vec<f64>>());
+    }
+    let mut c = [0.0; 16];
+    for (slot, value) in c.iter_mut().zip(channels) {
+        *slot = value;
+    }
+    T::from_channels(&c[..n])
+}
+
 impl Animatable for f64 {
     const CHANNELS: usize = 1;
     fn channel(&self, _: usize) -> f64 {
@@ -493,14 +506,12 @@ impl<T: Animatable> SpringValue<T> {
 
     /// The value at time `now`.
     pub fn value(&self, now: f64) -> T {
-        let c: Vec<f64> = self.springs.iter().map(|s| s.value(now)).collect();
-        T::from_channels(&c)
+        from_channels(self.springs.iter().map(|s| s.value(now)))
     }
 
     /// The velocity of each channel at time `now` (channel units per second), as a `T`.
     pub fn velocity(&self, now: f64) -> T {
-        let c: Vec<f64> = self.springs.iter().map(|s| s.velocity(now)).collect();
-        T::from_channels(&c)
+        from_channels(self.springs.iter().map(|s| s.velocity(now)))
     }
 
     /// Where it is heading.
