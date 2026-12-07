@@ -7,6 +7,7 @@ shaping cache. Written in Rust with gtk4-rs 0.11, libadwaita-rs 0.9 and relm4 0.
 
 More here:
 
+- [docs/guide.md](../docs/guide.md): how to use the library in an app, part by part.
 - [testing.md](testing.md): the variables that turn each demo into a benchmark, a
   recorded tour or a check; the headless session; the scripts that drive the demos with
   real input; what the tests cover.
