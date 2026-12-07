@@ -266,6 +266,12 @@ pub trait SmthWindowExt: IsA<SmthWindow> + 'static {
     fn content(&self) -> Option<gtk::Widget> {
         content(self.upcast_ref::<SmthWindow>().upcast_ref())
     }
+
+    /// Whether the window is libadwaita's (`AdwWindow`; otherwise GTK's: libadwaita
+    /// isn't in the process). True on a subclass too.
+    fn is_adwaita(&self) -> bool {
+        SmthWindow::is_adwaita(self.upcast_ref())
+    }
 }
 
 impl<O: IsA<SmthWindow>> SmthWindowExt for O {}
@@ -281,6 +287,12 @@ pub trait SmthApplicationWindowExt: IsA<SmthApplicationWindow> + 'static {
     /// See [`set_content`](Self::set_content).
     fn content(&self) -> Option<gtk::Widget> {
         content(self.upcast_ref::<SmthApplicationWindow>().upcast_ref())
+    }
+
+    /// Whether the window is libadwaita's (`AdwApplicationWindow`; otherwise GTK's: libadwaita
+    /// isn't in the process). True on a subclass too.
+    fn is_adwaita(&self) -> bool {
+        SmthApplicationWindow::is_adwaita(self.upcast_ref())
     }
 }
 

@@ -16,6 +16,12 @@ bumps the patch version.
   `handler.disconnect()` where the listening page or window goes away; code that
   listens for the app's whole life compiles unchanged.
 
+### Added
+
+- `SmthWindowExt::is_adwaita` and `SmthApplicationWindowExt::is_adwaita`: an app's
+  subclass (a composite template) asks whether its window is libadwaita's without
+  upcasting first.
+
 ### Fixed
 
 - Demos: the frame stats no longer count the pause between two animations as refreshes

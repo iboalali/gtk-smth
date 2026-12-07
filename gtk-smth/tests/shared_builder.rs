@@ -292,6 +292,8 @@ glib::wrapper! {
 fn a_window_template() {
     let window: TemplatedWindow = glib::Object::new();
     assert!(window.is::<SmthWindow>() && window.type_().parent() == Some(SmthWindow::static_type()));
+    // (Through `SmthWindowExt`, on the subclass: libadwaita isn't in this process.)
+    assert!(!window.is_adwaita(), "GTK's window");
     let imp = window.imp();
     assert_eq!(window.content().as_ref(), Some(imp.layer.upcast_ref::<gtk::Widget>()));
     window.present();
