@@ -741,6 +741,17 @@ again for the behaviour.
 - **Cost:** nothing on the frame path changed (a `RefCell` check per inserted child, a
   scan for the stand-in per `items-changed`, the tab strip's look for an opened tab only
   when one opened), so no benchmark this round.
+- **The window-wide shortcuts take Ctrl+Home/End from text (checked 2026-12-07, as
+  stock).** `adw-tab-view.c` (1.9.1) puts its shortcuts on a controller with
+  `GTK_SHORTCUT_SCOPE_GLOBAL` in `GTK_PHASE_CAPTURE`, Ctrl+(Shift+)Home/End among them,
+  all on by default; `select_page_cb` and `reorder_page_cb` let the key through only
+  with one page or none. So with two tabs a focused `GtkEntry` or `GtkTextView` loses
+  Ctrl+Home/End in a stock tab view too, and the strip does the same. libadwaita's way
+  out is `adw_tab_view_remove_shortcuts` with `ADW_TAB_VIEW_SHORTCUT_CONTROL_HOME |
+  …_END`; the strip has only the one `shortcuts` switch.
+  - [ ] Per-shortcut flags like `AdwTabViewShortcuts` (`add_shortcuts`,
+        `remove_shortcuts`), so an editor can give Ctrl+Home/End back to its text and
+        keep the rest
 
 ## Findings from moving children
 

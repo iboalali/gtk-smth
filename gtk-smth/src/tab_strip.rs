@@ -50,7 +50,9 @@
 //!   Shift+Home/End move the focused tab; window-wide (`shortcuts`): Ctrl+Page Up/Down and
 //!   Ctrl+(Shift+)Tab select the previous or next tab (wrapping), Ctrl+Home/End the first
 //!   or last, Alt+1…9 and Alt+0 the first ten, Ctrl+Shift+Page Up/Down and
-//!   Ctrl+Shift+Home/End move the selected tab.
+//!   Ctrl+Shift+Home/End move the selected tab. As with `AdwTabView`, these are caught
+//!   before the focused widget sees them (with two tabs or more), Ctrl+Home/End in a
+//!   text entry included.
 //! - **Selection** is the container's (use `browse` mode): a click selects, closing the
 //!   selected tab selects the one that takes its place (or the one before), a collapsed
 //!   group gives the selection to the next shown tab, and the selected tab is scrolled
@@ -354,7 +356,9 @@ mod imp {
         #[property(get, set = Self::set_homogeneous, default = true, explicit_notify)]
         pub(super) homogeneous: Cell<bool>,
         /// The window-wide shortcuts (Ctrl+Page Up/Down, Ctrl+Tab, Alt+digits, ...), like
-        /// `AdwTabView:shortcuts`.
+        /// `AdwTabView:shortcuts`. As there, they are caught before the focused widget
+        /// sees them while the strip has two tabs or more: Ctrl+Home/End no longer move
+        /// the cursor of a focused entry or text view. Turn them off where that matters.
         #[property(get, set = Self::set_shortcuts, default = true, explicit_notify)]
         pub(super) shortcuts: Cell<bool>,
         /// Tab widths are held after a close until the pointer leaves the strip.
