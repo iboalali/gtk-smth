@@ -211,6 +211,17 @@ fn get_largest_aligned_line_length(cfg: &FlowConfig, ch: &dyn FlowChildren, orie
     (min + (line_length - 1) * spacing, nat + (line_length - 1) * spacing)
 }
 
+/// How many items of natural size `nat_item` fit in `avail_size` with `spacing` between
+/// them, as GtkFlowBox counts (in 64 bits: near `i32::MAX` the products overflow).
+fn fitting_line_length(avail_size: i32, nat_item: i32, spacing: i32) -> i32 {
+    let (avail, nat, spacing) = (i64::from(avail_size), i64::from(nat_item), i64::from(spacing));
+    let mut n = avail / (nat + spacing);
+    if n * spacing + (n + 1) * nat <= avail {
+        n += 1;
+    }
+    n.min(i64::from(i32::MAX)) as i32
+}
+
 fn get_offset_pixels(align: Align, pixels: i32) -> i32 {
     match align {
         Align::Center => pixels / 2,
@@ -255,8 +266,10 @@ pub fn measure(cfg: &FlowConfig, ch: &dyn FlowChildren, orientation: Orientation
                 measure(cfg, ch, Orientation::Horizontal, min_height)
             }
         } else if cfg.orientation == Orientation::Horizontal {
-            // Binary search, as GtkFlowBox does.
+            // Binary search, as GtkFlowBox does. A height below the lowest the box can
+            // be (one line at any width) gets the narrowest width at that lowest height.
             let (min_width, nat_width) = measure(cfg, ch, Orientation::Horizontal, -1);
+            let for_size = for_size.max(measure(cfg, ch, Orientation::Vertical, i32::MAX).0);
             let (mut min, mut max) = (min_width, i32::MAX);
             while min < max {
                 let test = if max != i32::MAX {
@@ -267,7 +280,7 @@ pub fn measure(cfg: &FlowConfig, ch: &dyn FlowChildren, orientation: Orientation
                     min.saturating_mul(2)
                 };
                 let (min_height, _) = measure(cfg, ch, Orientation::Vertical, test);
-                if min_height > for_size {
+                if min_height > for_size && test < i32::MAX {
                     min = test + 1;
                 } else {
                     max = test;
@@ -326,11 +339,8 @@ fn lines_extent(cfg: &FlowConfig, ch: &dyn FlowChildren, orientation: Orientatio
     // Item spacing along the line; line spacing across. A vertical box takes both from
     // `row_spacing` for the line length, like GtkFlowBox.
     let (item_spacing, line_spacing) = if horizontal { (cfg.column_spacing, cfg.row_spacing) } else { (cfg.row_spacing, cfg.column_spacing) };
-    let mut line_length = avail_size / (nat_item + item_spacing);
-    if line_length * item_spacing + (line_length + 1) * nat_item <= avail_size {
-        line_length += 1;
-    }
-    line_length = line_length.max(min_items).min(cfg.max_per_line());
+    let line_length = fitting_line_length(avail_size, nat_item, item_spacing).max(min_items).min(cfg.max_per_line());
+    let mut line_length = line_length;
     let mut item_size = (avail_size - (line_length - 1) * item_spacing) / line_length;
     let own_align = if horizontal { cfg.halign } else { cfg.valign };
     let mut extra_pixels = if own_align != Align::Fill {
@@ -397,11 +407,7 @@ pub fn allocate(cfg: &FlowConfig, ch: &dyn FlowChildren, width: i32, height: i32
     if nat_item_size <= 0 {
         return (vec![Rect::default(); ch.len()], 0);
     }
-    let mut line_length = avail_size / (nat_item_size + item_spacing);
-    if line_length * item_spacing + (line_length + 1) * nat_item_size <= avail_size {
-        line_length += 1;
-    }
-    line_length = line_length.max(min_items).min(cfg.max_per_line());
+    let mut line_length = fitting_line_length(avail_size, nat_item_size, item_spacing).max(min_items).min(cfg.max_per_line());
 
     let (mut item_size, mut line_size) = (0, 0);
     let mut item_sizes: Vec<Requested> = Vec::new();
@@ -644,6 +650,28 @@ mod tests {
                         assert!(bottom <= min_h as f64 + 1e-9, "{c:?} at {w}: {bottom} > {min_h}");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_height_below_one_line_is_answered() {
+        // Asked for a width at a height no width fits (below one line of 20): the
+        // search must end, with the smallest width that gives the smallest height.
+        let ch = Texts(vec![(30, 120), (50, 80), (20, 200)]);
+        let c = cfg();
+        let (min_w, nat_w) = measure(&c, &ch, Orientation::Horizontal, 5);
+        assert!(min_w > 0 && min_w < i32::MAX && min_w <= nat_w, "{min_w} {nat_w}");
+        let lowest = measure(&c, &ch, Orientation::Vertical, i32::MAX).0;
+        assert_eq!(measure(&c, &ch, Orientation::Vertical, min_w).0, lowest);
+        assert!(measure(&c, &ch, Orientation::Vertical, min_w - 1).0 > lowest);
+        // Widths and heights near i32::MAX don't overflow.
+        for homogeneous in [false, true] {
+            for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+                let c = FlowConfig { homogeneous, orientation, ..cfg() };
+                let _ = measure(&c, &ch, Orientation::Vertical, i32::MAX - 1);
+                let _ = measure(&c, &ch, Orientation::Horizontal, i32::MAX - 1);
+                let _ = allocate(&c, &ch, i32::MAX - 1, i32::MAX - 1, false);
             }
         }
     }
