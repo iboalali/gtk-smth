@@ -27,6 +27,10 @@ bumps the patch version.
 - `SharedElement::set_shared_key` changing both the name and the item registers the
   element under the new key once; it went through the new name with the old item, a
   key that could be another element's.
+- `TabStripLayout` lets go of a `TabGroup` once no tab or header in the strip is in it
+  (taken off, or its tabs closed and freed); it kept a reference and two handlers on
+  every group it was ever given until it was disposed. A tab put back as the same item
+  follows its group again.
 - Demos: the frame stats no longer count the pause between two animations as refreshes
   without a new frame. The gallery's 37-39 frames a second on screen with shared
   elements were this counting error; it presents 60.

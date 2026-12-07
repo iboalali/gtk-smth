@@ -367,6 +367,9 @@ mod imp {
 
         infos: RefCell<Vec<(glib::WeakRef<AnimatedContainerItem>, TabInfo)>>,
         groups: RefCell<Vec<(TabGroup, Vec<glib::SignalHandlerId>)>>,
+        /// An item with an info was freed: its info (and the groups only it used) is let
+        /// go when idle.
+        prune_queued: Cell<bool>,
         /// The tabs (not pinned) and their widths at the last allocation, and the strip's
         /// width then.
         last: RefCell<Vec<(glib::WeakRef<AnimatedContainerItem>, f64)>>,
@@ -411,6 +414,7 @@ mod imp {
                 resize_frozen: Cell::new(false),
                 infos: RefCell::default(),
                 groups: RefCell::default(),
+                prune_queued: Cell::new(false),
                 last: RefCell::default(),
                 last_width: Cell::new(0),
                 frozen: RefCell::default(),
@@ -451,6 +455,7 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.infos.take();
             for (group, handlers) in self.groups.take() {
                 for h in handlers {
                     group.disconnect(h);
@@ -528,6 +533,21 @@ mod imp {
                     let mut info = TabInfo::default();
                     f(&mut info);
                     infos.push((item.downgrade(), info));
+                    // (Not from inside the notify: it may come while `infos` is borrowed.)
+                    let weak = self.obj().downgrade();
+                    item.add_weak_ref_notify_local(move || {
+                        let Some(layout) = weak.upgrade() else { return };
+                        if layout.imp().prune_queued.replace(true) {
+                            return;
+                        }
+                        let weak = layout.downgrade();
+                        glib::idle_add_local_once(move || {
+                            if let Some(layout) = weak.upgrade() {
+                                layout.imp().prune_queued.set(false);
+                                layout.imp().sync_groups();
+                            }
+                        });
+                    });
                 }
             }
         }
@@ -540,6 +560,41 @@ mod imp {
                 Kind::Pinned
             } else {
                 Kind::Tab
+            }
+        }
+
+        /// Watch exactly the groups a tab or header in the container is in: a group no
+        /// one uses any more is let go (its handlers disconnected, its reference
+        /// dropped), and a tab put back as the same item is followed again.
+        pub(super) fn sync_groups(&self) {
+            let mut used: Vec<TabGroup> = Vec::new();
+            {
+                let mut infos = self.infos.borrow_mut();
+                infos.retain(|(w, _)| w.upgrade().is_some());
+                for (w, info) in infos.iter() {
+                    if !w.upgrade().is_some_and(|i| i.parent().is_some()) {
+                        continue;
+                    }
+                    for g in [&info.group, &info.header_of].into_iter().flatten() {
+                        if !used.contains(g) {
+                            used.push(g.clone());
+                        }
+                    }
+                }
+            }
+            let gone: Vec<(TabGroup, Vec<glib::SignalHandlerId>)> = {
+                let mut groups = self.groups.borrow_mut();
+                let (keep, gone) = std::mem::take(&mut *groups).into_iter().partition(|(g, _)| used.contains(g));
+                *groups = keep;
+                gone
+            };
+            for (group, handlers) in gone {
+                for h in handlers {
+                    group.disconnect(h);
+                }
+            }
+            for group in &used {
+                self.watch_group(group);
             }
         }
 
@@ -615,6 +670,9 @@ mod imp {
                 if let Some(new) = new {
                     self.open_scroll.replace(Some(new.downgrade()));
                 }
+            }
+            if opened || closed {
+                self.sync_groups();
             }
             let frozen_now = self.frozen.borrow().is_some();
             if frozen_now && opened && !last.is_empty() {
@@ -1648,6 +1706,7 @@ impl TabStripLayout {
             }
         }
         imp.update_info(&item, |info| info.group = group.cloned());
+        imp.sync_groups();
         if let Some(group) = group {
             let items = container.layout_children_items();
             let from = items.iter().position(|i| i == &item).unwrap_or(0);
@@ -1677,6 +1736,7 @@ impl TabStripLayout {
             imp.watch_group(group);
         }
         imp.update_info(&item, |info| info.header_of = group.cloned());
+        imp.sync_groups();
         item.set_selectable(group.is_none());
         match group {
             Some(group) => {

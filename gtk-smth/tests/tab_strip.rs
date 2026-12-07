@@ -520,6 +520,64 @@ fn groups() {
     s.window.destroy();
 }
 
+/// A group no tab uses any more is let go (the strip watched every group it was ever
+/// given until it was disposed): taken off its tabs and header, or its tabs closed. A
+/// tab put back keeps following its group.
+fn unused_groups_are_let_go() {
+    let s = strip(4, 1200);
+    // Taken off its only tab.
+    let group = TabGroup::new("Work", &gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+    let weak = group.downgrade();
+    s.tabs.set_tab_group(&s.tab("1"), Some(&group));
+    s.settle();
+    s.tabs.set_tab_group(&s.tab("1"), None);
+    drop(group);
+    s.settle();
+    assert!(weak.upgrade().is_none(), "a group on no tab is let go");
+    // A header and a tab: let go once neither is in it.
+    let group = TabGroup::new("Home", &gdk::RGBA::new(0.9, 0.5, 0.2, 1.0));
+    let weak = group.downgrade();
+    let header = gtk::Label::builder().label("Home").height_request(30).build();
+    s.container.insert(&header, 1, ChildLayout::default());
+    s.tabs.set_group_header(&header, Some(&group));
+    s.tabs.set_tab_group(&s.tab("2"), Some(&group));
+    s.settle();
+    s.tabs.set_tab_group(&s.tab("2"), None);
+    drop(group);
+    s.settle();
+    assert!(weak.upgrade().is_some(), "still the header's group");
+    s.tabs.set_group_header(&header, None);
+    s.settle();
+    assert!(weak.upgrade().is_none(), "on neither: let go");
+    s.container.remove(&header);
+    s.settle();
+    // Its tab closed.
+    let group = TabGroup::new("Play", &gdk::RGBA::new(0.2, 0.9, 0.5, 1.0));
+    let weak = group.downgrade();
+    s.tabs.set_tab_group(&s.tab("3"), Some(&group));
+    s.settle();
+    let three = s.tab("3").child().unwrap();
+    s.container.remove(&three);
+    drop(group);
+    s.settle();
+    iterate(40);
+    assert!(weak.upgrade().is_none(), "a group whose tabs closed is let go");
+    // A tab taken out and put back as the same item still follows its group.
+    let group = TabGroup::new("Back", &gdk::RGBA::new(0.5, 0.2, 0.9, 1.0));
+    let one = s.tab("1");
+    s.tabs.set_tab_group(&one, Some(&group));
+    s.settle();
+    s.container.remove(&one);
+    s.settle();
+    s.container.append(&one, ChildLayout::default());
+    s.settle();
+    s.container.select_child(&one);
+    group.set_collapsed(true);
+    assert!(one.is_hidden_by_layout(), "collapsing still hides it");
+    assert!(!one.is_selected(), "and passes the selection on");
+    s.window.destroy();
+}
+
 /// Roles changed while no assistive technology has looked at the widgets: GTK leaves
 /// their accessible objects unrealized and then answers `accessible_role` from the widget's
 /// property. Run in a child process on GTK's `test` backend, so the session (a desktop
@@ -987,7 +1045,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 17] = [
+    let tests: [(&str, fn()); 18] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -997,6 +1055,7 @@ fn main() {
         ("attention_mark_from_content", attention_mark_from_content),
         ("drag_on_the_row", drag_on_the_row),
         ("groups", groups),
+        ("unused_groups_are_let_go", unused_groups_are_let_go),
         ("selection_passes_on_and_scrolls", selection_passes_on_and_scrolls),
         ("right_to_left", right_to_left),
         ("right_to_left_attention", right_to_left_attention),
