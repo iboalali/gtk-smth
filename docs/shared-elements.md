@@ -436,8 +436,8 @@ The library follows GTK's settings (`gtk_smth::motion::level`, `connect_level_ch
 Nothing to do in the app. An app that draws its own content and wants to know when the
 level changes listens with `motion::connect_level_changed`; it returns a
 `LevelChangedHandler`, which the page calls `disconnect()` on when it goes away (dropping
-the handle leaves the listener connected, as a glib `SignalHandlerId` does). (The demos take `SMTH_REDUCED_MOTION=1` to try it without
-touching the desktop's settings.)
+the handle leaves the listener connected, as a glib `SignalHandlerId` does). The demos
+take `SMTH_REDUCED_MOTION=1` to try it without touching the desktop's settings.
 
 ## Text and pictures
 
@@ -475,34 +475,13 @@ elements, CPU time on the GTK thread:
 - no layout of the flying content in any frame;
 - with software rendering on a weak machine, the same frame rate as without.
 
-**On real hardware** (a ThinkPad with an AMD Ryzen AI 7 PRO 350 and Radeon 860M, 16
-threads, performance profile; GTK's Vulkan renderer on the GPU; `bench-all.py`, 3
-interleaved rounds of 8 s, idle (load 1.05-1.13); 2026-12-07; median in brackets):
-
-| Case | GPU: without | With | Cairo: without | With |
-|---|---|---|---|---|
-| Gallery, one element | 0.86–0.94 ms | +0.02–+0.09 (+0.02) | 7.70–7.99 ms | −0.11–+0.25 (−0.03) |
-| Gallery, five elements | 0.86–0.94 | +0.00–+0.15 (+0.09) | 7.70–7.99 | −0.19–+0.14 (+0.09) |
-| Gallery dialog | 0.76–1.02 | −0.05–+0.19 (+0.17) | 19.60–21.49 | +0.07–+0.55 (+0.23) |
-| `mail`, the message as a container | 0.70–0.90 | +0.00–+0.17 (+0.02) | 2.94–3.58 | **+0.83–+1.36 (+1.22)** |
-| `long-list`, a row's number | 0.56–0.79 | −0.08–+0.15 (+0.01) | 1.80–1.96 | +0.00–+0.11 (+0.08) |
-| `long-list`, the row as a container | 0.56–0.79 | −0.07–+0.17 (+0.16) | 1.80–1.96 | **+1.03–+1.08 (+1.03)** |
-| `columns`, a cell | 0.61–0.72 | +0.12–+0.16 (+0.13) | 1.79–1.98 | +0.11–+0.17 (+0.13) |
-| `springs`, a box into its page | 1.26–1.40 | +0.19–+0.43 (+0.28) | 2.20–2.32 | **+0.86–+1.13 (+1.13)** |
-
-With a GPU every case is within the budget idle, and the frame rate on screen is 60 in
-every case, with and without shared elements (the gallery dialog with Cairo excepted:
-47 either way, from its 20 ms of software rendering a frame). With every core busy (16
-busy loops; measured 2026-12-06), every case keeps 59–60 frames a second on screen;
-`springs` costs about +0.4–0.6 ms
-(over the budget; single rounds swing from −0.2 to +1.2 ms under load) and `columns`
-+0.21–0.47 (over the budget in one round of three); the rest is within. With Cairo, whole-page
-container transforms cost about 1 ms a frame more, over the budget, while the frame rate
-holds idle (60); with every core busy they cost 2–5 ms more, and `mail` drops to 44
-frames a second against 61 without (`springs` and `long-list`'s row hold 59–60).
-Nothing of a `.ui` file or relm4 runs per frame: `declarative`'s three builds of the
-same app measure within ±0.1 ms of each other with a GPU, and within the noise with
-Cairo.
+**On real hardware** (a ThinkPad with a Ryzen AI 7 PRO 350, GTK's Vulkan renderer,
+2026-12-07, idle): with a GPU every case is within the budget and on screen at 60 frames a
+second. With Cairo, whole-page container transforms (`mail`, `long-list`'s row as a
+container, `springs`) cost about 1 ms a frame more, over the budget, while the frame rate
+holds (60). With every core busy see [known limits](#known-limits).
+`.ui` files and relm4 add nothing per frame. The table and the loaded runs are in
+[demos/benchmarks.md](../demos/benchmarks.md#shared-element-results).
 
 To measure on your machine: `demos/scripts/bench-all.py` runs the whole set in a headless
 GNOME Shell and prints this table with a verdict per case: within, over, or noisy when
@@ -519,9 +498,8 @@ machine: it prints the load average and warns when the machine isn't idle
   and shadow make the renderer draw the whole window), over the budget though the frame
   rate holds. `SharedEffects::Light` helps a little; the fix (drawing what lies under the
   scrim from a picture while it doesn't change) is deferred.
-- **GPU with every core busy**: `springs` goes over the budget (about +0.4–0.6 ms;
-  the same since c318d98, measured side by side), `columns` now and then; the
-  frame rate holds. **Cairo with every core busy**: `mail` drops to 44 frames a second.
+- **GPU with every core busy**: `springs` goes over the budget (about +0.4–0.6 ms),
+  `columns` now and then; the frame rate holds. **Cairo with every core busy**: `mail` drops to 44 frames a second.
   Same deferred fix.
 - **`Resolve::Reveal`** makes one long frame while the list view builds the rows it
   scrolled to.

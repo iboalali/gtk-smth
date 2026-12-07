@@ -5,8 +5,8 @@ The variables each demo's benchmark takes are in [testing.md](testing.md).
 
 ## The shared-element benchmark
 
-[scripts/bench-all.py](scripts/bench-all.py) runs every shared-element benchmark above in
-one go, in interleaved rounds without and with shared elements, and prints one table:
+[scripts/bench-all.py](scripts/bench-all.py) runs every shared-element benchmark of the
+demos in one go, in interleaved rounds without and with shared elements, and prints one table:
 CPU time per frame without, the difference with shared elements per round (min–max and
 median), the budget from the [design](../shared-element-design.md#performance-budget-and-benchmark),
 the verdict (below) and the frames a second on screen. Above the table it says what drew
@@ -76,6 +76,42 @@ the CPU per frame of the ThinkPad because of the machine, so its tables are comp
 within themselves. Choosing the NVIDIA GPU for GTK (`MESA_VK_DEVICE_SELECT=10de:1c8c`)
 is far slower there (37 ms a frame: every frame crosses to the Intel GPU the shell
 composites on), so the default is the right one.
+
+## Shared-element results
+
+The budget is in the [user guide](../docs/shared-elements.md#performance).
+
+**On real hardware** (a ThinkPad with an AMD Ryzen AI 7 PRO 350 and Radeon 860M, 16
+threads, performance profile; GTK's Vulkan renderer on the GPU; `bench-all.py`, 3
+interleaved rounds of 8 s, idle (load 1.05-1.13); 2026-12-07; median in brackets):
+
+| Case | GPU: without | With | Cairo: without | With |
+|---|---|---|---|---|
+| Gallery, one element | 0.86–0.94 ms | +0.02–+0.09 (+0.02) | 7.70–7.99 ms | −0.11–+0.25 (−0.03) |
+| Gallery, five elements | 0.86–0.94 | +0.00–+0.15 (+0.09) | 7.70–7.99 | −0.19–+0.14 (+0.09) |
+| Gallery dialog | 0.76–1.02 | −0.05–+0.19 (+0.17) | 19.60–21.49 | +0.07–+0.55 (+0.23) |
+| `mail`, the message as a container | 0.70–0.90 | +0.00–+0.17 (+0.02) | 2.94–3.58 | **+0.83–+1.36 (+1.22)** |
+| `long-list`, a row's number | 0.56–0.79 | −0.08–+0.15 (+0.01) | 1.80–1.96 | +0.00–+0.11 (+0.08) |
+| `long-list`, the row as a container | 0.56–0.79 | −0.07–+0.17 (+0.16) | 1.80–1.96 | **+1.03–+1.08 (+1.03)** |
+| `columns`, a cell | 0.61–0.72 | +0.12–+0.16 (+0.13) | 1.79–1.98 | +0.11–+0.17 (+0.13) |
+| `springs`, a box into its page | 1.26–1.40 | +0.19–+0.43 (+0.28) | 2.20–2.32 | **+0.86–+1.13 (+1.13)** |
+
+With a GPU every case is within the budget idle, and the frame rate on screen is 60 in
+every case, with and without shared elements (the gallery dialog with Cairo excepted: 47
+either way, from its 20 ms of software rendering a frame). With Cairo, whole-page
+container transforms cost about 1 ms a frame more, over the budget, while the frame rate
+holds idle (60).
+
+With every core busy (16 busy loops; measured 2026-12-06), every case keeps 59–60 frames
+a second on screen with a GPU; `springs` costs about +0.4–0.6 ms (over the budget; single
+rounds swing from −0.2 to +1.2 ms under load; the same since c318d98, the two builds
+measured side by side in one session) and `columns` +0.21–0.47 (over the budget in one
+round of three); the rest is within. With Cairo whole-page container transforms cost 2–5
+ms more, and `mail` drops to 44 frames a second against 61 without (`springs` and
+`long-list`'s row hold 59–60).
+
+Nothing of a `.ui` file or relm4 runs per frame: `declarative`'s three builds of the same
+app measure within ±0.1 ms of each other with a GPU, and within the noise with Cairo.
 
 ## What the numbers say
 
