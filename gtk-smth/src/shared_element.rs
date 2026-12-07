@@ -1368,6 +1368,14 @@ fn same_drawing_in(a: &gsk::RenderNode, b: &gsk::RenderNode, depth: u32) -> bool
             let (a, b) = both!(gsk::TextureNode);
             a.texture() == b.texture()
         }
+        T::TextureScaleNode => {
+            let (a, b) = both!(gsk::TextureScaleNode);
+            a.texture() == b.texture() && a.filter() == b.filter()
+        }
+        T::ColorMatrixNode => {
+            let (a, b) = both!(gsk::ColorMatrixNode);
+            a.color_matrix().to_float() == b.color_matrix().to_float() && a.color_offset().to_float() == b.color_offset().to_float() && same(a.child(), b.child())
+        }
         T::TextNode => {
             let (a, b) = both!(gsk::TextNode);
             let (p, q) = (a.offset(), b.offset());
@@ -1474,6 +1482,18 @@ mod tests {
         assert!(!same_drawing(&a, &drawing(0.2, 6.0, 2.0)), "moved");
         let fewer: gsk::RenderNode = gsk::ContainerNode::new(&[colour(0.2)]).upcast();
         assert!(!same_drawing(&gsk::ContainerNode::new(&[shadow(6.0), colour(0.2)]).upcast(), &fewer), "fewer children");
+        // A CSS filter (a color matrix) and a scaled texture.
+        let texture: gdk::Texture = gdk::MemoryTexture::new(2, 2, gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from(&[255u8; 16]), 8).upcast();
+        let icon = |g: f32| -> gsk::RenderNode {
+            let tex = gsk::TextureNode::new(&texture, &rect);
+            let m = graphene::Matrix::from_float([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+            gsk::ColorMatrixNode::new(&tex, &m, &graphene::Vec4::new(0.2, g, 0.2, 0.0)).upcast()
+        };
+        assert!(same_drawing(&icon(0.5), &icon(0.5)));
+        assert!(!same_drawing(&icon(0.5), &icon(0.6)), "another colour");
+        let scaled = |f: gsk::ScalingFilter| -> gsk::RenderNode { gsk::TextureScaleNode::new(&texture, &rect, f).upcast() };
+        assert!(same_drawing(&scaled(gsk::ScalingFilter::Linear), &scaled(gsk::ScalingFilter::Linear)));
+        assert!(!same_drawing(&scaled(gsk::ScalingFilter::Linear), &scaled(gsk::ScalingFilter::Nearest)), "another filter");
         // A kind that isn't compared by value is the same only as itself.
         let stops = [gsk::ColorStop::new(0.0, gdk::RGBA::BLACK), gsk::ColorStop::new(1.0, gdk::RGBA::WHITE)];
         let gradient = || -> gsk::RenderNode { gsk::LinearGradientNode::new(&rect, &graphene::Point::new(0.0, 0.0), &graphene::Point::new(20.0, 0.0), &stops).upcast() };

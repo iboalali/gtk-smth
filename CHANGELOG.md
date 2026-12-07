@@ -56,6 +56,10 @@ bumps the patch version.
   seek gave up at once); an item without a row goes over the edge of the list whose
   rows have the shared elements, not of another list on the same model.
 
+### Faster
+
+- Shared elements: a content with a CSS `filter` (a color matrix node) or a scaled texture (a texture scale node) is compared by value, so its picture is kept when the widget is styled again instead of being taken anew.
+
 ## 0.2.0 — 2026-12-06
 
 Shared element transitions (between screens, with libadwaita's navigation view and
