@@ -47,12 +47,15 @@
 //!   `DragReturn` departure, flies back from where the pointer let it go.
 //! - **Keyboard**, as in `AdwTabView` / `AdwTabBar`: arrows, Home/End and Page Up/Down in
 //!   the strip move between tabs (and select, in browse mode), Shift+arrows and
-//!   Shift+Home/End move the focused tab; window-wide (`shortcuts`): Ctrl+Page Up/Down and
-//!   Ctrl+(Shift+)Tab select the previous or next tab (wrapping), Ctrl+Home/End the first
-//!   or last, Alt+1…9 and Alt+0 the first ten, Ctrl+Shift+Page Up/Down and
+//!   Shift+Home/End move the focused tab; window-wide (`enabled-shortcuts`): Ctrl+Page
+//!   Up/Down and Ctrl+(Shift+)Tab select the previous or next tab (wrapping), Ctrl+Home/End
+//!   the first or last, Alt+1…9 and Alt+0 the first ten, Ctrl+Shift+Page Up/Down and
 //!   Ctrl+Shift+Home/End move the selected tab. As with `AdwTabView`, these are caught
 //!   before the focused widget sees them (with two tabs or more), Ctrl+Home/End in a
-//!   text entry included.
+//!   text entry included. Each has a flag in [`TabStripShortcuts`], as in
+//!   `AdwTabViewShortcuts`: [`remove_shortcuts`](TabStripLayout::remove_shortcuts) (or the
+//!   `enabled-shortcuts` property) turns single ones off and lets their keys through, e.g.
+//!   Ctrl+Home/End to an editor's text; `shortcuts` turns them all off or on.
 //! - **Selection** is the container's (use `browse` mode): a click selects, closing the
 //!   selected tab selects the one that takes its place (or the one before), a collapsed
 //!   group gives the selection to the next shown tab, and the selected tab is scrolled
@@ -330,6 +333,161 @@ struct Frozen {
     total: i32,
 }
 
+glib::bitflags::bitflags! {
+    /// The strip's window-wide shortcuts, one flag each, as `AdwTabViewShortcuts` (the
+    /// GObject flags type `SmthTabStripShortcuts`): turn single ones off with
+    /// [`TabStripLayout::remove_shortcuts`] (or the `enabled-shortcuts` property) and the
+    /// key goes on to the focused widget and the rest of the window. All are on by default.
+    ///
+    /// ```no_run
+    /// # use gtk_smth::{TabStripLayout, TabStripShortcuts};
+    /// # let layout = TabStripLayout::new();
+    /// // A text editor keeps Ctrl+Home/End for its text.
+    /// layout.remove_shortcuts(TabStripShortcuts::CONTROL_HOME | TabStripShortcuts::CONTROL_END);
+    /// ```
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct TabStripShortcuts: u32 {
+        /// No shortcuts.
+        const NONE = 0;
+        /// Ctrl+Tab: select the next tab (wrapping).
+        const CONTROL_TAB = 1 << 0;
+        /// Ctrl+Shift+Tab: select the previous tab (wrapping).
+        const CONTROL_SHIFT_TAB = 1 << 1;
+        /// Ctrl+Page Up: select the previous tab (wrapping).
+        const CONTROL_PAGE_UP = 1 << 2;
+        /// Ctrl+Page Down: select the next tab (wrapping).
+        const CONTROL_PAGE_DOWN = 1 << 3;
+        /// Ctrl+Home: select the first tab.
+        const CONTROL_HOME = 1 << 4;
+        /// Ctrl+End: select the last tab.
+        const CONTROL_END = 1 << 5;
+        /// Ctrl+Shift+Page Up: move the selected tab back.
+        const CONTROL_SHIFT_PAGE_UP = 1 << 6;
+        /// Ctrl+Shift+Page Down: move the selected tab forward.
+        const CONTROL_SHIFT_PAGE_DOWN = 1 << 7;
+        /// Ctrl+Shift+Home: move the selected tab to the start (of its section).
+        const CONTROL_SHIFT_HOME = 1 << 8;
+        /// Ctrl+Shift+End: move the selected tab to the end (of its section).
+        const CONTROL_SHIFT_END = 1 << 9;
+        /// Alt+1…9: select the first nine tabs.
+        const ALT_DIGITS = 1 << 10;
+        /// Alt+0: select the tenth tab.
+        const ALT_ZERO = 1 << 11;
+        /// All of them (the default).
+        const ALL_SHORTCUTS = 0xFFF;
+    }
+}
+
+impl Default for TabStripShortcuts {
+    fn default() -> Self {
+        Self::ALL_SHORTCUTS
+    }
+}
+
+// The GObject side, as `#[glib::flags]` writes it (written out here so the flags keep
+// their docs; the macro drops them).
+impl TabStripShortcuts {
+    fn register() -> glib::Type {
+        static TYPE: OnceLock<glib::Type> = OnceLock::new();
+        *TYPE.get_or_init(|| {
+            let values: Vec<glib::gobject_ffi::GFlagsValue> = [
+                (Self::NONE, c"SMTH_TAB_STRIP_SHORTCUT_NONE", c"none"),
+                (Self::CONTROL_TAB, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_TAB", c"control-tab"),
+                (Self::CONTROL_SHIFT_TAB, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_SHIFT_TAB", c"control-shift-tab"),
+                (Self::CONTROL_PAGE_UP, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_PAGE_UP", c"control-page-up"),
+                (Self::CONTROL_PAGE_DOWN, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_PAGE_DOWN", c"control-page-down"),
+                (Self::CONTROL_HOME, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_HOME", c"control-home"),
+                (Self::CONTROL_END, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_END", c"control-end"),
+                (Self::CONTROL_SHIFT_PAGE_UP, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_SHIFT_PAGE_UP", c"control-shift-page-up"),
+                (Self::CONTROL_SHIFT_PAGE_DOWN, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_SHIFT_PAGE_DOWN", c"control-shift-page-down"),
+                (Self::CONTROL_SHIFT_HOME, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_SHIFT_HOME", c"control-shift-home"),
+                (Self::CONTROL_SHIFT_END, c"SMTH_TAB_STRIP_SHORTCUT_CONTROL_SHIFT_END", c"control-shift-end"),
+                (Self::ALT_DIGITS, c"SMTH_TAB_STRIP_SHORTCUT_ALT_DIGITS", c"alt-digits"),
+                (Self::ALT_ZERO, c"SMTH_TAB_STRIP_SHORTCUT_ALT_ZERO", c"alt-zero"),
+                (Self::ALL_SHORTCUTS, c"SMTH_TAB_STRIP_SHORTCUT_ALL_SHORTCUTS", c"all-shortcuts"),
+            ]
+            .into_iter()
+            .map(|(flag, name, nick): (Self, &'static std::ffi::CStr, &'static std::ffi::CStr)| glib::gobject_ffi::GFlagsValue {
+                value: flag.bits(),
+                value_name: name.as_ptr(),
+                value_nick: nick.as_ptr(),
+            })
+            .chain(std::iter::once(glib::gobject_ffi::GFlagsValue { value: 0, value_name: std::ptr::null(), value_nick: std::ptr::null() }))
+            .collect();
+            // GLib keeps the values for the life of the process.
+            let values = Box::leak(values.into_boxed_slice());
+            // SAFETY: a null-terminated array that lives for the process; the name is
+            // registered once (the `OnceLock`).
+            let type_: glib::Type = unsafe { glib::translate::from_glib(glib::gobject_ffi::g_flags_register_static(c"SmthTabStripShortcuts".as_ptr(), values.as_ptr())) };
+            assert!(type_.is_valid());
+            type_
+        })
+    }
+}
+
+impl glib::translate::IntoGlib for TabStripShortcuts {
+    type GlibType = u32;
+
+    fn into_glib(self) -> u32 {
+        self.bits()
+    }
+}
+
+impl glib::translate::FromGlib<u32> for TabStripShortcuts {
+    unsafe fn from_glib(value: u32) -> Self {
+        Self::from_bits_truncate(value)
+    }
+}
+
+impl glib::prelude::StaticType for TabStripShortcuts {
+    fn static_type() -> glib::Type {
+        Self::register()
+    }
+}
+
+impl glib::value::ValueType for TabStripShortcuts {
+    type Type = Self;
+}
+
+// SAFETY: the checker makes sure the value holds this flags type.
+unsafe impl<'a> glib::value::FromValue<'a> for TabStripShortcuts {
+    type Checker = glib::value::GenericValueTypeChecker<Self>;
+
+    unsafe fn from_value(value: &'a glib::Value) -> Self {
+        // SAFETY: the checker passed, so the value holds flags.
+        unsafe { glib::translate::from_glib(glib::gobject_ffi::g_value_get_flags(glib::translate::ToGlibPtr::to_glib_none(value).0)) }
+    }
+}
+
+impl glib::value::ToValue for TabStripShortcuts {
+    fn to_value(&self) -> glib::Value {
+        let mut value = glib::Value::for_value_type::<Self>();
+        // SAFETY: the value was made for this flags type.
+        unsafe { glib::gobject_ffi::g_value_set_flags(glib::translate::ToGlibPtrMut::to_glib_none_mut(&mut value).0, self.bits()) }
+        value
+    }
+
+    fn value_type(&self) -> glib::Type {
+        Self::register()
+    }
+}
+
+impl From<TabStripShortcuts> for glib::Value {
+    fn from(v: TabStripShortcuts) -> Self {
+        glib::value::ToValue::to_value(&v)
+    }
+}
+
+impl glib::HasParamSpec for TabStripShortcuts {
+    type ParamSpec = glib::ParamSpecFlags;
+    type SetValue = Self;
+    type BuilderFn = fn(&str) -> glib::ParamSpecFlagsBuilder<'_, Self>;
+
+    fn param_spec_builder() -> Self::BuilderFn {
+        |name| Self::ParamSpec::builder(name)
+    }
+}
+
 mod imp {
     use super::*;
 
@@ -355,12 +513,21 @@ mod imp {
         /// title), shrinking alike when they don't fit.
         #[property(get, set = Self::set_homogeneous, default = true, explicit_notify)]
         pub(super) homogeneous: Cell<bool>,
-        /// The window-wide shortcuts (Ctrl+Page Up/Down, Ctrl+Tab, Alt+digits, ...), like
-        /// `AdwTabView:shortcuts`. As there, they are caught before the focused widget
-        /// sees them while the strip has two tabs or more: Ctrl+Home/End no longer move
-        /// the cursor of a focused entry or text view. Turn them off where that matters.
-        #[property(get, set = Self::set_shortcuts, default = true, explicit_notify)]
-        pub(super) shortcuts: Cell<bool>,
+        /// Which window-wide shortcuts are on ([`TabStripShortcuts`], all by default),
+        /// like `AdwTabView:shortcuts`. As there, they are caught before the focused
+        /// widget sees them while the strip has two tabs or more: with `CONTROL_HOME` and
+        /// `CONTROL_END` on, Ctrl+Home/End no longer move the cursor of a focused entry
+        /// or text view. A shortcut that is off lets its key through. In a `.ui` file:
+        /// `control-home | control-end`, ... (the flags' nicks). See also
+        /// [`add_shortcuts`](super::TabStripLayout::add_shortcuts) and
+        /// [`remove_shortcuts`](super::TabStripLayout::remove_shortcuts).
+        #[property(get, set = Self::set_enabled_shortcuts, default = TabStripShortcuts::ALL_SHORTCUTS, explicit_notify)]
+        ///
+        /// Whether any window-wide shortcut is on: the on/off switch over
+        /// `enabled-shortcuts`, kept in step with it. False turns them all off; true turns
+        /// them all on if none was, and leaves a chosen set as it is.
+        #[property(name = "shortcuts", get = Self::any_shortcut, set = Self::set_shortcuts, type = bool, default = true, explicit_notify)]
+        pub(super) enabled_shortcuts: Cell<TabStripShortcuts>,
         /// Tab widths are held after a close until the pointer leaves the strip.
         #[property(get)]
         pub(super) resize_frozen: Cell<bool>,
@@ -410,7 +577,7 @@ mod imp {
                 max_tab_width: Cell::new(220),
                 expand_tabs: Cell::new(true),
                 homogeneous: Cell::new(true),
-                shortcuts: Cell::new(true),
+                enabled_shortcuts: Cell::new(TabStripShortcuts::ALL_SHORTCUTS),
                 resize_frozen: Cell::new(false),
                 infos: RefCell::default(),
                 groups: RefCell::default(),
@@ -500,13 +667,33 @@ mod imp {
             }
         }
 
+        fn any_shortcut(&self) -> bool {
+            !self.enabled_shortcuts.get().is_empty()
+        }
+
         fn set_shortcuts(&self, v: bool) {
-            if self.shortcuts.replace(v) != v {
-                if let Some(c) = self.global_shortcuts.borrow().as_ref() {
-                    c.set_propagation_phase(if v { gtk::PropagationPhase::Capture } else { gtk::PropagationPhase::None });
-                }
+            if v != self.any_shortcut() {
+                self.set_enabled_shortcuts(if v { TabStripShortcuts::ALL_SHORTCUTS } else { TabStripShortcuts::empty() });
+            }
+        }
+
+        pub(super) fn set_enabled_shortcuts(&self, v: TabStripShortcuts) {
+            let old = self.enabled_shortcuts.replace(v);
+            if old == v {
+                return;
+            }
+            if let Some(c) = self.global_shortcuts.borrow().as_ref() {
+                c.set_propagation_phase(Self::shortcut_phase(v));
+            }
+            self.obj().notify_enabled_shortcuts();
+            if old.is_empty() != v.is_empty() {
                 self.obj().notify_shortcuts();
             }
+        }
+
+        /// With none on, the controller doesn't look at keys at all.
+        fn shortcut_phase(v: TabStripShortcuts) -> gtk::PropagationPhase {
+            if v.is_empty() { gtk::PropagationPhase::None } else { gtk::PropagationPhase::Capture }
         }
 
         fn params(&self) -> WidthParams {
@@ -926,13 +1113,14 @@ mod imp {
             }
             controllers.push(local.upcast());
 
-            // Window-wide, like `AdwTabView`'s shortcuts.
+            // Window-wide, like `AdwTabView`'s shortcuts. Each belongs to one flag of
+            // `enabled-shortcuts`; one that is off lets the key through, as there.
             let global = gtk::ShortcutController::new();
             global.set_scope(gtk::ShortcutScope::Global);
-            global.set_propagation_phase(if self.shortcuts.get() { gtk::PropagationPhase::Capture } else { gtk::PropagationPhase::None });
+            global.set_propagation_phase(Self::shortcut_phase(self.enabled_shortcuts.get()));
             let ctrl = gdk::ModifierType::CONTROL_MASK;
             let alt = gdk::ModifierType::ALT_MASK;
-            let add = |key: gdk::Key, mods: gdk::ModifierType, action: Action| {
+            let add = |key: gdk::Key, mods: gdk::ModifierType, flag: TabStripShortcuts, action: Action| {
                 let weak = weak.clone();
                 global.add_shortcut(gtk::Shortcut::new(
                     Some(gtk::KeyvalTrigger::new(key, mods)),
@@ -940,30 +1128,37 @@ mod imp {
                         let (Some(layout), Some(container)) = (weak.upgrade(), widget.downcast_ref::<AnimatedContainer>()) else {
                             return glib::Propagation::Proceed;
                         };
+                        if !layout.imp().enabled_shortcuts.get().contains(flag) {
+                            return glib::Propagation::Proceed;
+                        }
                         layout.imp().shortcut(container, action)
                     })),
                 ));
             };
-            for (keys, mods, action) in [
-                (&[gdk::Key::Page_Down, gdk::Key::KP_Page_Down, gdk::Key::Tab, gdk::Key::KP_Tab][..], ctrl, Action::Next),
-                (&[gdk::Key::Page_Up, gdk::Key::KP_Page_Up][..], ctrl, Action::Previous),
-                (&[gdk::Key::ISO_Left_Tab, gdk::Key::Tab, gdk::Key::KP_Tab][..], ctrl | shift, Action::Previous),
-                (&[gdk::Key::Home, gdk::Key::KP_Home][..], ctrl, Action::First),
-                (&[gdk::Key::End, gdk::Key::KP_End][..], ctrl, Action::Last),
-                (&[gdk::Key::Page_Up, gdk::Key::KP_Page_Up][..], ctrl | shift, Action::Move(Navigation::PageBackward)),
-                (&[gdk::Key::Page_Down, gdk::Key::KP_Page_Down][..], ctrl | shift, Action::Move(Navigation::PageForward)),
-                (&[gdk::Key::Home, gdk::Key::KP_Home][..], ctrl | shift, Action::Move(Navigation::Start)),
-                (&[gdk::Key::End, gdk::Key::KP_End][..], ctrl | shift, Action::Move(Navigation::End)),
+            type S = TabStripShortcuts;
+            for (keys, mods, flag, action) in [
+                (&[gdk::Key::Tab, gdk::Key::KP_Tab][..], ctrl, S::CONTROL_TAB, Action::Next),
+                (&[gdk::Key::ISO_Left_Tab, gdk::Key::Tab, gdk::Key::KP_Tab][..], ctrl | shift, S::CONTROL_SHIFT_TAB, Action::Previous),
+                (&[gdk::Key::Page_Up, gdk::Key::KP_Page_Up][..], ctrl, S::CONTROL_PAGE_UP, Action::Previous),
+                (&[gdk::Key::Page_Down, gdk::Key::KP_Page_Down][..], ctrl, S::CONTROL_PAGE_DOWN, Action::Next),
+                (&[gdk::Key::Home, gdk::Key::KP_Home][..], ctrl, S::CONTROL_HOME, Action::First),
+                (&[gdk::Key::End, gdk::Key::KP_End][..], ctrl, S::CONTROL_END, Action::Last),
+                (&[gdk::Key::Page_Up, gdk::Key::KP_Page_Up][..], ctrl | shift, S::CONTROL_SHIFT_PAGE_UP, Action::Move(Navigation::PageBackward)),
+                (&[gdk::Key::Page_Down, gdk::Key::KP_Page_Down][..], ctrl | shift, S::CONTROL_SHIFT_PAGE_DOWN, Action::Move(Navigation::PageForward)),
+                (&[gdk::Key::Home, gdk::Key::KP_Home][..], ctrl | shift, S::CONTROL_SHIFT_HOME, Action::Move(Navigation::Start)),
+                (&[gdk::Key::End, gdk::Key::KP_End][..], ctrl | shift, S::CONTROL_SHIFT_END, Action::Move(Navigation::End)),
             ] {
                 for &key in keys {
-                    add(key, mods, action);
+                    add(key, mods, flag, action);
                 }
             }
             let digits = [gdk::Key::_1, gdk::Key::_2, gdk::Key::_3, gdk::Key::_4, gdk::Key::_5, gdk::Key::_6, gdk::Key::_7, gdk::Key::_8, gdk::Key::_9, gdk::Key::_0];
             let keypad = [gdk::Key::KP_1, gdk::Key::KP_2, gdk::Key::KP_3, gdk::Key::KP_4, gdk::Key::KP_5, gdk::Key::KP_6, gdk::Key::KP_7, gdk::Key::KP_8, gdk::Key::KP_9, gdk::Key::KP_0];
             for (n, (&key, &kp)) in digits.iter().zip(&keypad).enumerate() {
-                add(key, alt, Action::Nth(n));
-                add(kp, alt, Action::Nth(n));
+                // Alt+0 is the tenth tab.
+                let flag = if n == 9 { S::ALT_ZERO } else { S::ALT_DIGITS };
+                add(key, alt, flag, Action::Nth(n));
+                add(kp, alt, flag, Action::Nth(n));
             }
             self.global_shortcuts.replace(Some(global.clone()));
             controllers.push(global.upcast());
@@ -1822,6 +2017,19 @@ impl TabStripLayout {
                 }
             });
         }
+    }
+
+    /// Turn on the window-wide shortcuts in `shortcuts`, keeping the others as they are
+    /// (`adw_tab_view_add_shortcuts`).
+    pub fn add_shortcuts(&self, shortcuts: TabStripShortcuts) {
+        self.set_enabled_shortcuts((self.enabled_shortcuts() | shortcuts) & TabStripShortcuts::ALL_SHORTCUTS);
+    }
+
+    /// Turn off the window-wide shortcuts in `shortcuts`, keeping the others as they are
+    /// (`adw_tab_view_remove_shortcuts`): their keys go on to the focused widget and the
+    /// rest of the window.
+    pub fn remove_shortcuts(&self, shortcuts: TabStripShortcuts) {
+        self.set_enabled_shortcuts(self.enabled_shortcuts() - shortcuts);
     }
 
     /// Select the next tab (wrapping), as Ctrl+Page Down does. False with fewer than two.

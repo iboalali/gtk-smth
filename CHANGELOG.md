@@ -18,6 +18,17 @@ bumps the patch version.
 
 ### Added
 
+- `TabStripShortcuts` and `TabStripLayout:enabled-shortcuts`: the strip's window-wide
+  shortcuts one flag each, as `AdwTabViewShortcuts` (`CONTROL_TAB`, `CONTROL_SHIFT_TAB`,
+  `CONTROL_PAGE_UP`, `CONTROL_PAGE_DOWN`, `CONTROL_HOME`, `CONTROL_END`,
+  `CONTROL_SHIFT_PAGE_UP`, `CONTROL_SHIFT_PAGE_DOWN`, `CONTROL_SHIFT_HOME`,
+  `CONTROL_SHIFT_END`, `ALT_DIGITS`, `ALT_ZERO`; `NONE`, `ALL_SHORTCUTS`), with
+  `TabStripLayout::add_shortcuts` and `remove_shortcuts`. All are on by default, as
+  before. A shortcut that is off lets its key through, so an editor can keep
+  Ctrl+Home/End for its text: `remove_shortcuts(TabStripShortcuts::CONTROL_HOME |
+  TabStripShortcuts::CONTROL_END)`. The boolean `shortcuts` property stays and is kept
+  in step: false turns them all off, true turns them all on if none was, and it reads
+  true while any is on.
 - `SmthWindowExt::is_adwaita` and `SmthApplicationWindowExt::is_adwaita`: an app's
   subclass (a composite template) asks whether its window is libadwaita's without
   upcasting first.

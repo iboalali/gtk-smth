@@ -1,7 +1,8 @@
 //! `TabStripLayout` in a real container: widths and scrolling, closing with the pointer,
 //! opening and closing sideways, pinned tabs, drag to reorder (on the row, past groups,
 //! dragged out), groups that collapse, the selection passing on, keyboard moves, smooth
-//! scrolling to the selected tab, accessible roles, right to left. GTK runs on the main
+//! scrolling to the selected tab, accessible roles, right to left, the window-wide shortcuts
+//! one by one (real keys, in the headless session). GTK runs on the main
 //! thread, so this test has its own `main` (`harness = false`). Without a display it is
 //! skipped; any GTK warning or critical fails it.
 
@@ -11,7 +12,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk::{gdk, gio, glib, prelude::*};
-use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout, TabStripShortcuts};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -1021,6 +1022,306 @@ fn drag_out_source_side() {
     s.window.destroy();
 }
 
+/// `enabled-shortcuts` and the `shortcuts` switch over it, without keys.
+fn shortcut_flags() {
+    let tabs = TabStripLayout::new();
+    let pspec = tabs.find_property("enabled-shortcuts").unwrap();
+    assert_eq!(pspec.default_value().get::<TabStripShortcuts>().unwrap(), TabStripShortcuts::ALL_SHORTCUTS);
+    assert_eq!(tabs.enabled_shortcuts(), TabStripShortcuts::ALL_SHORTCUTS, "all on, as stock");
+    assert!(tabs.shortcuts());
+    let notified = Rc::new(RefCell::new(Vec::<String>::new()));
+    let n = notified.clone();
+    tabs.connect_notify_local(None, move |_, p| n.borrow_mut().push(p.name().to_string()));
+    // (GLib's notify queue decides the order.)
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+    // One off: the switch stays on.
+    tabs.remove_shortcuts(TabStripShortcuts::CONTROL_HOME | TabStripShortcuts::CONTROL_END);
+    assert_eq!(tabs.enabled_shortcuts(), TabStripShortcuts::ALL_SHORTCUTS - TabStripShortcuts::CONTROL_HOME - TabStripShortcuts::CONTROL_END);
+    assert!(tabs.shortcuts());
+    assert_eq!(notified.take(), ["enabled-shortcuts"]);
+    // True while some are on leaves the set as it is.
+    tabs.set_shortcuts(true);
+    assert!(!tabs.enabled_shortcuts().contains(TabStripShortcuts::CONTROL_HOME));
+    assert!(notified.take().is_empty());
+    // Off: none; on again: all.
+    tabs.set_shortcuts(false);
+    assert!(tabs.enabled_shortcuts().is_empty());
+    assert_eq!(sorted(notified.take()), ["enabled-shortcuts", "shortcuts"]);
+    tabs.set_shortcuts(true);
+    assert_eq!(tabs.enabled_shortcuts(), TabStripShortcuts::ALL_SHORTCUTS);
+    assert_eq!(sorted(notified.take()), ["enabled-shortcuts", "shortcuts"]);
+    // The last one off turns the switch off; one on turns it on.
+    tabs.set_enabled_shortcuts(TabStripShortcuts::ALT_ZERO);
+    notified.take();
+    tabs.remove_shortcuts(TabStripShortcuts::ALT_ZERO);
+    assert!(!tabs.shortcuts());
+    assert_eq!(sorted(notified.take()), ["enabled-shortcuts", "shortcuts"]);
+    tabs.add_shortcuts(TabStripShortcuts::CONTROL_TAB);
+    assert!(tabs.shortcuts());
+    assert_eq!(tabs.enabled_shortcuts(), TabStripShortcuts::CONTROL_TAB);
+    // Bits that name no shortcut are dropped by the helpers.
+    tabs.add_shortcuts(TabStripShortcuts::from_bits_retain(0x1000));
+    assert_eq!(tabs.enabled_shortcuts(), TabStripShortcuts::CONTROL_TAB);
+    // From a `.ui` file, by the flags' nicks.
+    gtk_smth::init();
+    let builder = gtk::Builder::from_string(
+        r#"<interface><object class="SmthTabStripLayout" id="tabs">
+             <property name="enabled-shortcuts">control-tab | control-shift-tab | alt-digits</property>
+           </object><object class="SmthTabStripLayout" id="off">
+             <property name="shortcuts">false</property>
+           </object></interface>"#,
+    );
+    let tabs: TabStripLayout = builder.object("tabs").unwrap();
+    assert_eq!(tabs.enabled_shortcuts(), TabStripShortcuts::CONTROL_TAB | TabStripShortcuts::CONTROL_SHIFT_TAB | TabStripShortcuts::ALT_DIGITS);
+    let off: TabStripLayout = builder.object("off").unwrap();
+    assert!(off.enabled_shortcuts().is_empty());
+}
+
+/// Real key presses through the headless shell's remote desktop
+/// (`org.gnome.Mutter.RemoteDesktop`), as a user's. Only in the test session
+/// (`demos/scripts/headless.sh` sets `SMTH_TEST_SESSION`), never on a desktop.
+struct Keyboard {
+    bus: gio::DBusConnection,
+    session: String,
+}
+
+impl Keyboard {
+    const CONTROL: u32 = 0xffe3;
+    const SHIFT: u32 = 0xffe1;
+    const ALT: u32 = 0xffe9;
+    const HOME: u32 = 0xff50;
+    const END: u32 = 0xff57;
+    const PAGE_DOWN: u32 = 0xff56;
+    const ONE: u32 = 0x31;
+
+    fn new() -> Option<Self> {
+        let session = std::env::var("SMTH_TEST_SESSION").ok()?;
+        if std::env::var("WAYLAND_DISPLAY").ok()? != session {
+            return None;
+        }
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+        let reply = bus
+            .call_sync(
+                Some("org.gnome.Mutter.RemoteDesktop"),
+                "/org/gnome/Mutter/RemoteDesktop",
+                "org.gnome.Mutter.RemoteDesktop",
+                "CreateSession",
+                None,
+                Some(glib::VariantTy::new("(o)").unwrap()),
+                gio::DBusCallFlags::NONE,
+                5000,
+                gio::Cancellable::NONE,
+            )
+            .ok()?;
+        let session = reply.child_value(0).str()?.to_string();
+        let keyboard = Keyboard { bus, session };
+        keyboard.call("Start", None);
+        Some(keyboard)
+    }
+
+    fn call(&self, method: &str, args: Option<&glib::Variant>) {
+        self.bus
+            .call_sync(
+                Some("org.gnome.Mutter.RemoteDesktop"),
+                &self.session,
+                "org.gnome.Mutter.RemoteDesktop.Session",
+                method,
+                args,
+                None,
+                gio::DBusCallFlags::NONE,
+                5000,
+                gio::Cancellable::NONE,
+            )
+            .unwrap_or_else(|e| panic!("remote desktop {method}: {e}"));
+    }
+
+    fn key(&self, keysym: u32, down: bool) {
+        self.call("NotifyKeyboardKeysym", Some(&(keysym, down).to_variant()));
+        iterate(30);
+    }
+
+    /// A click with the pointer moved from the top left corner of the screen by
+    /// `(x, y)`.
+    fn click_at(&self, x: f64, y: f64) {
+        self.call("NotifyPointerMotionRelative", Some(&(-5000.0f64, -5000.0f64).to_variant()));
+        iterate(50);
+        self.call("NotifyPointerMotionRelative", Some(&(x, y).to_variant()));
+        iterate(50);
+        for down in [true, false] {
+            self.call("NotifyPointerButton", Some(&(0x110i32, down).to_variant()));
+            iterate(50);
+        }
+    }
+
+    /// Press the modifiers, tap `keysym`, let go.
+    fn chord(&self, modifiers: &[u32], keysym: u32) {
+        for &m in modifiers {
+            self.key(m, true);
+        }
+        self.key(keysym, true);
+        self.key(keysym, false);
+        for &m in modifiers.iter().rev() {
+            self.key(m, false);
+        }
+    }
+}
+
+impl Drop for Keyboard {
+    fn drop(&mut self) {
+        let _ = self.bus.call_sync(
+            Some("org.gnome.Mutter.RemoteDesktop"),
+            &self.session,
+            "org.gnome.Mutter.RemoteDesktop.Session",
+            "Stop",
+            None,
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+        );
+    }
+}
+
+/// Each window-wide shortcut that is off lets its key through to the focused entry and
+/// the window; one that is on takes it (with two tabs or more), as with
+/// `adw_tab_view_remove_shortcuts`.
+fn shortcuts_one_by_one() {
+    let Some(keyboard) = Keyboard::new() else {
+        println!("not in the headless test session: skipping the key presses");
+        return;
+    };
+    let container = AnimatedContainer::new();
+    let tabs = TabStripLayout::new();
+    container.set_layout(tabs.upcast_ref::<AnimatedLayoutManager>());
+    container.set_selection_mode(gtk::SelectionMode::Browse);
+    for k in 0..3 {
+        container.append(&gtk::Label::builder().label(k.to_string()).height_request(30).build(), ChildLayout::default());
+    }
+    let entry = gtk::Entry::builder().text("some text").build();
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    column.append(&container);
+    column.append(&entry);
+    let window = gtk::Window::builder().child(&column).default_width(600).default_height(120).build();
+    // What reaches the window after the focused entry (nothing took it), and whether
+    // any key came at all.
+    let reached = Rc::new(RefCell::new(Vec::<gdk::Key>::new()));
+    let any_key = Rc::new(Cell::new(false));
+    let keys = gtk::EventControllerKey::new();
+    let (r, any) = (reached.clone(), any_key.clone());
+    keys.connect_key_pressed(move |_, key, _, _| {
+        any.set(true);
+        if !matches!(key, gdk::Key::Control_L | gdk::Key::Shift_L | gdk::Key::Alt_L) {
+            r.borrow_mut().push(key);
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(keys);
+    // Maximized, so a click low on the screen is on it (below the entry), as under a
+    // user's hands.
+    window.maximize();
+    window.present();
+    wait_for("the window to show", || window.is_maximized() && container.width() > 0);
+    keyboard.click_at(640.0, 760.0);
+    entry.grab_focus();
+    // The first keys the remote desktop sends may be lost: Shift (which does nothing)
+    // until one arrives; then the window is active.
+    for _ in 0..20 {
+        keyboard.chord(&[], Keyboard::SHIFT);
+        iterate(50);
+        if any_key.get() {
+            break;
+        }
+    }
+    wait_for("the window to be active", || any_key.get() && window.is_active());
+    wait_for("the entry to have the focus", || entry.delegate().is_some_and(|d| d.has_focus()));
+
+    let items = container.layout_children_items();
+    let selected = || container.selected_children().first().and_then(|s| items.iter().position(|i| i == s));
+    let at_end = || {
+        entry.set_position(-1);
+        assert_eq!(entry.position(), 9);
+    };
+
+    // Ctrl+Home, on (as stock): the strip selects the first tab, the entry keeps its cursor.
+    container.select_child(&items[2]);
+    at_end();
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::HOME);
+    wait_for("Ctrl+Home to select the first tab", || selected() == Some(0));
+    assert_eq!(entry.position(), 9, "the strip took Ctrl+Home");
+    // Off: the entry gets it (the cursor to the start), the selection stays.
+    tabs.remove_shortcuts(TabStripShortcuts::CONTROL_HOME | TabStripShortcuts::CONTROL_END);
+    container.select_child(&items[2]);
+    at_end();
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::HOME);
+    wait_for("Ctrl+Home to reach the entry", || entry.position() == 0);
+    assert_eq!(selected(), Some(2), "the strip let Ctrl+Home through");
+    // Ctrl+End, off too: the entry; Ctrl+Shift+Home, still on: the strip moves the tab.
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::END);
+    wait_for("Ctrl+End to reach the entry", || entry.position() == 9);
+    assert_eq!(selected(), Some(2));
+    keyboard.chord(&[Keyboard::CONTROL, Keyboard::SHIFT], Keyboard::HOME);
+    wait_for("Ctrl+Shift+Home to move the selected tab", || container.layout_children_items().first() == Some(&items[2]));
+    container.request_reorder(&items[2], 2);
+    wait_for("the tab back", || container.layout_children_items() == items);
+    // On again: the strip takes Ctrl+End.
+    tabs.add_shortcuts(TabStripShortcuts::CONTROL_END);
+    container.select_child(&items[0]);
+    at_end();
+    entry.set_position(0);
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::END);
+    wait_for("Ctrl+End to select the last tab", || selected() == Some(2));
+    assert_eq!(entry.position(), 0, "the strip took Ctrl+End");
+
+    // Ctrl+Page Down: on, the next tab; off, the key goes on to the window.
+    container.select_child(&items[0]);
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::PAGE_DOWN);
+    wait_for("Ctrl+Page Down to select the next tab", || selected() == Some(1));
+    assert!(!reached.borrow().contains(&gdk::Key::Page_Down), "taken: {:?}", reached.borrow());
+    tabs.remove_shortcuts(TabStripShortcuts::CONTROL_PAGE_DOWN);
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::PAGE_DOWN);
+    wait_for("Ctrl+Page Down to reach the window", || reached.borrow().contains(&gdk::Key::Page_Down));
+    assert_eq!(selected(), Some(1));
+    // Ctrl+Tab is a flag of its own: still on.
+    assert!(tabs.enabled_shortcuts().contains(TabStripShortcuts::CONTROL_TAB));
+
+    // Alt+1: on, the first tab; with ALT_DIGITS off, through to the window (Alt+0 is
+    // another flag).
+    reached.take();
+    keyboard.chord(&[Keyboard::ALT], Keyboard::ONE);
+    wait_for("Alt+1 to select the first tab", || selected() == Some(0));
+    assert!(!reached.borrow().contains(&gdk::Key::_1));
+    tabs.remove_shortcuts(TabStripShortcuts::ALT_DIGITS);
+    assert!(tabs.enabled_shortcuts().contains(TabStripShortcuts::ALT_ZERO));
+    container.select_child(&items[2]);
+    keyboard.chord(&[Keyboard::ALT], Keyboard::ONE);
+    wait_for("Alt+1 to reach the window", || reached.borrow().contains(&gdk::Key::_1));
+    assert_eq!(selected(), Some(2));
+
+    // All off with the switch, then on: Ctrl+Home is the strip's again.
+    tabs.set_shortcuts(false);
+    at_end();
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::HOME);
+    wait_for("Ctrl+Home to reach the entry, all off", || entry.position() == 0);
+    assert_eq!(selected(), Some(2));
+    tabs.set_shortcuts(true);
+    at_end();
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::HOME);
+    wait_for("Ctrl+Home to select the first tab, all on", || selected() == Some(0));
+    assert_eq!(entry.position(), 9);
+    // One tab: the strip lets it through even when on, as `AdwTabView` does.
+    container.remove(&items[1]);
+    container.remove(&items[2]);
+    wait_for("one tab", || container.layout_children_items().len() == 1);
+    keyboard.chord(&[Keyboard::CONTROL], Keyboard::HOME);
+    wait_for("Ctrl+Home to reach the entry with one tab", || entry.position() == 0);
+
+    drop(keyboard);
+    window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -1045,7 +1346,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 18] = [
+    let tests: [(&str, fn()); 20] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -1064,6 +1365,8 @@ fn main() {
         ("drop_from_outside", drop_from_outside),
         ("drop_into_a_model", drop_into_a_model),
         ("drag_out_source_side", drag_out_source_side),
+        ("shortcut_flags", shortcut_flags),
+        ("shortcuts_one_by_one", shortcuts_one_by_one),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

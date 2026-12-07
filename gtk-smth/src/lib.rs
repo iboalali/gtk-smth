@@ -178,7 +178,7 @@
 //! `SmthListAnimator`, `SmthListAnimatorModel`, the boxed `SmthContainerTransform`, and the
 //! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthSharedPicture`,
 //! `SmthSharedMode`, `SmthSharedEffects`, `SmthFadeMode`, `SmthFitMode`, `SmthTileLayoutKind`,
-//! `SmthLayoutFeatures`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
+//! `SmthLayoutFeatures`, `SmthTabStripShortcuts`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
 //! a `.ui` file that names them. Every setting of a shared element is a property (a list
 //! item template keys its rows with `<binding name="key-item"><lookup name="item">GtkListItem</lookup></binding>`),
 //! and `SmthWindow` / `SmthApplicationWindow` can be a composite template's parent. With
@@ -250,7 +250,7 @@ pub use pane_layout::PaneLayout;
 pub use resolve::{Resolve, SharedFallback};
 pub use shared::SharedTransition;
 pub use shared_element::{SharedBounds, SharedElement, SharedKey, SharedPicture, SharedResize};
-pub use tab_strip::{TabGroup, TabStripLayout};
+pub use tab_strip::{TabGroup, TabStripLayout, TabStripShortcuts};
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
 pub use transition_layer::TransitionLayer;
 pub use window::{SmthApplicationWindow, SmthWindow};
@@ -271,6 +271,7 @@ pub fn init() {
     PaneLayout::static_type();
     TabStripLayout::static_type();
     TabGroup::static_type();
+    TabStripShortcuts::static_type();
     FastLabel::static_type();
     ListAnimator::static_type();
     ListAnimatorModel::static_type();

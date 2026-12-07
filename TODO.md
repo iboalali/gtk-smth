@@ -748,10 +748,18 @@ again for the behaviour.
   with one page or none. So with two tabs a focused `GtkEntry` or `GtkTextView` loses
   Ctrl+Home/End in a stock tab view too, and the strip does the same. libadwaita's way
   out is `adw_tab_view_remove_shortcuts` with `ADW_TAB_VIEW_SHORTCUT_CONTROL_HOME |
-  …_END`; the strip has only the one `shortcuts` switch.
-  - [ ] Per-shortcut flags like `AdwTabViewShortcuts` (`add_shortcuts`,
+  …_END`; the strip had only the one `shortcuts` switch.
+  - [x] Per-shortcut flags like `AdwTabViewShortcuts` (`add_shortcuts`,
         `remove_shortcuts`), so an editor can give Ctrl+Home/End back to its text and
-        keep the rest
+        keep the rest. Done 2026-12-07: `TabStripShortcuts` (the same twelve flags and
+        grouping, `ALL_SHORTCUTS` = `0xFFF`), the `enabled-shortcuts` property and
+        `TabStripLayout::add_shortcuts` / `remove_shortcuts`; a shortcut that is off lets
+        its key through, as `select_page_cb` does on a cleared bit. `shortcuts` stays, as
+        the switch over the flags (false: none; true: all, if none was on). Checked with
+        real keys from the headless shell's remote desktop (`shortcuts_one_by_one` in
+        `gtk-smth/tests/tab_strip.rs`): Ctrl+Home/End reach a focused entry with their
+        flags off and select tabs with them on; Ctrl+Page Down and Alt+1 reach the window
+        when off; one tab lets Ctrl+Home through either way.
 
 ## Findings from moving children
 
