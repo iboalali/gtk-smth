@@ -433,7 +433,10 @@ The library follows GTK's settings (`gtk_smth::motion::level`, `connect_level_ch
 | `Reduced` | `gtk-interface-reduced-motion` = `reduce` (GTK ≥ 4.20) | crossfade in place: the source fades out where it is, the target in where it is; a swipe back still follows the fingers, as libadwaita's page does |
 | `Off` | `gtk-enable-animations` = false | nothing is drawn; the change is instant |
 
-Nothing to do in the app. (The demos take `SMTH_REDUCED_MOTION=1` to try it without
+Nothing to do in the app. An app that draws its own content and wants to know when the
+level changes listens with `motion::connect_level_changed`; it returns a
+`LevelChangedHandler`, which the page calls `disconnect()` on when it goes away (dropping
+the handle leaves the listener connected, as a glib `SignalHandlerId` does). (The demos take `SMTH_REDUCED_MOTION=1` to try it without
 touching the desktop's settings.)
 
 ## Text and pictures

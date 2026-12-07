@@ -1597,10 +1597,16 @@ fn reduced_motion_crossfades() {
     assert_eq!(motion::level(&layout), MotionLevel::Full);
     let level = Rc::new(Cell::new(MotionLevel::Full));
     let l = level.clone();
-    motion::connect_level_changed(&layout, move |new| l.set(new));
+    let handler = motion::connect_level_changed(&layout, move |new| l.set(new));
+    // A second listener, disconnected at once, is never called and lets its closure go.
+    let other = Rc::new(Cell::new(0));
+    let o = other.clone();
+    motion::connect_level_changed(&layout, move |_| o.set(o.get() + 1)).disconnect();
+    assert_eq!(Rc::strong_count(&other), 1, "the disconnected closure is dropped");
     settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
     assert_eq!(motion::level(&layout), MotionLevel::Reduced);
     assert_eq!(level.get(), MotionLevel::Reduced, "told about the change");
+    assert_eq!(other.get(), 0, "a disconnected listener isn't told");
     // The settings change reloads the theme, which may resize the labels: let that pass.
     iterate(100);
     wait_for("the theme change", || !layout.is_animating() && layout.n_fading() == 0);
@@ -1657,8 +1663,11 @@ fn reduced_motion_crossfades() {
     anim.set_follow_motion(false);
     anim.animate_to(20.0);
     assert!(anim.is_animating(), "not following motion: animates anyway");
+    handler.disconnect();
+    assert_eq!(Rc::strong_count(&level), 1, "disconnecting drops the closure");
     settings.set_property_from_value("gtk-interface-reduced-motion", &before);
     assert_eq!(motion::level(&layout), MotionLevel::Full);
+    assert_eq!(level.get(), MotionLevel::Reduced, "not told after disconnecting");
     window.destroy();
 }
 

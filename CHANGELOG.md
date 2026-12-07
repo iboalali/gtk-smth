@@ -6,6 +6,16 @@ bumps the patch version.
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** `motion::connect_level_changed` returns a `LevelChangedHandler` instead
+  of `()`, so a listener can be taken off the display's settings (it leaked its closure
+  for as long as the display was open). Like glib's `SignalHandlerId`, dropping the
+  handle leaves it connected; a guard that disconnected on drop would make an ignored
+  return value a listener that never fires. Migration: keep the handle and call
+  `handler.disconnect()` where the listening page or window goes away; code that
+  listens for the app's whole life compiles unchanged.
+
 ### Fixed
 
 - Demos: the frame stats no longer count the pause between two animations as refreshes

@@ -83,17 +83,48 @@ pub fn level(widget: &impl IsA<gtk::Widget>) -> MotionLevel {
 }
 
 /// Calls `f` with the new level whenever one of the settings behind [`level`] changes on
-/// `widget`'s display. The handlers live as long as the settings object (the display).
-pub fn connect_level_changed<F: Fn(MotionLevel) + 'static>(widget: &impl IsA<gtk::Widget>, f: F) {
+/// `widget`'s display.
+///
+/// The settings object belongs to the display and outlives every window, so the handlers
+/// stay connected until [`LevelChangedHandler::disconnect`] is called: a page or window
+/// that listens disconnects when it goes away (in its `dispose`, or relm4's `shutdown`),
+/// or its closure stays on the settings for as long as the display is open. Like glib's
+/// [`SignalHandlerId`](glib::SignalHandlerId), dropping the handle does *not* disconnect:
+/// a handle that disconnected on drop would turn a forgotten `let _ =` into a listener
+/// that never fires, which is harder to notice than one that stays.
+pub fn connect_level_changed<F: Fn(MotionLevel) + 'static>(widget: &impl IsA<gtk::Widget>, f: F) -> LevelChangedHandler {
     let settings = widget.as_ref().settings();
     let f = std::rc::Rc::new(f);
     let mut names = vec!["gtk-enable-animations"];
     if settings.find_property(REDUCED_MOTION).is_some() {
         names.push(REDUCED_MOTION);
     }
-    for name in names {
-        let f = f.clone();
-        settings.connect_notify_local(Some(name), move |settings, _| f(level_for_settings(settings)));
+    let ids = names
+        .into_iter()
+        .map(|name| {
+            let f = f.clone();
+            settings.connect_notify_local(Some(name), move |settings, _| f(level_for_settings(settings)))
+        })
+        .collect();
+    LevelChangedHandler { settings: settings.downgrade(), ids }
+}
+
+/// The handlers [`connect_level_changed`] connected; [`disconnect`](Self::disconnect)
+/// takes them off the settings. Dropping it leaves them connected.
+#[derive(Debug)]
+pub struct LevelChangedHandler {
+    settings: glib::WeakRef<gtk::Settings>,
+    ids: Vec<glib::SignalHandlerId>,
+}
+
+impl LevelChangedHandler {
+    /// Disconnects the handlers: the closure is never called again and is dropped.
+    pub fn disconnect(self) {
+        if let Some(settings) = self.settings.upgrade() {
+            for id in self.ids {
+                settings.disconnect(id);
+            }
+        }
     }
 }
 
