@@ -1895,6 +1895,54 @@ fn content_change_with_a_resize() {
     window.destroy();
 }
 
+/// The child being dragged to a new place is removed: the drag ends with it (nothing is
+/// dragged any more, and the view stops scrolling under the pointer).
+fn removing_the_dragged_child() {
+    let layout = AnimatedContainer::new();
+    tiles(&layout).set_columns(3);
+    layout.set_reorderable(true);
+    let children: Vec<gtk::Widget> = (0..30).map(|_| block(60, 40)).collect();
+    for c in &children {
+        layout.append(c, span(1, 1));
+    }
+    let scrolled = gtk::ScrolledWindow::builder().child(&layout).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let window = gtk::Window::builder().child(&scrolled).default_width(400).default_height(150).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    let adjustment = scrolled.vadjustment();
+    assert!(adjustment.upper() > adjustment.page_size() + 100.0, "it scrolls");
+    let (x, y) = center(&layout, &children[0]);
+    assert!(layout.script_drag_begin((x, y)));
+    layout.script_drag_to((x + 20.0, y + 20.0));
+    let item = layout.dragged_child().expect("dragging");
+    assert!(item.has_css_class("dragging"));
+    // Below the view's edge: it scrolls.
+    layout.script_drag_to((x, adjustment.value() + adjustment.page_size() + 30.0));
+    let start = adjustment.value();
+    wait_for("scrolling", || adjustment.value() > start + 5.0);
+    layout.remove(&children[0]);
+    assert!(layout.dragged_child().is_none(), "nothing is dragged any more");
+    assert!(!item.has_css_class("dragging"));
+    // (The view may still glide a little, to the focus that moved on; an autoscroll
+    // would go on to the end.)
+    let last = Cell::new(adjustment.value());
+    wait_for("the view to stop", || {
+        iterate(100);
+        last.replace(adjustment.value()) == adjustment.value()
+    });
+    let (last, end) = (last.get(), adjustment.upper() - adjustment.page_size());
+    assert!(last < end - 100.0, "the view stopped scrolling: at {last} of {end}");
+    // A press and a drag on another child works as ever.
+    layout.script_drag_end(true);
+    wait_for("settled", || !layout.is_animating());
+    let (x, y) = center(&layout, &children[1]);
+    assert!(layout.script_drag_begin((x, y)));
+    layout.script_drag_to((x + 20.0, y + 20.0));
+    assert_eq!(layout.dragged_child().and_then(|i| i.child()).as_ref(), Some(&children[1]));
+    layout.script_drag_end(false);
+    window.destroy();
+}
+
 /// The springs' damping ratios can't be 0: such a spring never settles, and the frame
 /// clock would run for ever.
 fn damping_ratios_are_positive() {
@@ -1918,7 +1966,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 27] = [
+    let tests: [(&str, fn()); 28] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
@@ -1946,6 +1994,7 @@ fn main() {
         ("sticky_section_headers", sticky_section_headers),
         ("damping_ratios_are_positive", damping_ratios_are_positive),
         ("content_change_with_a_resize", content_change_with_a_resize),
+        ("removing_the_dragged_child", removing_the_dragged_child),
     ];
     for (name, test) in tests {
         let mut complaints = gtk_complaints(test);

@@ -1375,8 +1375,14 @@ mod imp {
             layout.detached(&self.obj());
             layout.set_container(None);
             crate::a11y::forget(self.obj().upcast_ref());
-            self.rubberband_end(false);
-            self.reorder_drag_end(true);
+            // A rubber band or a drag ends without a word: no allocation, no signal, no
+            // stand-in taken away as a departure.
+            self.stop_autoscroll();
+            if let Some(band) = self.rubberband.take() {
+                band.widget.unparent();
+            }
+            self.reorder_drag.take();
+            self.land_flights();
             self.filter.take();
             self.sort.take();
             if let Some(binding) = self.binding.take() {
@@ -1955,6 +1961,13 @@ mod imp {
                 band.preview.retain(|i| i != &item);
             }
             item.unset_state_flags(gtk::StateFlags::ACTIVE);
+            // The child being dragged to a new place goes: the drag ends with it (no
+            // autoscroll under the pointer for it any more).
+            if self.reorder_drag.borrow().as_ref().is_some_and(|d| d.item == item) {
+                self.reorder_drag.take();
+                self.stop_autoscroll();
+                item.remove_css_class("dragging");
+            }
 
             // Keep drawing a picture of it while it fades away where it is now; if another
             // container takes it (or its model item) in this main loop turn, it flies from
