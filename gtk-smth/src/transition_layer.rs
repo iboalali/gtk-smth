@@ -564,6 +564,12 @@ impl TransitionLayer {
         self.imp().shared.borrow().flight_info()
     }
 
+    /// Whether the layer's shared element tick runs now (for tests).
+    #[doc(hidden)]
+    pub fn shared_ticking(&self) -> bool {
+        self.imp().shared.borrow().is_ticking()
+    }
+
     /// Pictures of shared elements taken so far, and frames drawn from one that was
     /// already there (for tests and the demos' checks).
     #[doc(hidden)]

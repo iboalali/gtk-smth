@@ -91,6 +91,8 @@ struct Frame {
     flight: Option<FlightInfo>,
     dialog_rect: Option<Rect>,
     open: f64,
+    /// The layer's shared element tick ran (it follows something).
+    ticking: bool,
 }
 
 /// A window (with the hook unless `plain`) whose content is a layer around a page with a
@@ -168,7 +170,7 @@ impl Scene {
         window.frame_clock().expect("realized").connect_after_paint(move |_| {
             let flight = l.shared_flights().into_iter().next();
             let dialog_rect = b.is_mapped().then(|| bounds(&b, &l)).flatten();
-            f.borrow_mut().push(Frame { flight, dialog_rect, open: openness(&d) });
+            f.borrow_mut().push(Frame { flight, dialog_rect, open: openness(&d), ticking: l.shared_ticking() });
         });
         let transitions: Seen = Rc::default();
         let t = transitions.clone();
@@ -468,9 +470,15 @@ fn reduced_motion_and_off() {
         s.open();
         s.opened();
         assert!(s.frames.borrow().iter().all(|f| f.flight.is_none()), "nothing flew (reduced)");
+        // (Nothing to follow: the layer doesn't run its frames for the dialog.)
+        let ticking = s.frames.borrow().iter().filter(|f| f.ticking).count();
+        assert_eq!(ticking, 0, "the layer stayed idle while the dialog opened (reduced), {} frames", s.frames.borrow().len());
+        s.frames.borrow_mut().clear();
         s.dialog.close();
         s.closed();
         assert!(s.frames.borrow().iter().all(|f| f.flight.is_none()), "nothing flew (reduced)");
+        let ticking = s.frames.borrow().iter().filter(|f| f.ticking).count();
+        assert_eq!(ticking, 0, "the layer stayed idle while the dialog closed (reduced)");
         settings().set_property_from_value("gtk-interface-reduced-motion", &class.to_value(0).unwrap());
     }
     settings().set_gtk_enable_animations(false);

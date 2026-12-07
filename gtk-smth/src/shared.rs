@@ -1259,6 +1259,10 @@ impl Shared {
         self.elements.get(key).map(|l| l.iter().filter_map(|e| e.upgrade()).filter(|e| e.is_there()).collect()).unwrap_or_default()
     }
 
+    pub(crate) fn is_ticking(&self) -> bool {
+        self.tick.is_some()
+    }
+
     fn is_idle(&self) -> bool {
         self.transitions.is_empty() && self.flights.is_empty()
     }
@@ -1651,7 +1655,11 @@ pub(crate) fn frame(layer: &TransitionLayer) {
     let imp = layer.imp();
     let following = {
         let mut shared = imp.shared.borrow_mut();
-        let following = shared.nav.run.is_some() || (shared.nav.widget.upgrade().is_some() && shared.nav.in_transition()) || shared.dialogs.busy();
+        let can_follow = can_follow_dialogs(layer);
+        let following = shared.nav.run.is_some() || (shared.nav.widget.upgrade().is_some() && shared.nav.in_transition()) || shared.dialogs.busy(can_follow);
+        if !can_follow {
+            shared.dialogs.note_rest();
+        }
         if !following {
             // The page that rests now is where the next navigation starts from.
             if shared.nav.widget.upgrade().is_some()
@@ -2137,10 +2145,29 @@ fn sheet_starts(rest_open: bool, open: bool, openness: f64) -> bool {
 }
 
 impl Dialogs {
-    /// Whether a dialog moves, followed or not yet.
-    fn busy(&self) -> bool {
-        !self.runs.is_empty() || self.watched.iter().any(|w| w.moves_unfollowed())
+    /// Whether a dialog moves, followed or not yet (`can_follow`: one that starts to
+    /// move now would be followed; otherwise nothing will fly with it).
+    fn busy(&self, can_follow: bool) -> bool {
+        !self.runs.is_empty() || (can_follow && self.watched.iter().any(|w| w.moves_unfollowed()))
     }
+
+    /// Note where the watched sheets are at rest (while they aren't followed: they are
+    /// where the next transition starts from once they are).
+    fn note_rest(&mut self) {
+        for w in &mut self.watched {
+            let Some(sheet) = w.sheet.upgrade() else { continue };
+            let (open, openness) = (crate::adw_runtime::is_open(&sheet), crate::adw_runtime::openness(&sheet, w.kind));
+            if let Some(at) = sheet_rest(open, openness, &sheet) {
+                w.rest_open = at;
+            }
+        }
+    }
+}
+
+/// Whether a dialog that starts to move now would be followed: full motion, and a window
+/// with the hook (to draw the flights above the dialog).
+fn can_follow_dialogs(layer: &TransitionLayer) -> bool {
+    motion::level(layer) == MotionLevel::Full && layer.root().is_some_and(|r| TransitionLayer::has_window_hook(r.upcast_ref()))
 }
 
 impl DialogWatch {
@@ -2472,7 +2499,8 @@ pub(crate) fn draw_in_window(layer: &TransitionLayer, window: &gtk::Widget, snap
     let (unfollowed, any) = {
         let shared = layer.imp().shared.borrow();
         let dialogs = &shared.dialogs;
-        let unfollowed = dialogs.watched.iter().any(|w| !dialogs.runs.iter().any(|r| w.sheet.upgrade().as_ref() == Some(&r.sheet)) && w.moves_unfollowed());
+        // (Not at reduced motion, nor without the hook: nothing would fly with it.)
+        let unfollowed = can_follow_dialogs(layer) && dialogs.watched.iter().any(|w| !dialogs.runs.iter().any(|r| w.sheet.upgrade().as_ref() == Some(&r.sheet)) && w.moves_unfollowed());
         (unfollowed, shared.flights.iter().any(|f| f.in_dialog()))
     };
     if unfollowed {
