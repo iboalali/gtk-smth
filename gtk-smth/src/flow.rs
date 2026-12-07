@@ -184,10 +184,10 @@ fn fit_aligned_item_requests(
     let mut sizes = vec![Requested::default(); *line_length as usize];
     let mut try_line_size = gather_aligned_item_requests(cfg, ch, orientation, *line_length, item_spacing, n_children, &mut sizes);
     let mut try_length = *line_length + 1;
-    while try_line_size < avail_size {
+    while try_line_size < avail_size && try_length <= items_per_line {
         let mut try_sizes = vec![Requested::default(); try_length as usize];
         try_line_size = gather_aligned_item_requests(cfg, ch, orientation, try_length, item_spacing, n_children, &mut try_sizes);
-        if try_line_size <= avail_size && items_per_line >= try_length {
+        if try_line_size <= avail_size {
             *line_length = try_length;
             sizes = try_sizes;
         } else {
