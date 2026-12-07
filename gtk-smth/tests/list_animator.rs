@@ -343,6 +343,61 @@ fn sections_and_headers() {
     f.window.destroy();
 }
 
+/// Sections turned on while the list is shown, over rows in no particular order, then a
+/// header factory. The animator answers the new factory by having the list view bind its
+/// rows again; done from inside the factory's notification, that made the list view loop
+/// forever. The rows are still known (and glide) afterwards.
+fn header_factory_set_later() {
+    // A fixed shuffle: neighbours are rarely in the same section of ten.
+    let mut order: Vec<u32> = (0..500).collect();
+    let mut seed = 7_u32;
+    for i in (1..order.len()).rev() {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        order.swap(i, (seed >> 8) as usize % (i + 1));
+    }
+    let items: Vec<glib::Object> = order.iter().map(|i| gtk::StringObject::new(&i.to_string()).upcast()).collect();
+    let store = store_of(&items);
+    let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
+    let list = gtk::ListView::new(Some(gtk::MultiSelection::new(Some(sorted.clone()))), Some(label_factory()));
+    let f = window_with(&list, 300, 400);
+    let section = gtk::CustomSorter::new(|a, b| {
+        let n = |o: &glib::Object| o.downcast_ref::<gtk::StringObject>().unwrap().string().parse::<u32>().unwrap() / 10;
+        n(a).cmp(&n(b)).into()
+    });
+    sorted.set_section_sorter(Some(&section));
+    settle(&f);
+    let headers = gtk::SignalListItemFactory::new();
+    headers.connect_setup(|_, h| {
+        h.downcast_ref::<gtk::ListHeader>().unwrap().set_child(Some(&gtk::Label::new(Some("header"))));
+    });
+    // (A hang can't fail an assertion: a watchdog fails the test instead.)
+    let returned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watched = returned.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(10));
+        if !watched.load(std::sync::atomic::Ordering::SeqCst) {
+            eprintln!("header_factory_set_later: set_header_factory did not return in 10 s");
+            std::process::exit(1);
+        }
+    });
+    list.set_header_factory(Some(&headers));
+    returned.store(true, std::sync::atomic::Ordering::SeqCst);
+    let model = f.animator.animator_model().unwrap();
+    assert_eq!(model.section(3), (0, 10), "sorted into sections of ten");
+    // The rows at the top are known to the animator and glide when one above them goes.
+    list.downcast_ref::<gtk::ListView>().unwrap().scroll_to(0, gtk::ListScrollFlags::NONE, None);
+    let fifth = model.item(5).unwrap();
+    wait_for("row 5 known", || f.animator.row_rects(&fifth).is_some());
+    settle(&f);
+    store.remove(store.find(&model.item(2).unwrap()).unwrap());
+    next_frame(&f.window);
+    assert!(f.animator.is_animating(), "the rows below glide up");
+    let (drawn, base) = f.animator.row_rects(&fifth).unwrap();
+    assert!(drawn.y > base.y + 20.0, "row 5 still drawn near its old place: {drawn:?} vs {base:?}");
+    settle(&f);
+    f.window.destroy();
+}
+
 /// Headers bound before the animator watched the list are known to it as well: they
 /// glide like the rows.
 fn headers_bound_before() {
@@ -731,6 +786,7 @@ fn main() {
         ("from_a_ui_file", from_a_ui_file),
         ("adjustment_handlers_go_with_the_list", adjustment_handlers_go_with_the_list),
         ("headers_bound_before", headers_bound_before),
+        ("header_factory_set_later", header_factory_set_later),
     ];
     let only = std::env::args().nth(1);
     for (name, test) in tests {

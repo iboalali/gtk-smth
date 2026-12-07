@@ -24,6 +24,12 @@ bumps the patch version.
 
 ### Fixed
 
+- `ListAnimator`: setting a header factory (or a factory) on the list view it animates
+  could hang the app: the animator had the list view bind its rows again by setting the
+  factory again from inside the factory's own notification, which can make GTK's list
+  view loop forever (it did with a header factory over a section model). It now does
+  that once the setter has returned, before the next frame. The `long-list` demo's
+  `SMTH_DEMO` tour, which turns sections on after a shuffle, no longer hangs there.
 - `SharedElement::set_shared_key` changing both the name and the item registers the
   element under the new key once; it went through the new name with the old item, a
   key that could be another element's.

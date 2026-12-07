@@ -422,6 +422,9 @@ mod imp {
         /// Setting the factory again to have rows bound again (our own notify handler
         /// stays out of it).
         pub(super) rebinding: Cell<bool>,
+        /// The rebind after the list view changed a factory, run once its setter has
+        /// returned (see `connect_factories`).
+        pub(super) pending_rebind: RefCell<Option<glib::SourceId>>,
     }
 
     impl Default for ListAnimator {
@@ -449,6 +452,7 @@ mod imp {
                 drawn_size: Cell::new((-1, -1)),
                 warned: Cell::new(false),
                 rebinding: Cell::new(false),
+                pending_rebind: RefCell::default(),
             }
         }
     }
@@ -683,7 +687,7 @@ mod imp {
             self.list.replace(list.clone());
             if let Some(list) = &list {
                 self.wrap_model(list);
-                self.connect_factories(list);
+                self.connect_factories(list, false);
                 let weak = self.obj().downgrade();
                 let ids = vec![
                     list.connect_notify_local(Some("model"), move |list, _| {
@@ -695,7 +699,7 @@ mod imp {
                         let weak = self.obj().downgrade();
                         list.connect_notify_local(Some("factory"), move |list, _| {
                             if let Some(obj) = weak.upgrade() {
-                                obj.imp().connect_factories(list);
+                                obj.imp().connect_factories(list, true);
                             }
                         })
                     },
@@ -705,7 +709,7 @@ mod imp {
                     let weak = self.obj().downgrade();
                     ids.push(list.connect_notify_local(Some("header-factory"), move |list, _| {
                         if let Some(obj) = weak.upgrade() {
-                            obj.imp().connect_factories(list);
+                            obj.imp().connect_factories(list, true);
                         }
                     }));
                 }
@@ -760,6 +764,9 @@ mod imp {
         }
 
         fn disconnect_factories(&self) {
+            if let Some(id) = self.pending_rebind.take() {
+                id.remove();
+            }
             for (factory, ids) in self.factory_handlers.take() {
                 for id in ids {
                     factory.disconnect(id);
@@ -768,7 +775,13 @@ mod imp {
         }
 
         /// Learn which row shows which item from the factories' `bind` and `unbind`.
-        fn connect_factories(&self, list: &gtk::Widget) {
+        ///
+        /// `from_notify`: the list view just changed a factory and is still inside its
+        /// setter. The rows it bound before we listened are then bound again only once
+        /// the setter has returned: setting a factory again from inside its own
+        /// notification can make the list view loop forever (GTK 4.22, a header factory
+        /// over sections).
+        fn connect_factories(&self, list: &gtk::Widget, from_notify: bool) {
             if self.rebinding.get() {
                 return;
             }
@@ -809,17 +822,44 @@ mod imp {
             }
             // Rows and headers bound before we listened: have the list view bind them
             // again.
-            if rebind && list.first_child().is_some() {
-                self.rebinding.set(true);
-                for name in names {
-                    let factory = list.property::<Option<gtk::ListItemFactory>>(name);
-                    if factory.is_some() {
-                        list.set_property(name, None::<gtk::ListItemFactory>);
-                        list.set_property(name, factory);
-                    }
-                }
-                self.rebinding.set(false);
+            if !rebind || list.first_child().is_none() {
+                return;
             }
+            if !from_notify {
+                self.rebind(list, &names);
+                return;
+            }
+            // (Before the next frame lays the rows out: the redraw's priority is lower.)
+            let weak = self.obj().downgrade();
+            let list = list.downgrade();
+            let id = glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                let Some(obj) = weak.upgrade() else { return glib::ControlFlow::Break };
+                let imp = obj.imp();
+                imp.pending_rebind.take();
+                if let Some(list) = list.upgrade()
+                    && imp.list.borrow().as_ref() == Some(&list)
+                {
+                    imp.rebind(&list, &names);
+                }
+                glib::ControlFlow::Break
+            });
+            if let Some(old) = self.pending_rebind.replace(Some(id)) {
+                old.remove();
+            }
+        }
+
+        /// Set the list view's factories `names` again, so it binds its rows (and
+        /// headers) again; our own notify handlers stay out of it.
+        fn rebind(&self, list: &gtk::Widget, names: &[&'static str]) {
+            self.rebinding.set(true);
+            for &name in names {
+                let factory = list.property::<Option<gtk::ListItemFactory>>(name);
+                if factory.is_some() {
+                    list.set_property(name, None::<gtk::ListItemFactory>);
+                    list.set_property(name, factory);
+                }
+            }
+            self.rebinding.set(false);
         }
 
         fn disconnect_adjustments(&self) {
