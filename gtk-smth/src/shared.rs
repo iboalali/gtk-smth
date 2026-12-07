@@ -623,6 +623,10 @@ struct Flight {
     lost: Option<f64>,
     /// The layer has been asked where it goes without a target ([`Resolve`]).
     asked: bool,
+    /// When it began to wait for its target (µs, monotonic): the `postpone-timeout`
+    /// counts from there, not from the transition's start (a flight paired late in a
+    /// long swipe or a seek waits as long as any).
+    waiting_since: i64,
 }
 
 /// What a flight goes on from: where it was drawn and how fast it moved, how much it
@@ -660,6 +664,7 @@ impl Flight {
             last_content: None,
             lost: None,
             asked: false,
+            waiting_since: glib::monotonic_time(),
         }
     }
 
@@ -1708,7 +1713,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
             }
         }
         let flight = &mut shared.flights[n];
-        let waited = wall - flight.transition.imp().begun.get() >= timeout;
+        let waited = wall - flight.waiting_since.max(flight.transition.imp().begun.get()) >= timeout;
         let target = flight.target.as_ref().and_then(|t| t.element.upgrade());
         let ready = flight.target.as_ref().is_some_and(|t| t.place_only) || target.as_ref().is_some_and(|e| e.is_placed() && e.shared_key().as_ref() == Some(&key));
         let postponed = target.as_ref().is_some_and(|e| e.postponed());
@@ -2873,8 +2878,14 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
             let done = match f.stage {
                 Stage::Waiting => false,
                 Stage::Fading(since) => now - since >= LOST_FADE,
+                // (One that lost its target on the way fades out all the way, even when
+                // the transition comes to rest first.)
                 Stage::Flying => {
-                    f.transition.settled_at(now) && f.carry.as_ref().is_none_or(|c| c.is_settled(now)) && f.mix_carry.as_ref().is_none_or(|c| c.is_settled(now)) && f.adopt.is_none()
+                    f.transition.settled_at(now)
+                        && f.carry.as_ref().is_none_or(|c| c.is_settled(now))
+                        && f.mix_carry.as_ref().is_none_or(|c| c.is_settled(now))
+                        && f.adopt.is_none()
+                        && f.lost.is_none_or(|since| now - since >= LOST_FADE)
                 }
             };
             if done {

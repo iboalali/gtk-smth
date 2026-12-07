@@ -685,6 +685,27 @@ fn a_row_given_another_item_mid_flight() {
     }
 }
 
+/// The item goes away just before the flight back lands: the element still fades out
+/// all the way (for as long as a fade on the way takes), not cut off when the
+/// transition comes to rest.
+fn lost_just_before_landing() {
+    let s = Scene::new(Kind::List, false, SharedMode::Element);
+    let item = s.item(5);
+    s.opened(&item);
+    s.close();
+    wait_for("nearly there", || s.flight().progress > 0.97);
+    s.store.remove(5);
+    let lost_at = std::time::Instant::now();
+    wait_for("lost", || s.layer.shared_flights().first().is_some_and(|f| f.lost));
+    wait_for("faded", || s.layer.shared_flights().is_empty());
+    let faded = lost_at.elapsed().as_secs_f64();
+    // (LOST_FADE is 0.15 s; cut short when the transition rests, it was under 0.12.)
+    assert!(faded > 0.14, "faded out in {faded} s");
+    s.landed();
+    assert!(s.all_in_place());
+    s.window.destroy();
+}
+
 /// The list is scrolled in the middle of the flight back: the row widget the element
 /// flies to is used for another item (that is what a list view does with the rows that
 /// leave). It draws that item at once, in place; the element goes on, over the edge
@@ -893,7 +914,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 10] = [
+    let tests: [(&str, fn()); 11] = [
         ("rows_open_and_close", rows_open_and_close),
         ("back_to_a_row_that_was_scrolled", back_to_a_row_that_was_scrolled),
         ("back_to_a_row_that_is_not_built", back_to_a_row_that_is_not_built),
@@ -904,6 +925,7 @@ fn main() {
         ("a_row_given_another_item_mid_flight", a_row_given_another_item_mid_flight),
         ("a_row_widget_is_not_its_item", a_row_widget_is_not_its_item),
         ("in_an_animated_container", in_an_animated_container),
+        ("lost_just_before_landing", lost_just_before_landing),
     ];
     for (name, test) in tests {
         if only.as_ref().is_some_and(|o| o != name) {
