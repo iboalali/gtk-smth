@@ -63,6 +63,7 @@ bumps the patch version.
 - `FlowLayout` (not homogeneous): no extra pass that measures every child once `max-children-per-line` is reached.
 - `SpringValue` and `TimedValue`: `value` and `velocity` don't allocate (up to 16 channels). With software rendering, a picture's smaller copies and a flight's full-look shadow are made without copying their pixels once more (a 1024×768 picture's first copy about 0.5 ms instead of 1.7-2.1 ms; a shadow about 102 µs a frame instead of 125-138).
 - `ListAnimator`: a change to the model no longer copies every item or indexes the whole model; it keeps the items each change took out and put in, and finds where a row was and goes from those. A single insert or remove in a list of 5000 rows costs about 0.16 ms of the animator's time instead of about 0.55-0.64 ms.
+- `AnimatedContainer`: while only removed children's pictures fade and every child is at rest, a frame redraws them without laying the container out again (a container of 200 children: about 0.45 ms of CPU a frame instead of 0.55-0.65; of 1000: 1.3 ms instead of 2.2-2.6).
 
 ## 0.2.0 — 2026-12-06
 

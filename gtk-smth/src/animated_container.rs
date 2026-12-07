@@ -968,6 +968,9 @@ mod imp {
         pub(super) clock: RefCell<AnimationClock>,
         pub(super) tick: RefCell<Option<gtk::TickCallbackId>>,
         pub(super) moving: Cell<bool>,
+        /// The last layout left every child at rest: only removed children's pictures
+        /// may still fade, which needs a redraw, not a layout.
+        only_ghosts: Cell<bool>,
         /// The content box size at the last layout pass.
         pub(super) last_size: Cell<Option<(i32, i32)>>,
         /// Items as last told to accessibility, and their position in the set and set
@@ -1060,6 +1063,7 @@ mod imp {
                 clock: RefCell::new(AnimationClock::new()),
                 tick: RefCell::default(),
                 moving: Cell::new(false),
+                only_ghosts: Cell::new(false),
                 last_size: Cell::new(None),
                 a11y_items: RefCell::default(),
                 a11y_positions: RefCell::default(),
@@ -3144,18 +3148,12 @@ mod imp {
                 // The frame that first shows these changes may be slow: it must not count.
                 self.clock.borrow_mut().started();
             }
-            let mut ghosts = self.ghosts.borrow_mut();
             // (A resize alone doesn't cut the fading of removed children short.)
             if level == MotionLevel::Off {
-                ghosts.clear();
+                self.ghosts.borrow_mut().clear();
             }
-            for ghost in ghosts.iter_mut() {
-                ghost.current = Rect { x: ghost.x.value(now) + ghost.offset.0, y: ghost.y.value(now) + ghost.offset.1, w: ghost.w, h: ghost.h };
-                ghost.current_shown = ghost.shown.value(now);
-                ghost.current_clip = ghost.clip_at(now);
-                any_moving = true;
-            }
-            drop(ghosts);
+            self.only_ghosts.set(!any_moving);
+            any_moving |= self.step_ghosts(now);
 
             self.moving.set(any_moving);
             if any_moving {
@@ -3517,11 +3515,34 @@ mod imp {
             if any_ghosts {
                 self.obj().queue_draw();
             }
+            // Only removed children's pictures fade: they are drawn where they are, the
+            // children stay where the last layout put them.
+            if self.only_ghosts.get() && self.rubberband.borrow().is_none() && self.reorder_drag.borrow().is_none() && self.level() != MotionLevel::Off {
+                if !self.step_ghosts(now) {
+                    self.moving.set(false);
+                    self.resize_animating.set(false);
+                }
+                // (Also when the last one is done: it isn't drawn any more.)
+                self.obj().queue_draw();
+                return glib::ControlFlow::Continue;
+            }
             // Children moving under a rubber band change what it touches.
             self.update_rubberband_touched();
             // Only our own children move; our size is already final.
             self.obj().queue_allocate();
             glib::ControlFlow::Continue
+        }
+
+        /// Move the fading pictures of removed children to where they are at `now`;
+        /// whether there are any.
+        fn step_ghosts(&self, now: f64) -> bool {
+            let mut ghosts = self.ghosts.borrow_mut();
+            for ghost in ghosts.iter_mut() {
+                ghost.current = Rect { x: ghost.x.value(now) + ghost.offset.0, y: ghost.y.value(now) + ghost.offset.1, w: ghost.w, h: ghost.h };
+                ghost.current_shown = ghost.shown.value(now);
+                ghost.current_clip = ghost.clip_at(now);
+            }
+            !ghosts.is_empty()
         }
 
         /// The layout's answer to a keyboard step from child `from` (an index among all
