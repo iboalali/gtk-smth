@@ -403,6 +403,13 @@ impl DragReturn {
         self.inner.on_nothing.set(!surface.is_some_and(is_app_window));
     }
 
+    /// A cancel of `drag` with `NoTarget` while the pointer is over `surface`, with the
+    /// same check [`track`](Self::track) makes (the drag's icon doesn't count): for tests.
+    #[doc(hidden)]
+    pub fn no_target_over_during(&self, drag: &gdk::Drag, surface: Option<&gdk::Surface>) {
+        self.inner.on_nothing.set(!over_app(drag, surface));
+    }
+
     /// Where the pointer was seen at `(x, y)` in `window`'s coordinates `time` µs ago
     /// (`glib::monotonic_time`): for tests of the crossing between windows.
     #[doc(hidden)]
@@ -464,17 +471,24 @@ fn watch_window(inner: &Rc<Inner>, window: &gtk::Window, drag: &gdk::Drag) -> Ve
 }
 
 /// Whether the pointer that drives `drag` is over one of the app's windows (on its
-/// display), not counting the drag's own surfaces.
+/// display), not counting the drag's icon.
 fn pointer_over_app(drag: &gdk::Drag) -> bool {
     // The seat's pointer: GDK's X11 drag follows it whatever device began the drag.
     let Some(pointer) = drag.display().default_seat().and_then(|s| s.pointer()) else { return false };
     let (surface, _, _) = pointer.surface_at_position();
+    over_app(drag, surface.as_ref())
+}
+
+/// Whether `surface` is one of the app's windows, not counting `drag`'s icon.
+fn over_app(drag: &gdk::Drag, surface: Option<&gdk::Surface>) -> bool {
     let Some(surface) = surface else { return false };
+    // `gdk_drag_get_surface` is the surface the drag started from, one of the app's
+    // windows; the icon is `drag_surface` (GDK's) or the `GtkDragIcon`'s.
     let icon = gtk::DragIcon::for_drag(drag).surface();
-    if surface == drag.surface() || icon.as_ref() == Some(&surface) {
+    if drag.drag_surface().as_ref() == Some(surface) || icon.as_ref() == Some(surface) {
         return false;
     }
-    is_app_window(&surface)
+    is_app_window(surface)
 }
 
 /// Whether `surface` is (or belongs to, as a popup) one of the app's windows.

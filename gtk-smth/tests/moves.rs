@@ -833,6 +833,19 @@ fn no_target_over_a_window() {
     assert!(!back.dropped_on_nothing(), "over the app's window: not on nothing");
     back.no_target_over(None);
     assert!(back.dropped_on_nothing(), "over no window of the app");
+    // A real drag begun from this window: over the window it started from, it is still
+    // the app's window (only the drag icon doesn't count).
+    let device = WidgetExt::display(&window).default_seat().and_then(|s| s.pointer()).expect("a pointer");
+    let drag = gdk::Drag::begin(&surface, &device, &gdk::ContentProvider::for_value(&"card".to_value()), gdk::DragAction::MOVE, 5.0, 5.0)
+        .expect("a drag");
+    assert_eq!(drag.surface(), surface, "the drag's origin surface is the window's");
+    back.no_target_over_during(&drag, Some(&surface));
+    assert!(!back.dropped_on_nothing(), "over the window the drag started from: not on nothing");
+    if let Some(icon) = drag.drag_surface() {
+        back.no_target_over_during(&drag, Some(&icon));
+        assert!(back.dropped_on_nothing(), "over the drag icon only: on nothing");
+    }
+    drag.drop_done(false);
     // A popup of the window (a menu, a popover) is part of it.
     // Not modal: nothing to give the focus back to when it closes.
     let popover = gtk::Popover::builder().autohide(false).build();
