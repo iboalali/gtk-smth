@@ -35,9 +35,6 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 From [moving children](findings.md#findings-from-moving-children):
 
-- [ ] Hand the flight over to a shared-element transition component once it exists (the
-      layer and the departure are written to be shared; the slot's arrival logic would move with "the
-      closed-form springs with retargeting" into a shared module)
 - [ ] A flight into a `GtkListView` / `GtkGridView` (`ListAnimator`), and out of one (the
       row widget is recycled, so the departure would have to come from the animator)
 - [ ] Velocities across a scale between the two containers (now carried unscaled)
@@ -60,7 +57,7 @@ For the owner to check by hand, a real session and a real mouse
 
 - [ ] Animate hiding a child (GTK unmaps it at once, so there is nothing to draw; would need
       a picture taken before it hides)
-- [ ] Per-tile size mode, and a crossfade option for content that changes
+- [ ] A crossfade option for content that changes while a child moves
 
 ### Shared element transitions
 
@@ -87,12 +84,13 @@ Cost and frames:
 - [ ] `Resolve::Reveal` makes one long frame (the list view builds its rows). To look at:
       scroll a frame before the pop where the app knows it is coming, or have the layer
       hold the flight at the page until the rows are there
-- [ ] `long-list` with the whole row as the container is over the GPU budget: +0.45–0.59 ms
-      against 0.3 (2026-12-06); about 0.3 ms of it is the renderer drawing the list page
-      under the scrim. Next idea, if any: a `GskRenderNode` cache upstream. See the
-      design's "after phase 5"
-- [ ] With Cairo, a whole-page container transform (as `mail`'s) is over the budget idle
-      (+0.7–1.6 ms) and a miss with every core busy (33–40 frames a second against 45–52),
+- [ ] `long-list` with the whole row as the container: within the GPU budget on the
+      ThinkPad (+0.16 ms median against 0.3, 2026-12-07), over it only in pascal's
+      headless session (+0.45–0.59 ms, 2026-12-06), where about 0.3 ms is the renderer
+      drawing the list page under the scrim. Next idea, if any: a `GskRenderNode` cache
+      upstream. See the design's "after phase 5"
+- [ ] With Cairo, a whole-page container transform (`mail`, `long-list`'s row, `springs`)
+      is over the budget idle (about +1.0–1.8 ms on the ThinkPad, 2026-12-07) and a miss with every core busy (33–40 frames a second against 45–52),
       even with `TransitionLayer:software-effects`. Next step if wanted: draw what is under
       the scrim from a picture (see Deferred)
 - [ ] With Cairo and every core busy the row as a container is still below the frame rate
@@ -110,10 +108,6 @@ Behaviour:
 
 - [ ] A source inside an `AnimatedContainer` that is itself mid-animation gives its drawn
       place but not its speed
-- [ ] The target can be a row in a virtualized list that isn't built or mapped yet, or gets
-      recycled mid-flight; fall back (rise and fade) when the target is lost
-- [ ] Re-measure the target every frame (it may still be moving or revealing), and never
-      re-wrap the flying text
 - [ ] relm4: a `SharedTransition` can't travel in a message (relm4 wants messages that
       cross threads; GObjects of the main thread aren't `Send`); kept in the model, its end
       reported by `connect_finished`. A helper only if apps ask
@@ -142,13 +136,20 @@ Behaviour:
       meanwhile). Look again with an AT-SPI check and a flight whose ends change mid-way
 - [ ] Re-record the showcase videos on an idle machine (the current ones still show the
       settle jump and the shadow pop)
+- [ ] Docs: the root `shared-elements.md` (research notes) and `docs/shared-elements.md`
+      (the user guide) share a name; rename the root one (e.g.
+      `shared-elements-research.md`) and fix its links. `findings.md` "Done: architecture"
+      still points to the prototype README, which is gone
 
 ## Deferred
 
 - [ ] Draw what lies under a container transform's scrim from a picture while it doesn't
       change, so the renderer stops drawing the whole window again every frame. This is
-      the one fix behind the remaining budget misses: `long-list` with the row as the
-      container on GPU, and whole-page transforms with Cairo (`mail`, `springs`). Deferred
+      the one fix behind the remaining budget misses: whole-page transforms with Cairo
+      (`mail`, `long-list`'s row, `springs`), and `long-list`'s row on GPU in pascal's
+      headless session. On Cairo the scrim makes the shadows below redraw every frame
+      (`mail`: OutsetShadowNode 1.18 ms, 2026-12-07); drawing the pictures directly as
+      Cairo surfaces was tried and is not faster. Deferred
       by the owner on 2026-12-06; measure on real hardware first (a picture taken once
       cost 2.8–10 ms in the headless session, more than it saved there)
 - [ ] Re-check the possible ~2 % (~0.1 ms) `tiles-prototype` cost of the curve enum
@@ -170,8 +171,12 @@ Behaviour:
       GTK's private row widgets from outside. Also, as facts with no patch: GSK's Cairo
       renderer draws a transform node hot pink when the transform came from a
       `graphene_matrix_t` (`gsk_transform_matrix`), even when the matrix is a plain 2D
-      translation or scale, because such a transform is counted as 3D; and with
-      4.22 a `GtkColumnView` sorted while scrolled to the very top shows no rows
+      translation or scale, because such a transform is counted as 3D; with
+      4.22 a `GtkColumnView` sorted while scrolled to the very top shows no rows; and
+      `gtk_list_view_set_header_factory` loops forever when the list's `factory` is set to
+      `None` and back from inside its `notify::header-factory` handler while a section
+      model is shown (reproduces in plain GTK 4.22; `ListAnimator` now does that rebind on
+      idle, 31cb20e)
 - [ ] Let libadwaita know (a note, no merge request, written by hand like the Pango
       note): a request for a public transition progress on `AdwNavigationView` (push, pop
       and the swipe; today a follower has to read the moving page's allocation offset) and

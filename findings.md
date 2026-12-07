@@ -1866,3 +1866,15 @@ Five interleaved rounds each, median (range), CPU ms per frame:
 - [x] The release decision (the owner's): 0.2.0 with everything since 0.1.0, see the
       design's phase 8 for what was checked. Released as 0.2.0 (2026-12-06), then 0.3.0
       (2026-12-07); see [CHANGELOG.md](CHANGELOG.md)
+
+## Done: closed from the to-do list on 2026-12-07
+
+- Hand a container's flight over to the shared-element code: done in phase 0 of the
+  shared-element design (the flight channels, arrival, fit math and pictures moved into
+  shared modules; `TransitionLayer` draws both).
+- Per-child size mode: done (`AnimatedContainerItem`'s `size-mode`, `scale-fit` and
+  `move-as-picture`, each with a `*-set` flag).
+- A shared-element target in a virtualized list that isn't built, or recycled mid-flight,
+  with a fallback when it is lost: done (`Resolve`, `SharedFallback`, the list phases).
+- Re-measuring the target every frame without re-wrapping the flying text: done (the
+  target box is measured every frame; text flies laid out once and scaled).
