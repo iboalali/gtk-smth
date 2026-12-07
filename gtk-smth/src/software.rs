@@ -279,7 +279,7 @@ pub(crate) fn light_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, d
             // (An empty piece is left out before its size is worked out: it would be
             // negative.)
             (dr > dl && db > dt).then(|| {
-                let rect = graphene::Rect::new(((ox + dl as f64 - device.offset.0) / s) as f32, ((oy + dt as f64 - device.offset.1) / s) as f32, ((dr - dl) as f64 / s) as f32, ((db - dt) as f64 / s) as f32);
+                let rect = graphene::Rect::new(((ox + dl as f64) / s) as f32, ((oy + dt as f64) / s) as f32, ((dr - dl) as f64 / s) as f32, ((db - dt) as f64 / s) as f32);
                 gsk::TextureNode::new(texture, &rect).upcast()
             })
         })
@@ -473,6 +473,11 @@ mod tests {
     /// `node` drawn with Cairo, the way GTK's Cairo renderer draws it, on a surface of
     /// `size` units at `scale` device pixels per unit.
     fn pixels(node: &gsk::RenderNode, size: (i32, i32), scale: f64) -> Vec<u8> {
+        pixels_at(node, size, scale, (0.0, 0.0))
+    }
+
+    /// `node` drawn with the widget's origin at `offset` device pixels.
+    fn pixels_at(node: &gsk::RenderNode, size: (i32, i32), scale: f64, offset: (f64, f64)) -> Vec<u8> {
         let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, (size.0 as f64 * scale) as i32, (size.1 as f64 * scale) as i32).unwrap();
         surface.set_device_scale(scale, scale);
         {
@@ -480,6 +485,7 @@ mod tests {
             // (Something under it, as there is on screen.)
             cr.set_source_rgb(0.9, 0.85, 0.8);
             cr.paint().unwrap();
+            cr.translate(offset.0 / scale, offset.1 / scale);
             node.draw(&cr);
         }
         surface.flush();
@@ -555,6 +561,21 @@ mod tests {
         let ours = pixels(&light_shadow_node(&outline, &color, 6.0, 24.0, Device { scale: 1.0, offset: (0.0, 0.0) }).unwrap(), (800, 640), 1.0);
         let worst = snapped.iter().zip(&ours).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(worst <= 1, "off by {worst} from the shadow on whole pixels");
+        // A layer between device pixels: the box on whole device pixels there gets the
+        // renderer's shadow, in the same place.
+        for scale in [1.0, 2.0] {
+            for offset in [(1.0, 2.0), (0.5, 0.0), (0.0, 0.25), (0.3, 0.7)] {
+                let (x, y) = (40.0 - offset.0 / scale, 50.0 - offset.1 / scale);
+                let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(x as f32, y as f32, 300.0, 200.0), 8.0);
+                let renderer = pixels_at(&gsk::OutsetShadowNode::new(&outline, &color, 0.0, 6.0, 0.0, 24.0).upcast(), (800, 640), scale, offset);
+                let node = light_shadow_node(&outline, &color, 6.0, 24.0, Device { scale, offset }).unwrap();
+                let ours = pixels_at(&node, (800, 640), scale, offset);
+                let worst = renderer.iter().zip(&ours).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                // (The renderer blurs a box between device pixels a little
+                // differently: up to 2 of 255. Off the grid is 10 and more.)
+                assert!(worst <= 2, "off by {worst} at scale {scale}, device offset {offset:?}");
+            }
+        }
     }
 
     /// The lighter shadow keeps what it blurred: a flight's frames blur once per radius.
