@@ -188,7 +188,7 @@ other programs barely affect. Five interleaved rounds on core 6, median (range):
 - Text is no longer what limits the low-end case: even `FastLabel` doesn't go below ~18
   ms. The remaining ~13 ms per frame is layout plus rendering, and with Cairo most likely
   the rendering. Measured since (2026-12-04, see "Findings from the software rendering
-  split" in [TODO.md](TODO.md)): rendering is ~80% of the CPU per frame, the cards'
+  split" in [findings.md](findings.md#findings-from-the-software-rendering-split)): rendering is ~80% of the CPU per frame, the cards'
   blurred shadows ~75% of that; moving cards are now drawn from cached images.
 - This morning, on an idle machine, the same setup got 41 fps (1.57) and 58 fps
   (`FastLabel`); fps here is not comparable with that, CPU per frame is the number to use.

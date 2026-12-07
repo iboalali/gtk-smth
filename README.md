@@ -149,7 +149,7 @@ animator.set_list(Some(&list)); // wraps the list's model in a pass-through List
 
 With relm4, pass a `TypedListView`'s or `TypedGridView`'s `view` to `set_list`. What it
 can't do (and why a virtualized `AnimatedContainer` may still be needed for some apps) is
-in [TODO.md](TODO.md).
+in [findings.md](findings.md#findings-from-animating-a-stock-list-view-listanimator).
 
 The API docs: `cargo doc -p gtk-smth --features relm4 --open`. They start with an overview
 and both examples in full. In `.ui` files the types are `SmthAnimatedContainer`,

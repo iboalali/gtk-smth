@@ -1706,7 +1706,7 @@ typed views, components' messages).
     still works).
 - **Not verified here: Blueprint.** No `blueprint-compiler` on this machine. The XML the
   tests and the demo use is what Blueprint writes for extern types (`$SmthSharedElement`
-  with properties and `bind`), but no `.blp` file was compiled (in TODO.md).
+  with properties and `bind`), but no `.blp` file was compiled (in findings.md).
 - **Tests.** `gtk-smth/tests/shared_builder.rs` (6): every writable property of both
   types from one `.ui` file (and a check that a new property can't be left out of it),
   `<child>` and `child`, the view by `id`, the ranges' notifications; no colour from a

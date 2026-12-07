@@ -380,7 +380,7 @@ makes the Pango/GTK shaping cache the real fix for text reflow cost. For `Animat
 | `homogeneous`, `min/max-children-per-line` (with `columns` 0: `GtkFlowBox`'s line length), `row-spacing` / `column-spacing` | done, on the layout objects; spacing changes animate. `GridLayout` keeps all rows alike (its existing look; columns are equal cells because children span cells, see below); `FlowLayout` is `GtkFlowBox`'s own allocation (each line sized on its own, aligned columns, both orientations), tested against a real `GtkFlowBox` |
 | Drag to reorder (`reorderable`, opt-in) | done; through `reorder` (factory, bound `GListStore`, or the container), autoscroll, right to left, Escape, rubber band from the gaps, touch via long press; all demos use it |
 | Drags between containers and windows | done, for every layout: the container's `can-drag-out` ends a drag well past it in `drag-out` for the app's `gdk::Drag`; the receiving container makes room live (`begin_drop`, `drop_motion`; the stand-in is hidden from screen readers) and keeps the drop where the pointer let it go (`finish_drop`, `finish_drop_with` with a model); a cancelled drag flies back from where it was let go (`DragReturn`); the `board` demo drags cards between columns and windows, also tried with a simulated real pointer |
-| Any layout, like `GtkLayoutManager`: a public layout object (`AnimatedLayoutManager`) apps subclass, swappable at run time with animation | done; measure in both directions, a box plus a full transform, opacity and drawing order per child (all animated), keyboard navigation, accessible roles and which tile features apply are up to the layout. Built in: Grid, Flow, List, Masonry, Featured, Panes (side by side, a snap-scrolling row when narrow); the `tiles-prototype` demo adds its own ring layout. Wrapping GTK's own layout managers: not directly possible (see TODO.md) |
+| Any layout, like `GtkLayoutManager`: a public layout object (`AnimatedLayoutManager`) apps subclass, swappable at run time with animation | done; measure in both directions, a box plus a full transform, opacity and drawing order per child (all animated), keyboard navigation, accessible roles and which tile features apply are up to the layout. Built in: Grid, Flow, List, Masonry, Featured, Panes (side by side, a snap-scrolling row when narrow); the `tiles-prototype` demo adds its own ring layout. Wrapping GTK's own layout managers: not directly possible (see findings.md) |
 
 Details for the last round (2026-12-02):
 
@@ -548,7 +548,7 @@ another window; libadwaita's shortcuts; smooth scrolling to the selected tab; `t
 `tab` roles. It needed hooks the interface didn't have (the layout installing controllers on
 its container, hiding children, roles per child, how children enter and leave, where a
 dragged child goes and is drawn, decorations, smooth scrolling); what changed and why is in
-[TODO.md](TODO.md#findings-from-the-tab-strip). Demo: `tabs`.
+[findings.md](findings.md#findings-from-the-tab-strip). Demo: `tabs`.
 
 **Tab strip, round two** (2026-12-03): pinned tabs stay in view while the others scroll
 (sticky placement in the layout interface, like CSS `position: sticky`, also good for
@@ -557,7 +557,7 @@ from the layout); edge fades and "needs attention" marks with an indicator at th
 while such a tab is scrolled out of view; dragging a tab over another strip opens a live
 placeholder that follows the pointer, between windows in the demo; and libadwaita's timing
 (200 ms of `ease`, 250 ms for reorders), which an app's own spring or curve overrides. New
-hooks and why: [TODO.md](TODO.md#findings-from-the-tab-strip-round-two). Moving whole
+hooks and why: [findings.md](findings.md#findings-from-the-tab-strip-round-two). Moving whole
 groups and dragging tabs into or out of groups are left open.
 
 **Tab strip, round three** (2026-12-03): a tab dragged into a strip bound to a list model
@@ -569,7 +569,7 @@ over the stand-in's place without a jump, between windows in the demo
 holds the widths, and a tab that opens is scrolled into view, both as in `AdwTabBox`. A
 role changed by the layout now reads back right without a screen reader running (the
 group header test failed in a headless session). Details:
-[TODO.md](TODO.md#findings-from-the-tab-strip-round-three).
+[findings.md](findings.md#findings-from-the-tab-strip-round-three).
 
 **Moving children** (2026-12-03): a child that moves to another container flies there
 from where it was drawn, keeping its speed (sent on mid-flight, it turns without a jump),
@@ -581,7 +581,7 @@ move laid out once and scaled (`SizeMode::Scale`, Compose's `ScaleToBounds` with
 or as a texture (`move-as-picture`): with four documents of 150 labels, layout drops from
 about three document layouts per frame to none; live scaling of that much text still costs
 rendering, the picture doesn't. Numbers, design and what shared elements can reuse:
-[TODO.md](TODO.md#findings-from-moving-children). Demos: `board`, `expensive`.
+[findings.md](findings.md#findings-from-moving-children). Demos: `board`, `expensive`.
 
 **Drag out, drop in, opt-out** (2026-12-03): every layout (not only the tab strip) can
 end a drag that goes well past the container in `drag-out` (`can-drag-out`, then on the
@@ -591,7 +591,7 @@ another column, into a second window, Escape puts it back). Flying between conta
 stays the default; the receiver can turn it off (`accept-arrivals`), one move can opt out
 (`Departure::forget`). The demos' scripted tours wait for each check's condition instead
 of a fixed time, so a recording or a busy machine no longer fails them. Details:
-[TODO.md](TODO.md#findings-from-drag-out-drop-in-and-the-tours).
+[findings.md](findings.md#findings-from-drag-out-drop-in-and-the-tours).
 
 **Drag cancel, the container's drag-out, the stand-in for screen readers** (2026-12-04):
 `can-drag-out` is the container's now (like `reorderable`, it survives a layout swap); a
@@ -605,7 +605,7 @@ cancels on X11, and two follow-ups: a tab dropped on no window opens in a window
 own on GNOME's Wayland too (the compositor's `application/x-rootwindow-drop`, as in
 `GtkNotebook`), and a drag cancelled over another window of the app flies back from where
 it was let go there. Details:
-[TODO.md](TODO.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in).
+[findings.md](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in).
 
 **List model** (added with selection): `tiles-model` is the same demo for apps without
 relm4: `TileObject`s in a `gio::ListStore`, shown through `bind_model`. Shuffle and sort are

@@ -1,0 +1,1858 @@
+# gtk-smth — findings and finished work
+
+The log behind [TODO.md](TODO.md): finished to-do items, and what each round of work
+found, in the order it was done. Items marked open here are tracked in TODO.md.
+
+## Done: text reflow cost
+
+Details and numbers: [shaping-cache.md](shaping-cache.md).
+
+- [x] Measure where Pango's re-layout at a new width goes
+      ([pango_breakdown.rs](demos/examples/pango_breakdown.rs))
+- [x] Check upstream: Pango main (unreleased 1.59) already halves plain wrapping
+- [x] Ellipsized labels (what the tiles use) got none of that speed-up: allow glyph reuse
+      when ellipsizing (local patch)
+- [x] Keep the itemized and shaped paragraph across width changes (local patch,
+      [pango-patches/](pango-patches/)): ellipsized re-layout 87 → 22 µs, demo frame
+      ~7 → ~4.5 ms
+- [x] Correctness check against fresh layouts
+      ([pango_cache_check.rs](demos/examples/pango_cache_check.rs)) and Pango's tests
+- [x] Extend the check: vertical text, `pango_layout_copy`, context and font map changes,
+      each layout setter on its own, with negative controls
+- [x] Re-measure the low-end setup: the machine was busy, so the bench now counts CPU time
+      per frame; the patch saves ~3 ms (20.5 → 17.8 ms), and text is no longer the limit
+      there (`FastLabel` doesn't do better)
+
+## Done: match stock widgets
+
+- [x] GObject properties (layout, size mode, spring; columns and the rest on the layout
+      object) usable from `.ui` files and bindings; span and featured as properties of each
+      child's `AnimatedContainerItem`
+- [x] Accessibility: list / list-item roles, item positions, keyboard reorder
+      (Alt+Shift+arrows), announced; checked over AT-SPI
+- [x] Scroll the focused tile into view (its final place, also while it moves)
+- [x] Proper `measure` (min/natural for any width), so it works outside a scrolled window
+- [x] Test right-to-left and hidden children: drag in right-to-left used the demo's own
+      unmirrored rectangles and counted hidden tiles, now it asks the container
+- [x] Selection like `GtkFlowBox` (modes, Ctrl/Shift click, keyboard, single-click
+      activation, `:selected`, accessible states), and a rubber band (by area, like
+      `GtkGridView`; previews its outcome, autoscrolls); checked over AT-SPI
+- [x] A list-model API (`bind_model`, like `GtkFlowBox`) for apps that don't use relm4:
+      removals fade, insertions grow in, an item removed and re-added in one change (or one
+      main loop turn) moves with its selection and focus; `tiles-model` demo
+- [x] The rest of `GtkFlowBox`: filter and sort functions (animated; ignored with a
+      warning when a model is bound, as in `GtkFlowBox`), `homogeneous`,
+      `min/max-children-per-line` (with `columns` 0), `row-spacing` / `column-spacing`
+      (animated); padding is CSS. Filtered children checked over AT-SPI
+- [x] Drag to reorder in the container (`reorderable`, opt-in, through `reorder`):
+      autoscroll, right to left, Escape, touch via long press; the demos use it
+- [x] Drags between containers (`GtkDragSource` / `GtkDropTarget`, a content provider for
+      the item), e.g. moving a tile from one `AnimatedContainer` to another: every layout
+      can drag a child out (`can-drag-out` on the layout base class, the `drag-out`
+      signal), any container makes room for one dragged in (`begin_drop`, live), with a
+      model through `finish_drop_with`; the `board` demo drags cards between columns and
+      windows (see "Findings from drag out, drop in and the tours")
+- [x] Decide: Grid with `homogeneous` off could size each row on its own, like
+      `GtkFlowBox`'s lines. Settled by the layout objects: `GridLayout` keeps all rows
+      alike (existing grids don't change), `FlowLayout` is `GtkFlowBox`'s allocation
+      ported line for line from GTK 4.22 `gtkflowbox.c` (each line sized on its own,
+      aligned columns, both orientations, `homogeneous`, children per line, spacing,
+      `halign`/`valign` as item and line alignment); a widget test checks it gives every
+      child the same box as a real `GtkFlowBox`
+
+## Done: architecture
+
+- [x] **Custom layouts.** `AnimatedContainer` keeps the shared machinery (springs and
+      retargeting, size modes, removal fade, selection, accessibility, keyboard, drag,
+      `bind_model`, filter and sort); the arrangement is a public, pluggable layout object,
+      `AnimatedLayoutManager` (an abstract GObject class apps subclass, like
+      `GtkLayoutManager`), set with the container's `layout` property and switchable at run
+      time with animation. See the prototype README for the interface and migration
+  - [x] Measure in both directions (minimum and natural, height-for-width and
+        width-for-height) and place each child with a box, a full transform (translate,
+        rotate, scale, skew, 3D tilt with perspective, around a pivot), opacity and
+        drawing order, all animated with the springs; picking (clicks, drop targets,
+        rubber band) follows the drawn shape
+  - [x] Not tied to vertical flow: the layout names its main direction (keyboard paging,
+        scroll-to-focus margins, autoscroll in both directions), can size by what the
+        scrolling view shows (`LayoutChildren::scroll_extent`), and can ask the view to
+        snap to the nearest child edge when scrolling stops
+  - [x] The layout answers keyboard navigation (direction, Home/End, page) and the
+        accessible roles of the container and its children, with defaults (spatial
+        navigation; list and list item). Roles can change while shown (see findings)
+  - [x] Tile features (selection, rubber band, drag to reorder, spans, list semantics
+        such as positions in the set) are opt-in through `features()`
+  - [x] Built-in layouts on the same public interface: `GridLayout` (rows alike),
+        `FlowLayout` (`GtkFlowBox`'s lines), `ListLayout`, `MasonryLayout`,
+        `FeaturedLayout`, and `PaneLayout`: 2–4 panes side by side that become a
+        horizontal snap-scrolling row, one view wide, when narrow; open, close, reorder
+        and the switch animate (`panes` demo). An app's own layout, `RadialLayout` (a
+        ring with 3D tilt, the selected child in front), lives in the `tiles-prototype`
+        demo, outside the library
+  - [x] Find out whether the animation can also wrap GTK's own layout managers
+        (`GtkBoxLayout`, `GtkGridLayout`, custom ones), so plain containers glide too.
+        **Not directly; only through stand-ins.** Read in GTK 4.22:
+        - A widget with a layout manager never runs its own code: `gtk_widget_allocate`
+          calls `gtk_layout_manager_allocate` *instead of* the class `size_allocate`
+          (`gtkwidget.c`), and measuring and the request mode go to the manager too
+          (`gtksizerequest.c`). So the container can't set a GTK manager on itself and
+          still step in.
+        - A manager places children by calling `gtk_widget_size_allocate` /
+          `gtk_widget_allocate` on the real children of the widget it serves (it walks
+          `_gtk_widget_get_first_child`); there is no call that only computes the boxes.
+        - It only works on that widget: `gtk_layout_manager_set_widget` is private and
+          refuses a second widget, and `gtk_layout_manager_get_layout_child` (the
+          per-child properties of `GtkGridLayout`, `GtkConstraintLayout`, ...) is a
+          critical for any other parent; `get_request_mode` fails without a widget.
+        - All GTK managers are final types (`G_DECLARE_FINAL_TYPE`), so they can't be
+          subclassed to catch the allocation either.
+        - What would work: an `AnimatedLayoutManager` adapter that keeps a hidden host
+          widget with the GTK manager and one stand-in widget per child; a stand-in
+          forwards measure, request mode, baselines, expand and visibility to its child,
+          the manager allocates the stand-ins, and the adapter reads their boxes and
+          transforms (`gtk_widget_compute_transform`) as the targets. Costs: per-child
+          layout properties go on the stand-ins (so `<layout>` in a `.ui` file needs a
+          forwarding step), one extra widget per child, and the host has to be a child of
+          the container that is never drawn or reachable. Not built here; worth it if an
+          app wants a `GtkConstraintLayout` or `GtkGridLayout` to glide
+- [x] **A library crate.** `gtk-smth` (`gtk-smth/`), 0.1.0, tag `v0.1.0`: the
+      container, the layout objects, the springs, `FastLabel`, relm4 support behind the
+      `relm4` feature; the demos, Pango examples and scripted runs are `gtk-smth-demos`
+      (`demos/`). Public API reviewed (root re-exports, preludes, `Smth` GTypes, the
+      container renamed `AnimatedContainer`), rustdoc for every public item, CHANGELOG,
+      versioning policy and "Using it in an app" in the README. A separate app crate on
+      gtk4-rs `gnome_50`, libadwaita `v1_9` and relm4 builds and runs against it (see
+      findings below)
+- *(Open, in [TODO.md](TODO.md).)* **A virtualized mode** for long lists (thousands of items): create widgets only for
+      the visible part and recycle them, like `GtkListView` / `GtkGridView`, keeping the
+      animations, selection and accessibility of the non-virtual container: live
+      arrivals grow in, deletes fade, filter changes and moves animate, rows keep being
+      recycled
+    - [x] Try first: animate a stock `GtkListView` / `GtkGridView` from outside, the way
+          Android's `ItemAnimator` animates a `RecyclerView`: **`ListAnimator`** (with the
+          pass-through `ListAnimatorModel`), `long-list` demo, tests in
+          `gtk-smth/tests/list_animator.rs` and `demos/tests/relm4_list.rs`. Findings below
+    - [x] Decided 2026-12-03: no virtualized `AnimatedContainer` of our own for now.
+          Long lists and grids use a stock `GtkListView` / `GtkGridView` with
+          `ListAnimator`; relying on allocating GTK's row widgets from outside is
+          accepted. Revisit only if an app needs a virtualized custom layout, drag to
+          reorder in a long list, or builder-factory rows
+    - *(Open, in [TODO.md](TODO.md).)* No release for this yet (decided 2026-12-03): more implementation first, then
+          `v0.2.0`
+
+- [x] **Springs on their own.** `gtk_smth::spring`: `Spring` (one number),
+      `SpringValue<T>` stepped by time for canvases that drive many values from one
+      tick, `SpringAnimation<T>` on a widget's frame clock with value-changed and settled
+      callbacks; any `Animatable` value (numbers, points, sizes, rects, colours,
+      `ChildTransform`, an app's own). Retargeting keeps position and velocity; settling
+      by a precision per value. Demo: `springs` (boxes on a `DrawingArea`, zoom with
+      Ctrl+scroll or a pinch)
+- [x] **Motion presets and reduced motion.** Named spring and easing presets (including
+      Material 3's standard/emphasized springs and 150/300/450 ms emphasized easing, so
+      Linux apps can match their Android versions), and one switch that follows
+      `gtk-enable-animations` and `gtk-interface-reduced-motion` (crossfade or instant)
+  - [x] Spring presets, `gtk_smth::motion::Preset`: the container's two springs, a smooth
+        one, and Material 3's motion scheme springs (standard and expressive; spatial
+        fast/default/slow, effects fast/default/slow)
+  - [x] One switch, `motion::level()` (`Full`, `Reduced`, `Off`) from
+        `gtk-enable-animations` and, on GTK ≥ 4.20, `gtk-interface-reduced-motion` (read by
+        name, so it works at the library's `v4_14` feature level), with
+        `connect_level_changed`. The container and `SpringAnimation` move only at `Full`
+        and otherwise jump; an app's own drawing can crossfade at `Reduced`
+  - [x] Easing presets and a timed animation type, `gtk_smth::timed`: `Easing` (cubic
+        Béziers and multi-piece paths, solved exactly; Material 3's standard, emphasized as
+        Android's path, accelerate/decelerate; legacy and CSS), `TimedValue<T>`,
+        `TimedAnimation<T>`; `motion::EasingPreset`, `motion::DurationToken` (50–1000 ms).
+        Retargeting is additive (see findings). The container and `ListAnimator` take a
+        timed curve instead of their springs (`set_timed`, `timed-duration`,
+        `timed-easing`)
+  - [x] Crossfade instead of jumping in the container at `Reduced`: moved children
+        crossfade from a picture of the old place to the child at the new one, insertions
+        fade in, removals and filter changes fade out; `ListAnimator` crossfades moved rows
+        the same way. `MotionKind::Effect` lets an app's own fades run at `Reduced`
+- [x] **Frame-pacing guard.** An animation started in a slow frame (one that builds many
+      widgets or decodes pictures) must not jump: time starts with the first frame that
+      shows the change. `motion::AnimationClock` (used by `SpringAnimation`,
+      `TimedAnimation`, `AnimatedContainer` and `ListAnimator`, public for apps that step
+      values by hand) counts the two frame intervals after a start as at most one refresh
+      interval each. Tests simulate a 300 ms first frame (and check that the test would see
+      the jump with the guard off); the `springs` demo has a "Slow start" and a "Guard"
+      switch, the tile demos and `long-list` take `SMTH_SLOW_FIRST_FRAME`
+- [x] **A test layout like a tab strip:** variable-width items in groups, a live drag
+      where the others glide into their slots, open/close/pin animated, scrolling when
+      too many. `TabStripLayout` and `TabGroup`, `tabs` demo, `gtk-smth/tests/tab_strip.rs`;
+      the interface changes it needed are in the findings below
+  - [x] Pinned tabs that stay in view while the others scroll: sticky placement in the
+        layout interface (`Sticky`, like CSS `position: sticky`), see "Findings from the
+        tab strip, round two"
+  - [x] Edge fades and "needs attention" marks at the strip's scrolled edges
+        (`children_mask`, overlays, `AnimatedContainerItem:needs-attention`)
+  - [x] Dragging a tab into another strip with a live placeholder that grows and follows
+        the pointer (`begin_drop` / `drop_motion` / `finish_drop` / `cancel_drop`; the
+        demo does it between windows)
+  - [x] Timing like libadwaita: 200 ms (250 ms for reorders) of `ease`, through the
+        layout's own motion (`LayoutMotion`); an app's spring or curve still wins
+  - *(Open, in [TODO.md](TODO.md).)* Dragging a group header moves the whole group; dragging a tab into or out of a
+        group (today a grouped tab drags inside its group, and joins or leaves through the
+        API). Not wanted for now (owner, 2026-12-03); left open
+  - [x] The source side of a drag out: the strip scrolls back by half the tab and holds
+        the widths when the app takes the tab away, a tab put back opens in view
+        (`AdwTabBox`'s `begin_drag` and `page_attached_cb`); see "Findings from the tab
+        strip, round three"
+  - [x] Dropping into a strip bound to a model (or a relm4 factory): `finish_drop_with`
+  - [x] The attention mark sized from the tab's content (`set_tab_content`)
+
+## Findings from the library split
+
+- **No performance change from the split.** `SMTH_SEED=7 SMTH_BENCH=6`, the
+  pre-split `tiles-prototype` against the 0.1.0 one, interleaved, headless shell, no
+  build running, CPU ms per frame (medians; the machine shared the CPU with a VM, so the
+  level moved between batches and only pairs within a batch compare):
+
+  | Batch | System Pango before → after | Pango fork before → after |
+  |---|---|---|
+  | 1 (6 rounds) | 5.26 → 5.24 | 3.83 → 3.90 |
+  | 2 (5 rounds, fork only) | | 5.25 → 5.68 |
+  | 3 (5–6 rounds) | 6.74 → 6.64 | 5.69 → 5.54 |
+
+  Batch 2 leaned one way, batch 3 the other; one failed run (no frames counted) was
+  thrown out. The only code on the frame path that changed is the motion check, once
+  per allocation instead of reading `gtk-enable-animations` directly.
+- `glib::wrapper!` documents every wrapper type as "GLib type: GObject with reference
+  counted clone semantics", so `missing_docs` never fires for an undocumented GObject
+  type; `glib::flags` drops the enum's own docs. Check the rendered pages, not only the
+  lint (the flags type is documented on its re-export).
+- The generated property setter of an object-typed property takes
+  `impl Borrow<AnimatedLayoutManager>`, so `set_layout(&masonry)` doesn't compile; it needs
+  `masonry.upcast_ref()`. A second `set_layout` taking `&impl IsA<…>` would clash with the
+  generated one; left as is.
+- relm4's factory position is a separate `Position<ChildLayout, DynamicIndex>` impl, not a
+  `FactoryComponent` method (an early crate-docs example had it wrong; the consumer check
+  caught it).
+- Toolchain floor: gtk4-rs 0.11.5 declares Rust 1.92 and relm4 0.11 declares 1.93; the
+  library uses let-chains (1.88), so its MSRV is gtk4-rs's: 1.92, 1.93 with `relm4`
+  (checked with both toolchains).
+- Changing a `GtkSettings` property (reduced motion in the tests) reloads the theme; in the
+  headless shell the Yaru theme's resources aren't there and GTK warns about it. The
+  reduced-motion widget test ignores only that warning.
+- The in-app recorder writes an idle stretch's frames in one go when drawing resumes;
+  ffmpeg backs up and the frame clock stalls for a moment. Animations that start after an
+  idle period look delayed in recordings (the springs demo shows it); its PNGs come from
+  a run without the recorder.
+
+## Findings from the layout interface
+
+- GTK 4.22 fixes a widget's accessible role once its `GtkATContext` is realized
+  (`gtk_widget_set_accessible_role` is then a critical, and there is no public way to
+  unrealize or copy a context). Swapping to a layout with other roles gives the widget a new
+  context through the `GtkAccessible` `get_at_context` virtual method (`a11y.rs`). Checked
+  over AT-SPI: the old objects leave, the new ones arrive with the new roles, no stale
+  objects. Two limits: accessible properties an app set on the container or an item itself
+  (a label, say) can't be carried over (no getter), so set them again on
+  `notify::accessible-role`; and `gtk_accessible_get_accessible_role` reports GTK's stored
+  role until an assistive technology realizes the new context. GTK unrealizes its own
+  context only after the `unroot` virtual method, so the role goes back on it from
+  `notify::root`
+- GTK skips `size_allocate` when a widget's size doesn't change, and keeps measurements until
+  a resize is queued. A layout that sizes by the scrolling view (`PaneLayout`) needs a new
+  measure when the view changes: the container watches the view's page size, and compares
+  what the first measure since the last resize saw with what the view shows at allocation
+- `GtkFlowBox` fits columns by the children's natural widths, not their minimums: one child
+  wider than the view puts every line down to one child. `FlowLayout` does the same
+- Snapping: GTK has no "scrolling ended" signal (kinetic scrolling keeps changing the value
+  after the finger lifts, and a scrollbar held still changes nothing). The view snaps
+  150 ms after the last change of the scroll value, with a critically damped spring on the
+  adjustment, and not while a button or finger is down on the scrolled window (a
+  non-claiming `GtkEventControllerLegacy` in the capture phase counts presses, scrollbars
+  included); the release starts the wait
+- No cost from the layout objects: `SMTH_SEED=7 SMTH_BENCH=6`, before (3e89921) and after
+  interleaved, 8 rounds each, headless gnome-shell, no compiler running in any round (other
+  load on the machine, so the spread is wide). CPU per frame, median (min–max): system
+  Pango 7.68 (6.62–10.79) ms before, 7.45 (6.39–12.20) after; Pango fork 5.55
+  (4.63–8.23) before, 5.37 (4.68–8.02) after
+- The Ring demo layout (3D tilt and perspective on every card) draws at ~8–11 fps in the
+  headless software renderer while it turns, against 26–60 for flat layouts: transformed
+  nodes in 3D are costly for GSK's software path; check on a GPU renderer
+
+## Findings from animating a stock list view (`ListAnimator`)
+
+How it works: the animator is an ancestor of the list view (usually around its scrolled
+window) and puts a pass-through model (`ListAnimatorModel`: list, selection and section
+model) between the list view and the app's selection model. Before the list view hears
+of a change, the animator notes where each row is drawn, keyed by *item* (from the
+`GtkSignalListItemFactory`'s `bind`/`unbind`), and takes pictures of the rows. Its own
+allocation runs right after the list view's, so it then compares, and moves each row
+widget (`GtkListItemWidget`, GTK's own) with `gtk_widget_allocate` and a translation:
+selection background, focus ring and click area move with the row. The list view resets
+that transform whenever it lays out its rows (every scroll step); the animator puts it
+back in the same frame (it queues its own allocation every frame while anything moves,
+and on every scroll step).
+
+What works, checked by tests and the demo's scripted tour:
+
+- Inserts fade in, removals fade out as pictures (above the list, clipped to it), moves
+  glide: in one `items-changed` (a `splice`, a sort) and as remove + insert in one main
+  loop turn (`GListStore` has no move). `GtkFilterListModel` / `GtkSortListModel`
+  changes, relm4's `TypedListView` (insert, remove, filters, which swap the selection
+  model's model: the wrapper stays), sections and their headers (keyed by their first
+  item), `GtkGridView` including rows that wrap to the line above, and a grid that changes
+  its column count on resize.
+- Scrolling while rows move: the offsets are kept (the list view lays rows out again,
+  the animator re-applies them in the same frame).
+- Rows from out of view slide in from the edge they come from; rows going out of view
+  slide out as pictures. Rows the list view creates mid-flight (scrolling, a gap left by
+  a removal) start mid-flight, from where the change would have put them. Where the row
+  was or goes is guessed from the visible rows (a grid of equal cells; the mean row height
+  in a list), and kept within one view's length, so a row from 3000 items away comes in
+  from the edge instead of racing across.
+- Selection, keyboard navigation, rubber band, sections, activation: GTK's, untouched.
+  Keyboard focus stays on a moved row (GTK keeps the row widget when an item moves in one
+  change). Accessibility over AT-SPI is the stock list's (list / list item roles, names,
+  `posinset`/`setsize`, `selected`, `multiselectable`), plus one generic node for the
+  animator; the pictures are not in the tree.
+- `motion::level`: at reduced motion rows only fade (no movement), with animations off
+  nothing animates.
+
+Where it breaks, or can't be fixed from outside:
+
+- **Needs a `GtkSignalListItemFactory`** (also for headers). A `GtkBuilderListItemFactory`
+  has no signals, and GTK has no public way to ask which item a row widget shows. The
+  animator warns once and animates nothing.
+- **It allocates GTK's private row widgets from outside.** `gtk_widget_allocate` is meant
+  for the parent; it works on GTK 4.22 because the list view allocates rows with a plain
+  translation and keeps no other state about it, but it is not a documented contract.
+- **The list view's `model` property returns the wrapper** from `set_list` on (the
+  original is `ListAnimatorModel::model`). GTK sets `multiselectable` only for a model that
+  is a `GtkMultiSelection`; the animator sets it from the wrapped model.
+- **Rows out of view are hidden by GTK** (`child-visible` off, not allocated, beyond a
+  small overdraw margin), so a row moving into or out of view can't be drawn by GTK at its
+  in-between place. Leaving rows are static pictures (their content doesn't update during
+  the ~0.4 s slide); arriving rows start at the edge.
+- **Guessed places off screen**: rows of different heights, or section headers, make the
+  guess for rows arriving from out of view a little off (they are moving anyway).
+- **GTK's anchor**: GTK keeps the row it scrolls by (the top one, or the focused one) where
+  it is on screen. Inserting above it puts the new rows above the view (nothing visibly
+  moves); moving the focused row scrolls the view by the distance it moved, so the focused
+  row stays and the others glide. Stock behaviour, kept.
+- **Pictures fade above the list**: a removed row's fading picture covers what moves in
+  beneath it for a moment (`AnimatedContainer` draws its pictures below). Drawing below
+  rows isn't possible from outside: the list view draws its rows itself.
+- The rubber band and GTK's scroll-to-item use the final places (mid-animation a rubber
+  band selects by where rows will be); clicks hit rows where they are drawn.
+- Setting a header factory or another item factory rebuilds the rows (no animation for
+  that change); so does `set_list` (it has the list view bind its rows again).
+- `GtkColumnView` isn't covered (its rows hold cells per column; it could be added the
+  same way).
+- **A stock GTK 4.22 bug** found on the way: after a `splice` of thousands of items where
+  the row GTK scrolls by moves far away (a reversal or shuffle of a 5000-item store), a
+  stock `GtkListView` shows no rows until it is scrolled (1 px is enough). Happens without
+  the animator, with or without sort and filter models; 200 items don't trigger it.
+  Reproduction: `captures/` (not committed); worth reporting upstream.
+
+Cost, `long-list` benchmark (`SMTH_BENCH=8 SMTH_SEED=7`: scrolling 600 px/s the whole
+time while inserting, removing, filtering, sorting or shuffling every 150 ms, so rows are
+nearly always moving; 5000 items; headless GNOME Shell; CPU time of the GTK thread per
+frame, median of 5 interleaved rounds, min–max; the machine shares its CPU with a VM):
+
+| | Stock | Animated (first version) | Animated |
+|---|---|---|---|
+| `GtkListView` | 3.11 (2.94–3.19) ms | 7.23 (6.94–7.45) ms | 4.10 (4.02–4.27) ms |
+| `GtkGridView` | 6.79 (6.07–6.82) ms | 11.80 (10.27–13.59) ms | 8.22 (7.39–8.26) ms |
+
+Between changes the animator costs nothing per frame. The first version scaled rows
+while they faded (GSK then rasterizes their text again every frame: ~1.6 ms) and drew
+removed rows as fading render-node pictures (each replayed every frame: ~1.2 ms). Rows
+now only fade, like Android's `DefaultItemAnimator`, and a picture is rendered to a
+texture once. What is left is the animator's own work (~0.8 ms per frame: allocating
+moving rows, matching items after a change, pictures of the visible rows at each change)
+and drawing translated, fading rows.
+
+**Recommendation.** For list and grid views a virtualized `AnimatedContainer` of our own
+is not needed: the stock widgets keep every feature (virtualization, selection, keyboard,
+sections, accessibility) and `ListAnimator` adds the motion for about 1 ms per frame
+while rows move. Build our own only if an app needs what a stock list view can't do:
+virtualized custom layouts (masonry, spans, featured), drag to reorder with the rows
+gliding out of the way in a long list, rows with live content while they move in and out
+of view, or `GtkBuilderListItemFactory` templates. Open questions for the owner: whether
+any app needs one of those; whether relying on allocating GTK's row widgets from outside
+is acceptable (an upstream GTK API for item animations would make it safe)
+
+## Findings from timed curves, reduced motion and frame pacing
+
+- **Material 3's values, checked against official sources** (2026-12-03): AndroidX
+  `compose/material3/.../tokens/MotionTokens.kt` (durations, easing Béziers),
+  `StandardMotionTokens.kt` / `ExpressiveMotionTokens.kt` and `MotionScheme.kt` (springs),
+  the Android framework's `core/res/res/interpolator/*.xml` (standard, emphasized
+  accelerate/decelerate as control points; `emphasized.xml` and
+  `fast_out_extra_slow_in.xml` as the path), material-web's `v0_192/_md-sys-motion.scss`.
+  The spring presets added earlier were right; only the note about expressive effects was
+  wrong (the expressive scheme has its own effects tokens, with the standard values).
+  material-components-android's generated `tokens.xml` (token version 34.0.0) differs on
+  two curves, emphasized accelerate `(0.3, 0, 0.8, 0.2)` and emphasized decelerate
+  `(0.1, 0.7, 0.1, 1)`; AndroidX (token version 41.1.19), the framework and material-web
+  agree on `(0.3, 0, 0.8, 0.15)` and `(0.05, 0.7, 0.1, 1)`, which the library uses.
+- **Emphasized is a path, not a Bézier.** Android defines it as two cubic pieces
+  (`M 0,0 C 0.05, 0, 0.133333, 0.06, 0.166666, 0.4 C 0.208333, 0.82, 0.25, 1, 1, 1`);
+  Compose's `EasingEmphasizedCubicBezier` is `(0.2, 0, 0, 1)`, the same as standard, a
+  single-Bézier stand-in. `Easing::EMPHASIZED` is the path. Android's `PathInterpolator`
+  samples a path into a table and interpolates; the library solves each piece for the
+  time (Newton, bisection as fallback), within 0.002 of a dense sampling.
+- **Retargeting a timed curve: additive**, like UIKit. Restarting from the current value
+  with a fresh curve (CSS transitions, Compose's `tween`, which ignores the initial
+  velocity) jolts: the speed drops to the new curve's start. Switching to a spring keeps
+  the speed but drops the duration and easing the design asked for. Additive keeps both:
+  the running curve finishes, a new one over the full duration adds the difference of
+  the targets. Position is always continuous; speed is continuous for every curve that
+  starts at rest (all of Material's but the decelerating ones), and a decelerating curve
+  adds its own starting speed, as it would from rest. Two retargets in one frame are
+  exactly one curve; it arrives one duration after the last retarget. More than eight
+  running curves on one number (a drag) fold into one from the current value, carrying the
+  speed on in a term that fades out over the duration (`v·d·τ(1−τ)²`: the speed at the
+  start, nothing at the end). The same term carries the speed when a value switches from a
+  spring to a timed curve; the other way a spring simply starts with the speed.
+- **Reduced motion crossfades.** At `Reduced` the container leaves a picture where a
+  child was (fading, not shrinking) and lays the child out at its new place, fading in; a
+  child that moves again mid-fade leaves a picture at its current opacity and starts its
+  fade-in again from nothing (nothing was shown at the new place). Insertions fade in,
+  removals and filter changes fade out. A dragged child still follows the pointer (direct
+  manipulation, not motion) and crossfades into its slot when dropped. A re-layout caused
+  only by a resize switches at once (owner's decision, 2026-12-03; it used to crossfade
+  when the arrangement key changed, such as `PaneLayout` becoming a row): crossfading every
+  visible child for a window drag is more motion, not less. Changes of the content
+  (insert, remove, move, filter, sort, spans, the layout's settings, a layout swap) still
+  crossfade. (The tile layouts keep no arrangement key, so a grid's new column count on
+  resize already changed at once in the container, at full motion too, as in stock
+  containers.) `ListAnimator` does the same: a grid view's column change on resize moves
+  its cells at full motion and switches at once at reduced motion (it already did; now
+  tested). `ListAnimator` crossfades moved rows
+  from the pictures it already takes before each change. Pictures are textures rendered
+  once, and only for children in view (`visible_rect`), so a layout swap of a long
+  container costs one texture per visible child in the frame of the change.
+- **Effects at reduced motion.** `SpringAnimation` used to jump at `Reduced` unless
+  `follow_motion` was off, which also made it run with animations off. `MotionKind::Effect`
+  runs at `Reduced` and jumps when animations are off: what an app's own crossfade needs.
+- **Frame pacing.** After something starts, `AnimationClock` counts each of the next two
+  frame intervals as at most one refresh interval (`gdk_frame_clock_get_refresh_info`,
+  60 Hz if unknown): one covers the frame the change was made in, one the frame it was
+  first drawn in (an event handler starts before a frame, a layout pass during one). Like
+  Android's `ValueAnimator`, which moves its start time past a slow first frame. Other
+  animations on the same clock (in the same container) hold still during the stall instead
+  of jumping. A slow frame later in an animation still counts: that is real time passing.
+  The container and `ListAnimator` started their clock on the tick after the change, so
+  their first two frames both showed the start; they now take the base from the layout
+  frame.
+- **Cost.** The container and `ListAnimator` evaluate each number through a spring or timed
+  enum now. Before (b0763f0) and after, interleaved, 6 rounds, headless GNOME Shell, CPU ms
+  per frame, median (min–max): `tiles-prototype` (`SMTH_SEED=7 SMTH_BENCH=6`, system
+  Pango) 5.86 (5.75–6.03) before, 5.99 (5.90–6.27) after; `long-list` list
+  (`SMTH_BENCH=8`) 4.97 (4.81–5.16) → 4.90 (4.77–5.03); grid 8.51 (7.81–8.96) → 8.47
+  (7.84–8.82). The lists show no change; the tiles may be ~0.1 ms (2 %) slower (after was
+  higher in 4 of 6 pairs, the ranges overlap; the machine shares its CPU with a VM). To be
+  re-checked on an idle machine (Deferred).
+- **Decided by the owner (2026-12-03)** on this round's open questions:
+  - Drag to reorder keeps the reorder spring when a timed curve is set (the children
+    making room and the drop follow the pointer). Kept; documented on `set_timed`, the
+    `timed-duration` property and in the README. A layout's own motion (the tab strip,
+    like libadwaita) times its drags; see "Findings from the tab strip, round two".
+  - At reduced motion a re-layout caused only by a resize switches at once; model
+    changes still crossfade (see "Reduced motion crossfades" above). Done, tested in the
+    container and `ListAnimator`.
+  - The possible ~2 % tiles cost: not chased now; re-checked on an idle machine together
+    with the deferred Pango benchmark (see Deferred).
+  - `timed-easing` keeps its read-only `custom` value for a curve set from code.
+    Documented on `EasingPreset::Custom`, the property and in the README.
+  - The demos' environment variables are `SMTH_*` (were `PROTO_*`).
+- **Tests and theme reloads.** Setting `gtk-interface-reduced-motion` reloads the theme,
+  which may resize rows and labels; at reduced motion that resize is itself a crossfade,
+  so the tests wait for it to pass before changing anything.
+
+## Findings from the tab strip
+
+`TabStripLayout` was written as a test of the public layout interface: a layout that
+behaves like libadwaita 1.9's `AdwTabBar` / `AdwTabBox` (behaviour read from its source:
+widths, closing with the pointer, drag rules, shortcuts, scrolling; no code taken, the
+licences don't matter for that) plus browser-style groups. What it needed that the
+interface didn't have, and what changed:
+
+- **The layout couldn't hear anything.** It answered questions during layout passes, but a
+  tab strip has to track the pointer (hold widths after a close until it leaves; hide the
+  separators next to the hovered tab), add its own shortcuts (window-wide Ctrl+Page Up and
+  friends, Shift+arrows in the strip), take a middle click, turn a vertical mouse wheel
+  into sideways scrolling, make a click on a half-hidden tab only scroll, and follow the
+  selection. **New: `attached(container)` / `detached(container)`**, called when the
+  layout is set and taken off (and on dispose), so it can install controllers and
+  handlers and remove them again. A test checks they come and go with a layout swap.
+- **Hiding children (a collapsed group).** A zero-width placement would have left the tabs
+  focusable, in keyboard navigation and in the accessibility tree; the filter function is
+  the app's (and ignored with a bound model). **New: `hides_child(item)`**, asked on
+  `layout_changed` / `features_changed` and for new children; a hidden child goes the
+  filter's way (its picture leaves, focus moves on, `hidden` for AT-SPI, no space, no
+  keyboard stop) through a second flag on the item (`is_hidden_by_layout`), so the app's
+  filter and the layout's hiding don't overwrite each other.
+- **One role for every child.** A group header among tabs is a button with an `expanded`
+  state. **New: `child_accessible_role_for(item)`** (default the old
+  `child_accessible_role`). Two limits: positions in the set (`LIST_SEMANTICS`) counted
+  every shown child, headers included ("tab 4 of 13" when one of them is a header; fixed
+  in round two: `accessible_positions`); and a
+  role change gives the item a new accessible object, so properties the app set before
+  are gone (the demo sets the header's label after `set_group_header`).
+- **Children appeared and left one way.** A new child grew down from no height, a removed
+  one's picture shrank around its centre. Tabs open and close sideways. **New:
+  `enter_rect(rect)`** (where a new child starts; default no height) and
+  **`exit_rect(rect)`** (a box the removed child's picture is clipped to as it animates
+  there, without fading; default `None`, the old shrink and fade), in layout coordinates
+  before mirroring. libadwaita lays a tab's content out at its final width and reveals it
+  from the middle; here it is revealed from its start edge.
+- **The drag rule was fixed.** A drag took the place of the child under the pointer, with
+  a hysteresis (not the one just swapped with) that stops it flipping between children of
+  different sizes. A tab strip needs libadwaita's rule (take a neighbour's place once the
+  dragged tab, widened by the spacing, covers that neighbour's middle; no hysteresis
+  needed), sections (pinned tabs among themselves), groups passed as a whole (also a
+  collapsed one: indices into *all* children, so a tab can move past hidden ones), and the
+  dragged tab kept on the row and inside the visible strip. **New: `reorder_target(cx)`**
+  (the target index; `ReorderContext` with every child's item and final box, a drag's
+  drawn box, pointer and last swap, or a keyboard step with `navigate`'s answer;
+  `default_reorder_target` is the old rule) and **`drag_position(cx)`** (where the
+  dragged child is drawn, or `Refuse` for one that can't be dragged, or `Out`). Keyboard
+  reordering asks the same `reorder_target`, so sections and groups hold there too.
+- **Dragging out.** Only the container owns the gesture, so only it can end a reorder
+  drag cleanly. **New: `DragPosition::Out` and the container's `drag-out` signal**: the
+  drag ends (the child settles back, no rubber band from that press) and the app takes
+  over. The demo starts a real drag and drop (`GdkDrag`, the tab's picture as the icon):
+  dropped on another window's strip it opens there, dropped nowhere in a new window,
+  cancelled (Escape) back where it was. libadwaita's live placeholder in the receiving
+  strip came in round two (`begin_drop`).
+- **Decorations.** Separators (hidden next to the selected, hovered or dragged tab) and a
+  group's colour line follow the tabs as they move, so they need the drawn places, not
+  the final ones. **New: `snapshot_below(cx, snapshot)`** with `DecorationContext`
+  (every child's drawn placement, lazily: nothing is collected for layouts without
+  decorations), like `RecyclerView.ItemDecoration`.
+- **Smooth scrolling.** `AdwTabBox` scrolls to the selected tab over 200 ms; the
+  container's scroll to a child was instant (`clamp_page`) and gave up when the viewport's
+  `scroll-to-focus` was off. **New: `scroll_animated()`**: the container then animates the
+  adjustment on its own curve without overshoot (at full motion), retargets a running
+  scroll, stops when someone else scrolls, and scrolls even with `scroll-to-focus` off
+  (which such a layout asks for, so GTK doesn't jump first).
+- Outside the layout interface: **`AnimatedContainerItem:selectable`** (like
+  `GtkListBoxRow`; headers are focused and activated, never selected) and
+  **`AnimatedContainer::reorder_step`** (window-wide Ctrl+Shift+Page Up moves the selected
+  tab, not the focused child).
+- Needed nothing new: widths and scrolling (the minimum width is every tab at its minimum;
+  a scrolled window gives the container at least that and the view's width), holding the
+  widths after a close (layout state, and `measure` keeps the strip's width so the view
+  doesn't scroll under the pointer), pinning and grouping moves (`request_reorder`, so a
+  bound model follows), the selection passing on, right to left (the container mirrors;
+  the drag rule is geometric).
+- **Still missing for full `AdwTabBar` parity** (after round two): a context menu (the
+  app's), and touch-only details (libadwaita drags out only with a mouse; the layout
+  doesn't know the device). Pinned tabs, edge fades, attention marks, the live placeholder
+  and the timing are done (round two, below).
+- Checked: unit tests of the widths and the drag rule; nine widget tests
+  (`tests/tab_strip.rs`: widths and scrolling, open and close sideways, closing with the
+  pointer, pinned sections, a drag on the row with drag out, groups and collapse, the
+  selection passing on and smooth scrolling, right to left, a layout swap and
+  `selectable`); the scripted tour (`SMTH_TABS`); over AT-SPI (a `page tab list` of
+  `page tab`s with `selected` and `controller-for` the page, the header a `button` with
+  `expandable`/`expanded`, collapsed tabs gone from the tree).
+- **Cost** of the interface hooks on a layout that doesn't use them: `tiles-prototype`
+  (`SMTH_SEED=7 SMTH_BENCH=6`, system Pango), before (aec4c82) and after, interleaved, 7
+  rounds per batch, headless GNOME Shell, nothing compiling, CPU ms per frame, median
+  (min–max): batch 1 (before first in each pair) 6.35 (6.17–6.59) → 6.47 (6.20–6.64),
+  after higher in 6 of 7; batch 2 (after first) 6.46 (6.29–6.54) → 6.51 (6.13–6.67), after
+  higher in 4 of 7. Snapshot time per frame unchanged (4.16 → 4.11, 4.13 → 4.15) once the
+  decorations context became lazy (a first version that collected every child's drawn
+  place each frame showed ~0.1 ms more there). Nothing on the frame path does more than a
+  virtual call and a borrow; the remaining ~1 % (0.05–0.12 ms, inside the spread; the
+  binary also grew by 160 kB) goes with the deferred idle-machine re-check.
+
+## Findings from the tab strip, round two
+
+Pinned tabs that stay, screen-reader positions, edge fades and attention marks, the live
+placeholder and libadwaita's timing. Each went through the layout interface as a general
+hook with a default that keeps the old behaviour; libadwaita 1.9's `AdwTabBox` / `AdwTab`
+read again for the values.
+
+- **Positions in the set.** **New: `accessible_positions(items)`** answers
+  `(position, size)` or `None` per child (default `default_accessible_positions`: every
+  shown child, the old numbering). The tab strip counts tabs only, so a header is
+  outside the set and the tabs read "tab 3 of 12" around it. Checked over AT-SPI in a
+  headless shell during the scripted tour: the `Work group` button has no
+  `posinset`/`setsize`, the tabs number 1–12 around it, collapsed tabs leave the count,
+  and a tab dragged into another window joins that window's set.
+- **Sticky placement.** libadwaita puts pinned tabs in a box of their own. Here a layout
+  can now give a child **`ChildPlacement::sticky`** (`Sticky::start` / `end` with an
+  inset, optionally `.within(from, to)` and `.covering(margin)`), the CSS
+  `position: sticky` rule measured from the visible part of the view (inside the
+  container's padding). The container adds the offset at draw time and moves it into the
+  animation when a child's place or stickiness changes, so scrolling never animates but
+  pinning, unpinning and reordering stay continuous. A covering sticky child hides what
+  scrolls under it: those children are clipped to the uncovered part, made
+  untargetable while covered (GTK picks in sibling order, not drawing order, so without
+  that a click on a pinned tab could land on a tab scrolled underneath), and
+  `scroll_to_item` scrolls a child out from under the covered part. The pinned tabs use
+  `Sticky::start(..).covering(spacing)`, so they stay while the rest scrolls, in both
+  text directions; section headers in a list (`within`) are the other use, tested in
+  `tests/widget.rs`. **`ReorderContext::scroll_area`** (the visible area minus the
+  covered part) keeps a dragged scrolling tab out from under the pinned ones.
+  **`Arrangement::follows_scroll`** asks for a redraw on scrolling (edge fades depend on
+  it); sticky children and overlays are placed again on each scroll step.
+- **Edge fades.** **New: `children_mask(cx)`**: a mask over the non-sticky children (the
+  decorations and sticky children aren't masked). `DecorationContext` gained `visible()`,
+  `scroll_area()` and `scrolled_out(orientation)`. The tab strip draws `AdwTabBox`'s
+  fades: 36 px wide, starting 6 px in, opacity ramping over the first 6 px scrolled.
+- **Needs attention.** **New: `AnimatedContainerItem:needs-attention`** (adds the style
+  class `needs-attention`). The tab strip draws libadwaita's mark under the tab (60 % of
+  the tab's width, 20–180 px, 14 px pinned; grows and shrinks over 250 ms of
+  `ease-in-out`) and an indicator at the left or right edge while an attention tab's
+  middle is scrolled out there (a 250 ms crossfade, accent at 50 %, full accent with
+  `prefers-contrast: more` on GTK 4.20+). **New: `AnimatedContainer::add_overlay` /
+  `remove_overlay`**: widgets the container draws above its children and places over the
+  uncovered visible area, like `GtkOverlay`. libadwaita sizes the mark from the tab's
+  centre box; this strip doesn't know a tab's content, so it uses the tab's width minus
+  its padding (close for the demo's tabs). (Round three: `set_tab_content`.)
+- **The live placeholder.** **New: `AnimatedContainer::begin_drop(widget, x, y, hotspot)`,
+  `drop_motion`, `finish_drop`, `cancel_drop`, `drop_child`**: a child joins invisibly
+  where it would land, its place opens (the others glide apart) and it follows the
+  pointer by the layout's reorder rules; dropped it shows and settles, cancelled it
+  closes again. `TabStripLayout::begin_drop` also scrolls a scrolling strip by half the
+  new tab (and back on leave), as libadwaita does. A container bound to a model refuses
+  (a critical): the child would have to come from the model. (Round three:
+  `finish_drop_with`.) The demo drags between
+  windows with a tab-shaped drag icon whose width eases to the width the tab will have
+  under it.
+- **Timing.** Verified from `adw-tab-box.c`: opening, closing, focus scrolling, scrolling
+  and resizing take 200 ms, reordering 250 ms, all with `ADW_EASE` =
+  `cubic-bezier(0.25, 0.1, 0.25, 1)` (`Easing::EASE`); the attention mark 250 ms of
+  `ease-in-out` (`adw-tab.c`); the edge indicators a 250 ms revealer crossfade. **New:
+  `motion()`** returns a `LayoutMotion` (curves for changes, reorders and scrolling) and
+  the container's **`layout-motion`** property (default on) uses it; setting a spring,
+  reorder spring or timed curve on the container turns it off, so the app's choice wins.
+  While a layout's motion is in use, a drag in the tab strip uses its 250 ms `ease`
+  rather than the reorder spring: libadwaita over the "drag keeps the reorder spring" rule
+  (decided 2026-12-03 for the container's own timed curve), which still holds when the
+  app sets a timed curve. `motion::level` applies as before (reduced: crossfades;
+  off: jumps). The container's smooth scroll now runs on the frame-paced clock
+  (`AnimationClock`), so a slow first frame doesn't jump it.
+- **Pinning while scrolled to the end** moves the view: the strip gets shorter (a pinned
+  tab is narrow), so the adjustment is clamped. libadwaita does the same.
+- **Tests that fail if a fix is undone:** `pinned_tabs_stay_while_the_others_scroll`
+  (no sticky offset: the pinned tab scrolls away; no shift into the animation: it
+  jumps), `attention_and_edge_fades` (no mask: the right edge isn't faded; the edge
+  indicator and the mark), `timing_like_libadwaita` (opening takes 0.19–0.24 s, a drag
+  250 ms, a set spring turns the layout's motion off), `drop_from_outside`, header
+  positions in `groups`, the RTL pinned check, `sticky_section_headers`, unit tests of
+  the sticky offsets and of moving a running animation. The scripted tour (`SMTH_TABS`)
+  checks the pinned tab, an attention mark at the edge, a tab dragged in from another
+  window and one that only passes by.
+- **A test environment quirk (old):** in a headless GNOME Shell under `dbus-run-session`,
+  `groups` fails at "the header is a button" (the widget reports `tab`) at this round's
+  base too; over AT-SPI in the same setup the header is a `button`, and on a desktop
+  session the test passes. (Round three: a library bug, fixed.)
+- **Cost**, on a layout that uses none of it: `tiles-prototype` (`SMTH_SEED=7
+  SMTH_BENCH=6`, system Pango), before (ceb6c1d) and after, interleaved, 5 pairs,
+  headless GNOME Shell, CPU ms per frame, median (min–max): 6.40 (6.06–6.41) → 6.36
+  (6.30–6.50), after higher in 2 of 5; snapshot 4.12 → 4.07. No change within the spread
+  (the machine shares its CPU with a VM).
+
+## Findings from the tab strip, round three
+
+Dropping into a model, the attention mark's width, the source side of a drag out, and the
+`groups` test that failed headless. libadwaita 1.9 (`adw-tab-box.c`, `adw-tab.c`) read
+again for the behaviour.
+
+- **The header read as a tab without a screen reader (a library bug).** GTK 4.22's
+  `gtk_accessible_get_accessible_role` takes the role from the accessible object only
+  once it is realized, and from the widget's `accessible-role` property before. Objects
+  are realized when something may read them: the window's when shown, the others when an
+  AT-SPI client asks or their parent's is realized (and focus realizes the focused
+  widget's). On the desktop a listener realized them; in a headless session nothing did,
+  so the replacement object made for a role change (`a11y.rs`) stayed unrealized and the
+  getter answered the property, still `tab`. AT-SPI was right all along (asking realizes
+  the object, with the new role). Fix: while GTK's own object is unrealized, set the
+  property too (GTK allows it then) and make no replacement; when GTK had realized its own
+  object before its parent's, realize the replacement the same way (by naming the window
+  its parent for a moment, the public route that works from GTK 4.14). Whether an object
+  is realized is the `realized` property, new in GTK 4.22.4; before that the replacement
+  is always made and realized, the safe side. The tab strip test runs a role check again
+  in a child process on GTK's `test` accessibility backend (nothing realizes anything
+  there, whatever the session), so it fails without either half on a desktop and in a
+  headless shell. 10 of 10 runs pass in each.
+- **Dropping into a model.** `begin_drop` now works on a bound container: the widget is a
+  stand-in (made by the same function, so it has the right size). The model doesn't count
+  it: while `items-changed` is followed it steps out of the children and comes back
+  between the same neighbours, and its moves (`reorder` for a child without a model item)
+  only move it. **New: `finish_drop_with(insert)`** (container and tab strip): `insert`
+  gets the position the drop made (children before the stand-in, which is the model
+  position) and adds the item, to the model or through a relm4 `FactoryVecDeque` (relm4
+  inserts relative to its own widgets, so the stand-in is no trouble). The first child
+  that joins while `insert` runs takes over the stand-in's slot (its animation channels,
+  its drawn place and the drag), so it settles from where the pointer let it go; the
+  stand-in leaves without a picture. If nothing joins, the place closes as on a cancel.
+  `finish_drop` on a bound container is refused with a critical. `drop_child` now reads
+  the slot, so a layout asked from inside `begin_drop` (its first size) already knows the
+  stand-in. Tested on a `GListStore` (with the model changing during the drop) and on a
+  relm4 factory (`demos/tests/relm4_tabs.rs`); the demo drags between model-bound windows
+  (`SMTH_TABS_MODEL=1`).
+- **Attention mark width.** `adw_tab_size_allocate`: the mark is
+  `0.6 × centre_width`, clamped to 20–180 px (14 px pinned), centred on the whole tab,
+  where `centre_width = min(width − start − end, icon_nat + title_nat)` (natural widths;
+  the indicator button takes the start, the close button only overlaps the title).
+  **New: `TabStripLayout::set_tab_content(tab, content)`**: the app names the widget that
+  holds the icon and title; the strip takes `min(natural, allocated)` of it (less what the
+  tab is drawn narrower than allocated mid-animation). Without one, the old estimate
+  (the tab's width less twice its height). The demo's tabs are a content box (icon,
+  title) and a close button.
+- **The source side of a drag out.** `begin_drag` in `adw-tab-box.c`: the tab goes
+  transparent and its page is detached (the tab closes over 200 ms, with `hovering`
+  forced on so the widths are held as for a close under the pointer), and the box scrolls
+  by minus half the tab's natural width over 200 ms (`animate_scroll_relative`, clamped by
+  the adjustment). The widths are held until the pointer next leaves (`hovering` is reset
+  only by a leave or an unmap). Cancelled (`drag_end` with no success), the page is
+  attached again at its old index; `page_attached_cb` then opens it over 200 ms and
+  scrolls to it (`scroll_to_tab_full`; its `keep_selected_visible` argument is unused in
+  1.9), which is the "restore": there is no explicit scroll back. Dropped on the same bar,
+  the bar's own drop target opens a placeholder (and scrolls by plus half a tab), so the
+  two halves cancel out. Here: the tab strip listens to the container's `drag-out` (it
+  connects in `attached`, so it runs before the app's handler), scrolls back by half the
+  tab's natural width and marks the pointer as inside, so the app's removal holds the
+  widths; and, as in `page_attached_cb`, a tab that opens is scrolled into view (except
+  the drop placeholder and a tab that came from `finish_drop_with`, which open where the
+  pointer is, as libadwaita blocks that handler on a drop). The half is the item's natural
+  width: `AdwTab`'s natural width is a fixed 118 px (26 pinned), the demo's tab measures
+  about 100.
+- **Decided by the owner (2026-12-03):** hover on tabs covered by the pinned ones stays as
+  it is, matching libadwaita; pinning while scrolled to the end shifting the view stays as
+  it is, matching libadwaita.
+- **Tests that fail if a fix is undone:** `roles_without_a_screen_reader` (either half of
+  the role fix), `drop_into_a_model` (no hand-over: the new tab doesn't start at the
+  drop; no stepping out: the model's positions land on the wrong side of the stand-in),
+  `attention_mark_from_content` (content ignored: the mark is the 96 px estimate),
+  `drag_out_source_side` (no scroll back; no scroll to a tab that opens), and
+  `demos/tests/relm4_tabs.rs`. The scripted tour (`SMTH_TABS`, also with
+  `SMTH_TABS_MODEL=1`, reduced motion and `SMTH_TIMED`) drags a tab out, checks the scroll
+  back and the held widths, cancels and checks the tab is back in view; with a model the
+  tab dragged into the second window goes through `finish_drop_with`.
+- **Cost:** nothing on the frame path changed (a `RefCell` check per inserted child, a
+  scan for the stand-in per `items-changed`, the tab strip's look for an opened tab only
+  when one opened), so no benchmark this round.
+- **The window-wide shortcuts take Ctrl+Home/End from text (checked 2026-12-07, as
+  stock).** `adw-tab-view.c` (1.9.1) puts its shortcuts on a controller with
+  `GTK_SHORTCUT_SCOPE_GLOBAL` in `GTK_PHASE_CAPTURE`, Ctrl+(Shift+)Home/End among them,
+  all on by default; `select_page_cb` and `reorder_page_cb` let the key through only
+  with one page or none. So with two tabs a focused `GtkEntry` or `GtkTextView` loses
+  Ctrl+Home/End in a stock tab view too, and the strip does the same. libadwaita's way
+  out is `adw_tab_view_remove_shortcuts` with `ADW_TAB_VIEW_SHORTCUT_CONTROL_HOME |
+  …_END`; the strip had only the one `shortcuts` switch.
+  - [x] Per-shortcut flags like `AdwTabViewShortcuts` (`add_shortcuts`,
+        `remove_shortcuts`), so an editor can give Ctrl+Home/End back to its text and
+        keep the rest. Done 2026-12-07: `TabStripShortcuts` (the same twelve flags and
+        grouping, `ALL_SHORTCUTS` = `0xFFF`), the `enabled-shortcuts` property and
+        `TabStripLayout::add_shortcuts` / `remove_shortcuts`; a shortcut that is off lets
+        its key through, as `select_page_cb` does on a cleared bit. `shortcuts` stays, as
+        the switch over the flags (false: none; true: all, if none was on). Checked with
+        real keys from the headless shell's remote desktop (`shortcuts_one_by_one` in
+        `gtk-smth/tests/tab_strip.rs`): Ctrl+Home/End reach a focused entry with their
+        flags off and select tabs with them on; Ctrl+Page Down and Alt+1 reach the window
+        when off; one tab lets Ctrl+Home through either way.
+
+## Findings from moving children
+
+Two features, groundwork for shared element transitions: children with expensive layout
+move without being laid out again, and a child that moves to another container flies there
+from where it was.
+
+**Scale to bounds** (`SizeMode::Scale`). Compose's `sharedBounds` has two resize modes:
+`RemeasureToBounds` (our `ReflowAll`) and `ScaleToBounds(contentScale, alignment)`, which
+measures the content once with the lookahead (final) constraints and scales it graphically
+into the animated bounds. Here the child is allocated at its target size (once; GTK skips
+`size_allocate` when only the allocation transform changes) and the scale and offset from
+the fit go into its allocation transform: `translate(box) · layout transform · translate(
+offset) · scale(sx, sy)`. The `hit` transform (for the container's own hit testing) stays the
+box's, so clicks in the box reach the child and the clip is the box. Fits as in Compose's
+`ContentScale`: `FillWidth` (the default, as in Compose), `FillHeight`, `Contain` (`Fit`),
+`Cover` (`Crop`), `Fill` (`FillBounds`); `Inside` and `None` were left out (a moving box that
+is bigger than the content would leave it small; not wanted for layout motion).
+What sticks out of the box is clipped (a rounded clip, like the `Clip` mode), only then, so a
+card's shadow isn't cut otherwise. **Alignment defaults to the top**, not Compose's centre:
+in the `board` demo a wide, short card moving into a narrow column is laid out taller there,
+`FillWidth` scales it up into the old wide box, and a centred one had its title cut off at
+the top for the first half of the flight. Text reads from the top, and the enter animation
+also grows downwards. `scale-xalign` counts from the start edge (mirrored in right to
+left).
+
+**Live or texture.** Live is the default: the child is drawn through its normal
+`gtk_widget_snapshot_child` under the transform, so input, focus, accessibility and its own
+animations keep working, and GTK reuses its render node (only the transform changed).
+`move-as-picture` (container or item) draws a texture instead, taken in the container's
+snapshot in the first frame of the move: the child is snapshotted into a separate
+`GtkSnapshot` under the inverse of its allocation transform (so it is this frame's drawing,
+at its final size; `GtkWidgetPaintable` would be a frame late, and empty at opacity 0) and
+rendered with the window's renderer, scaled by the surface scale and the largest content
+scale on the way (it only shrinks towards 1, so it stays sharp). Only the part that can be
+seen is rendered: the container's visible area mapped into the child where it is now and
+where it lands, plus 32 px. The first version rendered a whole 150-label document, 654 ×
+10493 px: 15–45 ms with the GL renderer and **2–3 s** with Cairo per picture. Applies to the
+`Scale` and `Clip` modes (in the reflow modes the allocation changes every frame).
+
+**Benchmark** (`expensive`, four documents × 150 labels + a small card, columns 2 ↔ 3 every
+700 ms, 6 s per run, three interleaved rounds of all five modes per renderer, in a headless
+GNOME Shell on this 8-thread laptop with a VM running beside it; CPU time of the GTK thread
+per animated frame, and document layouts per frame):
+
+| Mode | GL: CPU ms/frame | GL: fps | Cairo: CPU ms/frame | Cairo: fps | Document layouts/frame |
+|---|---|---|---|---|---|
+| Exact (`ReflowAll`) | 35–43 | 24–25 | 42–45 | 22–23 | 2.8–3.1 |
+| Reflow width | 15–17 | 37–40 | 18–20 | 38–39 | 0.9–1.0 |
+| Clip | 3.1–5.2 | 58–59 | 6.1–7.6 | 60 | 0.01 |
+| Scale (live) | 15–18 | 35–38 | 21–23 | 37–40 | 0.14–0.16 |
+| Scale as picture | 2.3–3.3 | 52–56 | 19–20 | 34–35 | 0.11–0.18 |
+
+Ranges over two sessions (the picture numbers from the second only, after limiting the
+picture to the visible part); a few runs' lines were lost in the session's log noise. The
+spread within a mode is the machine, not the code: the VM beside it. Layouts per frame
+count `size_allocate` calls on the documents (each lays out 150 labels); in Exact nearly
+every document is laid out in every frame. The picture runs drop more frames at the start
+of each change than live Scale (the first frame renders four textures).
+
+What it says: `Scale` takes the layout out of the frame (0.12–0.15 document layouts per
+frame, which is the one layout at the final size per change), but **scaling text live costs
+rendering**: every frame draws the glyphs at a new scale (the GL renderer's glyph cache is
+keyed by scale; Cairo rasterises the scaled paths), so live `Scale` is about as expensive as
+`ReflowWidth` here and much dearer than `Clip` (which reuses the cached drawing at scale 1).
+`Scale` as a picture is as cheap as `Clip` with GL (one textured quad per document) and
+needs no layout, and with Cairo it is between (scaling big textures in software).
+Recommendation in the docs: `Scale` for correctness (no re-wrap, no relayout), and
+`move-as-picture` with it for children with much text.
+
+**Moving to another container.** `Departure` is captured before the widget leaves: from an
+`AnimatedContainer`, the box it is drawn in now (`slot.current`, mid-animation too), mapped
+into its `GtkNative`'s coordinates with `compute_transform`, the four box channels'
+velocities, the layout's transform and opacity channels (value and velocity) and the
+fade-in state; from any other parent, `compute_bounds(native)` (transforms included) and,
+at reduced motion, a texture for the crossfade. The receiver keeps it on the new slot and
+resolves it in its first layout pass **while mapped**: a parent allocates its children top
+down, so in our `size_allocate` our own transform to the window is current (unlike
+`compute_bounds` before the first allocation, which is silently 0 × 0 or stale). The slot's
+channels start at the departure box with its velocity (`Channel::moving`) and head for the
+layout's target; the transform channels likewise (a tilted card from a ring layout
+straightens out on the way). Velocities are carried as they are (a scale between the two
+containers isn't applied to them).
+
+How a departure reaches the receiver: every `remove_index` in a mapped container (a
+visible, placed child; animations on) registers one in a thread-local list keyed by the
+widget, or by the model item with a bound model, cleared at the end of the main loop turn
+(an idle at `HIGH_IDLE`, like the container's own "moved within the model" bookkeeping); an
+insert in another container with the same key in that turn takes it. That makes
+`a.remove(&w); b.append(&w)`, `move_child_to` and an item moved from one `GListStore` to
+another fly without any extra call. A departure from the same container is ignored (the
+existing ghost adoption or model put-back handles it). For a widget the app or a relm4
+factory makes anew, `arrive_with(departure, || …)` gives it to the first child that joins
+during the closure (the pattern of `finish_drop_with`). When the receiver can fly it (full
+motion, same native, mapped), the old container's fading picture of the widget is taken
+away at once; otherwise it stays as the outgoing half of a crossfade.
+
+Fallbacks: reduced motion fades the child in at its new place (the source's picture fades
+out; from a plain container, a picture taken at capture fades out in the receiver);
+animations off place it at once; another window, a receiver that maps more than 1 s after
+the capture (a page shown later), or a source scrolled out of sight: a fade-in or the usual
+grow-in.
+
+**Drawing above both** (`TransitionLayer`). GTK only lets a widget snapshot its own
+children, so the layer can't draw the flying child itself. The receiving container draws
+its flying children into a separate `GtkSnapshot` in its own snapshot and hands the render
+node to the nearest `TransitionLayer` above it; the layer's snapshot draws its content
+first (which runs the container's snapshot in the same frame) and then each handed-over
+node through `compute_transform(container → layer)`, so scrolling during the flight is
+followed. When the flight lands the container queues a draw and hands over nothing. The
+node is clipped to the union of where the child left from and the container's visible area,
+so a card flying to a place below the fold disappears under the column's edge instead of
+over the window. Without a layer, the container draws flying children last, on top of its
+own, clipped by its ancestors. As in `AdwTabOverview` and Compose's overlay, the element is
+drawn above everything, ignoring the opacity of the pages it is in.
+
+**Gotcha in the tests:** a widget subclass with a layout manager never gets its
+`size_allocate` / `measure` vfuncs called (`gtk_widget_allocate` goes to the layout
+manager), so a counting test widget must lay out its child itself.
+
+**Tests that fail if a fix is undone** (`gtk-smth/tests/moves.rs`, checked by mutating the
+code): no departure velocity (`retarget_mid_flight_keeps_speed`: the departure's speed, and
+the card keeps moving its old way after the turn), the receiver ignoring the velocity
+(same), no arrival (`is_flying`), no layer hand-over (`n_flights`), the old container's
+picture kept (`n_fading`), `Scale` laid out like `ReflowAll` (`scale_lays_out_once`), no
+picture (`move_as_picture_draws_a_texture`), no fade-in fallback
+(`without_a_layer_and_in_another_window`). Also covered: per-item modes, `Contain`, focus
+following `move_child_to`, plain-container and bound-model sources, `arrive_with`, scrolled
+sources and right to left, reduced motion and animations off. `demos/tests/relm4_moves.rs`
+moves a card between two relm4 factories. The `board` tour (`SMTH_BOARD`) checks the same
+in the demo, also with `SMTH_BOARD_MODEL`, `SMTH_RTL`, `SMTH_REDUCED_MOTION` and
+`SMTH_TIMED`.
+
+**Open:** moved to [TODO.md](TODO.md#moving-children-and-drag-and-drop).
+
+**Decided by the owner (2026-12-03):**
+- `Scale` keeps the top alignment by default (`scale-yalign` 0), not Compose's centre.
+- `Scale` does not imply `move-as-picture`. The picture is for text-heavy children (live
+  scaling redraws every glyph at each new scale, see the benchmark) and for children
+  whose content may be frozen while they move (what changes inside shows when they
+  settle); otherwise a live `Scale` keeps input, focus, accessibility and the child's own
+  animations working mid-move. The docs of `SizeMode::Scale` and `move-as-picture` say
+  so.
+- The breaking change (`SizeMode` has a new variant, `Scale`) is accepted for the next
+  minor release (0.2).
+
+## Findings from drag out, drop in and the tours
+
+The owner's decisions after "moving children": flying between containers stays the
+default with a switch to turn it off; the tab strip's drag out and live drop in for every
+layout; the board's drag through the container's own; and the board tour's flaky check.
+
+**Opt-out: the receiver decides** (`AnimatedContainer:accept-arrivals`, on by default).
+Off, a child that comes from another container in the same main loop turn grows in like a
+new child, and the old container's picture of it fades out there (the departure is taken
+and dropped, so it can't fly into a third container later in the turn). Why the receiver:
+the arrival is drawn there (in its `TransitionLayer`, from its first layout pass), only
+the receiver can tell whether the old place is visible from where it is (another window,
+a page not shown yet), and "new things grow in here" is a property of the place things go
+to (an archive, a trash list, a collapsed sidebar). A sending-side switch would have to
+reach into the receiver's arrival anyway. Per move: an explicit departure
+(`insert_from`, `arrive_with`) still flies with the switch off (the app asked for this
+move), and `Departure::forget(key)` between the removal and the insertion opts one move
+out while it is on. Test: `accept_arrivals_opt_out` (fails if the receiver uses the
+departure anyway: "off: it doesn't fly").
+
+**Drag out for every layout.** The tab strip's `can-drag-out` became a property of the
+layout base class (same name and default, off): the base class's default `drag_position`
+answers `Out` once the pointer is more than four drag thresholds past the visible part
+(`ReorderContext::is_dragged_out`, the tab strip's old rule, now public for an app's own
+layout). Grid, Flow, List, Masonry, Featured and Panes all use the default, so all can
+drag out; the tab strip keeps its own `drag_position` (on the row, pinned tabs never
+out) and reads the same switch. On the layout rather than the container because where
+"out" is belongs to the layout (a strip's row, pinned tabs), like the rest of the drag
+rules; the price is that an app that swaps layouts sets it on each layout object. The
+Rust accessors moved from `TabStripLayout`'s inherent methods to
+`AnimatedLayoutManagerExt` (breaking only for code without the prelude; the GObject
+property is unchanged). *Superseded on 2026-12-04: the owner moved the switch to the
+container (see the next section); the layout keeps where "out" is.*
+
+**No picture for a dragged-out child.** A child the `drag-out` handler takes away
+(removed from the container or its model while the signal runs) leaves no fading picture:
+the drag icon under the pointer is the child now. That is what `AdwTabBox` does (the
+dragged tab goes transparent and its page is detached), and before this the tab strip
+showed the tab narrowing away under the drag icon. A child removed later fades as usual.
+
+**Drop in was already general.** `begin_drop` / `drop_motion` / `finish_drop(_with)` /
+`cancel_drop` only ask the layout's `reorder_target` and `drag_position`, so every layout
+gets the live placeholder (the others glide apart, the gap follows the pointer, autoscroll
+at the edges); a drop settles from where the pointer let it go because the dropped child
+is the placeholder (or, with a model, takes over its slot), so no `Departure` is needed
+there. Where a departure would fit: a cancelled drag and drop could fly back from the
+pointer instead of growing in at its old place (left open below).
+
+**The board** drags with the container's own drag (`reorderable`, `can-drag-out`,
+`drag-out` → `gdk::Drag::begin` with a `GtkDragIcon`, the card leaves its column; a
+`GtkDropTarget` on each column's scrolled window → `begin_drop` with a stand-in card made
+by the receiving board); within a column it reorders like any other drag, between
+columns and into a second window (**New window**) it is a drag and drop, Escape or a
+drop elsewhere puts it back at its index. Buttons and Ctrl+←/→ still move (and fly) cards.
+
+**Accessibility and right to left.** A card dropped into a column gets its position in
+the set at once (`accessible_position`, checked in the tour and in
+`drop_in_settles_from_the_pointer`); drag out leaves through the usual removal (the
+column's set shrinks, focus moves to the neighbour). The drag is pointer-only, like
+every drag and drop in GTK; the keyboard paths (Ctrl+←/→, the buttons, Alt+Shift+↑/↓)
+stay. Drag out is tested in both directions for every layout; the board tour passes with
+`SMTH_RTL=1`.
+
+**Tours.** The board check that failed while recording (README: "a check that waits a
+fixed time can fail while recording") looked at its condition once, a fixed time after
+the step: a recording or a busy machine makes frames slow, the frame-pacing guard
+stretches the first frames, and the card hadn't landed yet. `gtk_smth_demos::tour` runs
+the steps in order with their written spacing, and a check waits for its condition (up
+to 15 s); the steps after it wait too. The board, tabs and tiles-model tours use it
+(tiles-model also waits for its scripted drags and rubber band to end before the next
+step), and `long-list` looks at a change two frames after it, not 60 ms. Tours print
+`checks: N ok, M failed` and the board and tabs exit with 1 on a failure.
+
+**Stability** (headless GNOME Shell, `GSETTINGS_BACKEND=memory`; "loaded" = recording the
+video while a busy loop runs on each of the 8 hardware threads, with the VM running too):
+
+| Run | Board (27 checks) | Tabs (12 checks) |
+|---|---|---|
+| Idle, ×10 each | 10 of 10 pass (the checks waited 1.9–2.0 s in all) | 10 of 10 (0 s) |
+| Loaded, first round, ×10 each | 9 of 10: one real bug, see below | 10 of 10 (0–2.6 s) |
+| Loaded, after the fix: plain ×15, model, RTL, reduced, timed ×3 each | 27 of 27 runs pass (waited 6.6–15.5 s) | plain ×5, model ×2, reduced ×2: 9 of 9 (0–2.5 s) |
+| The old board (92b7025, fixed delays), loaded, ×10 | 0 of 10: `scaled: laid out at its final width` failed 9 times, `sent on mid-flight without a jump` 3, the drop check 1 | – |
+
+The checks waited up to 15.5 s in all per run under load, which shows how far fixed
+delays were from what a loaded machine needs.
+
+**A bug the load found:** a card sent on to a third column before the second column had
+laid it out once (no frame came between the two moves) had no drawn place there, so no
+departure, and jumped to the third column instead of flying. The old tour's "sent on
+mid-flight without a jump" failures were the same thing. Now a child whose arrival is
+still waiting hands that departure on (it is still where it left from); the test
+`moves_between_containers` moves a card twice with no frame between and fails without the
+fix.
+
+**AT-SPI** (pyatspi on the headless session's accessibility bus, during the board tour):
+after the drop into To do the dropped card reads "Water the plants 3/11" there, matching
+the tour's own check, and the list renumbers 1–11; after the drop into the second window
+the card is 1/1 in that window's Doing and the first window's To do counts 1–10.
+
+**Open:**
+- [x] A cancelled drag and drop could fly back from where the pointer let go (a
+      `Departure` from the last drop target position) instead of growing in at its old
+      place, as libadwaita's tabs do (they open again). Done: `DragReturn` (next
+      section).
+- [x] The board's real drag and drop (a `gdk::Drag` with a real pointer) was tried only
+      through the tour's stand-in for the drop target (headless sessions have no
+      pointer); worth a try by hand. Tried with the headless shell's remote desktop
+      pointer (next section): it found a real bug. What still needs a hand check is listed
+      there.
+
+## Findings from drag cancel, the container's drag-out and the stand-in
+
+The owner's decisions after "drag out, drop in": `can-drag-out` belongs to the container;
+a cancelled drag flies back instead of growing in; the drop's stand-in is hidden from
+screen readers; the board's drag and drop tried with real input.
+
+**`can-drag-out` on the container** (`AnimatedContainer:can-drag-out`, off by default).
+Like `reorderable`, it is about what the container allows, so it survives a layout swap
+(tested: `can_drag_out_survives_a_layout_swap`, through Grid, Flow and the tab strip, and
+off again). The layout keeps where "out" is: `ReorderContext` carries the switch
+(`can_drag_out`), `is_dragged_out` is false while it is off, the default `drag_position`
+answers `Out` on `is_dragged_out`, and the tab strip's own still refuses pinned tabs. The
+container also ignores an `Out` while the switch is off, so a layout that answers `Out` on
+its own rule can't drag a child out of a container that doesn't allow it. The layout base
+class's property from the last round was never released, so it is gone rather than kept
+as a deprecated fallback (two switches that have to agree would be the worse API); the
+CHANGELOG lists the move from `TabStripLayout`'s own property straight to the container.
+
+**A cancelled drag flies back** (`DragReturn`). What GTK 4.22 does on a cancel:
+`gdk_drag_drop_done(drag, FALSE)` from the backend's `cancel` handler (`GdkDrag::cancel` is
+`G_SIGNAL_RUN_LAST`, so the app's handlers run first, and only the first `drop_done`
+counts). On X11 that animates: `gdk_x11_drag_drop_done` slides the drag surface from the
+pointer back to where the drag began, fading it out, over 500 ms (ease-out cubic). On
+Wayland GTK only unsets the drag; but GNOME Shell animates a failed drag itself: mutter's
+`meta_dnd_actor_drag_finish(…, FALSE)` freezes the icon surface's last frame
+(`meta_surface_actor_set_frozen`) and slides it back to the drag's start, fading to 0
+over 500 ms (ease-out cubic). The client can't take that copy away (it is frozen, and the
+compositor decides before the client hears `cancelled`). On Wayland every cancel arrives
+as `GDK_DRAG_CANCEL_ERROR` (`data_source_cancelled`), so an app can't tell Escape from
+"dropped nowhere" there. A drop that was performed and then refused leaves no copy (mutter
+destroys the icon on a performed drop). libadwaita 1.9's `AdwTabBox` passes `FALSE` on a
+cancel (GTK's animation runs) and attaches the page again at its old index, so the tab
+opens again (grows in) while the icon slides back: two animations; for
+`GDK_DRAG_CANCEL_NO_TARGET` (X11 only) it opens a window and passes `TRUE`.
+
+The choice: the child flies from where the pointer let it go, and GTK's own animation is
+turned off. `DragReturn::track` ends a cancelled drag as done (`drop_done(true)` from a
+handler that runs before GDK's), so on X11 the icon goes at once and only the real child
+moves. On GNOME Wayland the compositor's copy starts from the same box as the flying
+child and fades out heading the same way (to where the drag began, which is next to the
+child's place, at most a few drag thresholds off), so the copy reads as the card's own
+trail rather than a second card. The other way round (let the icon slide back, then show
+the child in place with no animation) looks worse on both: on GNOME the copy fades out
+next to the slot while the card is already sitting in it (two objects), and on X11 the
+child would pop in at the end of a slide that ends beside its slot. The tab strip demo
+does the same, so the board and the tabs are consistent; libadwaita's tabs differ (see
+above). Reduced motion: the child fades in at its place while a picture of the drag icon
+(taken on the cancel) fades out where it was let go; animations off: it is back at once.
+
+How it knows where the pointer let go: a `GtkDropControllerMotion` in the capture phase on
+the window the drag started in, while the drag is on, records the pointer over the whole
+window (a drop target below may or may not take the drag); a drop target or a scripted
+drag can report it too (`moved`). Over another window or the desktop the last place in the
+source window is kept, so the child comes in at the edge where the drag left (a child
+can't fly outside its window). The departure is made when the cancel comes (a departure is
+only good for a second). Tests: `cancelled_drag_flies_back` (flies from the box under the
+pointer, not faded or grown in, lands at its old index; reduced: fades in, not flying;
+off: back at once); the board and tabs tours check "cancelled: it flies back from where it
+was let go" on the first frame after the cancel.
+
+`AnimatedContainer::drag_out_hotspot` (new, read in the `drag-out` handler): where the
+pointer held the child when the drag started. The demos used the pointer minus the
+child's drawn box, which is wrong for a layout that keeps the drawn box on a row: in the
+tab strip a tab dragged down is held on the row, so at drag-out the pointer is ~80 px
+below it and the drag icon would hang ~45 px above the pointer (and a cancelled tab would
+fly from there). Tested in `drag_on_the_row`.
+
+**The stand-in is hidden from screen readers.** The stand-in (`begin_drop`) is marked
+before it joins, so screen readers never hear of it: its accessible state is `hidden`, it
+isn't counted in the positions in the set (the others keep "n of 3"), and it is **never
+mapped**: GTK sets `GTK_ACCESSIBLE_STATE_HIDDEN` to false in `gtk_widget_map`, after the
+`map` signal (a `map` override can't undo it), so a mapped stand-in was in the tree
+whatever its state said (the first version of the test failed exactly that way). It still
+takes its place in the layout (`is_laid_out` counts it), it was never drawn anyway. When
+the drop keeps it (`finish_drop`), it is mapped and announced with its position in the
+same layout pass; with a model (`finish_drop_with`) the new child takes over. Test:
+`drop_stand_in_is_hidden_from_screen_readers` (GTK's own `gtk_test_accessible_check_state`
+for `hidden`, and the positions), which fails without the "never mapped" part and without
+leaving the stand-in out of the positions (checked by undoing each).
+
+**AT-SPI** (Atspi from GObject introspection on the headless session's accessibility bus,
+the board driven with a real drag, each snapshot taken after holding still for 2 s):
+before, To do reads "Plan the garden 1/5 … Call the plumber 5/5"; hovering over it with a
+card (the stand-in holds the gap) it still has 5 children numbered n/5, Doing's remaining
+card reads 1/1; after the drop To do has 6 children, the dropped "Write the newsletter"
+2/6 and the rest renumbered.
+
+**Real input in the headless shell.** `gnome-shell --headless` has a remote desktop D-Bus
+interface (`org.gnome.Mutter.RemoteDesktop`): relative pointer motion, buttons and keysyms
+go through mutter like real input, so GTK runs a real `gdk::Drag` (mutter's grab, its
+drag icon, Escape). `demos/scripts/drive-board.py` drives the board that way, with the
+board's `SMTH_BOARD_PROBE` lines (card places, pointer, drag events); the window is
+maximized and the script finds its offset on screen (the shell's top bar) from the
+pointer's reported place. Results, plain and with `SMTH_BOARD_MODEL`:
+- **A bug: a drop into another column was refused.** The source's `drop-performed` came
+  before the drop target's `drop` (both in the same process), and the demo cleared its
+  drag state on `drop-performed`, so the target saw no drag and refused; the source got
+  `cancel`, found no state and did nothing: the card was gone, and the stand-in stayed in
+  the column as an invisible gap. The tabs demo had the same handler (a tab dragged to
+  another window would have been refused the same way). Both now clear the state on
+  `dnd-finished` (a drop taken clears it itself, a refused one ends in `cancel`), and a
+  drop the board can't take cancels its stand-in. The README's drag-out snippet says so.
+- Escape over the header bar, a drop on the header bar (no drop target there) and a drop
+  outside the window: each a `cancel` (`Error`, as Wayland reports every cancel), the card
+  put back flying from where the pointer let it go (frames in the captures).
+
+**Stability** (headless GNOME Shell, `GSETTINGS_BACKEND=memory`; "loaded" = a busy loop
+on each of the 8 hardware threads, killed by a trap): idle, board ×3, tabs ×3, board with
+model, RTL, reduced motion, timed and tabs with model, reduced ×2 each: 18 of 18 pass;
+loaded, board ×5 and tabs ×5, the same variants ×2 each, and board ×3 recording the
+video: 25 of 25 pass (board 28 checks, tabs 13; the checks waited up to 5.1 s in all).
+No benchmark: the hot paths only gained a flag check (`is_laid_out`, the positions list).
+
+**Touch, the held child, Escape on X11, failed drops, the drag picture** (the commits
+after the round above; each is in the CHANGELOG):
+- **A touch drag lost the item.** The demos began the `gdk::Drag` with the seat's
+  pointer; on Wayland the compositor ignores a drag that doesn't start from the press
+  that holds it, so a touch drag had no icon, no drop and no `cancel`, and the card or
+  tab was gone. `AnimatedContainer::drag_out_device` (read in `drag-out`) is the drag
+  gesture's device, as `GtkDragSource` uses; the demos start the drag with it.
+- **The held child was cut off.** A child held under the pointer was drawn with the
+  container's other children, inside its scrolled window: under the next column and cut
+  at its own column's edge until the drag icon took over. It is drawn through the
+  `TransitionLayer` from the moment it is picked up until it settled back (on top of its
+  own container without a layer). Test: `dragged_child_is_drawn_above`.
+- **Escape did nothing on X11.** GTK's X11 drag (4.22) grabs only the pointer and
+  handles no keys, so nothing ended the drag until the button was let go.
+  `DragReturn::track` cancels on Escape (the drag's `cancel` with `UserCancelled`, as
+  GDK's backends emit it). On Wayland the compositor holds the keyboard during a drag
+  and cancels it itself.
+- **A drop another app failed was gone for good** (X11: `XdndFinished` without success
+  ends in `dnd-finished`, no `cancel`, and GDK slides its icon back). `track` ends that
+  as done too (no slide back), and the demos treat a `dnd-finished` none of their drop
+  targets took as a cancel. Each drag has an id, and its `cancel` and `dnd-finished` act
+  only while it is the current one: on Wayland GDK reports a `cancel` after
+  `dnd-finished` (seen again in this round's touch run: `dnd-finished`, then
+  `cancel Error`), which had put a dropped tab back a second time.
+- **The drag picture** was a new card sized to its natural width (its text on one line)
+  with its shadow cut off below; it is a picture of the card as it was on screen, with
+  a 24 px margin for the whole shadow. The tabs' picture no longer widens for a long title.
+- Verified with real input in the headless GNOME Shell (the remote desktop pointer,
+  keyboard and touch; touch needs a screencast stream for its coordinates): on Wayland a
+  touch drag into another column is taken and one let go on the header bar flies back
+  (rerun on this round's build); Escape on X11 (Xwayland, `GDK_BACKEND=x11`) cancels and
+  the tab flies back; the drag picture checked in frames captured from the window.
+- **Not verified:** a real touchscreen (only the remote desktop's touch events); the drag
+  icon under the finger (the window captures don't show the compositor's drag icon); the
+  tabs' "another app takes the drop and fails it" path on X11. This round tried it with
+  a small GTK test app, but its window opens below the focused, maximized tabs window
+  (GNOME's focus-stealing prevention; Alt+Tab from the remote desktop keyboard didn't
+  raise it), so every drop "on it" landed on the tabs window's own page (the fly-back
+  point matched the pointer over that page). Those runs don't count. Note that a GTK test
+  app can't fail such a drop anyway with the drag offering the drop-on-nothing type: its
+  window's own drop target for that type takes the drop first (see below).
+
+**Dropped on nothing on Wayland.** The question: can an app on Wayland tell "let go over
+no window" from Escape and from a refused drop? What the protocol and GNOME do (GTK 4.22,
+mutter 50, read from the sources):
+- `wl_data_source` has `target`, `send`, `cancelled`, `dnd_drop_performed`,
+  `dnd_finished` and `action`. GDK maps `cancelled` to `cancel` with `Error`,
+  `dnd_drop_performed` to `drop-performed`, `dnd_finished` to `dnd-finished`; nothing
+  else.
+- mutter ends a drag in two places. On a release (`drag_grab_release`): over a window
+  whose client accepted a type and an action, it sends the drop (`dnd_drop_performed`,
+  then `dnd_finished` or `cancelled` when the target finishes or refuses); otherwise it
+  unsets the drag source, and the source gets `cancelled`. On Escape (`drag_grab_key`) it
+  does exactly the same unset. So Escape, a release over nothing and a release over a
+  window that doesn't take the type all arrive as one `cancelled`, with no
+  `dnd_drop_performed` before it. A refused drop does have `dnd_drop_performed` first,
+  but that tells "refused" apart, not "nothing" from Escape.
+- No side channel either: during the drag the app gets no pointer events (the
+  compositor's grab) and no key events (the grab handler eats them all), and Wayland
+  sends no button state after it. The last `target` event says whether the window under
+  the pointer accepted, which separates Escape over an accepting window from a release
+  there (a release would have dropped), but over nothing both look the same. The last
+  place the app saw the pointer (leaving its windows) is no better: Escape outside the
+  windows and a release outside them leave the same trail.
+- **The one signal:** `application/x-rootwindow-drop`. When a drag offers that type and
+  the pointer is over no client surface (the desktop, the shell's top bar or overview),
+  mutter accepts it on the source's behalf (`meta_wayland_drag_source_fake_acceptance`),
+  and on the release reads it from the source through a pipe
+  (`meta_wayland_data_source_fake_read`): the source gets `send` for that type, then
+  `dnd_finished` once the pipe closes, and mutter's drag icon goes without sliding back
+  (a successful drag). `GtkNotebook` uses exactly this to detach a tab
+  (`GtkNotebookRootContent`: the `send` sets `rootwindow_drop`, `dnd-finished` emits
+  `create-window`). libadwaita 1.9's `AdwTabBox` doesn't, so it can only detach on X11.
+  The catch is on the drop side: every `GtkWindow` has a drop target for that type
+  (`gtk-window-rootwindow-drop`, it finishes the drop with `MOVE` and reads nothing), so
+  a drag offering it, let go over any GTK 4 window where no other target takes it, ends
+  in `drop-performed` and `dnd-finished` instead of `cancel`. Adwaita's style doesn't
+  highlight a window as a drop target (`:not(window):drop(active)`), so nothing shows.
+- In the library: `DragReturn::with_drop_on_nothing(&content)` unions the app's content
+  with a provider for that type whose write notes the request, and
+  `DragReturn::dropped_on_nothing()` reads it in `dnd-finished`. The tabs demo: `cancel`
+  with `NoTarget` (X11) or `dnd-finished` with `dropped_on_nothing` opens a window of its
+  own; any other `cancel`, and a `dnd-finished` none of its strips took (a GTK window
+  took the type and did nothing, or another app took the drop and failed it), puts the
+  tab back flying. `track` now also keeps the reduced-motion picture on `dnd-finished`.
+- Verified with real input (the remote desktop pointer) in the headless shell. Wayland:
+  Escape below the strip, `cancel Error`, put back; let go on the shell's top bar,
+  `dnd-finished not taken on nothing`, a new window; let go on the window's page (no
+  strip), `dnd-finished not taken`, put back; over the second window of the app, the
+  same (below). X11 (Xwayland): the top bar, `cancel NoTarget`, a new window (mutter
+  never asks an X11 source for the type); the page, `dnd-finished not taken`, put back;
+  Escape, `cancel UserCancelled`, put back. A drop on another app's window: not verified
+  (the test app's window stayed below the tabs window, see above); from the GTK source,
+  over a GTK 4 window it ends in `dnd-finished` and the tab comes back, over any other
+  window in `cancel`, and it comes back too.
+- So the item is done for GNOME: other Wayland compositors don't implement
+  `application/x-rootwindow-drop` as far as this goes (only mutter's source was read),
+  and there a drop on nothing stays a `cancel` that puts the child back.
+
+**A cancel over another window of the app.** `DragReturn` followed the pointer over the
+window the drag started in only, so a drag cancelled over a second window of the app came
+back from where the pointer had left the first. Now `track` puts its pointer watch and its
+Escape key controller on every `GtkWindow` of the app (on the drag's display). A child can
+only fly inside its own window, and windows don't know where they are on screen (Wayland
+tells them nothing; GTK 4 has no window position on X11 either), so a place over another
+window has to be mapped into the first: when the pointer crosses from one window into
+another within a quarter of a second, the point where it left (carried on at its speed
+for the time between the two events) is taken as the point where it came in, which gives
+the second window's offset from the first. Crossing between overlapping or touching
+windows (the usual case) is a few ms, so that is close; over a gap of the desktop (longer
+than a quarter of a second) the offset stays unknown, and the last place known (where the
+pointer left the first window) is kept, as before. `bounds()` is now always in the
+coordinates of the widget the drag started over (it may lie outside its window), and the
+`Departure` is made from that widget. The child then flies in from outside its window
+toward its place, which reads as coming back from where it was let go; over the part of
+the first window the second covers, the flight is hidden under the second window until
+it comes out from under it. Other choices, not taken: fading in at its place (loses the
+"it came back from there" that the board and tabs give everywhere else), or the nearest
+edge toward the other window (the crossing gives a real point, so no need to guess a
+direction). Test: `cancelled_over_another_window` (a crossing at 1000 px/s 20 ms apart
+puts the release point 200 px into the other window outside the first's edge and the
+child flies from there; over a half-second gap the edge is kept). Real input (the tabs
+demo with `SMTH_TABS_PROBE=2`, a second window over the first): Escape over the second
+window, the tab flies back from (502, 437) against (501, 437) expected from the measured
+hotspot on Wayland, (505, 437) against (504, 437) on X11; a drop on the second window's
+page puts it back the same way.
+
+**Found on the way** (both on X11 through Xwayland, both the same with the build before
+this round, so not caused by it):
+- After a drag ended with Escape, the next drag doesn't start: the press and release
+  reach the window, but the container's drag gesture never begins a drag (no
+  `drag-out`); the drag after that one works. Wayland doesn't do this.
+- A tab let go over a window the app opened just before (the torn-off window) is a
+  `cancel` with `NoTarget`, as if no window were there, so the demo opens yet another
+  window. The window is XdndAware from its creation (GDK sets it on every surface), so
+  GDK's lookup of the window under the pointer misses it; not looked into further.
+- The first keysym the remote desktop sends to an Xwayland client is lost (a harness
+  matter: the driver presses Shift once first).
+
+**The two X11 issues, looked into** (GTK 4.22, mutter 50.1, Xwayland 24.1; real
+`gdk::Drag`s in the headless shell's Xwayland, the remote desktop pointer and keyboard):
+- **The drag after an Escape: a key release mutter loses, not the library.** The driver
+  sent Escape's press and release back to back (about 2 ms apart). The press reaches the
+  app, `DragReturn` cancels, GDK ungrabs and gives up `XdndSelection`, and mutter ends
+  its own grab for the X11 drag (`meta_xwayland_end_dnd_grab`). mutter's log
+  (`MUTTER_DEBUG=input,wayland`) shows the release emitted and passed through its key
+  bindings but never handed to the Wayland keyboard ("Handling key release" is missing),
+  so Xwayland never sees it and repeats Escape on its own (`GDK_DEBUG=events`: 270
+  Escape presses from the server's autorepeat, no release). Each repeated Escape that
+  comes while the next drag is past the threshold hits the container's own Escape
+  handler, which cancels a drag to reorder (as `GtkFlowBox`'s rubber band does), so that
+  drag never gets out; the next key event from the driver ends the repeat, and the drag
+  after works. It doesn't depend on Escape or on the library: an `a` pressed just
+  before a plain release that ends a drag (no Escape, nothing of `DragReturn` involved)
+  lost its release the same way in 2 of 3 runs. With 5 ms or more between press and
+  release, Escape and the next drag worked every time (8 of 8 runs at 5, 20, 50 and
+  100 ms, 3 of 3 at 150 ms); a key on a real keyboard is held far longer. So nothing to
+  change in the library; the drivers hold keys for 60 ms.
+- **A drop on the torn-off window: GDK looks for the target only on motion.** The
+  window is fine (XdndAware, registered, in GDK's window cache in the right stacking
+  order; an Xlib mirror of `gdk_surface_cache_filter` agreed with the server's order).
+  What happens: the press on the first window raises and focuses it over the torn-off
+  window, and with GSK's GL renderer the app then sits about a second in a buffer swap
+  for the first window (strace: a blocking wait on the X connection until a Present
+  event, extension opcode 145; Xwayland completes a flip without a frame callback from
+  the compositor only on its 1 s fallback timer, `TIMER_LEN_FLIP`,
+  `hw/xwayland/xwayland-present.c`). The cairo and Vulkan renderers don't stall, and the
+  drop then works. Meanwhile the driver's whole glide and its release queue up; the app
+  sees the pointer leave the strip on the last motion, the drag begins there, and the
+  release is next. GDK's X11 drag looks for the window under the pointer only from its
+  motion handler (`gdk_dnd_handle_motion_event` → `gdk_drag_update` →
+  `gdk_x11_drag_find_surface`, `gdk/x11/gdkdrag-x11.c`), and a release is a drop only
+  with a target that has answered (`gdk_dnd_handle_button_event`: a selected action and
+  a `proxy_xid`), otherwise `gdk_drag_cancel (drag, GDK_DRAG_CANCEL_NO_TARGET)`. The
+  same thing made `drive-board.py`'s drop into another column flaky on X11 (the drag
+  begins as the pointer crosses into the other column, on the glide's last motion).
+  Nothing public in GDK starts that lookup without a motion (`gdk_drag_set_hotspot` only
+  moves the icon). The library's part: `DragReturn::track` checks on `NoTarget` whether
+  the pointer is over one of the app's windows (`gdk_device_get_surface_at_position`,
+  after the drag icon is gone), and `dropped_on_nothing` is true only when it isn't; the
+  tabs demo opens a window only then, and otherwise puts the tab back flying. The drop
+  into the strip under the pointer can't be completed (GDK never asked that window);
+  flying back is the honest fallback. `drive-board.py` keeps the pointer moving a little
+  before it lets go, as a hand does. Test: `no_target_over_a_window`. Verified: the
+  sequence that failed (a tab torn off onto the top bar, then one let go over the
+  first window where the torn-off window sat) is now `cancel NoTarget` then `put-back`
+  (2 of 2 runs), the top bar is still `cancel NoTarget on nothing` and a tear-off;
+  `drive-board.py` passes 4 of 4 checks on X11 (3 runs) and Wayland (2 runs).
+- Not looked into further: why the frame callback for the first window's buffer doesn't
+  come within that second after the raise (only with the torn-off window open), and why
+  mutter loses that key release. Both are outside the library.
+
+**For the owner to check by hand** (a real session, a real mouse; the unchecked ones are in
+[TODO.md](TODO.md#moving-children-and-drag-and-drop)):
+- [x] GNOME Wayland: drag a card out of a column and press Escape, and drop one on the
+      desktop: the compositor's fading copy and the card flying back should read as one
+      motion (the window captures can't show the compositor's copy). Checked by hand on a
+      laptop (2026-12-04, at 992d966): the card flies back, stays above the other
+      columns from the start, keeps its size and line breaks, and its shadow is whole
+- [x] Tabs: drag a tab to a second window's strip (the same-app drop that was broken),
+      and cancel one; pinned tabs don't drag out. Checked by hand on a laptop
+      (2026-12-04, GNOME Wayland, at 992d966)
+- [x] A drop into another app that takes text (the board offered a string): the card
+      left. Settled (2026-12-04): the board and tabs drag a private boxed type
+      (`CardDrag`, `TabDrag`), which no other app can accept; the README and the
+      `drag-out` docs recommend it (text only as an extra format, as a copy). Checked
+      with real drags in the headless shell on Wayland and on X11 (Xwayland): the
+      offer's mime types for other apps are empty (`drag-offer` probe line), drops into
+      another column still take the card
+
+**Open:**
+- [x] On Wayland GTK reports every cancel as `Error`, so the tabs demo couldn't open
+      "dropped nowhere" in a new window there. Done for GNOME (2026-12-04): the
+      compositor's `application/x-rootwindow-drop`, `DragReturn::with_drop_on_nothing`;
+      a platform limit on other Wayland compositors (see above)
+- [x] `DragReturn` followed the pointer over the window the drag started in only. Done
+      (2026-12-04): every window of the app, the other window's place worked out from the
+      crossing (see above)
+- [x] X11: the drag after an Escape cancel doesn't start. Done (2026-12-04): mutter lost
+      a key release sent within 2 ms of the press, a harness matter; the drivers hold
+      keys (see "The two X11 issues, looked into")
+- [x] X11: a drop on a window opened just before is `NoTarget`. Done (2026-12-04): GDK's
+      X11 drag only looks for a target on motion; `dropped_on_nothing` tells a `NoTarget`
+      over the app's own window apart, and the tabs demo puts the tab back there (see
+      "The two X11 issues, looked into")
+
+## Done: animation features
+
+- [x] Animate removal: a picture of the removed child fades and shrinks away, the
+      others close the gap, adding it back mid-fade turns it around (also through relm4)
+- [x] **Move expensive children as a picture.** A mode where a child with costly layout
+      (long markdown, rich text, many labels) is laid out once at its final size and only
+      moved, scaled, clipped or faded while it animates, never re-laid out per frame
+      (`SizeMode::Scale` with `ScaleFit`, `move-as-picture`; see
+      [the findings](#findings-from-moving-children))
+- [x] **Animate a widget that moves to another container:** it starts from its old
+      on-screen place instead of jumping (the receiving side measures where it was)
+      (`Departure`, `move_child_to`, `TransitionLayer`; see
+      [the findings](#findings-from-moving-children))
+- *(Open, in [TODO.md](TODO.md#shared-element-transitions).)* **Shared element transitions**, like Android: an element (a card, an image, a
+      title) moves and morphs from one screen or container into another, e.g. a tile
+      opening into a detail page and back, instead of the old view cutting to the new one
+  - [x] Research the Android View system: the transition framework (`ChangeBounds`,
+        `ChangeTransform`, `ChangeImageTransform`, `ChangeClipBounds`), shared element
+        transitions between activities and fragments (`transitionName`,
+        `postponeEnterTransition`), and how views are drawn in the overlay during the
+        transition
+  - [x] Research Jetpack Compose: `SharedTransitionLayout`, `Modifier.sharedElement` and
+        `sharedBounds`, `rememberSharedContentState`, `boundsTransform`, the resize modes
+        (scale to bounds vs re-measure to bounds), overlay rendering, and how it builds on
+        lookahead layout and `AnimatedVisibility` / `AnimatedContent`
+  - Notes for both, plus what GTK 4.22 / libadwaita 1.9 offer, are in
+    [shared-elements.md](shared-elements.md); the design in
+    [shared-element-design.md](shared-element-design.md)
+  - [x] Take the best ideas from both and design it for GTK4 / libadwaita: matching
+        elements by key across widget trees, drawing the element above both views while it
+        moves, interruption and retargeting with springs like the rest of the prototype,
+        and how it fits `AnimatedContainer`, `AdwNavigationView` and relm4. Draft for
+        review (2026-12-04): [shared-element-design.md](shared-element-design.md), with
+        spikes (following the navigation view's push, pop and swipe from its page offset;
+        where a flight can be drawn near an `adw::Dialog`), 14 open questions and a
+        phased plan
+  - [x] The owner answers the design's open questions: all 14 recommendations accepted
+        as written (2026-12-05), recorded as
+        [Decisions](shared-element-design.md#decisions). Phases 0–2 go into 0.2
+  - Plan (before the research): `AnimatedContainer` is not the container for this. It
+    animates children inside one container, while a shared element moves between
+    containers, often on different screens, and either end may be a stock widget. The
+    transition needs its own component: a layer drawn above both views, elements paired
+    by key, bounds in window coordinates, and hooks into page navigation (including
+    holding the transition until the new page is ready, like `postponeEnterTransition`)
+  - What moving children between containers already built for this (see
+    [the findings](#findings-from-moving-children)): `Departure` (window-space bounds,
+    speed and transform captured before the source changes, resolved by the receiver in
+    its first mapped layout pass, with a staleness limit and a fade-in fallback),
+    `TransitionLayer` (the overlay outside the clips: the owner records the element's
+    drawing in its own snapshot and hands the node over, so the element stays live in its
+    tree), the per-turn registry that matches by widget or model item (the "key"), the
+    `Scale` size mode with Compose's fits (sharedBounds' `ScaleToBounds`) and the
+    texture taken from this frame's drawing (`move-as-picture`)
+  - [x] First move the pieces both need out of `AnimatedContainer` into shared modules
+        (phase 0 of the design, 2026-12-05): `flight.rs` (a box on four channels and a
+        layout's transform and opacity on eleven, retargeted without losing place or
+        speed, started from where a `Departure` left), `fit.rs` (`ScaleFit` and its
+        math) and `picture.rs` (a texture of a widget from this frame's drawing, only
+        the visible part). No behaviour change: the suite passes as before, and the
+        `expensive` (Clip, Scale, Scale as picture) and `tiles-prototype` benchmarks,
+        three interleaved rounds of the build before and after with GL and Cairo, are
+        within ±3 % of each other in both directions (the machine's spread), with the
+        same document layouts per frame
+  - [x] Explicit transitions in one window (phase 1 of the design, 2026-12-05):
+        `SharedElement`, the registry in `TransitionLayer`, `begin_transition` /
+        `begin_transition_for`, `SharedTransition` (curve, `seek`, `finish`, `skip`),
+        `Scale` and `Clip`, live or as a picture, interruption with speed, waiting for
+        targets (`postponed`, `postpone-timeout`), reduced motion and off, the
+        frame-pacing guard; tests in `gtk-smth/tests/shared.rs`, the `gallery` demo with
+        a tour. Findings:
+    - What the design assumed about GTK holds: the layer measures in its own snapshot
+      (after layout, in the same frame), and an element told there to stop drawing in
+      place draws nothing in that same frame (`queue_draw` from inside an ancestor's
+      snapshot, before the child is snapshotted, is honoured). The tests check it on
+      pixels: the first frame has the element in the source's box and nothing at the
+      target; the tour checks on every painted frame that the photo is drawn exactly
+      once.
+    - The content drawn on the way is the **larger** end's, not always the incoming
+      one: nothing is ever scaled up, and it stays the same content through a turn
+      (open, back mid-flight) instead of swapping at the turn.
+    - One model covers interruption, late targets and a progress set before take-off:
+      the box is `lerp(source, target, progress)` plus a carry that springs to zero from
+      (where it was drawn − where the new path starts) with the old speed.
+    - The progress spring stops a thousandth from its end, like libadwaita's (half a
+      pixel on a 500 px flight); at a ten-thousandth every transition drew five more
+      frames nobody can see.
+    - Cost (GL, `gallery` `SMTH_BENCH`, three interleaved rounds, CPU per frame, the
+      machine shared with a VM): the same page switch without shared elements
+      1.6–1.8 ms; the photo alone, live, 1.5–1.6 ms (scaled or clipped): free. Text is
+      what costs: each scaled label adds 0.35–0.9 ms per frame (GTK's GL renderer
+      rasterizes glyphs again at every size), so all five live are 3.2–3.6 ms, over the
+      design's 1 ms budget for five; as pictures 2.4–2.6 ms. Zero layouts of the
+      content per frame in every mode. The numbers that count against the budget come
+      with phase 2, where the navigation view's own transition is the baseline (here the
+      stack's 200 ms crossfade ends before the flight does, so the frames differ).
+    - Still open from this item: a source inside an `AnimatedContainer` that is itself
+      mid-animation gives its drawn place but not its speed.
+  - [x] Following `AdwNavigationView` (phase 2 of the design, 2026-12-05):
+        `TransitionLayer:navigation-view`, `SharedElement:ride-page`,
+        `SharedTransition::follows_navigation`; the gallery on a navigation view with
+        its tour, `demos/scripts/drive-gallery.py` for a real swipe, tests in
+        `demos/tests/shared_nav.rs`. Findings:
+    - No libadwaita in the library: the view and its pages are found by type name, the
+      one property read is `visible-page`. No signals are needed either: while two
+      pages of the view are mapped it is in a transition, the upper page is the later
+      child, and `1 − |its offset| / width`, read in the layer's snapshot, is this
+      frame's progress. That covers push, pop, swipe and a collapsed
+      `AdwNavigationSplitView` (its inner navigation view is found under it) with one
+      rule. Both pages are mapped from the first frame, so nothing has to be captured
+      before the push.
+    - libadwaita's first drawn frame of a push is already about 10 % in. The element
+      starts there too (in step with the page), not at its source with a catch-up.
+    - A pop in the middle of a push: libadwaita finishes the push at once and pops
+      from the end, so its page jumps (48 % → 91 % in one frame in the test). The
+      element doesn't: it goes on from where it was drawn with its speed and meets the
+      page's progress again. A swipe that is let go changes the visible page the same
+      way but without a jump, and is told apart by where the element was heading.
+    - With reduced motion libadwaita crossfades its pages with no slide, and the
+      elements, drawn in place, fade with them: nothing to do, so nothing flies (the
+      design had a crossfade of our own). A swipe still slides, and is followed. The
+      self-check (two pages, nothing slides for 120 ms at full motion) puts the
+      elements on their own curve; it is tested with the follower made blind.
+    - A real swipe in the headless shell (touchpad scroll with a finger source through
+      the remote desktop): let go early, the photo and the page run back and the
+      transition ends with `committed` false; all the way, it lands in the tile; in
+      every frame the photo's progress is the page's and the photo is drawn exactly
+      once. Ten runs (idle, under load on every core, right to left, reduced motion,
+      Cairo), all passed.
+    - Cost against the design's budget (GL, CPU per frame of the navigation, three
+      interleaved rounds; the navigation without shared elements 2.5 ms): one photo
+      live 2.6–2.7 ms (**within** the 0.3 ms), clipped 2.6–2.8 ms; five elements live
+      3.5–4.1 ms (**over** the 1 ms by up to 0.6: the three labels); as pictures 3.7 ms
+      for one and 3.8–4.2 ms for five (**over**: a picture is a texture download with
+      GTK's GPU renderers, about 20 ms at take-off, spread over the 17 frames of a
+      navigation). No layout of the content per frame in any mode. Cairo: 18–20 ms
+      with or without the elements.
+    - Not built: a view with `animate-transitions` off (or animations off) has no
+      transition to follow; begin one by hand before the push (tested).
+  - [x] The container transform (phase 3 of the design, 2026-12-05):
+        `SharedElement:mode` (`bounds`), `:container` (`ContainerTransform`: `FadeMode`,
+        `FitMode`, scrim, shadow, colour, `ProgressRanges`), `:radius`,
+        `ContainerTransform::material_curve()`; the `mail` demo with its tour,
+        `demos/scripts/drive-mail.py` for a real swipe; tests in
+        `gtk-smth/src/container_transform.rs` (by value), `gtk-smth/tests/shared.rs`
+        (the render nodes the layer draws) and `demos/tests/shared_nav.rs`. Findings:
+    - Everything is a function of how far **open** the box is (0: the smaller end's
+      box, 1: the larger end's), not of the transition's progress: closing is opening
+      backwards without a second set of rules (Material has thresholds of its own for
+      the return), a swipe scrubs it, and the fade doesn't start again at a turn.
+    - A turn in the middle: the look goes on from the openness it had with its speed
+      (one more carried value next to the box's four), then joins the new progress.
+    - A navigation page has no background of its own (the view draws under it) and the
+      view clips the lower page at the upper page's edge. So a transform that is the
+      whole page, on a page that slides, showed a blank page moving behind the box.
+      Built: while such a transform runs the layer draws the lower page itself, whole,
+      under the scrim, and the view's shade and edge shadow (found by their CSS names,
+      `dimming`, `shadow`; pinned by `libadwaita_behaves_as_assumed`) are not drawn.
+      The view sets the shade's opacity again in every frame, so it is taken out in
+      every frame.
+    - GTK leaves a rounded clip out when its radius is 0 and it covers everything: at
+      the open end there is no clip node to find in a test.
+    - Corners: one `radius` per element (what its CSS draws at rest), going from the
+      one to the other over the `shape_mask` range. The shadow is fixed (two outset
+      shadows) and fades in and out near both ends.
+    - Text: two whole screens of it scaled live cost 2.7–3.5 ms a frame. So in a
+      container transform `auto` takes each end's picture when the flight first draws
+      it (an end that isn't seen yet a frame ahead), and a container on screen is what
+      the renderer makes its first picture of, at rest: the first opening is from
+      pictures too.
+    - An app's own transition over a `GtkStack` has no old screen to show under the
+      scrim (the stack unmaps it): show the new screen above the old one (an overlay),
+      as `mail` does with `SMTH_MAIL_EXPLICIT=1`.
+    - Reduced motion: on a navigation view nothing flies (the pages crossfade); an
+      app's own transition crossfades the two ends in place, no box.
+    - Tours: all of `mail`'s (navigation view and the app's own transitions, right to
+      left, reduced motion, Cairo, `picture` `always` and `never`, every fade mode
+      between them) and four real swipes (plain, right to left, reduced motion,
+      Cairo) pass idle and with a busy loop on every core; Cairo under that load 24
+      of 24.
+    - Cost against the budget (`mail`, GPU renderer, four interleaved rounds, CPU per
+      frame; the navigation without shared elements 2.3–2.4 ms): the transform
+      0.0–0.3 ms more (**within** the 0.3 for one element; before the pictures were
+      taken at first sight: 0.6–1.6), with both contents drawn all the way (`in`)
+      0.2–0.5 (**over** by up to 0.2), `always` 0.1–0.3, `never` 2.7–3.5 (**over**).
+      The app's own transition: 2.2–2.3 ms a frame (nothing to compare with: without
+      the element that switch has no frames). Cairo (three rounds): 9.5–10.1 ms
+      against 7.2–7.9 without, **2 ms over**: the blurred shadow, drawn at a new size
+      in every frame; without scrim and shadow 7.0–7.5. Still above 60 a second on
+      the reference laptop; on a slow machine turn `elevation` off.
+    - Not built: Material's arc motion, different thresholds for the way back, a
+      start and end elevation (the shadow is on or off).
+  - [x] The "double interruption" (open, back, open again before the first has
+        settled), and what is under the scrim after a turn in the middle (2026-12-05,
+        with phase 4): both hold. The flight goes on from where it is drawn at both
+        turns and ends on the page; the layer draws the lower page whole before the
+        turn, after it and after a second one, and the view's shade isn't drawn
+        (`interrupted_once_and_twice`, `under_the_scrim_after_a_turn` in
+        `demos/tests/shared_nav_lists.rs`, the second on the pixels). Nothing to fix
+  - [x] Lists (phase 4 of the design, 2026-12-05): an element in a row of a stock
+        `GtkListView` / `GtkGridView` (with or without `ListAnimator`) or in an
+        `AnimatedContainer` opens into a page and flies back to where its row is now.
+        Findings (the full account is in the design's "as built"):
+    - Keys are set by the app's factory (`key-item` in `bind`, `clear_shared_key` in
+      `unbind`); the animator isn't involved. Pairing is by key in every frame.
+    - A row that has no widget: by default the element leaves over the edge of the
+      list its row is beyond (found in the list's model, placed by the rows that are
+      built), cut off by the list; nothing is scrolled. `Resolve::Reveal` from the
+      new `resolve` signal scrolls to the row instead (one long frame: the list view
+      builds two hundred rows). The other answers: `ScrollTo`, `Wait`, `Widget`,
+      `Bounds`, `Lost`.
+    - An item that is gone: following a navigation view nothing flies (the page
+      leaves with it); an app's own transition fades it out (`SharedFallback`).
+    - A row widget that gets another item leaves its flight at once; the flight
+      looks for the key's new element, else asks, else fades on the way.
+    - A stock list view keeps a widget with its item through one model change, so
+      widgets change items by scrolling, not by sorting; one `splice` of the whole
+      model with the same items leaves it without rows shown until it is scrolled.
+    - The focus after the return is libadwaita's, the same with and without the
+      layer (compared in a test).
+    - A navigation's transition was reported finished in its second frame when
+      nothing flew yet; with `Reveal` that was before the element joined. It lasts
+      as long as the navigation now.
+    - Cost: within the budget for a row's element in most rounds, over it for a row
+      as a container (as `mail` is on the same day) and for `Reveal`; with Cairo and
+      every core busy the container transform drops to 30–41 frames a second
+      (**a miss**), an element doesn't.
+  - [x] `GtkColumnView` rows that aren't built aren't found (only list and grid views)
+        (2026-12-05: cells of a column view, the `columns` demo; a whole row can't be an
+        element, a `GtkColumnViewRow` has no child. See the design's as built)
+  - [x] A whole-page container transform with Cairo on a machine with no core to
+        spare: 30–41 frames a second in `long-list` against 53–55 without, and the
+        first opening shows three or four frames (2026-12-05: drawn the cheaper way
+        with software rendering, `software.rs`; see the design's as built). Findings:
+    - GSK's Cairo shadow blurs again in every frame (its corner cache is keyed by
+      the float radius); a scaled picture below 0.75 is a 4–15 ms convolution; a
+      texture is copied before every draw. Now: the same shadow bytes from a small
+      reference box, smaller copies of a picture, content at its size drawn live.
+    - Idle +1.2–2.4 ms → +0.2–0.6; with every core busy 33–39 → 42–48 frames a
+      second (still under the 47–58 without: **a miss**, smaller).
+    - The tour's check for five frames now takes the navigation's own frame count
+      when that is lower (the first frame, which maps the page, is 100–180 ms
+      under that load); the tour passes eight runs of eight.
+    - A flight that took up a new target between frames stood still for a frame and
+      overshot (a box's height below zero): fixed.
+  - *(Open, in [TODO.md](TODO.md).)* With Cairo and every core busy the row as a container is still below the
+        frame rate without it (42–48 against 47–58): the scaled page picture (the
+        renderer's copy of it in every frame), the scrim and the opacity group
+  - [x] Canvases (phase 5 of the design, 2026-12-05): `register_bounds` gives a
+        `SharedBounds` for a box a widget draws itself (and a render node of it),
+        `element-hidden` tells the widget to leave it out while it flies; a source and
+        a target, followed every frame as it moves. `springs`: a box opens into its
+        page (`SMTH_SPRINGS_TOUR`, 27 checks; `drive-springs.py` swipes it back).
+        Tests: `shared_canvas.rs` (6), `demos/tests/shared_canvas_nav.rs` (6). See the
+        design's as built for the deviations and the numbers
+  - *(Open, in [TODO.md](TODO.md).)* The gallery's frames reach the screen late with shared elements in the headless
+        shell: 40 frames a second on screen against 59 without, with one element or
+        five (the CPU per frame is within the budget, GTK draws every refresh; the
+        build before 2026-12-05's round shows the same). `mail` and `long-list` are at
+        58–60. Check on real hardware first, then the rendering of the scaled photo
+  - [x] Canvas boxes are accessible objects of their own (2026-12-06):
+        `SharedBounds::accessible` (role, label, bounds; `set_accessible_role`), and
+        the box a page closes into has the focus for a screen reader on the way back
+        (`set_current`, by itself for a flight). Tests: `shared_canvas.rs`
+        `accessible_boxes`; over AT-SPI `demos/scripts/check-springs-a11y.py`. The focus
+        is announced only with GTK 4.18 or later (looked up at run time)
+  - *(Open, in [TODO.md](TODO.md).)* `long-list` with the whole row as the container is over the GPU budget:
+        +0.45–0.59 ms against 0.3 (2026-12-06, after comparing a kept picture's nodes
+        instead of its values in every frame: was +0.53–0.69). About 0.3 ms of it is
+        the renderer drawing the whole list page under the scrim for the whole
+        transition (a slide hides more of it every frame); the layer's own work is
+        0.26–0.32. A backdrop picture costs more than it saves (2.8–10 ms to take, on
+        every navigation). Not done: leaving the backdrop out. See the design's "after
+        phase 5" for the profile. Next idea, if any: ask GTK to render the backdrop
+        once into an offscreen it keeps (a `GskRenderNode` cache upstream), measured
+        against today's
+  - *(Open, in [TODO.md](TODO.md).)* With Cairo, a whole-page container transform (a canvas box's, as `mail`'s) is
+        over the budget idle (+0.7–1.6 ms) and a miss with every core busy (33–40
+        frames a second against 45–52). 2026-12-05: `TransitionLayer:software-effects`
+        (`SharedEffects::Light`) keeps the shadow from frame to frame (the layer's
+        snapshot 0.7 → 0.15 ms), and the scrim isn't drawn under an opaque box; still
+        over and still a miss. Findings:
+    - Most of what is left isn't drawing the scrim and the shadow (0.7–1.1 ms of a
+      whole frame) but that they change pixels all over the window in every frame, so
+      the renderer draws the whole window again each frame instead of what moved
+      (`mail`: 7.4–8.7 ms without them, 8.6–11.0 with; 10.8–11.2 and 11.8–12.0 with
+      every frame drawn whole).
+    - *(Open, in [TODO.md](TODO.md).)* Next step if wanted: draw what is under the scrim (the page it opens from,
+          which doesn't change during the flight) from a picture taken at the start,
+          kept while its render node is the same, with software rendering; the view
+          still draws its own part of it, so this needs the layer to draw the view's
+          area itself during such a transform
+  - [x] `mail` with the GPU renderer over the 0.3 ms budget after phase 4 (+0.43–0.65)
+        (2026-12-05). Findings:
+    - Phase 4 added nothing measurable: the phase 3 build and today's, each timed
+      inside the layer (three rounds), spend the same in the layer's frame (0.08 ms),
+      its drawing (0.06–0.08) and in all (2.85–2.90 against 2.77–2.87 ms a frame).
+    - What the transform costs over the same navigation without it: the update phase
+      +0.08–0.13 ms (the layer's tick is 0.008 of it; the rest is GTK's and
+      libadwaita's and could not be told apart without a profiler: `perf` is closed to
+      users here, sysprof and bpftrace need root), the layer's frame +0.045 and drawing
+      +0.06, the rendering of two pictures, the scrim and the shadow, and **pictures
+      taken in every opening**: the row (1–2.5 ms) and the page (2.2–2.6 ms), about
+      0.11 ms a frame. Without scrim and shadow it costs no less.
+    - The pictures were taken again because a picture was kept only while its
+      content's recording was the same render node, and the row (styled again when the
+      focus comes back) and the page (unrealized when it is popped) draw anew to new
+      nodes with the same values. Render nodes are now compared by value (the kinds
+      widgets are made of; any other kind only as the same node), and a picture
+      outlives its element being unrealized, for the renderer that made it: 9 pictures
+      in a run → 3.
+    - After (four interleaved rounds against the phase 4 build): +0.23–0.42 ms, the
+      phase 4 build +0.23–0.63 in the same rounds. **At the budget, over it in two
+      rounds of four by up to 0.12**; what is left is not the layer's own code (0.1 ms)
+      but GTK's work for the frames of the transform. Not done: anything that draws
+      less than the design asks (scrim, shadow, both contents).
+  - [x] Text in flight costs 0.2–0.5 ms a frame per label, and a picture costs a
+        rendering: keep a taken picture for the way back while the content hasn't
+        changed, and don't take it where it makes a frame late (2026-12-05:
+        `SharedElement:picture`, `auto` / `always` / `never`). Findings:
+    - What a picture costs was measured again: 1–2.5 ms each with GTK's GPU renderers
+      (a dmabuf texture, no download; the "20 ms" was five of them and a busy frame),
+      but 50–230 ms for the first one a renderer ever makes (Vulkan and GL: it builds
+      what it needs to render off screen). So the first is taken while nothing moves.
+    - "The content hasn't changed" is "the same render node": GTK keeps a widget's
+      node until something in it is drawn again, which covers content, size, state,
+      scale and theme. A recording of a widget isn't always that node itself (a
+      snapshot takes a container node apart, and wraps an offset widget in a new
+      transform node), so recordings are compared one level down.
+    - A page shown again is drawn again (GTK redraws on map), so a picture lasts
+      from take-off to the way back, not until the next time the page opens.
+    - The default (`auto`): live, and content with text from a picture when one is
+      there. It is taken after the element has landed (one per frame, 30 ms apart)
+      or on the way, 1.5 ms per frame at most and only of content that stayed the
+      same for a frame; an end whose page is gone already is rendered from its
+      recording. A change in flight shows live in the next frame.
+    - Cost against the budget (GPU renderer, four interleaved rounds, the navigation
+      without elements 2.5–3.0 ms): one photo 0–0.2 ms more (**within** 0.3); five
+      elements `auto` 0.4–0.6 ms more (**within** 1), `never` 0.7–1.3 (one round
+      over), `always` 0.2–0.4 (**within**; was 1.3–1.7); one photo `always` −0.1–0.4.
+      Cairo: 17.4–19.1 ms a frame with elements, 19.7 without.
+  - Requirements found in real apps:
+    - *(Open, in [TODO.md](TODO.md).)* The target can be a row in a virtualized list that isn't built or mapped yet,
+          or gets recycled mid-flight; fall back (rise and fade) when the target is lost
+    - [x] The source can be a rectangle plus a picture from a custom-drawn widget (a
+          cairo canvas), not only a widget (phase 5, below)
+    - [x] Into and out of dialogs (`adw::Dialog`, `adw::AlertDialog`, floating and as
+          a bottom sheet), drawn above the dialog by the window's hook (phase 6,
+          2026-12-06: `SmthWindow`, `SmthApplicationWindow`,
+          `TransitionLayer::snapshot_window`; followed like the navigation view, Escape,
+          the close button and a swipe down included). Other windows: nothing flies
+          (Wayland gives no positions). See the design's as built
+    - [x] A bottom sheet swiped down with a real finger on a touchscreen (the check
+          drags it with the mouse, the drag handle shown: the same swipe for
+          libadwaita), and a dialog opened with a long press on a tile; checked
+          by the owner on the ThinkPad on 2026-12-06 (`gallery-sheet`): half way
+          springs back, all the way flies the photo into its tile, long press opens
+          the details: all fine. `springs` the same day: a box opened and swiped back
+          half way and all the way, after a pinch too: all fine
+    - *(Open, in [TODO.md](TODO.md).)* With Cairo, libadwaita's floating dialog alone costs ~43 ms a frame at
+          900 × 700 (22 frames a second on screen; 6 with every core busy). The flight
+          adds nothing there; look at where the dialog's frame goes (its scale over the
+          dimmed window) and whether upstream wants to hear of it
+    - [x] Container transform: an element (thumbnail, button, row) grows into a card
+          or detail page and shrinks back (below), into a dialog too (phase 6)
+  - [x] Build it into the demo (a tile opening into a detail view and back): `gallery`
+  - [x] From `.ui` files and relm4 (phase 7, 2026-12-06): every property from XML (the
+        container transform's progress ranges too; `rgba(0,0,0,0)` for no colour),
+        list item templates binding `key-item`, `bind_list_item` for factories in code
+        and relm4's typed views, the windows as composite template parents, relm4's
+        `view!` nesting children in the elements, the layer and the windows. Demo:
+        `declarative` (`SMTH_BUILD=ui|relm4|rust`). See the design's as built
+    - [x] Blueprint: the XML is what Blueprint writes for extern types
+          (`$SmthSharedElement`), but no Blueprint file was compiled here. Not
+          checked on purpose (2026-12-06): the owner's apps build their UI in Rust;
+          check a `.blp` once if an app ever uses Blueprint
+  - [x] Benchmark and docs (phase 8, 2026-12-06): `demos/scripts/bench-all.py` runs
+        every shared-element benchmark (GPU and Cairo, interleaved rounds, `--busy`) in
+        the headless shell and prints one table with the verdicts and the renderer in
+        use; the user guide [docs/shared-elements.md](docs/shared-elements.md); a quick
+        start in the crate docs; CHANGELOG's Unreleased in one piece. The development
+        machine's headless session renders on its GPU (Intel HD 630, Vulkan), not in
+        software; it reads 3–4× higher because of the machine. See the design's as built
+
+## Done: performance
+
+- [x] **Low end: where the frame goes.** Measured 2026-12-04 (see "Findings from the
+      software rendering split"): rendering is ~80% of the CPU per frame, and blurred
+      shadows are ~75% of that. Moving children are now drawn from cached images with
+      the Cairo renderer: 15.3 → 13.8 ms CPU per frame in Exact mode, 8.8 → 7.5 in Clip
+- [x] Count presented frames, not drawn frames (the display is 60 Hz): the benches print
+      the frames presented, the rate on screen and the refreshes without a new frame
+
+## Findings from the software rendering split
+
+Low-end setup as in [shaping-cache.md](shaping-cache.md) (`tiles-prototype`
+`SMTH_SEED=7 SMTH_BENCH=6`, Cairo renderer, 50% of one core, patched Pango, headless GNOME
+Shell at 60 Hz). The bench now splits the GTK thread's CPU time by frame clock phase
+(update, layout, paint) and the paint phase into building the render nodes (a meter
+around the window content) and rendering them; CPU time comes from
+`CLOCK_THREAD_CPUTIME_ID` now (the `/proc` reading before only advanced at scheduler
+ticks). `SMTH_RENDER_PROFILE=1` keeps a few frames' render nodes and draws them again with
+Cairo, leaving out one node type at a time; `GSK_DEBUG=diff` shows the damage.
+
+Five interleaved rounds each, median (range), CPU ms per frame:
+
+| Exact mode | before (cache off) | after (cache on) |
+|---|---|---|
+| Whole frame | 15.3 (14.8-16.3) | **13.8** (13.1-14.3) |
+| Layout (measure + allocate) | 0.81 | 0.79 |
+| Snapshot (render nodes) | 2.10 | 2.49 |
+| Rendering (GSK, Cairo) | 12.3 (12.0-13.2) | **10.4** (9.8-10.9) |
+| Update (tick callbacks) | 0.03 | 0.03 |
+| On screen | 32.1 fps, 164 refreshes without a new frame | 35.2 fps, 143 |
+
+| Clip mode | before | after |
+|---|---|---|
+| Whole frame | 8.8 (8.5-9.3) | **7.5** (7.0-7.8) |
+| Snapshot | 0.37 | 1.97 |
+| Rendering | 8.0 (7.8-8.5) | **4.9** (4.7-5.2) |
+| On screen | 51.9 fps, 48 refreshes without a new frame | 55.1 fps, 29 |
+
+- **Rendering is the frame, layout isn't.** In Exact mode 12.3 of 15.3 ms is GSK's
+  rendering; snapshot (with Pango's text work) is 2.1 and layout 0.8.
+- **Within rendering, Cairo drawing.** Drawing the visible content whole with Cairo costs
+  10.6-11.5 ms (two profile runs, 7 frames each); the renderer's 12.3 ms is that drawing,
+  clipped to the damage, plus diffing, clearing and committing the buffer (~1-2 ms). By
+  node type (cost when left out, ms per frame, one run): outset shadows 8.8 (102 per
+  frame: three per Adwaita `.card`), colors 2.6, text 2.1, every other type under 2.
+- **Damage.** `GSK_DEBUG=diff`: one rectangle, on average 575k of the 638k pixels of
+  visible content. GSK's container diff gives up once the damage has 30 rectangles and
+  takes the container's bounds. `GSK_DEBUG=full-redraw` costs 15.0 against 12.0 ms of
+  rendering, so damage saves ~3 ms; with most tiles moving there is little more to win.
+- **The fix: moving children from cached images** (`AnimatedContainer`, Cairo renderer
+  only). A child that only moves (its size has stopped animating, a plain translation) and
+  drew the same render node twice is rendered once into an image at the device scale and
+  drawn from it, on whole device pixels, while its node stays the same; GTK makes a new
+  node whenever the widget draws again, so content changes show at once. Only children in
+  view get an image (out of view they cost nothing to draw), and none bigger than the
+  visible area. GTK has no such cache for Cairo: it keeps each widget's render node, and
+  only the corner masks of blurred shadows.
+- **Texture nodes didn't pay.** The first version used `render_texture` and a texture
+  node; GSK's Cairo renderer copies a texture into a new surface on every draw (a 200 KB
+  allocation and copy per tile per frame), which ate the gain (Clip mode got slower). A
+  Cairo node holding the image surface is painted as it is.
+- **What it can't help.** In Exact mode most moving children also resize, and each new
+  size is new content: those still draw their shadows every frame (~6 ms with the cache
+  on); see the open item in [TODO.md](TODO.md#performance).
+- With GL (`GSK_RENDERER=gl`) the cache stays off (no images in a GL run).
+
+## Done: housekeeping
+
+- [x] `tiles-relm4` printed "Trying to measure … for width of 1" warnings at startup (the
+      container briefly allocated below its minimum asked children for heights at tiny
+      widths); children are never measured below their minimum width now
+- [x] Recording: odd window sizes (the headless shell gave 985×768) broke x264; frames are
+      cropped to even sizes. PNG captures wait for the next painted frame (a pending
+      allocation drew nothing)
+
+- [x] `raster_cache::same_as_live` failed once in a full run and passed alone
+      (2026-12-05). The cause was the test, not the cache: it allowed 3 % of the pixels
+      to differ between the cached picture and the live one, and how many differ
+      depends on where the frame it samples catches the cards. A cached card is drawn
+      at whole pixels and a live one where it is; when the cards are near half a pixel
+      off, every stripe edge in them differs (5.0–5.4 % of the pixels). Alone it failed
+      19 times out of 40, idle or under load; the full run had just been lucky. The
+      test now asks what it means: every pixel of the cached picture is within the
+      range of the live picture's 3×3 pixels around it (what a shift of less than a
+      pixel can do, wherever the cards are), the other way round but for a seam one
+      pixel wide (live Cairo drawing leaves one between two cards that pass less than
+      a pixel apart), and a picture shifted by 3 px is told apart. 150 runs idle and
+      100 with a busy loop on every core: no failure; the whole suite five times over:
+      no failure
+
+## Done: earlier items
+
+- [x] Prototype tile demo, stock libadwaita vs `AnimatedContainer`, drag to reorder
+      (400 ms, bounce 0.05), text reflow, Grid/List/Masonry/Featured, relm4 version
+- [x] Exact size mode as default: no settle jump
+- [x] No clip on moving tiles unless needed: card and drag shadows no longer pop in
+- [x] Pango shaping cache, local patch (see above)
+
+- [x] The gallery's frames reach the screen late with shared elements in flight: 37-39
+      frames a second instead of 60 (ThinkPad, 2026-12-06). A measuring error in
+      `demos/src/stats.rs`, not late frames (2026-12-07): the frame clock's counter
+      doesn't advance while it idles, so a pause between two benchmark switches with
+      only two counters in between counted as about 22 missed refreshes; the gallery's
+      stats count one more frame per switch than the other demos, which put it there.
+      The stats now compare only frames of the same run of active frames. On the
+      ThinkPad: 60.0 frames a second on screen with one or five elements, GPU and Cairo,
+      0 refreshes without a new frame (37.5-37.8 with the old stats, same session);
+      `bench-all.py` 59.9-60.0 for every gallery and `declarative` photo case
+
+- [x] Final ThinkPad run of `bench-all.py` (a54cbe4, 2026-12-06; in the guide's
+      Performance section): with every core busy `springs` on GPU measured +0.58–0.73 ms,
+      about twice c318d98's +0.24–0.44. Checked the same day: no regression. c318d98 and
+      a54cbe4 side by side in one session, every core busy, interleaved: +0.39–0.57 and
+      +0.44–0.47 medians, the same; the earlier figure came from a different harness.
+      Under load `springs` is steadily about +0.4–0.6 ms (over the budget; part of the
+      deferred backdrop fix), single rounds swinging from −0.2 to +1.2
+- [x] `bench-all.py` fixes found on the ThinkPad (2026-12-06): "n/a" on screen when a
+      run presents no two frames in a row (`presented_fps` returns `None`), "few frames"
+      when a run draws fewer than 30 frames that move; the verdict is within, over or
+      noisy (mixed, and the rounds spread by more than the budget), else the median
+      decides; the load average at the start and the end, a warning when the start isn't
+      idle, `--wait-idle`; the estimate from 2.2 s a run plus the measured time left.
+      Unit tests in `stats.rs` and `demos/scripts/test_bench_all.py`

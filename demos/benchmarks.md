@@ -95,4 +95,4 @@ details are in [shaping-cache.md](../shaping-cache.md) and the fork's README.
   the cards' blurred shadows ~75% of the rendering. Moving cards drawn from cached images
   take Exact mode from 15.3 to 13.8 ms of CPU per frame and Clip mode from 8.8 to 7.5 ms
   (on screen 32 → 35 and 52 → 55 fps); cards that resize still draw their shadows every
-  frame. Details in [TODO.md](../TODO.md), "Findings from the software rendering split".
+  frame. Details in [findings.md](../findings.md#findings-from-the-software-rendering-split).

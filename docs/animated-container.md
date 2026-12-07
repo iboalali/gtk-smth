@@ -345,4 +345,4 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   motion: fades only; animations off: nothing.
 
 What it can't do, the benchmark against the stock list view, and whether a virtualized
-`AnimatedContainer` is still needed: [TODO.md](../TODO.md#findings-from-animating-a-stock-list-view-listanimator).
+`AnimatedContainer` is still needed: [findings.md](../findings.md#findings-from-animating-a-stock-list-view-listanimator).
