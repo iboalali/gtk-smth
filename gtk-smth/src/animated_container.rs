@@ -786,6 +786,17 @@ fn sticky_offset(sticky: Option<&Sticky>, r: Rect, edges: Option<[f64; 4]>) -> (
 }
 
 /// Opacity and scale for a visibility in percent.
+/// The child's own drawing in what `snapshot_child` drew under its allocation
+/// transform `t`: GTK wraps it in a transform node for any transform but the identity,
+/// where the drawing is appended as it is (and may be a transform node of its own).
+/// `None` when it isn't what GTK draws.
+fn own_drawing(drawn: &gsk::RenderNode, t: &gsk::Transform) -> Option<gsk::RenderNode> {
+    if t.category() == gsk::TransformCategory::Identity {
+        return Some(drawn.clone());
+    }
+    drawn.downcast_ref::<gsk::TransformNode>().map(|n| n.child())
+}
+
 fn fade(shown: f64) -> (f64, f64) {
     let p = (shown / SHOWN).clamp(0.0, 1.0);
     (p, EXIT_SCALE + (1.0 - EXIT_SCALE) * p)
@@ -2397,7 +2408,7 @@ mod imp {
             let own_snapshot = gtk::Snapshot::new();
             self.obj().snapshot_child(&slot.item, &own_snapshot);
             let Some(drawn) = own_snapshot.to_node() else { return true };
-            let Some(node) = drawn.downcast_ref::<gsk::TransformNode>().map(|n| n.child()) else {
+            let Some(node) = own_drawing(&drawn, t) else {
                 snapshot.append_node(&drawn);
                 return true;
             };
@@ -5672,6 +5683,22 @@ impl AnimatedContainer {
 
 #[cfg(test)]
 mod tests {
+    /// A drawing at the container's origin (no allocation transform, so GTK adds no
+    /// transform node) keeps a transform of its own; elsewhere GTK's is taken off.
+    #[test]
+    fn own_drawing_under_the_allocation() {
+        use gtk::{gdk, graphene, gsk};
+        let color: gsk::RenderNode = gsk::ColorNode::new(&gdk::RGBA::RED, &graphene::Rect::new(0.0, 0.0, 10.0, 10.0)).upcast();
+        let rotated = gsk::Transform::new().rotate(30.0);
+        let own: gsk::RenderNode = gsk::TransformNode::new(&color, Some(&rotated)).upcast();
+        let identity = gsk::Transform::new().translate(&graphene::Point::new(0.0, 0.0));
+        assert_eq!(super::own_drawing(&own, &identity).map(|n| n.as_ptr()), Some(own.as_ptr()), "kept with its own transform");
+        let moved = gsk::Transform::new().translate(&graphene::Point::new(4.0, 5.0));
+        let by_gtk: gsk::RenderNode = gsk::TransformNode::new(&own, Some(&moved)).upcast();
+        assert_eq!(super::own_drawing(&by_gtk, &moved).map(|n| n.as_ptr()), Some(own.as_ptr()), "GTK's transform taken off");
+        assert!(super::own_drawing(&color, &moved).is_none());
+    }
+
     use super::*;
 
     #[test]
