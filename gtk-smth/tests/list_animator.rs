@@ -343,6 +343,55 @@ fn sections_and_headers() {
     f.window.destroy();
 }
 
+/// Headers bound before the animator watched the list are known to it as well: they
+/// glide like the rows.
+fn headers_bound_before() {
+    let items = strings(120, "");
+    let store = store_of(&items);
+    let section = gtk::CustomSorter::new(|a, b| {
+        let n = |o: &glib::Object| o.downcast_ref::<gtk::StringObject>().unwrap().string().parse::<u32>().unwrap() / 10;
+        n(a).cmp(&n(b)).into()
+    });
+    let sorted = gtk::SortListModel::new(Some(store.clone()), None::<gtk::Sorter>);
+    sorted.set_section_sorter(Some(&section));
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(sorted))), Some(label_factory()));
+    let headers = gtk::SignalListItemFactory::new();
+    headers.connect_setup(|_, h| {
+        h.downcast_ref::<gtk::ListHeader>().unwrap().set_child(Some(&gtk::Label::builder().label("header").height_request(30).build()));
+    });
+    list.set_header_factory(Some(&headers));
+    let f = window_with(&list, 300, 800);
+    // Watched again, with every row and header bound already.
+    f.animator.set_list(None::<&gtk::Widget>);
+    f.animator.set_list(Some(&list));
+    iterate(50);
+    // Where the header rows are drawn.
+    let tops = || -> Vec<f64> {
+        let mut found = Vec::new();
+        let mut row = list.first_child();
+        while let Some(r) = row {
+            row = r.next_sibling();
+            if r.is_child_visible() && r.first_child().and_downcast::<gtk::Label>().is_some_and(|l| l.label() == "header") {
+                found.push(r.compute_point(&list, &graphene::Point::new(0.0, 0.0)).unwrap().y() as f64);
+            }
+        }
+        found.sort_by(f64::total_cmp);
+        found
+    };
+    let before = tops();
+    // (The second section's header, below the first ten rows.)
+    let second = *before.iter().find(|y| **y > 100.0).expect("a second header shown");
+    f.animator.set_time_scale(0.1);
+    store.remove(2);
+    next_frame(&f.window);
+    next_frame(&f.window);
+    let after = tops();
+    assert!(after.iter().any(|y| (y - second).abs() < 10.0), "the second header glides from where it was ({second}): {after:?}");
+    f.animator.set_time_scale(1.0);
+    settle(&f);
+    f.window.destroy();
+}
+
 fn grid_view_moves_and_reflows() {
     let items = strings(300, "");
     let store = store_of(&items);
@@ -681,6 +730,7 @@ fn main() {
         ("timed_curve", timed_curve),
         ("from_a_ui_file", from_a_ui_file),
         ("adjustment_handlers_go_with_the_list", adjustment_handlers_go_with_the_list),
+        ("headers_bound_before", headers_bound_before),
     ];
     let only = std::env::args().nth(1);
     for (name, test) in tests {

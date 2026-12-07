@@ -705,7 +705,7 @@ mod imp {
                 names.push("header-factory");
             }
             let mut rebind = false;
-            for name in names {
+            for &name in &names {
                 let Some(factory) = list.property::<Option<gtk::ListItemFactory>>(name) else { continue };
                 let Some(signals) = factory.downcast_ref::<gtk::SignalListItemFactory>() else {
                     if !self.warned.replace(true) {
@@ -733,12 +733,17 @@ mod imp {
                 self.factory_handlers.borrow_mut().push((factory.clone().upcast(), vec![bind, unbind]));
                 rebind = true;
             }
-            // Rows bound before we listened: have the list view bind them again.
+            // Rows and headers bound before we listened: have the list view bind them
+            // again.
             if rebind && list.first_child().is_some() {
-                let factory = list.property::<Option<gtk::ListItemFactory>>("factory");
                 self.rebinding.set(true);
-                list.set_property("factory", None::<gtk::ListItemFactory>);
-                list.set_property("factory", factory);
+                for name in names {
+                    let factory = list.property::<Option<gtk::ListItemFactory>>(name);
+                    if factory.is_some() {
+                        list.set_property(name, None::<gtk::ListItemFactory>);
+                        list.set_property(name, factory);
+                    }
+                }
                 self.rebinding.set(false);
             }
         }
