@@ -8,7 +8,7 @@
 //! runs on the main thread, so this test has its own `main` (`harness = false`). Without
 //! a display it is skipped.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -897,6 +897,24 @@ fn keys_and_opting_out() {
     assert!(s.layer.shared_flights().is_empty());
     s.stack.set_visible_child_name("grid");
     frames(&s.layer, 2);
+    // Both parts changed at once: the layer knows it by the new key only (never by the
+    // new name with the old item, which could be another element's), and each property
+    // says once that it changed.
+    let other: glib::Object = gtk::StringObject::new("photo 8").upcast();
+    let notified = Rc::new(RefCell::new(Vec::new()));
+    let n = notified.clone();
+    let handler = s.tile.connect_notify_local(None, move |_, pspec| n.borrow_mut().push(pspec.name().to_string()));
+    s.tile.set_shared_key(Some(SharedKey::both("poster", &other)));
+    s.tile.disconnect(handler);
+    let mut names = notified.take();
+    names.sort();
+    assert_eq!(names, ["key", "key-item"]);
+    assert_eq!(s.layer.n_shared_elements(SharedKey::both("thumbnail", &item)), 0);
+    assert_eq!(s.layer.n_shared_elements(SharedKey::both("poster", &item)), 0);
+    assert_eq!(s.layer.n_shared_elements(SharedKey::both("poster", &other)), 1);
+    s.tile.set_shared_key(Some(SharedKey::both("poster", &other)));
+    assert_eq!(s.layer.n_shared_elements(SharedKey::both("poster", &other)), 1, "the same key again changes nothing");
+    s.tile.set_shared_key(Some(SharedKey::both("thumbnail", &item)));
     // No key: the element takes part in nothing.
     s.tile.set_shared_key(None::<SharedKey>);
     assert_eq!(s.layer.n_shared_elements(SharedKey::both("thumbnail", &item)), 0);

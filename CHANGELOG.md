@@ -24,6 +24,9 @@ bumps the patch version.
 
 ### Fixed
 
+- `SharedElement::set_shared_key` changing both the name and the item registers the
+  element under the new key once; it went through the new name with the old item, a
+  key that could be another element's.
 - Demos: the frame stats no longer count the pause between two animations as refreshes
   without a new frame. The gallery's 37-39 frames a second on screen with shared
   elements were this counting error; it presents 60.

@@ -418,21 +418,34 @@ mod imp {
         }
 
         fn set_key(&self, key: Option<glib::GString>) {
-            if *self.key.borrow() == key {
-                return;
-            }
-            self.key.replace(key);
-            self.key_changed();
-            self.obj().notify_key();
+            let item = self.key_item.borrow().clone();
+            self.set_key_parts(key, item);
         }
 
         fn set_key_item(&self, item: Option<glib::Object>) {
-            if *self.key_item.borrow() == item {
+            let key = self.key.borrow().clone();
+            self.set_key_parts(key, item);
+        }
+
+        /// Both parts of the key at once: the layer sees the old key, then the new one,
+        /// never a mix of the two (which could be another element's key).
+        pub(super) fn set_key_parts(&self, key: Option<glib::GString>, item: Option<glib::Object>) {
+            let key_changed = *self.key.borrow() != key;
+            let item_changed = *self.key_item.borrow() != item;
+            if !key_changed && !item_changed {
                 return;
             }
+            self.key.replace(key);
             self.key_item.replace(item);
             self.key_changed();
-            self.obj().notify_key_item();
+            let obj = self.obj();
+            let _freeze = obj.freeze_notify();
+            if key_changed {
+                obj.notify_key();
+            }
+            if item_changed {
+                obj.notify_key_item();
+            }
         }
 
         fn set_mode(&self, mode: SharedMode) {
@@ -806,9 +819,7 @@ impl SharedElement {
             Some(SharedKey::Item(o)) => (None, Some(o)),
             Some(SharedKey::Both(n, o)) => (Some(n), Some(o)),
         };
-        let _freeze = self.freeze_notify();
-        self.set_key(name);
-        self.set_key_item(item);
+        self.imp().set_key_parts(name, item);
     }
 
     /// Take the key away (both `key` and `key-item`): the element takes part in nothing
