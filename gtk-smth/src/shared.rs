@@ -3129,7 +3129,10 @@ fn find(layer: &TransitionLayer, request: &Request) -> Option<Found> {
         _ => (0.0, 0.0),
     };
     let at_rest = |b: graphene::Rect| Rect::new(b.x() as f64 - dx, b.y() as f64 - dy, b.width() as f64, b.height() as f64);
-    for list in lists {
+    // A list with the key's elements in its rows first: another list on the same model
+    // (without them) says nothing about where they are.
+    let (with, without): (Vec<gtk::Widget>, Vec<gtk::Widget>) = lists.into_iter().partition(|list| keyed.iter().any(|(element, _)| element.is_under(list)));
+    for list in with.into_iter().chain(without) {
         let Some(model) = resolve::model_of(&list) else { continue };
         let here: Vec<&(SharedElement, usize)> = keyed.iter().filter(|(element, _)| element.is_under(&list)).collect();
         let mut wanted: std::collections::HashSet<usize> = here.iter().map(|(_, item)| *item).collect();

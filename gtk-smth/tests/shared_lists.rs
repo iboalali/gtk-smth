@@ -400,6 +400,35 @@ fn back_to_a_row_that_is_not_built() {
     }
 }
 
+/// Another list on the same model, without shared elements in its rows, comes first in
+/// the window: the element goes back over the edge of the list whose rows have them.
+fn another_list_on_the_same_model() {
+    let s = Scene::new(Kind::List, false, SharedMode::Element);
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        item.downcast_ref::<gtk::ListItem>().unwrap().set_child(Some(&gtk::Label::new(Some("plain"))));
+    });
+    let plain = gtk::ListView::new(Some(gtk::NoSelection::new(Some(s.store.clone()))), Some(factory));
+    let plain_scrolled = gtk::ScrolledWindow::builder().child(&plain).height_request(80).build();
+    s.elsewhere.parent().unwrap().downcast::<gtk::Box>().unwrap().prepend(&plain_scrolled);
+    wait_for("the other list", || plain.is_mapped() && plain.height() > 0);
+    frames(&s.layer, 3);
+    let item = s.item(4);
+    s.opened(&item);
+    s.scroll_to(1000);
+    assert!(s.row_of(&item).is_none(), "the row has no widget any more");
+    s.close();
+    frames(&s.layer, 3);
+    let f = s.flight();
+    let view = s.view();
+    let to = f.target.expect("somewhere to go");
+    assert!(f.to_place && f.stage == "flying" && !f.lost, "{f:?}");
+    assert!((to.y + to.h - view.y).abs() < 0.5, "just above the list with the elements: {to:?} vs {view:?}");
+    s.landed();
+    assert!(s.all_in_place());
+    s.window.destroy();
+}
+
 fn reveal_scrolls_to_the_row() {
     for (kind, animate, by_position) in [(Kind::List, false, false), (Kind::List, true, true), (Kind::Grid, true, false), (Kind::Grid, false, true)] {
         let what = format!("{kind:?}, animator {animate}, by position {by_position}");
@@ -914,7 +943,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 12] = [
         ("rows_open_and_close", rows_open_and_close),
         ("back_to_a_row_that_was_scrolled", back_to_a_row_that_was_scrolled),
         ("back_to_a_row_that_is_not_built", back_to_a_row_that_is_not_built),
@@ -926,6 +955,7 @@ fn main() {
         ("a_row_widget_is_not_its_item", a_row_widget_is_not_its_item),
         ("in_an_animated_container", in_an_animated_container),
         ("lost_just_before_landing", lost_just_before_landing),
+        ("another_list_on_the_same_model", another_list_on_the_same_model),
     ];
     for (name, test) in tests {
         if only.as_ref().is_some_and(|o| o != name) {
