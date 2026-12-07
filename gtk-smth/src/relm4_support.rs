@@ -1,5 +1,5 @@
 //! relm4 support: `AnimatedContainer` as a factory parent, so a `FactoryVecDeque` can drive
-//! it; and the bins (`SharedElement`, `TransitionLayer`) and windows (`SmthWindow`,
+//! it; and the bins (`SharedElement`, `TransitionLayer`, `ListAnimator`) and windows (`SmthWindow`,
 //! `SmthApplicationWindow`) as containers of one child for the `view!` macro, like
 //! `adw::Bin` and `adw::ApplicationWindow` in relm4 itself.
 //!
@@ -15,7 +15,7 @@ use relm4::factory::FactoryView;
 use relm4::{ContainerChild, RelmSetChildExt};
 
 use crate::animated_container::{AnimatedContainer, AnimatedContainerItem, ChildLayout};
-use crate::{SharedElement, SmthApplicationWindow, SmthWindow, TransitionLayer};
+use crate::{ListAnimator, SharedElement, SmthApplicationWindow, SmthWindow, TransitionLayer};
 
 // A widget nested in one of these in `view!` (without a method) is its child: the
 // element's content, the layer's content, the window's `content`.
@@ -42,6 +42,7 @@ macro_rules! one_child {
 one_child! {
     SharedElement: set_child, child;
     TransitionLayer: set_child, child;
+    ListAnimator: set_child, child;
     SmthWindow: set_content, content;
     SmthApplicationWindow: set_content, content;
 }

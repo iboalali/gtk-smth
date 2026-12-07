@@ -587,6 +587,32 @@ fn timed_curve() {
 
 static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
+/// A `<child>` in a `.ui` file is the animator's child, as with `set_child`.
+fn from_a_ui_file() {
+    gtk_smth::init();
+    let builder = gtk::Builder::from_string(
+        r#"<interface>
+  <object class="SmthListAnimator" id="animator">
+    <child>
+      <object class="GtkScrolledWindow" id="scroll">
+        <child>
+          <object class="GtkListView" id="list"/>
+        </child>
+      </object>
+    </child>
+    <property name="list">list</property>
+  </object>
+</interface>"#,
+    );
+    let animator: ListAnimator = builder.object("animator").unwrap();
+    let scroll: gtk::Widget = builder.object("scroll").unwrap();
+    assert_eq!(animator.child().as_ref(), Some(&scroll), "the child is the animator's");
+    assert_eq!(scroll.parent().as_ref(), Some(animator.upcast_ref::<gtk::Widget>()));
+    // Replaced and taken away as any child.
+    animator.set_child(None::<&gtk::Widget>);
+    assert!(scroll.parent().is_none(), "unparented when replaced");
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the list animator tests");
@@ -614,6 +640,7 @@ fn main() {
         ("reduced_motion_crossfades", reduced_motion_crossfades),
         ("slow_frame_does_not_jump", slow_frame_does_not_jump),
         ("timed_curve", timed_curve),
+        ("from_a_ui_file", from_a_ui_file),
     ];
     let only = std::env::args().nth(1);
     for (name, test) in tests {

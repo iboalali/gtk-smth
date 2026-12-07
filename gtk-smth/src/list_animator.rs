@@ -378,6 +378,7 @@ mod imp {
         const NAME: &'static str = "SmthListAnimator";
         type Type = super::ListAnimator;
         type ParentType = gtk::Widget;
+        type Interfaces = (gtk::Buildable,);
 
         fn class_init(klass: &mut Self::Class) {
             klass.set_css_name("listanimator");
@@ -430,6 +431,16 @@ mod imp {
             self.set_list(None);
             if let Some(child) = self.child.take() {
                 child.unparent();
+            }
+        }
+    }
+
+    // A `<child>` in a `.ui` file is the child, as `set_child` makes it.
+    impl BuildableImpl for ListAnimator {
+        fn add_child(&self, builder: &gtk::Builder, child: &glib::Object, type_: Option<&str>) {
+            match child.downcast_ref::<gtk::Widget>() {
+                Some(widget) => self.set_child(Some(widget.clone())),
+                None => self.parent_add_child(builder, child, type_),
             }
         }
     }
