@@ -362,6 +362,46 @@ fn turned_around() {
     s.window.destroy();
 }
 
+/// How many handlers `object`'s `signal` has.
+fn handlers(object: &impl IsA<glib::Object>, signal: &str) -> u32 {
+    use glib::translate::{IntoGlib, ToGlibPtr};
+    let id = glib::subclass::signal::SignalId::lookup(signal, object.type_()).unwrap();
+    let instance: *mut glib::gobject_ffi::GObject = object.upcast_ref::<glib::Object>().to_glib_none().0;
+    // SAFETY: the object is alive; every handler blocked is unblocked again.
+    unsafe {
+        let n = glib::gobject_ffi::g_signal_handlers_block_matched(instance, glib::gobject_ffi::G_SIGNAL_MATCH_ID, id.into_glib(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        glib::gobject_ffi::g_signal_handlers_unblock_matched(instance, glib::gobject_ffi::G_SIGNAL_MATCH_ID, id.into_glib(), 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        n
+    }
+}
+
+/// The layer unmapped while the dialog opens: its transition ends there, and once the
+/// layer is back the sheet still opening is followed by a transition of its own (not
+/// the one that ended). Disposed: it lets go of the dialog.
+fn layer_unmapped_and_disposed() {
+    let s = Scene::new(Kind::Floating, false, SharedMode::Element);
+    let own = handlers(&s.dialog, "closed");
+    s.open();
+    wait_for("under way", || s.layer.shared_flights().first().is_some_and(|f| f.stage == "flying" && f.progress > 0.1 && f.progress < 0.5));
+    s.layer.set_visible(false);
+    wait_for("the transition to end with the layer", || s.dialog_transitions().iter().all(|(_, c)| c.is_some()));
+    assert_eq!(s.dialog_transitions().len(), 1);
+    frames(&s.window, 1);
+    s.layer.set_visible(true);
+    s.opened();
+    let ts = s.dialog_transitions();
+    assert!(ts.iter().all(|(_, c)| c.is_some()), "all over: {ts:?}");
+    assert_eq!(ts.len(), 2, "the rest of the opening is a transition of its own: {ts:?}");
+    assert_eq!(ts[1].1, Some(true), "that got to the dialog");
+    assert!(!s.big.is_hidden_in_place() && !s.thumb.is_hidden_in_place(), "both draw in place again");
+    assert_eq!(handlers(&s.dialog, "closed"), own + 1, "the dialog is watched");
+    s.window.downcast_ref::<SmthWindow>().unwrap().set_content(None::<&gtk::Widget>);
+    s.window.destroy();
+    // SAFETY: nothing draws or uses the layer after this (it has no parent).
+    unsafe { s.layer.run_dispose() };
+    assert_eq!(handlers(&s.dialog, "closed"), own, "nothing left on the dialog");
+}
+
 /// A window without the hook: the dialog opens and closes by itself, nothing flies.
 fn without_the_hook() {
     let s = Scene::new(Kind::Floating, true, SharedMode::Element);
@@ -471,7 +511,7 @@ fn main() {
     gtk_smth::init();
     let _ = gdk::Display::default();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 10] = [
+    let tests: [(&str, fn()); 11] = [
         ("floating", floating),
         ("bottom_sheet", bottom_sheet),
         ("alert_dialog", alert_dialog),
@@ -481,6 +521,7 @@ fn main() {
         ("without_the_hook", without_the_hook),
         ("right_to_left", right_to_left),
         ("focus_after_close", focus_after_close),
+        ("layer_unmapped_and_disposed", layer_unmapped_and_disposed),
         // Last: it changes the motion settings, which reloads the theme (a theme the
         // test session can't find complains then).
         ("reduced_motion_and_off", reduced_motion_and_off),

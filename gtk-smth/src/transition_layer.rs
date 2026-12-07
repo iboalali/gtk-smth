@@ -163,7 +163,7 @@ mod imp {
         }
 
         fn dispose(&self) {
-            shared::stop(&self.obj());
+            shared::stop(&self.obj(), true);
             if let Some(child) = self.child.take() {
                 child.unparent();
             }
@@ -183,7 +183,7 @@ mod imp {
 
         fn unmap(&self) {
             // Nothing is drawn any more: shared elements land where they are.
-            shared::stop(&self.obj());
+            shared::stop(&self.obj(), false);
             let obj = self.obj();
             LAYERS.with_borrow_mut(|layers| layers.retain(|l| l.upgrade().is_some_and(|l| l != *obj)));
             self.parent_unmap();

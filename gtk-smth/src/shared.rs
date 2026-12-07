@@ -3227,14 +3227,30 @@ fn lose(layer: &TransitionLayer, request: &Request, case: Case) {
     }
 }
 
-/// The layer goes away (unmapped, disposed): every element lands where it is.
-pub(crate) fn stop(layer: &TransitionLayer) {
+/// The layer goes away (unmapped, or `disposed`): every element lands where it is. The
+/// dialogs opening or closing now are followed no longer (a sheet still moving when the
+/// layer is back is a transition of its own); disposed, the dialogs aren't watched
+/// either.
+pub(crate) fn stop(layer: &TransitionLayer, disposed: bool) {
     let imp = layer.imp();
     {
         let mut guard = imp.shared.borrow_mut();
         let shared = &mut *guard;
         for flight in shared.flights.drain(..) {
             flight.release();
+        }
+        for run in shared.dialogs.runs.drain(..) {
+            // (Where it was at rest is where it moved from: it starts again from there.)
+            if let Some(w) = shared.dialogs.watched.iter_mut().find(|w| w.sheet.upgrade().as_ref() == Some(&run.sheet)) {
+                w.rest_open = !run.to_upper;
+            }
+        }
+        if disposed {
+            for w in shared.dialogs.watched.drain(..) {
+                if let (Some(d), Some(h)) = (w.dialog.upgrade(), w.closed) {
+                    d.disconnect(h);
+                }
+            }
         }
         shared.nav.run = None;
         shared.nav.hush(false);
