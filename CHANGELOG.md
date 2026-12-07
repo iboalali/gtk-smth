@@ -4,6 +4,55 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- `DragReturn`: a cancel with no target over the window the drag started in is no longer
+  taken for a drop on nothing (it compared with the drag's origin surface, not its
+  icon).
+- `FlowLayout`: measuring the width for a height below one line, or near `i32::MAX`,
+  no longer overflows (a panic in debug builds, an endless loop in release); line
+  lengths are counted in 64 bits.
+- With GTK's Cairo renderer, the lighter shadow (`SharedEffects::Light`) sits on the
+  pixel grid when the layer is at a non-integer device offset.
+- `SmthWindow::is_adwaita` and `SmthApplicationWindow::is_adwaita` are true on an app's
+  subclass (a composite template) under libadwaita.
+- `ListAnimator`: a `<child>` in a `.ui` file is its child (it was parented without
+  being set); with the `relm4` feature it is a container of one child in `view!`.
+- `ListAnimator` disconnects its handlers on the list view's adjustments when the list
+  or the adjustments change and when it is disposed, and a second animator on the same
+  list gets its own; headers bound before it watched the list are bound again, as the
+  rows are; a removed row's picture is never taken over by a new item made at the
+  freed item's address.
+- `AnimatedContainer`: `spring-damping-ratio` and `reorder-spring-damping-ratio` are at
+  least 0.01 (a spring without damping never settles); `SpringParams::new` keeps mass
+  and stiffness positive and finite, and `SpringParams::with_duration` and
+  `stiffness_for` take a duration of 0 or less as the shortest spring, instead of
+  giving NaN or infinite values.
+- `AnimatedContainer` with software rendering: a moving child at the container's origin
+  drawn from an image keeps its own transform (a CSS transform, say).
+- `AnimatedContainer`: with a height-for-width layout, a content change in the same
+  layout pass as a width change (a scrollbar showing up because of it) animates; a
+  resize alone no longer cuts the fading of removed children short.
+- `AnimatedContainer`: removing the child being dragged to a new place ends the drag (no
+  more autoscroll under the pointer, no `dragging` style left on it); dispose lets a
+  drag or a rubber band go without laying out or signalling, and lands flying children.
+- `AnimatedContainer` snap scrolling: stops waiting to snap and settling (and a smooth
+  scroll stops) while unmapped, and settles once shown again; a press whose release
+  never came (a broken grab) no longer stops snapping for good; the settle animation
+  runs on the animation clock, and an adjustment that clamps it no longer cancels it.
+- `TransitionLayer`: unmapped during a dialog's transition, the rest of the dialog's
+  opening or closing is a transition of its own (it went on with the one that had
+  ended); disposed, it disconnects its handlers on the dialogs it watched. At reduced
+  motion, or in a window without the hook, a dialog that moves no longer keeps the
+  layer drawing and ticking.
+- Shared elements: an element whose target went away just before the transition comes to
+  rest fades out all the way; the `postpone-timeout` counts from when a flight began to
+  wait, not from the transition's start (a flight paired late in a long swipe or a
+  seek gave up at once); an item without a row goes over the edge of the list whose
+  rows have the shared elements, not of another list on the same model.
+
 ## 0.2.0 — 2026-12-06
 
 Shared element transitions (between screens, with libadwaita's navigation view and
