@@ -1,8 +1,7 @@
 # AnimatedContainer, layouts and ListAnimator
 
 What `AnimatedContainer` does like a stock GTK container, the layout interface and the
-built-in layouts, `ListAnimator` for stock list views, and how to move code from older
-versions. The API docs (`cargo doc -p gtk-smth --features relm4 --open`) have every item.
+built-in layouts, and `ListAnimator` for stock list views. The API docs (`cargo doc -p gtk-smth --features relm4 --open`) have every item.
 
 ## AnimatedContainer as a container
 
@@ -24,8 +23,8 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   `time-scale`, `selection-mode`, `activate-on-single-click`, `scale-fit`,
   `scale-xalign`, `scale-yalign`, `move-as-picture`; on each item
   `column-span`, `row-span`, `featured`, and `size-mode`, `scale-fit`, `move-as-picture`
-  (each with a `*-set` flag) to move differently from its siblings. The layout's own settings (`columns`, spacing,
-  ...) are properties of the layout object. In a `.ui` file a plain `<child>` is wrapped;
+  (each with a `*-set` flag) to move differently from its siblings. The layout's own
+  settings (`columns`, spacing, ...) are properties of the layout object. In a `.ui` file a plain `<child>` is wrapped;
   a `SmthAnimatedContainerItem` child keeps its span:
 
   ```xml
@@ -52,9 +51,9 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   them while shown (see [Layouts](#layouts)).
 - **Keyboard.** Items are focusable (focus ring `animatedcontaineritem:focus-visible`, at the
   lowest style priority so themes override it); Enter or Space select the item and emit
-  `child-activated`. Alt+Shift+arrows, Home and End emit `reorder(item, position) -> bool`: return true when
-  the app moved the child in its own model (the demos do), otherwise the container moves
-  it. The new position is announced (GTK ≥ 4.14) and scrolled into view.
+  `child-activated`. Alt+Shift+arrows, Home and End emit `reorder(item, position) -> bool`:
+  return true when the app moved the child in its own model (the demos do), otherwise the
+  container moves it. The new position is announced (GTK ≥ 4.14) and scrolled into view.
 - **Scrolling to focus.** When an item (or something in it) gets focus, the nearest
   scrollable ancestor scrolls to the item's final place, so this also works while it moves.
   A `GtkViewport` with `scroll-to-focus` off is respected.
@@ -109,8 +108,8 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   `animatedcontainer { padding: 12px; }` at the lowest priority, so an app or theme sets its
   own.
 - **Drag to reorder** (`reorderable`, default off: no stock container reorders by
-  itself, so an app opts in): a drag on a child past the drag threshold lifts it (style class `dragging`, a
-  bigger shadow), it follows the pointer, and when it hovers over another child it takes
+  itself, so an app opts in): a drag on a child past the drag threshold lifts it (style
+  class `dragging`, a bigger shadow), it follows the pointer, and when it hovers over another child it takes
   that place through `reorder`, so a relm4 factory, a bound `GListStore` (also under a
   `GtkFilterListModel` or a `GtkSortListModel` without a sorter) or the container moves
   it. Past the view's edge it scrolls; it mirrors for right to left; Escape puts the
@@ -190,7 +189,8 @@ roles do. `ChildTransform` has translation, rotation, scale, skew, a 3D tilt
 middle by default); `ChildTransform::from_affine` takes any 2D matrix. Every channel is
 sprung, and clicks, drop targets and the rubber band hit the child as drawn.
 
-A layout of its own, in short (the full one is the ring, further down):
+A layout of its own, in short (a full one is the ring in
+[An app's own layout](#an-apps-own-layout)):
 
 ```rust
 mod imp {
@@ -252,8 +252,7 @@ container.set_layout(glib::Object::new::<Diagonal>().upcast_ref::<AnimatedLayout
 
 The five tile layouts share `TileLayout` (`TileLayoutExt` has the setters, `columns_in_use()`
 and `copy_settings_from()`); `TileLayoutKind::create()` makes one by kind. Grid keeps all rows
-alike, as it always did, and Flow is there for lines sized on their own: that settles the
-old open question of a non-homogeneous Grid.
+alike; for lines sized on their own, like `GtkFlowBox`, use Flow.
 
 `PaneLayout` needs a view that scrolls sideways (a `GtkScrolledWindow` whose horizontal
 policy isn't `never`); without one it asks for the width of the panes side by side, as
@@ -283,43 +282,10 @@ label, can't be carried over (GTK has no getter): set them again on
 `notify::accessible-role`. `accessible_role()` reports the new role once a screen reader
 has asked for the object.
 
-### Moving existing code over
+### Code written against the prototype
 
-| Before | Now |
-|---|---|
-| `layout-kind` property, `set_layout_kind(LayoutKind::Masonry)` | `layout` property: `container.set_layout(MasonryLayout::new().upcast_ref())`, or `TileLayoutKind::Masonry.create()` |
-| `columns`, `min-children-per-line`, `max-children-per-line`, `homogeneous`, `row-spacing`, `column-spacing` on the container | the same properties on the tile layout (`TileLayoutExt`): `GridLayout::new().set_columns(3)`; for the current one, `container.layout().downcast::<TileLayout>()` |
-| `container.columns_in_use()` | `tile_layout.columns_in_use()` |
-| `.ui`: `<property name="layout-kind">masonry</property>` | `<property name="layout"><object class="ProtoMasonryLayout">…</object></property>` (now `SmthMasonryLayout`, see below) |
-| Switching kinds and keeping `columns` and spacing | one layout object per kind, settings bound or copied (`copy_settings_from`), or keep one object and only change its settings |
-| relm4: `#[watch] set_layout_kind: model.kind`, `#[watch] set_columns: model.columns` | `#[watch] set_layout: model.layout()`, where `layout()` returns the current layout object with its settings applied (see `tiles-relm4`) |
-| `animated_layout::Rect` | still there (now `gtk_smth::Rect`) |
-
-Nothing else changed: springs, retargeting, size modes, removal, selection, rubber band,
-keyboard, drag, scroll-to-focus, model binding, filter and sort, right to left and hidden
-children work as before with every layout, as far as its features allow.
-
-### Moving to the library (0.1.0)
-
-The prototype crate (`gtk-smth-prototype`, `prototype/`) became the library `gtk-smth`
-and these demos. Behaviour is the same; names changed:
-
-| Prototype | gtk-smth 0.1.0 |
-|---|---|
-| `gtk_smth_prototype::animated_layout::AnimatedLayout`, `...::AnimatedLayoutItem` | `gtk_smth::AnimatedContainer`, `gtk_smth::AnimatedContainerItem` |
-| other paths (`layout_manager::`, `tile_layouts::`, `pane_layout::`, `layouts::`, `fast_label::`) | the crate root: `gtk_smth::GridLayout`, `gtk_smth::Arrangement`, ...; extension traits in `gtk_smth::prelude`, subclassing traits in `gtk_smth::subclass::prelude`, springs in `gtk_smth::spring` |
-| `LayoutKind` | `TileLayoutKind` |
-| `ChildLayout` (alias of `layouts::Item`) | `ChildLayout`, a struct of its own |
-| GTypes `ProtoAnimatedLayout`, `ProtoAnimatedLayoutItem`, `ProtoAnimatedLayoutManager`, `ProtoTileLayout`, `ProtoGridLayout`, `ProtoListLayout`, `ProtoMasonryLayout`, `ProtoFeaturedLayout`, `ProtoFlowLayout`, `ProtoPaneLayout`, `ProtoFastLabel` (in `.ui` files) | `SmthAnimatedContainer`, `SmthAnimatedContainerItem`, `SmthAnimatedLayoutManager`, `SmthTileLayout`, `SmthGridLayout`, `SmthListLayout`, `SmthMasonryLayout`, `SmthFeaturedLayout`, `SmthFlowLayout`, `SmthPaneLayout`, `SmthFastLabel` |
-| enums and flags `ProtoAnimatedLayoutSizeMode`, `ProtoLayoutKind`, `ProtoLayoutFeatures` | `SmthAnimatedContainerSizeMode`, `SmthTileLayoutKind`, `SmthLayoutFeatures` |
-| CSS nodes `animatedlayout`, `animatedlayoutitem` | `animatedcontainer`, `animatedcontaineritem` |
-| log domain `AnimatedLayout` | `AnimatedContainer` |
-| relm4 support always built | the `relm4` cargo feature |
-| calling each type's `static_type()` before GtkBuilder | `gtk_smth::init()` |
-| `AnimatedLayout::script_*`, `child_at_slot`, `n_fading`, `avg_snapshot_ms` | still there for the demos and tests, hidden from the docs, not part of the API |
-| `layouts::{compute, Config, PADDING, SPACING, ROW_HEIGHT}`, the flow and pane arithmetic | private (the libadwaita demo and the tests use `gtk_smth::__private`) |
-| animations off only with `gtk-enable-animations` | also with `gtk-interface-reduced-motion` set to reduce (GTK ≥ 4.20): children go straight to their places |
-
+The old names and how they map to the current API are in
+[migrating-from-the-prototype.md](migrating-from-the-prototype.md).
 
 ## ListAnimator: a stock list view, animated
 

@@ -484,7 +484,7 @@ holds (60). With every core busy see [known limits](#known-limits).
 [demos/benchmarks.md](../demos/benchmarks.md#shared-element-results).
 
 To measure on your machine: `demos/scripts/bench-all.py` runs the whole set in a headless
-GNOME Shell and prints this table with a verdict per case: within, over, or noisy when
+GNOME Shell and prints a table like that one with a verdict per case: within, over, or noisy when
 the rounds spread by more than the budget and can't tell (see
 [demos/benchmarks.md](../demos/benchmarks.md#the-shared-element-benchmark)). Run it on an idle
 machine: it prints the load average and warns when the machine isn't idle

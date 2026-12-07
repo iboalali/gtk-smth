@@ -94,8 +94,8 @@ surfaces). [scripts/drive-board.py](scripts/drive-board.py) drives `board` that 
 `SMTH_BOARD_PROBE` (where the cards are, what the drag does): a drop into another column,
 a cancel with Escape, a drop on the header bar and one outside the window, each checked
 (`checks: N ok, M failed`, exit status 1 on a failure); with `a11y` it prints a column's
-AT-SPI children while a drag hovers over it. (It ran on X11 as well, against
-a headless shell started without `--no-x11`; `headless.sh` is Wayland only.) The scripts move
+AT-SPI children while a drag hovers over it. It also runs on X11, in a headless shell
+started without `--no-x11` (`headless.sh` is Wayland only). The scripts move
 the pointer of the session they run in, so they run in the test session only and refuse
 to start anywhere else (they look for `SMTH_TEST_SESSION`, which `headless.sh` sets to
 its own display):
@@ -176,43 +176,46 @@ GSK_RENDERER=cairo systemd-run --user --scope -q -p CPUQuota=50% taskset -c 1 \
 
 ## Tests
 
-`ListAnimator` has its own widget tests ([`gtk-smth/tests/list_animator.rs`](../gtk-smth/tests/list_animator.rs):
-removal, insertion, moves by splice and by remove + insert, the selection and sections
-passing through, rows arriving from and leaving out of view, scrolling during a move, rows
-created mid-flight, filter and sort models, grid moves and reflow, keyboard focus on a moved
-row, reduced motion) and a relm4 one ([`tests/relm4_list.rs`](tests/relm4_list.rs)).
-[`tests/relm4_tabs.rs`](tests/relm4_tabs.rs) drops a tab into a `TabStripLayout` driven by
-a relm4 `FactoryVecDeque` (`finish_drop_with`: the factory inserts the tab, which takes
-over the placeholder's place).
+`cargo test --workspace` (it needs a display and skips itself without one; run it through
+`headless.sh` as above). Every widget test also fails on any GTK warning or critical.
+Clicks and rubber bands go through the same code as the gestures (`script_click`,
+`script_rubberband_*`; GTK 4 can't synthesize pointer events).
 
-Tests: `cargo test --workspace` runs the layout, spring, motion, keyboard-target and
-rubber-band unit tests, `demos/tests/ring.rs` (the ring layout of `tiles-prototype` in a real container) and
-[`gtk-smth/tests/widget.rs`](../gtk-smth/tests/widget.rs), which drives the real widget (measure in a box and a window, a `.ui`
-file, notify and bindings, keyboard reordering with and without a `reorder` handler, right
-to left, removal and re-adding, hidden children; selection in every mode with clicks,
-modifiers and keys, through moves, reordering, removal and right to left; the rubber band
-with each modifier, cancelled, in right to left; model binding with inserts, removals,
-splice moves, remove + insert moves, keyboard reordering into a `GListStore`, a handler
-taking over, another model type, unbinding; filter and sort functions with selection,
-keyboard, accessibility and the warnings with a model; `.ui` properties for
-homogeneous, spacing and children per line; spacing animating; drag to reorder with the
-threshold, Escape, a gap, right to left, a sort set and a bound store; swapping layouts
-animates, one layout per container; a test layout with transforms, opacity, drawing order,
-picking by the drawn shape and its own navigation; features turned off (selection, rubber
-band, reordering); roles changing while shown and after leaving the window; `FlowLayout`
-against a real `GtkFlowBox` at three widths, homogeneous or not; `PaneLayout` turning into
-a row, scrolling to focus sideways, snapping and back; a `SpringAnimation` on a real frame
-clock, retargeted, unmapped and dropped, and the same for a `TimedAnimation`; reduced
-motion making the container crossfade and springs jump, effects still run; the container on
-a linear timed curve, checked against the curve every frame; a 300 ms first frame for
-`SpringAnimation`, `TimedAnimation` and the container, each also run with the guard off to
-show the test would catch the jump; `gtk-smth/tests/list_animator.rs` does the same for
-`ListAnimator`). The unit tests
-also cover the default navigation, transforms (matrix round trip, pivots, mirroring), the
-`GtkFlowBox` port, the pane arithmetic, the easing curves (exact ends, monotonic, against a
-densely sampled Bézier, slopes), additive retargeting (no jump or jolt, on time, folding
-after eight curves), switching between a spring and a timed curve, Material 3's values and
-the animation clock with a simulated slow first frame. Every widget test also fails on any GTK warning
-or critical. Clicks and rubber bands go through the same
-code as the gestures (`script_click`, `script_rubberband_*`; GTK 4 can't synthesize
-pointer events). It needs a display and skips itself without one.
+- **Unit tests**: the layouts, springs, motion, keyboard targets and rubber band; the
+  default navigation, transforms (matrix round trip, pivots, mirroring), the `GtkFlowBox`
+  port, the pane arithmetic, the easing curves (exact ends, monotonic, against a densely
+  sampled Bézier, slopes), additive retargeting (no jump or jolt, on time, folding after
+  eight curves), switching between a spring and a timed curve, Material 3's values and the
+  animation clock with a simulated slow first frame.
+- **[`gtk-smth/tests/widget.rs`](../gtk-smth/tests/widget.rs)** drives the real widget:
+  measure in a box and a window, a `.ui` file, notify and bindings, keyboard reordering
+  with and without a `reorder` handler, right to left, removal and re-adding, hidden
+  children; selection in every mode with clicks, modifiers and keys, through moves,
+  reordering, removal and right to left; the rubber band with each modifier, cancelled, in
+  right to left; model binding with inserts, removals, splice moves, remove + insert
+  moves, keyboard reordering into a `GListStore`, a handler taking over, another model
+  type, unbinding; filter and sort functions with selection, keyboard, accessibility and
+  the warnings with a model; `.ui` properties for homogeneous, spacing and children per
+  line; spacing animating; drag to reorder with the threshold, Escape, a gap, right to
+  left, a sort set and a bound store; swapping layouts animates, one layout per
+  container; a test layout with transforms, opacity, drawing order, picking by the drawn
+  shape and its own navigation; features turned off (selection, rubber band, reordering);
+  roles changing while shown and after leaving the window; `FlowLayout` against a real
+  `GtkFlowBox` at three widths, homogeneous or not; `PaneLayout` turning into a row,
+  scrolling to focus sideways, snapping and back; a `SpringAnimation` on a real frame
+  clock, retargeted, unmapped and dropped, and the same for a `TimedAnimation`; reduced
+  motion making the container crossfade and springs jump, effects still run; the
+  container on a linear timed curve, checked against the curve every frame; a 300 ms
+  first frame for `SpringAnimation`, `TimedAnimation` and the container, each also run
+  with the guard off to show the test would catch the jump.
+- **[`gtk-smth/tests/list_animator.rs`](../gtk-smth/tests/list_animator.rs)**:
+  `ListAnimator` with removal, insertion, moves by splice and by remove + insert, the
+  selection and sections passing through, rows arriving from and leaving out of view,
+  scrolling during a move, rows created mid-flight, filter and sort models, grid moves
+  and reflow, keyboard focus on a moved row, reduced motion, and the 300 ms first frame.
+- **relm4**: [`tests/relm4_list.rs`](tests/relm4_list.rs) (`ListAnimator`);
+  [`tests/relm4_tabs.rs`](tests/relm4_tabs.rs) drops a tab into a `TabStripLayout` driven
+  by a relm4 `FactoryVecDeque` (`finish_drop_with`: the factory inserts the tab, which
+  takes over the placeholder's place).
+- **[`demos/tests/ring.rs`](tests/ring.rs)**: the ring layout of `tiles-prototype` in a
+  real container.

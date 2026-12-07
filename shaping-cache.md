@@ -41,9 +41,8 @@ For comparison, `FastLabel` (shape once, re-break with arithmetic) re-wraps in a
   wrap in a fixed space are ellipsized.
 - In the demo itself (headless, Cairo, 50% of one core, Exact mode, `GtkLabel`), Pango main
   was 27–34 fps vs 30–31 fps: within the noise, as expected since the tiles are ellipsized.
-- (A first version of the benchmark also switched Pango's glyph reuse off through the
-  `pango-no-reuse` object data. That switch only exists in builds with
-  `PANGO_LAYOUT_VERIFY_REUSE` defined, so it did nothing here; the row was removed.)
+- Pango's `pango-no-reuse` object data (switching glyph reuse off) only exists in builds
+  with `PANGO_LAYOUT_VERIFY_REUSE` defined; in a normal build it has no effect.
 
 ## Upstream
 
@@ -140,9 +139,8 @@ Patch on Pango main (9902da6):
   | `set_single_paragraph_mode` | 3 differ |
   | `set_tabs` | 0, and correctly so: tabs don't change the items, and tab glyphs are never cached, so `set_tabs` could keep the cache too |
 
-  The first version of the scenarios re-set the text on every change, which drops the
-  cache by itself and hid the last three controls; the check now calls only the setter
-  that changed.
+  The check calls only the setter that changed: re-setting the text drops the cache by
+  itself and would hide the last three controls.
 - `pango_font_map_changed` makes the context serial change, which goes through
   `pango_layout_context_changed` and drops the cache. Fonts installed while an app runs
   reach Pango through that path (fontconfig rescan), but the check can only call it, not
@@ -186,11 +184,11 @@ other programs barely affect. Five interleaved rounds on core 6, median (range):
 - The patch saves about 3 ms of CPU per frame here (13%), and stock libadwaita apps get
   about 2 ms of it too.
 - Text is no longer what limits the low-end case: even `FastLabel` doesn't go below ~18
-  ms. The remaining ~13 ms per frame is layout plus rendering, and with Cairo most likely
-  the rendering. Measured since (2026-12-04, see "Findings from the software rendering
-  split" in [findings.md](findings.md#findings-from-the-software-rendering-split)): rendering is ~80% of the CPU per frame, the cards'
-  blurred shadows ~75% of that; moving cards are now drawn from cached images.
-- This morning, on an idle machine, the same setup got 41 fps (1.57) and 58 fps
+  ms. The remaining ~13 ms per frame is layout plus rendering. Measured on 2026-12-04
+  ([findings](findings.md#findings-from-the-software-rendering-split)): rendering is ~80%
+  of the CPU per frame, the cards' blurred shadows ~75% of that; moving cards are now
+  drawn from cached images.
+- Earlier the same day, on an idle machine, the same setup got 41 fps (1.57) and 58 fps
   (`FastLabel`); fps here is not comparable with that, CPU per frame is the number to use.
 
 Found on the way: on Pango main, `pango_layout_serialize` checksums each run's font file,
@@ -199,11 +197,10 @@ like a hang.
 
 Next:
 
-1. ~~Close the gaps in the correctness check (vertical text, copies, font changes).~~ Done.
-2. Upstream: no merge request (decided 2026-12-01; the author can't explain every line in
+1. Upstream: no merge request (decided 2026-12-01; the author can't explain every line in
    review as GTK's AI rules require). Once the open items are done, a hand-written note on
    GNOME/pango points to the fork, with these numbers and an AI-assistance disclosure.
-3. Look at the remaining line breaking cost (17–22 µs against a few µs in `FastLabel`).
+2. Look at the remaining line breaking cost (17–22 µs against a few µs in `FastLabel`).
 
 ## Local clone
 
@@ -229,15 +226,16 @@ ninja -C build
 ```
 
 To rebuild the patch file after changing the branch:
-`git format-patch -1 -o …/gtk-animation/pango-patches/`. To start again from a fresh clone:
-`git am …/gtk-animation/pango-patches/*.patch` on `main`. Pango's tests need
+`git format-patch -1 -o <gtk-smth>/pango-patches/`. To start again from a fresh clone:
+`git am <gtk-smth>/pango-patches/*.patch` on `main`. Pango's tests need
 `-Dbuild-testsuite=true` and `python3 .tools/meson/meson.py test -C <build dir>`.
 
 ## Run against the patched Pango
 
+From this repository's root:
+
 ```bash
-cd …/gtk-animation/prototype
-cargo build --release --examples --bin tiles-prototype
+cargo build --release -p gtk-smth-demos --examples --bin tiles-prototype
 LD_LIBRARY_PATH=~/Documents/projects/pango/build/pango target/release/examples/pango_cache_check
 LD_LIBRARY_PATH=~/Documents/projects/pango/build/pango target/release/examples/pango_breakdown
 LD_LIBRARY_PATH=~/Documents/projects/pango/build/pango target/release/tiles-prototype

@@ -3,17 +3,19 @@
 How `AnimatedContainer` hands a child over to a drag and drop, takes one in, and flies it
 back when the drag is cancelled. The `board` and `tabs` demos use all of it.
 
-Every layout can hand a dragged child over to a drag and drop: with the container's
-`can-drag-out` on (it stays when the layout is swapped; the layout decides where "out"
-is, and a tab strip never lets a pinned tab go), a drag well past the container ends in
-its `drag-out` signal, where the app starts a `gdk::Drag` and takes the child away (no
-picture is left behind; the drag icon carries it). Over another container, in the same
-window or another one, `begin_drop` from a `GtkDropTarget` makes room where it would
-land, the others glide apart, and `finish_drop` (or `finish_drop_with`, for a bound
-model or a relm4 factory) keeps it there, settling from where the pointer let it go. The
-stand-in that holds the gap is invisible to screen readers too. A cancelled drag (Escape,
-dropped nowhere, a refused drop) flies the child back into its place from where the
-pointer let it go (`DragReturn`), and GTK's own cancel animation doesn't run on top:
+- **Drag out.** With the container's `can-drag-out` on (it stays when the layout is
+  swapped; the layout decides where "out" is, and a tab strip never lets a pinned tab
+  go), a drag well past the container ends in its `drag-out` signal, where the app starts
+  a `gdk::Drag` and takes the child away. No picture is left behind; the drag icon
+  carries it. Every layout can do this.
+- **Drop in.** Over another container, in the same window or another one, `begin_drop`
+  from a `GtkDropTarget` makes room where it would land, the others glide apart, and
+  `finish_drop` (or `finish_drop_with`, for a bound model or a relm4 factory) keeps it
+  there, settling from where the pointer let it go. The stand-in that holds the gap is
+  invisible to screen readers too.
+- **Drag back.** A cancelled drag (Escape, dropped nowhere, a refused drop) flies the
+  child back into its place from where the pointer let it go (`DragReturn`), and GTK's own
+  cancel animation doesn't run on top.
 
 ```rust
 column.set_reorderable(true);
@@ -57,7 +59,7 @@ let content = back.with_drop_on_nothing(&gdk::ContentProvider::for_value(&value)
 
 Over a window it changes little: every `GtkWindow` (this app's or another GTK app's) takes
 that format where nothing else takes the drag and does nothing with it, so a drop there
-ends in `dnd-finished` instead of `cancel`; other windows refuse it as before. Other
+ends in `dnd-finished` instead of `cancel`; other windows still refuse it. Other
 Wayland compositors never ask for it, and there "dropped nowhere" stays a cancel that
 puts the child back (libadwaita's tab bar has the same limit).
 
