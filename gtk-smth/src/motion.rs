@@ -522,6 +522,8 @@ const DEFAULT_FRAME_INTERVAL: i64 = 16_667;
 #[derive(Clone, Debug)]
 pub struct AnimationClock {
     now: f64,
+    /// The same time without the pacing guard: how far the frame clock went.
+    unpaced: f64,
     last_frame: Option<i64>,
     guard: u8,
     time_scale: f64,
@@ -536,12 +538,19 @@ impl Default for AnimationClock {
 impl AnimationClock {
     /// A clock at 0 s, waiting for its first tick, at real-time speed.
     pub fn new() -> Self {
-        Self { now: 0.0, last_frame: None, guard: 0, time_scale: 1.0 }
+        Self { now: 0.0, unpaced: 0.0, last_frame: None, guard: 0, time_scale: 1.0 }
     }
 
     /// The time (seconds) as of the last tick.
     pub fn now(&self) -> f64 {
         self.now
+    }
+
+    /// The time (seconds) as of the last tick as the frame clock counts it: what an
+    /// animation that runs on plain frame time (libadwaita's) moved by, slow frames
+    /// and all. Starts with [`now`](Self::now) and only gets ahead of it.
+    pub(crate) fn unpaced_now(&self) -> f64 {
+        self.unpaced
     }
 
     /// Speed: 1 is real time, 0.2 slow motion, 0 holds time still.
@@ -577,6 +586,7 @@ impl AnimationClock {
     pub fn tick_at(&mut self, frame_time: i64, frame_interval: i64) -> f64 {
         if let Some(last) = self.last_frame {
             let mut elapsed = (frame_time - last).max(0);
+            self.unpaced += elapsed as f64 / 1e6 * self.time_scale;
             // (A second tick in the same frame is not the next frame.)
             if self.guard > 0 && elapsed > 0 {
                 self.guard -= 1;
@@ -655,6 +665,8 @@ mod tests {
         // From then on, real time: a later slow frame counts.
         let t3 = clock.tick_at(1_000_000 + 300_000 + 2 * FRAME + 100_000, FRAME);
         assert!((t3 - t2 - 0.1).abs() < 1e-9);
+        // Without the guard: the slow frame counts in full (what libadwaita's page did).
+        assert!((clock.unpaced_now() - (0.3 + 2.0 * FRAME as f64 / 1e6 + 0.1)).abs() < 1e-9, "{}", clock.unpaced_now());
     }
 
     #[test]

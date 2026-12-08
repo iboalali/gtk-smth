@@ -605,6 +605,9 @@ struct Flight {
     /// Where it is drawn in this frame and was in the one before (with the clock's time).
     drawn: Option<(Rect, f64)>,
     before: Option<(Rect, f64)>,
+    /// The clock's unpaced time of those two frames ([`AnimationClock::unpaced_now`]):
+    /// a followed transition moves on the view's time, slow frames and all.
+    unpaced: [Option<f64>; 2],
     progress: f64,
     /// Which end's content is drawn while it moves.
     content_from_target: bool,
@@ -656,6 +659,7 @@ impl Flight {
             mix_carry: None,
             drawn: None,
             before: None,
+            unpaced: [None, None],
             progress: 0.0,
             content_from_target: true,
             frozen: [None, None],
@@ -701,10 +705,25 @@ impl Flight {
     }
 
     fn mix_velocity(&self) -> f64 {
-        match (self.mix, self.mix_before) {
-            (Some((a, ta)), Some((b, tb))) if ta - tb > 1e-4 => (a - b) / (ta - tb),
+        match (self.mix, self.mix_before, self.frame_gap()) {
+            (Some((a, _)), Some((b, _)), Some(dt)) => (a - b) / dt,
             _ => 0.0,
         }
+    }
+
+    /// The time between its last two frames. A followed transition (a navigation view's
+    /// page) moves on the view's own time: a slow frame there is a longer step, which
+    /// the layer's paced clock doesn't count (see [`AnimationClock`]), so its speed is
+    /// measured on the unpaced time. (Measured on the paced one, a step after a slow
+    /// frame looks twice as fast, and a page that jumps at a turn looks like one that
+    /// just goes on.)
+    fn frame_gap(&self) -> Option<f64> {
+        let (Some((_, ta)), Some((_, tb))) = (self.drawn, self.before) else { return None };
+        let dt = match self.unpaced {
+            [Some(ua), Some(ub)] if self.transition.imp().followed.get() => ua - ub,
+            _ => ta - tb,
+        };
+        (dt > 1e-4).then_some(dt)
     }
 
     /// What it would go on from now.
@@ -771,11 +790,8 @@ impl Flight {
     }
 
     fn velocity(&self) -> [f64; 4] {
-        match (self.drawn, self.before) {
-            (Some((a, ta)), Some((b, tb))) if ta - tb > 1e-4 => {
-                let dt = ta - tb;
-                [(a.x - b.x) / dt, (a.y - b.y) / dt, (a.w - b.w) / dt, (a.h - b.h) / dt]
-            }
+        match (self.drawn, self.before, self.frame_gap()) {
+            (Some((a, _)), Some((b, _)), Some(dt)) => [(a.x - b.x) / dt, (a.y - b.y) / dt, (a.w - b.w) / dt, (a.h - b.h) / dt],
             _ => [0.0; 4],
         }
     }
@@ -1687,6 +1703,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
     let mut guard = imp.shared.borrow_mut();
     let shared = &mut *guard;
     let now = shared.clock.now();
+    let unpaced = shared.clock.unpaced_now();
     if following {
         nav_frame(shared, layer, now);
         dialog_frame(shared, layer, now);
@@ -1834,8 +1851,10 @@ pub(crate) fn frame(layer: &TransitionLayer) {
         if flight.drawn.is_none_or(|(_, t)| t != now) {
             flight.before = flight.drawn;
             flight.mix_before = flight.mix;
+            flight.unpaced[1] = flight.unpaced[0];
         }
         flight.drawn = Some((rect, now));
+        flight.unpaced[0] = Some(unpaced);
         flight.mix = Some((mix, now));
     }
     // (Before the view is drawn in this frame.)
@@ -1918,9 +1937,10 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
         // that isn't where the page's progress would put it now goes on from where it
         // was, with its speed.
         for flight in shared.flights.iter_mut().filter(|f| f.transition == run.transition && f.stage == Stage::Flying) {
-            let (Some((drawn, at)), Some(_)) = (flight.drawn, flight.target.as_ref()) else { continue };
+            let (Some((drawn, _)), Some(_), Some(at)) = (flight.drawn, flight.target.as_ref(), flight.unpaced[0]) else { continue };
+            // (On the view's time, as the page moves: see `Flight::frame_gap`.)
             let velocity = flight.velocity();
-            let dt = (now - at).max(0.0);
+            let dt = (shared.clock.unpaced_now() - at).max(0.0);
             let step = Rect::new(velocity[0] * dt, velocity[1] * dt, velocity[2] * dt, velocity[3] * dt);
             let expected = plus(drawn, step);
             let jump = minus(flight.base(progress), expected);
