@@ -105,10 +105,6 @@ Cost and frames:
 - [ ] With Cairo and every core busy the row as a container is still below the frame rate
       without it (42–48 against 47–58): the scaled page picture, the scrim and the opacity
       group
-- [ ] The gallery's frames reach the screen late with shared elements in the headless
-      shell: 40 frames a second on screen against 59 without. Check on real hardware
-      first (on the ThinkPad the same symptom was a measuring error in the stats, fixed
-      2026-12-07; see [findings](findings.md#done-earlier-items))
 - [ ] With Cairo, libadwaita's floating dialog alone costs ~43 ms a frame at 900 × 700 (22
       frames a second on screen; 6 with every core busy). The flight adds nothing there;
       look at where the dialog's frame goes and whether upstream wants to hear of it

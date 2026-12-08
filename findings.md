@@ -1881,3 +1881,12 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   with a fallback when it is lost: done (`Resolve`, `SharedFallback`, the list phases).
 - Re-measuring the target every frame without re-wrapping the flying text: done (the
   target box is measured every frame; text flies laid out once and scaled).
+
+## Done: closed from the to-do list on 2026-12-08
+
+- The gallery's frames reaching the screen late with shared elements in the headless
+  shell (40 frames a second against 59 without): the same measuring error in the stats
+  as on the ThinkPad, fixed on 2026-12-07. `bench-all.py --cases gallery` at v0.4.0 on
+  the i7-7700HQ (headless shell on the HD 630, three rounds) shows 59.8 frames a second
+  on screen with and without shared elements, one or five, on the GPU renderer; with
+  Cairo 51.3 → 51.1 (one element) and 50.5 (five), the same as without.
