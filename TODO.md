@@ -68,8 +68,6 @@ For the owner to check by hand, a real session and a real mouse
 
 ## Animation features
 
-- [ ] Animate hiding a child (GTK unmaps it at once, so there is nothing to draw; would need
-      a picture taken before it hides)
 - [ ] A crossfade option for content that changes while a child moves
 
 ### Shared element transitions

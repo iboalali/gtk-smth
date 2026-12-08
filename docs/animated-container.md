@@ -21,7 +21,7 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   `spring-damping-ratio`, `spring-mass`, `spring-stiffness`,
   `reorder-spring-damping-ratio`, `reorder-spring-mass`, `reorder-spring-stiffness`,
   `time-scale`, `selection-mode`, `activate-on-single-click`, `scale-fit`,
-  `scale-xalign`, `scale-yalign`, `move-as-picture`; on each item
+  `scale-xalign`, `scale-yalign`, `move-as-picture`, `animate-hiding`; on each item
   `column-span`, `row-span`, `featured`, and `size-mode`, `scale-fit`, `move-as-picture`
   (each with a `*-set` flag) to move differently from its siblings. The layout's own
   settings (`columns`, spacing, ...) are properties of the layout object. In a `.ui` file a plain `<child>` is wrapped;
@@ -60,8 +60,23 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
 - **Removal.** `remove` unparents the child at once, as stock containers do, so it can go
   elsewhere straight away; a picture of it fades and shrinks out while the others close
   the gap. Adding the same widget back mid-fade continues from the picture's state.
-- **Hidden children** take no space and leave the accessibility tree; showing one grows it
-  in like a new child.
+- **Hidden children** (`visible` false on the child or its item) take no space and leave
+  the layout, keyboard navigation and the accessibility tree at once, as in any stock
+  container (where `GtkFlowBox` keeps an empty cell for a hidden child, the item hides with
+  it). Focus in a child that hides moves to the next shown child, as `GtkFlowBox` moves it
+  from a cell that hides. Only a picture is left: it fades and shrinks out where the child
+  was drawn (from where it was mid-flight, with its motion), the removal animation, while
+  the others close the gap; at reduced motion it only fades, with animations off it is
+  gone at once. Showing the child again grows it in like a new child, or, while its
+  picture still fades, turns around from the picture with its speed. Hidden and removed
+  in one go, the picture fades out all the same; hidden while it is dragged to a new
+  place, the drag ends with it, as on removal; a child hidden before it was ever drawn
+  leaves none. GTK unmaps a hidden child at once, so the picture is made from the
+  child's last drawing, which the container keeps (it records it again only when GTK
+  drew the child anew: about 0.08 ms a frame in the tile demo's stress run with every
+  card reflowing, nothing while they rest). `animate-hiding` (default true) off: no
+  drawings are kept and a hidden child is gone at once. The filter and a layout's
+  `hides_child` (a collapsed tab group) always animate.
 - **Selection**, like `GtkFlowBox` (its rules, ported from GTK 4.22): properties
   `selection-mode` (`GtkSelectionMode`, default single) and `activate-on-single-click`
   (default true); `selected_children`, `select_child`, `unselect_child`, `select_all`,
@@ -340,6 +355,11 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   the place it left fades out its picture; `Departure::forget(&item)` opts one move out.
   Reduced motion: the row fades in, the place it left fades out; animations off: it is
   just there. Remove the item first, then insert it (as between containers).
+
+A row whose widget the app hides is not animated: a stock list view keeps the row (the
+item stays in the model and its selection; GTK lays the row out with no height, checked
+with GTK 4.22). That isn't the stock way to hide an item from a list view: a filter
+(`GtkFilterListModel`) is, and the animator already animates it as a removal.
 
 What it can't do, the benchmark against the stock list view, and whether a virtualized
 `AnimatedContainer` is still needed: [findings.md](../findings.md#findings-from-animating-a-stock-list-view-listanimator).

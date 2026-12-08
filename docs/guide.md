@@ -123,6 +123,11 @@ models, filter and sort functions, accessibility. The difference is that its chi
 animate to wherever its layout puts them. The layout is a separate object. Swapping it
 animates every child to its new place.
 
+A child that is removed or hidden (`set_visible(false)`) leaves at once for focus,
+keyboard and screen readers, while a picture of it fades and shrinks out and the others
+close the gap. Shown again, it grows back in. Set `animate-hiding` to false if hidden
+children should go at once.
+
 ```rust
 use gtk::prelude::*;
 use gtk_smth::prelude::*;

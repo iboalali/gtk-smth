@@ -21,6 +21,22 @@ bumps the patch version.
   `accept-arrivals` property (`set_accept_arrivals`, `accepts_arrivals`); `Departure::expect`
   and `Departure::forget` take a list item too. Reduced motion crossfades, animations off
   jump, as between containers.
+- `AnimatedContainer`: a child the app hides (`visible` false on the child or its item)
+  fades and shrinks out where it was drawn, like a removed child, while the others close
+  the gap; shown again mid-fade it turns around from its picture with its speed. It leaves
+  the layout, keyboard navigation and the accessibility tree at once as before; only its
+  picture animates, made from the child's last drawing, which the container now keeps
+  (GTK unmaps a hidden child at once). Mid-flight it goes on from where it was drawn;
+  hidden and removed, the picture fades all the same; hidden while dragged to a new
+  place, the drag ends with it, as on removal; reduced motion only fades, animations off
+  hide at once. New property `animate-hiding` (default true) to turn it
+  off (then no drawings are kept).
+
+### Changed
+
+- `AnimatedContainer`: focus in a child that hides moves to the next shown child (the
+  one before it when going backwards), as `GtkFlowBox` moves it from a cell that hides;
+  it went to the first child before.
 
 ### Fixed
 

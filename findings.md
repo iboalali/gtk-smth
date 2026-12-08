@@ -1909,6 +1909,40 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   frame in `gtk-smth/tests/tab_strip.rs` (`joined_tabs_never_shown_apart`, with and
   without a model).
 
+- Animate hiding a child: done (`AnimatedContainer:animate-hiding`, on by default). GTK
+  unmaps a hidden child at once (`gtk_widget_hide` runs the class handler, which unmaps,
+  before anyone hears of it, and `gtk_widget_unmap` drops its drawing), so the picture
+  has to come from before. The container keeps each child's last drawing: the item counts
+  how often GTK draws it anew (its `snapshot`), and only then does the container ask for
+  it again (`gtk_widget_snapshot_child` into a snapshot of its own, which then only wraps
+  the drawing GTK just made). The layout pass that first sees a child no longer laid out
+  makes the removal's ghost from it, where the slot was drawn and with its motion; a
+  child shown again while its ghost fades adopts the ghost (`adopt_ghost`, as an Undo
+  does), and one hidden and removed before a layout pass gets its ghost on removal. A
+  child hidden while it is dragged to a new place ends the drag, as removal does (it
+  went on with a child that wasn't there). The
+  filter and `hides_child` keep their own pictures (taken while still shown), and the
+  layout pass doesn't add a second one. The cost, `tiles-prototype SMTH_BENCH=8` in the
+  headless session, five interleaved rounds with and without (`SMTH_ANIMATE_HIDING=0`):
+  snapshot 4.33 against 4.25 ms a frame (median), every card reflowing every frame (so
+  every card is drawn anew every frame); nothing at rest.
+  Focus: GTK's window moves the focus on with Tab from a widget that hides; it went to
+  the container's first child, because the default focus handler doesn't find a hidden
+  focus child among the children to go on from. `GtkFlowBox` goes on to the next cell
+  after it, so the container does that now (`hidden_focus_like_flowbox`). `GtkFlowBox`
+  keeps an empty, focusable cell when only the content hides (the item here hides with
+  its child, as before), so the comparison is with its cell hidden.
+  At reduced motion a child still fading in when it hides carries that speed for a
+  moment, so its picture gets a little more visible before it fades (a removed one does
+  the same). `ListAnimator`: not done, on purpose. A stock list view keeps a row whose
+  widget the app hides (laid out with no height with GTK 4.22; the item stays in the
+  model, the selection and the positions); hiding an item there is a filter, which is
+  animated as a removal already. Checked in `gtk-smth/tests/widget.rs`
+  (`hiding_fades_out_and_turns_around`, `hiding_at_reduced_motion_and_off`, the filter's
+  and the collapsed group's single picture) and on every painted frame by
+  `tiles-prototype`'s `SMTH_HIDE_TOUR` (also at reduced motion, right to left, on a
+  timed curve and with Cairo).
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`
