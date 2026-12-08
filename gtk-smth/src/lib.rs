@@ -251,7 +251,7 @@ pub use pane_layout::PaneLayout;
 pub use resolve::{Resolve, SharedFallback};
 pub use shared::SharedTransition;
 pub use shared_element::{SharedBounds, SharedElement, SharedKey, SharedPicture, SharedResize};
-pub use tab_strip::{TabGroup, TabStripLayout, TabStripShortcuts};
+pub use tab_strip::{TabGroup, TabLink, TabStripLayout, TabStripShortcuts};
 pub use tile_layouts::{FeaturedLayout, FlowLayout, GridLayout, ListLayout, MasonryLayout, TileLayout};
 pub use transition_layer::TransitionLayer;
 pub use window::{SmthApplicationWindow, SmthWindow};

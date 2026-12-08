@@ -37,6 +37,25 @@
 //!   tabs after it, with a line in the group's colour under them. Collapsing a group hides
 //!   its tabs (they narrow away, leave keyboard navigation and the accessibility tree); a
 //!   tab in a group is dragged within it, a tab outside one passes a group as a whole.
+//! - **Joined tabs** ([`TabLink`], [`link_tabs`](TabStripLayout::link_tabs)): two tabs or
+//!   more joined into one unit, each still a tab of its own (close button, selection,
+//!   screen readers). They sit 1 px apart with no separator between them, under a tint
+//!   and a line in the unit's colour (the accent colour by default; stronger while one is
+//!   selected), with style classes for the app's own look (`linked`, `linked-start`,
+//!   `linked-end`, `linked-selected`). They always move as one: a drag of any of them
+//!   lifts all, keyboard moves, drag out (all of them, see
+//!   [`AnimatedContainer::drag_out_children`]), pinning and groups. A unit that comes
+//!   apart (the app or its model moved one tab alone, or put another tab inside it) is
+//!   put together again; a closed tab leaves its unit, and a unit with one tab left comes
+//!   apart (`tab-link-changed`).
+//! - **Multiple selection** (`selection-mode` multiple), as in a browser: a click selects
+//!   only that tab, Ctrl+click adds or takes away one, Shift+click selects the range from
+//!   the anchor, Ctrl+Shift+click adds it. The active tab (`active-tab`, the one the app
+//!   shows) is the one clicked last and stays distinct from the selected set (style
+//!   classes `tab-active` and `tab-selected`). Dragging a selected tab drags all the
+//!   selected tabs of its section and group (joined tabs whole): they gather beside it,
+//!   move and land as one run in their order, Escape puts each back, and a drag out
+//!   carries all of them; keyboard moves move them together.
 //! - **Drag to reorder** (the container's `reorderable`): the tab stays on the row, inside
 //!   the visible part of the strip, and takes another's place once it covers that one's
 //!   middle; with the container's `can-drag-out` a drag well off the strip (four times
@@ -50,16 +69,16 @@
 //!   Shift+Home/End move the focused tab; window-wide (`enabled-shortcuts`): Ctrl+Page
 //!   Up/Down and Ctrl+(Shift+)Tab select the previous or next tab (wrapping), Ctrl+Home/End
 //!   the first or last, Alt+1…9 and Alt+0 the first ten, Ctrl+Shift+Page Up/Down and
-//!   Ctrl+Shift+Home/End move the selected tab. As with `AdwTabView`, these are caught
-//!   before the focused widget sees them (with two tabs or more), Ctrl+Home/End in a
-//!   text entry included. Each has a flag in [`TabStripShortcuts`], as in
+//!   Ctrl+Shift+Home/End move the active tab (with its unit, or the selected tabs). As
+//!   with `AdwTabView`, these are caught before the focused widget sees them (with two
+//!   tabs or more), Ctrl+Home/End in a text entry included. Each has a flag in [`TabStripShortcuts`], as in
 //!   `AdwTabViewShortcuts`: [`remove_shortcuts`](TabStripLayout::remove_shortcuts) (or the
 //!   `enabled-shortcuts` property) turns single ones off and lets their keys through, e.g.
 //!   Ctrl+Home/End to an editor's text; `shortcuts` turns them all off or on.
-//! - **Selection** is the container's (use `browse` mode): a click selects, closing the
-//!   selected tab selects the one that takes its place (or the one before), a collapsed
-//!   group gives the selection to the next shown tab, and the selected tab is scrolled
-//!   into view (smoothly). A click on a tab only partly in view scrolls it into view
+//! - **Selection** is the container's (`browse` mode, or `multiple`, above): a click
+//!   selects, closing the active tab selects the one that takes its place (or the one
+//!   before), a collapsed group gives the selection to the next shown tab, and the active
+//!   tab is scrolled into view (smoothly). A click on a tab only partly in view scrolls it into view
 //!   first. A middle click asks to close (`close-request`); a vertical mouse wheel scrolls
 //!   sideways.
 //! - **Accessibility:** the container is a `tab-list`, tabs are `tab`s (with `selected`),
@@ -67,7 +86,8 @@
 //!   only ("tab 3 of 12" with a header among them).
 //!
 //! Separators between tabs are drawn by the layout (hidden next to the selected, hovered or
-//! dragged tab), as is the group line.
+//! dragged tab, and inside a unit of joined tabs), as are the group line and the units'
+//! tint and line.
 
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
@@ -87,6 +107,9 @@ use crate::timed::{Easing, TimedAnimation, TimedParams};
 const CHANGE_MS: f64 = 200.0;
 /// `AdwTabBox`'s timing for reordering (ms).
 const REORDER_MS: f64 = 250.0;
+
+/// The space between two tabs joined into one unit ([`TabLink`]).
+const LINK_SPACING: f64 = 1.0;
 
 /// `AdwTabBox`'s edge fades: where they start past the view's edge, and how wide they are.
 const FADE_OFFSET: f64 = 6.0;
@@ -126,6 +149,37 @@ pub(crate) mod indicator {
 
 glib::wrapper! {
     pub(crate) struct Indicator(ObjectSubclass<indicator::Indicator>)
+        @extends gtk::Widget,
+        @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// Where joined tabs take their colour from when their [`TabLink`] has none: a hidden CSS
+/// node `tablink` (style class `accent`, so libadwaita gives it the accent colour), styled
+/// with `animatedcontainer > tablink { color: ...; }`.
+pub(crate) mod link_node {
+    use super::*;
+
+    #[derive(Default)]
+    pub(crate) struct LinkNode;
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for LinkNode {
+        const NAME: &'static str = "SmthTabStripLinkNode";
+        type Type = super::LinkNode;
+        type ParentType = gtk::Widget;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_css_name("tablink");
+            klass.set_accessible_role(gtk::AccessibleRole::Presentation);
+        }
+    }
+
+    impl ObjectImpl for LinkNode {}
+    impl WidgetImpl for LinkNode {}
+}
+
+glib::wrapper! {
+    pub(crate) struct LinkNode(ObjectSubclass<link_node::LinkNode>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
@@ -180,12 +234,17 @@ pub(crate) struct Sizing {
 /// (`homogeneous`) between their minimum and `max_tab` (no cap with `expand`), or each by
 /// its natural width, shrunk towards its minimum when they don't fit (and, with `expand`,
 /// grown alike to fill). Whole pixels; the spare pixels go to the first tabs.
+#[cfg(test)]
 pub(crate) fn widths(children: &[Sizing], width: f64, p: &WidthParams) -> Vec<f64> {
+    widths_gapped(children, width, p, p.spacing * (children.len().max(1) as f64 - 1.0))
+}
+
+/// [`widths`] with `gaps` between the children in all (joined tabs sit closer).
+pub(crate) fn widths_gapped(children: &[Sizing], width: f64, p: &WidthParams, gaps: f64) -> Vec<f64> {
     let n = children.len();
     if n == 0 {
         return Vec::new();
     }
-    let gaps = p.spacing * (n as f64 - 1.0);
     let tab_min = |c: &Sizing| c.min.max(p.min_tab).floor();
     let mut out: Vec<f64> = children
         .iter()
@@ -245,15 +304,17 @@ pub(crate) struct Unit {
     pub last: usize,
 }
 
-/// Where a dragged child goes: the farthest unit on either side whose middle the dragged
-/// box (`drawn`, widened by the spacing) covers. `centres[u]` is unit `u`'s middle along
-/// the row, `None` when it isn't shown. `moving` is the dragged child's index; units are
-/// in child order and don't contain it.
-pub(crate) fn drag_target(units: &[Unit], centres: &[Option<f64>], moving: usize, drawn: Rect, spacing: f64) -> Option<usize> {
+/// Where a dragged child (or run of children) goes: the farthest unit on either side whose
+/// middle the dragged box (`drawn`, the whole run's, widened by the spacing) covers.
+/// `centres[u]` is unit `u`'s middle along the row, `None` when it isn't shown. `moving`
+/// is the first and last index of what is dragged; units are in child order and don't
+/// overlap it. The answer is the place the run's last child takes going forward, or its
+/// first child going back (for one child, its place).
+pub(crate) fn drag_target(units: &[Unit], centres: &[Option<f64>], moving: (usize, usize), drawn: Rect, spacing: f64) -> Option<usize> {
     let (lo, hi) = (drawn.x - spacing, drawn.x + drawn.w + spacing);
     let covered = |u: usize| centres[u].is_some_and(|c| c > lo && c < hi);
-    let after = (0..units.len()).filter(|&u| units[u].first > moving && covered(u)).max_by_key(|&u| units[u].first);
-    let before = (0..units.len()).filter(|&u| units[u].last < moving && covered(u)).min_by_key(|&u| units[u].first);
+    let after = (0..units.len()).filter(|&u| units[u].first > moving.1 && covered(u)).max_by_key(|&u| units[u].first);
+    let before = (0..units.len()).filter(|&u| units[u].last < moving.0 && covered(u)).min_by_key(|&u| units[u].first);
     match (after, before) {
         (Some(u), _) => Some(units[u].last),
         (None, Some(u)) => Some(units[u].first),
@@ -304,12 +365,63 @@ impl TabGroup {
     }
 }
 
+mod link {
+    use super::*;
+
+    #[derive(glib::Properties, Default)]
+    #[properties(wrapper_type = super::TabLink)]
+    pub struct TabLink {
+        /// The unit's colour: its tint and the line under it (`None`: the accent colour,
+        /// see [`TabStripLayout`](super::TabStripLayout)).
+        #[property(get, set)]
+        pub(super) color: RefCell<Option<gdk::RGBA>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for TabLink {
+        const NAME: &'static str = "SmthTabLink";
+        type Type = super::TabLink;
+    }
+
+    #[glib::derived_properties]
+    impl ObjectImpl for TabLink {}
+}
+
+glib::wrapper! {
+    /// Tabs of a [`TabStripLayout`] joined into one unit (two web pages side by side,
+    /// say): each stays a tab of its own (its close button, its selection, its place for
+    /// screen readers), but they sit together, are drawn joined and always move as one:
+    /// dragged (any of them lifts all), moved with the keyboard, dragged out
+    /// ([`AnimatedContainer::drag_out_children`]), pinned and put in a group together.
+    /// Join tabs with [`TabStripLayout::link_tabs`] or
+    /// [`TabStripLayout::set_tab_link`]; a tab leaves when it is closed or unjoined, and a
+    /// unit with one tab left comes apart (`tab-link-changed`). There is no limit on how
+    /// many tabs a unit has; an app keeps its own. Changing `color` updates every strip
+    /// showing the unit.
+    pub struct TabLink(ObjectSubclass<link::TabLink>);
+}
+
+impl Default for TabLink {
+    fn default() -> Self {
+        glib::Object::new()
+    }
+}
+
+impl TabLink {
+    /// A unit drawn in the accent colour.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// What the layout knows about one child.
 #[derive(Clone, Default)]
 struct TabInfo {
     pinned: bool,
     group: Option<TabGroup>,
     header_of: Option<TabGroup>,
+    /// The unit of joined tabs it is in.
+    link: Option<TabLink>,
     /// What the tab shows in its middle (icon and title), for the attention mark's width.
     content: Option<glib::WeakRef<gtk::Widget>>,
 }
@@ -534,6 +646,16 @@ mod imp {
 
         infos: RefCell<Vec<(glib::WeakRef<AnimatedContainerItem>, TabInfo)>>,
         groups: RefCell<Vec<(TabGroup, Vec<glib::SignalHandlerId>)>>,
+        /// The units of joined tabs shown, and their `color` handlers.
+        links: RefCell<Vec<(TabLink, glib::SignalHandlerId)>>,
+        /// The order when every unit was last whole: what a repair goes back to.
+        pub(super) link_order: RefCell<Vec<glib::WeakRef<AnimatedContainerItem>>>,
+        /// A check of the units is queued (after the layout pass that noticed a change).
+        links_queued: Cell<bool>,
+        /// Where Shift+click extends the selection from (multiple selection).
+        anchor: RefCell<Option<glib::WeakRef<AnimatedContainerItem>>>,
+        /// The node joined tabs take their colour from (an overlay).
+        link_node: RefCell<Option<LinkNode>>,
         /// An item with an info was freed: its info (and the groups only it used) is let
         /// go when idle.
         prune_queued: Cell<bool>,
@@ -544,7 +666,12 @@ mod imp {
         frozen: RefCell<Option<Frozen>>,
         pub(super) pointer_inside: Cell<bool>,
         hovered: RefCell<Option<glib::WeakRef<AnimatedContainerItem>>>,
-        /// The selected tab and its index, to pass the selection on when it goes.
+        /// The active tab: the one the app shows. In browse (or single) mode the selected
+        /// tab; with `selection-mode` multiple, the one clicked last, as in a browser
+        /// (always one of the selected tabs, which the others join with Ctrl or Shift).
+        /// Read-only for `.ui` files: set it with
+        /// [`set_active_tab`](super::TabStripLayout::set_active_tab).
+        #[property(name = "active-tab", get = Self::active_tab, type = Option<AnimatedContainerItem>)]
         selected: RefCell<Option<(glib::WeakRef<AnimatedContainerItem>, usize)>>,
         /// Scroll the selected tab into view after the next allocation.
         pending_scroll: Cell<bool>,
@@ -581,6 +708,11 @@ mod imp {
                 resize_frozen: Cell::new(false),
                 infos: RefCell::default(),
                 groups: RefCell::default(),
+                links: RefCell::default(),
+                link_order: RefCell::default(),
+                links_queued: Cell::new(false),
+                anchor: RefCell::default(),
+                link_node: RefCell::default(),
                 prune_queued: Cell::new(false),
                 last: RefCell::default(),
                 last_width: Cell::new(0),
@@ -617,6 +749,9 @@ mod imp {
                 vec![
                     // A middle click on a tab: the app closes it (or not).
                     glib::subclass::Signal::builder("close-request").param_types([AnimatedContainerItem::static_type()]).run_last().build(),
+                    // A tab joined a unit or left it (unjoined, or the last one left when
+                    // the others closed).
+                    glib::subclass::Signal::builder("tab-link-changed").param_types([AnimatedContainerItem::static_type()]).run_last().build(),
                 ]
             })
         }
@@ -627,6 +762,9 @@ mod imp {
                 for h in handlers {
                     group.disconnect(h);
                 }
+            }
+            for (link, handler) in self.links.take() {
+                link.disconnect(handler);
             }
         }
     }
@@ -755,6 +893,7 @@ mod imp {
         /// dropped), and a tab put back as the same item is followed again.
         pub(super) fn sync_groups(&self) {
             let mut used: Vec<TabGroup> = Vec::new();
+            let mut used_links: Vec<TabLink> = Vec::new();
             {
                 let mut infos = self.infos.borrow_mut();
                 infos.retain(|(w, _)| w.upgrade().is_some());
@@ -767,7 +906,24 @@ mod imp {
                             used.push(g.clone());
                         }
                     }
+                    if let Some(l) = &info.link
+                        && !used_links.contains(l)
+                    {
+                        used_links.push(l.clone());
+                    }
                 }
+            }
+            let gone_links: Vec<(TabLink, glib::SignalHandlerId)> = {
+                let mut links = self.links.borrow_mut();
+                let (keep, gone) = std::mem::take(&mut *links).into_iter().partition(|(l, _)| used_links.contains(l));
+                *links = keep;
+                gone
+            };
+            for (link, handler) in gone_links {
+                link.disconnect(handler);
+            }
+            for link in &used_links {
+                self.watch_link(link);
             }
             let gone: Vec<(TabGroup, Vec<glib::SignalHandlerId>)> = {
                 let mut groups = self.groups.borrow_mut();
@@ -804,6 +960,20 @@ mod imp {
             self.groups.borrow_mut().push((group.clone(), vec![collapsed, color]));
         }
 
+        /// Follow `color` of a unit the layout shows.
+        pub(super) fn watch_link(&self, link: &TabLink) {
+            if self.links.borrow().iter().any(|(l, _)| l == link) {
+                return;
+            }
+            let weak = self.obj().downgrade();
+            let handler = link.connect_color_notify(move |_| {
+                if let Some(container) = weak.upgrade().and_then(|l| l.container()) {
+                    container.queue_draw();
+                }
+            });
+            self.links.borrow_mut().push((link.clone(), handler));
+        }
+
         fn group_collapsed(&self, group: &TabGroup) {
             let obj = self.obj();
             let Some(container) = obj.container() else { return };
@@ -814,8 +984,18 @@ mod imp {
                 }
             }
             // A collapsing group gives the selection to the next shown tab.
-            let selected = container.selected_children().into_iter().next();
+            let selected = self.active_tab();
             obj.layout_changed();
+            if group.collapsed() {
+                // Selected tabs it hides leave the selection.
+                let hidden: Vec<AnimatedContainerItem> = container.selected_children().into_iter().filter(|i| self.info(i).group.as_ref() == Some(group)).collect();
+                if !hidden.is_empty() && container.selection_mode() == gtk::SelectionMode::Multiple {
+                    let rest: Vec<AnimatedContainerItem> = container.selected_children().into_iter().filter(|i| !hidden.contains(i)).collect();
+                    if !rest.is_empty() {
+                        container.set_selection(&rest, None);
+                    }
+                }
+            }
             if let Some(selected) = selected
                 && group.collapsed()
                 && self.info(&selected).group.as_ref() == Some(group)
@@ -824,7 +1004,7 @@ mod imp {
                 let from = items.iter().position(|i| i == &selected).unwrap_or(0);
                 let next = items[from..].iter().chain(items[..from].iter().rev()).find(|i| self.selectable_tab(i)).cloned();
                 if let Some(next) = next {
-                    container.select_child(&next);
+                    self.activate(&container, &next);
                 }
             }
         }
@@ -861,6 +1041,7 @@ mod imp {
             if opened || closed {
                 self.sync_groups();
             }
+            self.queue_link_check();
             let frozen_now = self.frozen.borrow().is_some();
             if frozen_now && opened && !last.is_empty() {
                 drop(last);
@@ -873,6 +1054,116 @@ mod imp {
                 self.frozen.replace(Some(Frozen { widths, total: self.last_width.get() }));
                 self.set_resize_frozen(true);
             }
+        }
+
+        /// After a layout pass that saw the order or the children change: check the units
+        /// of joined tabs once it is over (see `check_links`).
+        fn queue_link_check(&self) {
+            let Some(container) = self.obj().container() else { return };
+            let items = container.layout_children_items();
+            // The active tab's place, to pass the selection on from there.
+            if let Some((weak, index)) = self.selected.borrow_mut().as_mut()
+                && let Some(n) = weak.upgrade().and_then(|a| items.iter().position(|i| i == &a))
+            {
+                *index = n;
+            }
+            let same = {
+                let order = self.link_order.borrow();
+                order.len() == items.len() && order.iter().zip(&items).all(|(w, i)| w.upgrade().as_ref() == Some(i))
+            };
+            let any = !self.links.borrow().is_empty() || items.iter().any(|i| self.info(i).link.is_some());
+            if same || (!any && self.link_order.borrow().is_empty()) || self.links_queued.replace(true) {
+                return;
+            }
+            let weak = self.obj().downgrade();
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                if let Some(layout) = weak.upgrade() {
+                    layout.imp().links_queued.set(false);
+                    layout.imp().check_links();
+                }
+                glib::ControlFlow::Break
+            });
+        }
+
+        /// Keep the units of joined tabs whole: tabs that left the strip leave their unit,
+        /// a unit with one tab left comes apart, and one that came apart (a tab of it moved
+        /// alone, or another tab moved or opened inside it, by the app or its model) is put
+        /// together again: the rest gathers beside the tab that moved, in the unit's order,
+        /// and a tab that landed inside goes after it. Moves go through `reorder`.
+        pub(super) fn check_links(&self) {
+            let obj = self.obj();
+            let Some(container) = obj.container() else { return };
+            // Not while tabs are dragged: the drag keeps its run together.
+            if container.dragged_child().is_some() {
+                return;
+            }
+            // Gone: out of the unit.
+            {
+                let mut infos = self.infos.borrow_mut();
+                for (w, info) in infos.iter_mut() {
+                    if info.link.is_some() && w.upgrade().is_none_or(|i| i.parent().as_ref() != Some(container.upcast_ref())) {
+                        info.link = None;
+                    }
+                }
+            }
+            let items = container.layout_children_items();
+            // One left: the unit comes apart.
+            let mut alone: Vec<AnimatedContainerItem> = Vec::new();
+            for item in &items {
+                if let Some(link) = self.info(item).link
+                    && items.iter().filter(|i| self.info(i).link.as_ref() == Some(&link)).count() == 1
+                {
+                    alone.push(item.clone());
+                }
+            }
+            for item in &alone {
+                self.update_info(item, |info| info.link = None);
+            }
+            let current: Vec<(AnimatedContainerItem, Option<TabLink>)> = items.iter().map(|i| (i.clone(), self.info(i).link)).collect();
+            let previous: Vec<AnimatedContainerItem> = self.link_order.borrow().iter().filter_map(|w| w.upgrade()).collect();
+            let target = crate::runs::repaired(&current, &previous);
+            if target != items {
+                let moving: Vec<AnimatedContainerItem> = target.iter().enumerate().filter(|(n, t)| items.get(*n) != Some(*t)).map(|(_, t)| t.clone()).collect();
+                let moving: Vec<AnimatedContainerItem> = items.iter().filter(|i| self.info(i).link.is_some() || moving.contains(i)).cloned().collect();
+                self.move_items(&container, &target, &moving);
+            }
+            let order = container.layout_children_items();
+            self.link_order.replace(order.iter().map(|i| i.downgrade()).collect());
+            self.update_classes(&container);
+            self.sync_groups();
+            for item in &alone {
+                obj.emit_by_name::<()>("tab-link-changed", &[item]);
+            }
+            container.queue_draw();
+        }
+
+        /// Put the children in `target`'s order, moving those in `moving`, through
+        /// `reorder` (so a bound model follows).
+        pub(super) fn move_items(&self, container: &AnimatedContainer, target: &[AnimatedContainerItem], moving: &[AnimatedContainerItem]) {
+            for (item, to) in crate::runs::plan_moves(&container.layout_children_items(), target, moving) {
+                container.request_reorder(&item, to as u32);
+            }
+        }
+
+        /// The tabs of `item`'s unit in order (just `item` outside one).
+        pub(super) fn unit_of(&self, container: &AnimatedContainer, item: &AnimatedContainerItem) -> Vec<AnimatedContainerItem> {
+            match self.info(item).link {
+                Some(link) => container.layout_children_items().into_iter().filter(|i| self.info(i).link.as_ref() == Some(&link)).collect(),
+                None => vec![item.clone()],
+            }
+        }
+
+        /// The gap before each child: joined tabs sit closer.
+        fn gaps(&self, children: &LayoutChildren) -> Vec<f64> {
+            let sp = self.spacing.get() as f64;
+            let links: Vec<Option<TabLink>> = (0..children.len()).map(|k| self.info(children.item(k)).link).collect();
+            (0..children.len())
+                .map(|k| match k {
+                    0 => 0.0,
+                    _ if links[k].is_some() && links[k] == links[k - 1] => LINK_SPACING.min(sp),
+                    _ => sp,
+                })
+                .collect()
         }
 
         fn set_resize_frozen(&self, frozen: bool) {
@@ -910,11 +1201,45 @@ mod imp {
                 .collect()
         }
 
-        /// The groups and tabs another tab passes as a whole, in `moving`'s section (and
-        /// group): indices into `items`.
-        fn units(&self, items: &[AnimatedContainerItem], moving: usize) -> Vec<Unit> {
-            let info = self.info(&items[moving]);
+        /// The groups, joined tabs and tabs a moving tab (or run, `moving`: its first and
+        /// last index) passes as a whole, in its section (and group): indices into
+        /// `items`.
+        fn units(&self, items: &[AnimatedContainerItem], moving: (usize, usize)) -> Vec<Unit> {
+            let info = self.info(&items[moving.0]);
             let kinds: Vec<(Kind, TabInfo)> = items.iter().map(|i| (self.kind(i), self.info(i))).collect();
+            let overlaps = |u: &Unit| u.first <= moving.1 && u.last >= moving.0;
+            // Joined tabs side by side are one unit.
+            let joined_end = |k: usize| {
+                let mut last = k;
+                if let Some(link) = kinds[k].1.link.as_ref().filter(|_| kinds[k].0 != Kind::Header) {
+                    while last + 1 < items.len() && kinds[last + 1].1.link.as_ref() == Some(link) && kinds[last + 1].0 != Kind::Header {
+                        last += 1;
+                    }
+                }
+                last
+            };
+            // A tab in a group with a header moves among its group's tabs only.
+            if !info.pinned
+                && let Some(group) = info.group.as_ref()
+                && items.iter().any(|i| self.info(i).header_of.as_ref() == Some(group))
+            {
+                let in_group = |n: usize| kinds[n].0 == Kind::Tab && kinds[n].1.group.as_ref() == Some(group);
+                let mut members = Vec::new();
+                let mut k = 0;
+                while k < items.len() {
+                    if !in_group(k) {
+                        k += 1;
+                        continue;
+                    }
+                    let last = joined_end(k);
+                    let unit = Unit { first: k, last };
+                    k = last + 1;
+                    if !overlaps(&unit) {
+                        members.push(unit);
+                    }
+                }
+                return members;
+            }
             let mut units = Vec::new();
             let mut k = 0;
             while k < items.len() {
@@ -925,6 +1250,8 @@ mod imp {
                     while last + 1 < items.len() && kinds[last + 1].0 == Kind::Tab && kinds[last + 1].1.group == group {
                         last += 1;
                     }
+                } else {
+                    last = joined_end(k);
                 }
                 let unit = Unit { first: k, last };
                 k = last + 1;
@@ -933,23 +1260,71 @@ mod imp {
                     (true, _) | (false, Kind::Pinned) => false,
                     (false, _) => true,
                 };
-                if !same_section || (unit.first..=unit.last).contains(&moving) {
+                if !same_section || overlaps(&unit) {
                     continue;
                 }
                 units.push(unit);
             }
-            // A tab in a group with a header moves among its group's tabs only.
-            if !info.pinned
-                && let Some(group) = info.group.as_ref()
-                && items.iter().any(|i| self.info(i).header_of.as_ref() == Some(group))
-            {
-                let members: Vec<Unit> = (0..items.len())
-                    .filter(|&n| n != moving && kinds[n].0 == Kind::Tab && kinds[n].1.group.as_ref() == Some(group))
-                    .map(|n| Unit { first: n, last: n })
-                    .collect();
-                return members;
-            }
             units
+        }
+
+        /// What moves with `cx.moving` (see `drag_companions`): its first and last index,
+        /// and its box along the row from the moving tab's (`offset`: how far the run starts
+        /// before it; `width`: the run's width).
+        fn run_extent(&self, cx: &ReorderContext) -> ((usize, usize), f64, f64) {
+            let run = self.companions(cx);
+            let slot = cx.rects[cx.moving].unwrap_or_default();
+            if run.is_empty() {
+                return ((cx.moving, cx.moving), 0.0, slot.w);
+            }
+            let rects: Vec<Rect> = run.iter().filter_map(|&n| cx.rects[n]).collect();
+            let lo = rects.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
+            let hi = rects.iter().map(|r| r.x + r.w).fold(f64::NEG_INFINITY, f64::max);
+            let range = (run[0], run[run.len() - 1]);
+            if lo > hi { (range, 0.0, slot.w) } else { (range, slot.x - lo, hi - lo) }
+        }
+
+        /// The tabs that move with `cx.moving`: its joined tabs, and with multiple
+        /// selection, when it is selected, the other selected tabs (and theirs) in its
+        /// section and group, as a browser drags its selected tabs. Indices, in order;
+        /// empty when it moves alone.
+        pub(super) fn companions(&self, cx: &ReorderContext) -> Vec<usize> {
+            let items = cx.items;
+            let lead = &items[cx.moving];
+            let info = self.info(lead);
+            if info.header_of.is_some() {
+                return Vec::new();
+            }
+            // A drag under way keeps the run it started with (or was dropped in with).
+            if let Some(container) = self.obj().container() {
+                let dragged = container.dragged_children();
+                if dragged.len() > 1 && container.dragged_child().as_ref() == Some(lead) {
+                    let mut run: Vec<usize> = dragged.iter().filter_map(|d| items.iter().position(|i| i == d)).collect();
+                    run.sort_unstable();
+                    return run;
+                }
+            }
+            let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
+            let mut set = vec![cx.moving];
+            let unit_of = |n: usize| -> Vec<usize> {
+                match infos[n].link.as_ref() {
+                    Some(link) => (0..items.len()).filter(|&m| infos[m].link.as_ref() == Some(link) && infos[m].header_of.is_none()).collect(),
+                    None => vec![n],
+                }
+            };
+            set.extend(unit_of(cx.moving));
+            let multiple = self.obj().container().is_some_and(|c| c.selection_mode() == gtk::SelectionMode::Multiple);
+            if multiple && lead.is_selected() {
+                for n in 0..items.len() {
+                    let i = &infos[n];
+                    if items[n].is_selected() && i.header_of.is_none() && i.pinned == info.pinned && i.group == info.group && !items[n].is_hidden_by_layout() {
+                        set.extend(unit_of(n));
+                    }
+                }
+            }
+            set.sort_unstable();
+            set.dedup();
+            if set.len() < 2 { Vec::new() } else { set }
         }
 
         /// The middle of each unit's shown part along the row.
@@ -1175,6 +1550,21 @@ mod imp {
             }
             self.indicators.replace(Some(indicators));
             self.indicators_wanted.set((false, false));
+            // Where joined tabs take their colour from.
+            let node: LinkNode = glib::Object::builder().property("visible", false).property("can-target", false).property("css-classes", ["accent"].to_value()).build();
+            container.add_overlay(&node);
+            self.link_node.replace(Some(node));
+
+            // A browser's multiple selection (with `selection-mode` multiple): a press on a
+            // tab that isn't selected selects only it at once (so a drag takes it alone),
+            // a click selects only it, Ctrl toggles, Shift selects from the anchor,
+            // Ctrl+Shift adds that range; the tab clicked becomes the active one.
+            let hook_weak = weak.clone();
+            container.set_click_hook(Some(std::rc::Rc::new(move |item: &AnimatedContainerItem, press: bool, ctrl: bool, shift: bool| {
+                let Some(layout) = hook_weak.upgrade() else { return false };
+                let Some(container) = layout.container() else { return false };
+                layout.imp().click(&container, item, press, ctrl, shift)
+            })));
 
             // The selection: pass it on when the selected tab goes, scroll to it.
             let handler = container.connect_selected_children_changed(glib::clone!(#[strong] weak, move |container| {
@@ -1206,15 +1596,24 @@ mod imp {
             self.pointer_inside.set(false);
             self.hovered.take();
             self.selected.take();
+            self.anchor.take();
             for i in self.indicators.take().into_iter().flatten() {
                 container.remove_overlay(&i);
             }
+            if let Some(node) = self.link_node.take() {
+                container.remove_overlay(&node);
+            }
+            container.set_click_hook(None);
             self.attention.take();
         }
 
         fn dragged_out(&self, container: &AnimatedContainer, item: &AnimatedContainerItem) {
             self.pointer_inside.set(true);
-            let half = (item.measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
+            let mut run = container.drag_out_children();
+            if run.is_empty() {
+                run.push(item.clone());
+            }
+            let half = (run.iter().map(|i| i.measure(gtk::Orientation::Horizontal, -1).1).sum::<i32>() / 2) as f64;
             if let Some((_, adjustment)) = horizontal_view(container) {
                 container.animate_scroll_by(&adjustment, -half);
             }
@@ -1296,25 +1695,157 @@ mod imp {
         }
 
         fn remember_selected(&self, container: &AnimatedContainer) {
+            let active = match container.selection_mode() {
+                gtk::SelectionMode::Multiple => self.active_tab().filter(|a| a.is_selected()).or_else(|| self.selected_tabs(container).into_iter().next()),
+                _ => self.selected_tabs(container).into_iter().next(),
+            };
+            self.set_active(container, active.as_ref());
+        }
+
+        /// The active tab (see the `active-tab` property), if it is still in the strip.
+        pub(super) fn active_tab(&self) -> Option<AnimatedContainerItem> {
+            let container = self.obj().container()?;
+            self.selected.borrow().as_ref()?.0.upgrade().filter(|i| i.parent().as_ref() == Some(container.upcast_ref()))
+        }
+
+        fn set_active(&self, container: &AnimatedContainer, active: Option<&AnimatedContainerItem>) {
             let items = container.layout_children_items();
-            let selected = container.selected_children().into_iter().next();
-            self.selected.replace(selected.and_then(|s| items.iter().position(|i| i == &s).map(|n| (s.downgrade(), n))));
+            let old = self.selected.borrow().as_ref().and_then(|(w, _)| w.upgrade());
+            self.selected.replace(active.and_then(|a| items.iter().position(|i| i == a).map(|n| (a.downgrade(), n))));
+            self.update_classes(container);
+            if old.as_ref() != active {
+                // Not from inside a layout pass.
+                let obj = self.obj().clone();
+                glib::idle_add_local_once(move || obj.notify_active_tab());
+            }
+        }
+
+        /// The selected tabs, in order (not group headers).
+        pub(super) fn selected_tabs(&self, container: &AnimatedContainer) -> Vec<AnimatedContainerItem> {
+            container.layout_children_items().into_iter().filter(|i| i.is_selected() && self.info(i).header_of.is_none()).collect()
+        }
+
+        /// Make `tab` the active tab: with multiple selection the only selected one (as a
+        /// browser does when it switches tabs), otherwise selected.
+        pub(super) fn activate(&self, container: &AnimatedContainer, tab: &AnimatedContainerItem) {
+            if container.selection_mode() == gtk::SelectionMode::Multiple {
+                self.anchor.replace(Some(tab.downgrade()));
+                self.set_active(container, Some(tab));
+                container.set_selection(std::slice::from_ref(tab), Some(tab));
+            } else {
+                container.select_child(tab);
+            }
+        }
+
+        /// A press or a click on `item` with multiple selection, by a browser's rules
+        /// (its tab strip's selection model: an active tab, a selected set, an anchor).
+        /// True from a click: done.
+        fn click(&self, container: &AnimatedContainer, item: &AnimatedContainerItem, press: bool, ctrl: bool, shift: bool) -> bool {
+            if container.selection_mode() != gtk::SelectionMode::Multiple || !self.selectable_tab(item) {
+                return false;
+            }
+            if press {
+                // A tab that isn't selected is selected alone at once, so a drag from it
+                // takes only it.
+                if !ctrl && !shift && !item.is_selected() {
+                    self.activate(container, item);
+                }
+                return false;
+            }
+            let tabs = self.tabs(container);
+            let anchor = self.anchor.borrow().as_ref().and_then(|w| w.upgrade()).filter(|a| tabs.contains(a)).or_else(|| self.active_tab()).unwrap_or_else(|| item.clone());
+            let range = || -> Vec<AnimatedContainerItem> {
+                let (a, b) = (tabs.iter().position(|t| t == &anchor), tabs.iter().position(|t| t == item));
+                match (a, b) {
+                    (Some(a), Some(b)) => tabs[a.min(b)..=a.max(b)].to_vec(),
+                    _ => vec![item.clone()],
+                }
+            };
+            let mut selected = self.selected_tabs(container);
+            let (active, anchor) = match (ctrl, shift) {
+                (true, true) => {
+                    for t in range() {
+                        if !selected.contains(&t) {
+                            selected.push(t);
+                        }
+                    }
+                    (item.clone(), anchor)
+                }
+                (false, true) => {
+                    selected = range();
+                    (item.clone(), anchor)
+                }
+                (true, false) if item.is_selected() => {
+                    // The last selected tab stays.
+                    if selected.len() <= 1 {
+                        return true;
+                    }
+                    selected.retain(|t| t != item);
+                    let active = self.active_tab().filter(|a| a != item && selected.contains(a)).unwrap_or_else(|| selected[0].clone());
+                    (active, item.clone())
+                }
+                (true, false) => {
+                    selected.push(item.clone());
+                    (item.clone(), item.clone())
+                }
+                (false, false) => {
+                    selected = vec![item.clone()];
+                    (item.clone(), item.clone())
+                }
+            };
+            self.anchor.replace(Some(anchor.downgrade()));
+            self.set_active(container, Some(&active));
+            container.set_selection(&selected, Some(&anchor));
+            true
+        }
+
+        /// The style classes that follow the selection and the units: `tab-active` on the
+        /// active tab, `tab-selected` on the other selected tabs, and on joined tabs
+        /// `linked`, `linked-start` / `linked-end` on a unit's first and last tab (in
+        /// order: on the right in right to left) and `linked-selected` on every tab of a
+        /// unit with a selected tab.
+        pub(super) fn update_classes(&self, container: &AnimatedContainer) {
+            let items = container.layout_children_items();
+            let active = self.selected.borrow().as_ref().and_then(|(w, _)| w.upgrade());
+            let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
+            let toggle = |item: &AnimatedContainerItem, class: &str, on: bool| {
+                if item.has_css_class(class) != on {
+                    if on {
+                        item.add_css_class(class);
+                    } else {
+                        item.remove_css_class(class);
+                    }
+                }
+            };
+            for (n, item) in items.iter().enumerate() {
+                let is_active = active.as_ref() == Some(item);
+                toggle(item, "tab-active", is_active);
+                toggle(item, "tab-selected", item.is_selected() && !is_active);
+                let link = infos[n].link.as_ref();
+                let members: Vec<usize> = link.map(|l| (0..items.len()).filter(|&m| infos[m].link.as_ref() == Some(l)).collect()).unwrap_or_default();
+                toggle(item, "linked", link.is_some());
+                toggle(item, "linked-start", members.first() == Some(&n));
+                toggle(item, "linked-end", members.last() == Some(&n));
+                toggle(item, "linked-selected", members.iter().any(|&m| items[m].is_selected()));
+            }
         }
 
         fn selection_changed(&self, container: &AnimatedContainer) {
             let before = self.selected.borrow().clone();
-            if container.selected_children().is_empty()
+            let multiple = container.selection_mode() == gtk::SelectionMode::Multiple;
+            if (container.selected_children().is_empty() || multiple)
                 && let Some((weak, index)) = before
                 && weak.upgrade().is_none_or(|i| i.parent().as_ref() != Some(container.upcast_ref()))
                 && container.selection_mode() != gtk::SelectionMode::None
             {
-                // The selected tab was closed: the one that takes its place, or the one
-                // before it, is selected (as `AdwTabView` does without a parent tab).
+                // The active tab was closed: the one that takes its place, or the one
+                // before it, is selected (as `AdwTabView` does without a parent tab, and
+                // a browser, which selects it alone).
                 let items = container.layout_children_items();
                 let index = index.min(items.len());
                 let next = items[index..].iter().chain(items[..index].iter().rev()).find(|i| self.selectable_tab(i)).cloned();
                 if let Some(next) = next {
-                    container.select_child(&next);
+                    self.activate(container, &next);
                     return;
                 }
             }
@@ -1334,9 +1865,9 @@ mod imp {
             if tabs.len() <= 1 {
                 return glib::Propagation::Proceed;
             }
-            let current = container.selected_children().into_iter().next().and_then(|s| tabs.iter().position(|t| t == &s));
+            let current = self.active_tab().and_then(|s| tabs.iter().position(|t| t == &s));
             let select = |n: usize| {
-                container.select_child(&tabs[n]);
+                self.activate(container, &tabs[n]);
                 glib::Propagation::Stop
             };
             let last = tabs.len() - 1;
@@ -1385,7 +1916,7 @@ mod imp {
                 gtk::Orientation::Horizontal => {
                     let p = self.params();
                     let sizings = self.sizings(children);
-                    let gaps = p.spacing * (n as f64 - 1.0);
+                    let gaps: f64 = self.gaps(children).iter().sum();
                     let min: f64 = sizings
                         .iter()
                         .map(|s| match (s.kind, s.held) {
@@ -1423,13 +1954,16 @@ mod imp {
             self.sync(children);
             let p = self.params();
             let sizings = self.sizings(children);
-            let ws = widths(&sizings, width as f64, &p);
+            let gaps = self.gaps(children);
+            let ws = widths_gapped(&sizings, width as f64, &p, gaps.iter().sum());
             let mut x = 0.0;
             let rects: Vec<Rect> = ws
                 .iter()
-                .map(|&w| {
+                .zip(&gaps)
+                .map(|(&w, &gap)| {
+                    x += gap;
                     let r = Rect::new(x, 0.0, w, height as f64);
-                    x += w + p.spacing;
+                    x += w;
                     r
                 })
                 .collect();
@@ -1466,7 +2000,7 @@ mod imp {
                 });
             }
             if self.pending_scroll.take()
-                && let Some(selected) = children.container().selected_children().into_iter().next()
+                && let Some(selected) = self.active_tab()
             {
                 // After this pass, at the strip's new width.
                 let weak = children.container().downgrade();
@@ -1580,27 +2114,31 @@ mod imp {
                 return DragPosition::Out;
             }
             // On the row, inside the visible part (out from under the pinned tabs, unless it
-            // is one) and inside its section (or group).
+            // is one) and inside its section (or group): the whole run it drags.
+            let (_, offset, width) = self.run_extent(cx);
             let area = if info.pinned { cx.visible } else { cx.scroll_area };
             let mut lo = area.x + sp;
-            let mut hi = area.x + area.w - slot.w - sp;
+            let mut hi = area.x + area.w - width - sp;
             if let Some((s_lo, s_hi)) = self.section_extent(cx) {
                 lo = lo.max(s_lo);
-                hi = hi.min(s_hi - slot.w);
+                hi = hi.min(s_hi - width);
             }
-            let x = if hi >= lo { drawn.x.clamp(lo, hi) } else { drawn.x };
-            DragPosition::At(x, slot.y)
+            let start = drawn.x - offset;
+            let x = if hi >= lo { start.clamp(lo, hi) } else { start };
+            DragPosition::At(x + offset, slot.y)
         }
 
         fn reorder_target(&self, cx: &ReorderContext) -> Option<usize> {
             if self.info(&cx.items[cx.moving]).header_of.is_some() {
                 return None;
             }
-            let units = self.units(cx.items, cx.moving);
+            let (run, offset, width) = self.run_extent(cx);
+            let units = self.units(cx.items, run);
             match cx.kind {
                 ReorderKind::Drag { drawn, .. } => {
                     let centres = Self::centres(&units, cx.rects);
-                    drag_target(&units, &centres, cx.moving, drawn, self.spacing.get() as f64).or(Some(cx.moving))
+                    let drawn = Rect { x: drawn.x - offset, w: width, ..drawn };
+                    drag_target(&units, &centres, run, drawn, self.spacing.get() as f64).or(Some(cx.moving))
                 }
                 ReorderKind::Step { step, .. } => {
                     // Left / Right are screen sides; Page Up / Down the order.
@@ -1613,15 +2151,19 @@ mod imp {
                     };
                     let to_end = matches!(step, Navigation::Start | Navigation::End);
                     let unit = if forward {
-                        let after = units.iter().filter(|u| u.first > cx.moving);
+                        let after = units.iter().filter(|u| u.first > run.1);
                         if to_end { after.max_by_key(|u| u.first) } else { after.min_by_key(|u| u.first) }
                     } else {
-                        let before = units.iter().filter(|u| u.last < cx.moving);
+                        let before = units.iter().filter(|u| u.last < run.0);
                         if to_end { before.min_by_key(|u| u.first) } else { before.max_by_key(|u| u.first) }
                     }?;
                     Some(if forward { unit.last } else { unit.first })
                 }
             }
+        }
+
+        fn drag_companions(&self, cx: &ReorderContext) -> Vec<usize> {
+            self.companions(cx)
         }
 
         fn children_mask(&self, cx: &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)> {
@@ -1688,9 +2230,14 @@ mod imp {
                 .collect();
             let mut order: Vec<usize> = (0..cx.len()).filter(|&k| drawn[k].is_some()).collect();
             order.sort_by(|&a, &b| drawn[a].map(|r| r.x).unwrap_or_default().total_cmp(&drawn[b].map(|r| r.x).unwrap_or_default()));
+            let links: Vec<Option<TabLink>> = (0..cx.len()).map(|k| self.info(cx.item(k)).link).collect();
             for pair in order.windows(2) {
                 let (a, b) = (pair[0], pair[1]);
                 if quiet(cx.item(a)) || quiet(cx.item(b)) {
+                    continue;
+                }
+                // None inside a unit of joined tabs.
+                if links[a].is_some() && links[a] == links[b] {
                     continue;
                 }
                 let (Some(ra), Some(rb)) = (drawn[a], drawn[b]) else { continue };
@@ -1698,6 +2245,40 @@ mod imp {
                 let h = ra.h.min(rb.h) * 0.5;
                 let y = ra.y + (ra.h - h) / 2.0;
                 snapshot.append_color(&separator, &graphene::Rect::new(x as f32, y as f32, 1.0, h as f32));
+            }
+            // Joined tabs: a tint behind each unit (stronger while one of its tabs is
+            // selected) and a line along its bottom, in the unit's colour, where its tabs
+            // are drawn now (dragged too).
+            let accent = self.link_node.borrow().as_ref().map(|n| n.color());
+            let mut done: Vec<TabLink> = Vec::new();
+            for k in 0..cx.len() {
+                let Some(link) = links[k].clone() else { continue };
+                if done.contains(&link) {
+                    continue;
+                }
+                done.push(link.clone());
+                let members: Vec<usize> = (0..cx.len()).filter(|&m| links[m].as_ref() == Some(&link)).collect();
+                let rects: Vec<Rect> = members.iter().filter_map(|&m| drawn[m]).collect();
+                if rects.len() < 2 {
+                    continue;
+                }
+                let Some(rgba) = link.color().or(accent) else { continue };
+                let lo = rects.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
+                let hi = rects.iter().map(|r| r.x + r.w).fold(f64::NEG_INFINITY, f64::max);
+                let (y, h) = (rects.iter().map(|r| r.y).fold(f64::INFINITY, f64::min), rects.iter().map(|r| r.h).fold(0.0, f64::max));
+                let selected = members.iter().any(|&m| cx.item(m).is_selected());
+                let tint = gdk::RGBA::new(rgba.red(), rgba.green(), rgba.blue(), rgba.alpha() * if selected { 0.18 } else { 0.08 });
+                let bounds = graphene::Rect::new(lo as f32, y as f32, (hi - lo) as f32, h as f32);
+                let radius = (h / 4.0).min(8.0) as f32;
+                snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(bounds, radius));
+                snapshot.append_color(&tint, &bounds);
+                snapshot.pop();
+                let thickness = 2.0_f32;
+                let inset = (radius as f64).max(4.0);
+                let line = graphene::Rect::new((lo + inset) as f32, (y + h) as f32 - thickness - 1.0, (hi - lo - 2.0 * inset).max(0.0) as f32, thickness);
+                snapshot.push_rounded_clip(&gsk::RoundedRect::from_rect(line, thickness / 2.0));
+                snapshot.append_color(&rgba, &line);
+                snapshot.pop();
             }
             // Each group's line, under its header and shown tabs (groups scroll: not under
             // the pinned tabs).
@@ -1779,7 +2360,8 @@ fn horizontal_view(container: &AnimatedContainer) -> Option<(gtk::Widget, gtk::A
 glib::wrapper! {
     /// A row of tabs, like `AdwTabBar` or a browser's tab strip (see the module docs):
     /// set it as an [`AnimatedContainer`]'s layout, in a `GtkScrolledWindow` that scrolls
-    /// sideways, with `selection-mode` browse and `reorderable` on.
+    /// sideways, with `selection-mode` browse (or multiple, for a browser's selection) and
+    /// `reorderable` on.
     ///
     /// ```no_run
     /// # fn f(window: &gtk::ApplicationWindow) {
@@ -1834,8 +2416,9 @@ impl TabStripLayout {
 
     /// Pin or unpin a tab: a pinned tab moves to the end of the pinned tabs at the start
     /// (unpinned, to the start of the others), keeps its natural width (show an icon only;
-    /// the item gets the style class `pinned`) and leaves its group. The move goes through
-    /// the container's `reorder` signal, so a bound model follows.
+    /// the item gets the style class `pinned`) and leaves its group. Joined tabs
+    /// ([`TabLink`]) are pinned and unpinned together, and stay joined. The moves go
+    /// through the container's `reorder` signal, so a bound model follows.
     pub fn set_tab_pinned(&self, widget: &impl IsA<gtk::Widget>, pinned: bool) {
         let Some(item) = self.item(widget) else { return };
         let Some(container) = self.container() else { return };
@@ -1843,20 +2426,29 @@ impl TabStripLayout {
         if imp.info(&item).pinned == pinned {
             return;
         }
-        let items = container.layout_children_items();
-        let n_pinned = items.iter().filter(|i| *i != &item && imp.info(i).pinned).count();
-        imp.update_info(&item, |info| {
-            info.pinned = pinned;
+        let unit = imp.unit_of(&container, &item);
+        for tab in &unit {
+            imp.update_info(tab, |info| {
+                info.pinned = pinned;
+                if pinned {
+                    info.group = None;
+                }
+            });
             if pinned {
-                info.group = None;
+                tab.add_css_class("pinned");
+            } else {
+                tab.remove_css_class("pinned");
             }
-        });
-        if pinned {
-            item.add_css_class("pinned");
-        } else {
-            item.remove_css_class("pinned");
         }
-        container.request_reorder(&item, n_pinned as u32);
+        // To the end of the pinned tabs (or the start of the others): after the other
+        // pinned tabs either way.
+        let items = container.layout_children_items();
+        let others: Vec<AnimatedContainerItem> = items.iter().filter(|i| !unit.contains(i)).cloned().collect();
+        let at = others.iter().filter(|i| imp.info(i).pinned).count();
+        let mut target = others[..at].to_vec();
+        target.extend(unit.iter().cloned());
+        target.extend_from_slice(&others[at..]);
+        imp.move_items(&container, &target, &unit);
         self.layout_changed();
     }
 
@@ -1886,7 +2478,8 @@ impl TabStripLayout {
     }
 
     /// Put a tab in a group (`None`: in none). It moves after the group's last tab (or its
-    /// header), through `reorder`; in a collapsed group it is hidden.
+    /// header), through `reorder`; in a collapsed group it is hidden. Joined tabs
+    /// ([`TabLink`]) go into the group together.
     pub fn set_tab_group(&self, widget: &impl IsA<gtk::Widget>, group: Option<&TabGroup>) {
         let Some(item) = self.item(widget) else { return };
         let Some(container) = self.container() else { return };
@@ -1900,18 +2493,210 @@ impl TabStripLayout {
                 self.set_tab_pinned(&item, false);
             }
         }
-        imp.update_info(&item, |info| info.group = group.cloned());
+        let unit = imp.unit_of(&container, &item);
+        for tab in &unit {
+            imp.update_info(tab, |info| info.group = group.cloned());
+        }
         imp.sync_groups();
         if let Some(group) = group {
             let items = container.layout_children_items();
-            let from = items.iter().position(|i| i == &item).unwrap_or(0);
-            let anchor = items.iter().rposition(|i| i != &item && (imp.info(i).group.as_ref() == Some(group) || imp.info(i).header_of.as_ref() == Some(group)));
+            let others: Vec<AnimatedContainerItem> = items.iter().filter(|i| !unit.contains(i)).cloned().collect();
+            let anchor = others.iter().rposition(|i| imp.info(i).group.as_ref() == Some(group) || imp.info(i).header_of.as_ref() == Some(group));
             if let Some(anchor) = anchor {
-                let to = if anchor < from { anchor + 1 } else { anchor };
-                container.request_reorder(&item, to as u32);
+                let mut target = others[..=anchor].to_vec();
+                target.extend(unit.iter().cloned());
+                target.extend_from_slice(&others[anchor + 1..]);
+                imp.move_items(&container, &target, &unit);
             }
         }
         self.layout_changed();
+    }
+
+    /// Join a tab to a unit of joined tabs (`None`: take it out of its unit). It moves
+    /// right after the unit's other tabs, through `reorder`, and takes their section
+    /// (pinned or not) and group; unjoined from the middle of its unit, it goes after
+    /// the unit. A unit left with one tab comes apart. Emits `tab-link-changed` for every
+    /// tab whose unit changed. To join several tabs at once use
+    /// [`link_tabs`](Self::link_tabs).
+    pub fn set_tab_link(&self, widget: &impl IsA<gtk::Widget>, link: Option<&TabLink>) {
+        let Some(item) = self.item(widget) else { return };
+        let Some(container) = self.container() else { return };
+        let imp = self.imp();
+        if imp.info(&item).header_of.is_some() {
+            glib::g_critical!("TabStripLayout", "A group header can't be joined to tabs");
+            return;
+        }
+        let old = imp.info(&item).link;
+        if old.as_ref() == link {
+            return;
+        }
+        let mut changed = vec![item.clone()];
+        let items = container.layout_children_items();
+        match link {
+            Some(link) => {
+                let members: Vec<AnimatedContainerItem> = items.iter().filter(|i| *i != &item && imp.info(i).link.as_ref() == Some(link)).cloned().collect();
+                if let Some(first) = members.first() {
+                    let (pinned, group) = (imp.info(first).pinned, imp.info(first).group);
+                    if imp.info(&item).pinned != pinned {
+                        imp.update_info(&item, |info| info.pinned = pinned);
+                        if pinned {
+                            item.add_css_class("pinned");
+                        } else {
+                            item.remove_css_class("pinned");
+                        }
+                    }
+                    if let Some(g) = &group {
+                        imp.watch_group(g);
+                    }
+                    imp.update_info(&item, |info| info.group = group);
+                }
+                imp.update_info(&item, |info| info.link = Some(link.clone()));
+                imp.watch_link(link);
+                if let Some(last) = members.last() {
+                    let mut target: Vec<AnimatedContainerItem> = items.iter().filter(|i| *i != &item).cloned().collect();
+                    let at = target.iter().position(|i| i == last).map_or(target.len(), |p| p + 1);
+                    target.insert(at, item.clone());
+                    imp.move_items(&container, &target, std::slice::from_ref(&item));
+                }
+            }
+            None => {
+                imp.update_info(&item, |info| info.link = None);
+                let rest: Vec<usize> = (0..items.len()).filter(|&n| items[n] != item && old.is_some() && imp.info(&items[n]).link == old).collect();
+                let at = items.iter().position(|i| i == &item).unwrap_or(0);
+                if let (Some(&first), Some(&last)) = (rest.first(), rest.last())
+                    && first < at
+                    && at < last
+                {
+                    let mut target: Vec<AnimatedContainerItem> = items.iter().filter(|i| *i != &item).cloned().collect();
+                    let after = target.iter().position(|i| i == &items[last]).map_or(target.len(), |p| p + 1);
+                    target.insert(after, item.clone());
+                    imp.move_items(&container, &target, std::slice::from_ref(&item));
+                }
+            }
+        }
+        // The unit it left, with one tab: apart.
+        if let Some(old) = old {
+            let left: Vec<AnimatedContainerItem> = container.layout_children_items().into_iter().filter(|i| imp.info(i).link.as_ref() == Some(&old)).collect();
+            if left.len() == 1 {
+                imp.update_info(&left[0], |info| info.link = None);
+                changed.push(left[0].clone());
+            }
+        }
+        imp.link_order.replace(container.layout_children_items().iter().map(|i| i.downgrade()).collect());
+        imp.sync_groups();
+        imp.update_classes(&container);
+        self.layout_changed();
+        container.queue_draw();
+        for tab in &changed {
+            self.emit_by_name::<()>("tab-link-changed", &[tab]);
+        }
+    }
+
+    /// A tab's unit of joined tabs.
+    pub fn tab_link(&self, widget: &impl IsA<gtk::Widget>) -> Option<TabLink> {
+        self.container().and_then(|c| c.item_for(widget)).and_then(|i| self.imp().info(&i).link)
+    }
+
+    /// The tabs of a unit, in order.
+    pub fn linked_tabs(&self, link: &TabLink) -> Vec<AnimatedContainerItem> {
+        let Some(container) = self.container() else { return Vec::new() };
+        container.layout_children_items().into_iter().filter(|i| self.imp().info(i).link.as_ref() == Some(link)).collect()
+    }
+
+    /// Join tabs into a new unit ([`TabLink`]), as "join selected tabs" does: they gather
+    /// beside the first of them (in the strip's order), keep their order, and take its
+    /// section (pinned or not) and group; each leaves the unit it was in. Group headers
+    /// and widgets not in the strip are left out. `None` (and nothing changes) for fewer
+    /// than two tabs.
+    ///
+    /// ```no_run
+    /// # use gtk_smth::TabStripLayout;
+    /// # fn f(tabs: &TabStripLayout) {
+    /// // Join the selected tabs (an app keeps its own limit, say four).
+    /// let selected = tabs.selected_tabs();
+    /// if (2..=4).contains(&selected.len()) {
+    ///     tabs.link_tabs(&selected);
+    /// }
+    /// # }
+    /// ```
+    pub fn link_tabs(&self, widgets: &[impl IsA<gtk::Widget>]) -> Option<TabLink> {
+        let container = self.container()?;
+        let imp = self.imp();
+        let items = container.layout_children_items();
+        let wanted: Vec<AnimatedContainerItem> = widgets.iter().filter_map(|w| container.item_for(w)).filter(|i| imp.info(i).header_of.is_none()).collect();
+        let tabs: Vec<AnimatedContainerItem> = items.iter().filter(|i| wanted.contains(i)).cloned().collect();
+        if tabs.len() < 2 {
+            return None;
+        }
+        let link = TabLink::new();
+        let first = tabs[0].clone();
+        let (pinned, group) = (imp.info(&first).pinned, imp.info(&first).group);
+        let mut changed: Vec<AnimatedContainerItem> = tabs.clone();
+        let old_links: Vec<TabLink> = tabs.iter().filter_map(|t| imp.info(t).link).collect();
+        for tab in &tabs {
+            imp.update_info(tab, |info| {
+                info.link = Some(link.clone());
+                info.pinned = pinned;
+                info.group = group.clone();
+            });
+            if pinned {
+                tab.add_css_class("pinned");
+            } else {
+                tab.remove_css_class("pinned");
+            }
+        }
+        imp.watch_link(&link);
+        imp.move_items(&container, &crate::runs::gathered(&items, &tabs, &first), &tabs);
+        // Units the tabs left, with one tab: apart.
+        let now = container.layout_children_items();
+        for old in old_links {
+            let left: Vec<&AnimatedContainerItem> = now.iter().filter(|i| imp.info(i).link.as_ref() == Some(&old)).collect();
+            if left.len() == 1 {
+                imp.update_info(left[0], |info| info.link = None);
+                changed.push(left[0].clone());
+            }
+        }
+        imp.link_order.replace(now.iter().map(|i| i.downgrade()).collect());
+        imp.sync_groups();
+        imp.update_classes(&container);
+        self.layout_changed();
+        container.queue_draw();
+        for tab in &changed {
+            self.emit_by_name::<()>("tab-link-changed", &[tab]);
+        }
+        Some(link)
+    }
+
+    /// Take every tab out of a unit: they stay where they are, as tabs of their own.
+    pub fn unlink_tabs(&self, link: &TabLink) {
+        let Some(container) = self.container() else { return };
+        let imp = self.imp();
+        let tabs = self.linked_tabs(link);
+        for tab in &tabs {
+            imp.update_info(tab, |info| info.link = None);
+        }
+        imp.sync_groups();
+        imp.update_classes(&container);
+        self.layout_changed();
+        container.queue_draw();
+        for tab in &tabs {
+            self.emit_by_name::<()>("tab-link-changed", &[tab]);
+        }
+    }
+
+    /// Make a tab the active one: selected (with multiple selection, selected alone, as a
+    /// browser does when it switches to a tab).
+    pub fn set_active_tab(&self, widget: &impl IsA<gtk::Widget>) {
+        let (Some(item), Some(container)) = (self.item(widget), self.container()) else { return };
+        if self.imp().selectable_tab(&item) {
+            self.imp().activate(&container, &item);
+        }
+    }
+
+    /// The selected tabs, in order (group headers are never selected): with multiple
+    /// selection, for the app's "close", "join" or "move to a new window" on all of them.
+    pub fn selected_tabs(&self) -> Vec<AnimatedContainerItem> {
+        self.container().map(|c| self.imp().selected_tabs(&c)).unwrap_or_default()
     }
 
     /// A tab's group.
@@ -1970,6 +2755,53 @@ impl TabStripLayout {
             container.animate_scroll_by(&adjustment, half);
         }
         Some(item)
+    }
+
+    /// [`begin_drop`](Self::begin_drop) for several tabs dragged in together (joined tabs,
+    /// or selected tabs dragged out of another strip, see
+    /// [`AnimatedContainer::drag_out_children`]): `widgets` open side by side, in order,
+    /// held at `hotspot` on `widgets[lead]`, and move as one. End it with
+    /// [`finish_drop_many`](Self::finish_drop_many) (or
+    /// [`finish_drop_many_with`](Self::finish_drop_many_with)) or
+    /// [`cancel_drop`](Self::cancel_drop); join them again with
+    /// [`link_tabs`](Self::link_tabs) if they were joined.
+    pub fn begin_drop_many(&self, widgets: &[gtk::Widget], lead: usize, x: f64, y: f64, hotspot: (f64, f64)) -> Vec<AnimatedContainerItem> {
+        let Some(container) = self.container() else { return Vec::new() };
+        let items = container.begin_drop_many(widgets, lead, x, y, hotspot);
+        if !items.is_empty()
+            && let Some((_, adjustment)) = horizontal_view(&container)
+            && adjustment.upper() > adjustment.page_size()
+        {
+            let half = (items.iter().map(|i| i.measure(gtk::Orientation::Horizontal, -1).1).sum::<i32>() / 2) as f64;
+            self.imp().drop_scroll.set(half);
+            container.animate_scroll_by(&adjustment, half);
+        }
+        items
+    }
+
+    /// The tabs dragged in were dropped here: they show and settle into their places.
+    pub fn finish_drop_many(&self) -> Vec<AnimatedContainerItem> {
+        self.imp().drop_scroll.set(0.0);
+        self.container().map(|c| c.finish_drop_many()).unwrap_or_default()
+    }
+
+    /// The tabs dragged in were dropped here and the app adds them itself (to its model,
+    /// all at the position `insert` gets; see
+    /// [`AnimatedContainer::finish_drop_many_with`]); they take over the places the drop
+    /// made, in order.
+    pub fn finish_drop_many_with<F: FnOnce(u32)>(&self, insert: F) -> Vec<AnimatedContainerItem> {
+        let Some(container) = self.container() else { return Vec::new() };
+        if container.drop_child().is_none() {
+            return Vec::new();
+        }
+        let items = container.finish_drop_many_with(insert);
+        if items.is_empty() {
+            self.scroll_back_from_drop(&container);
+        } else {
+            self.imp().drop_scroll.set(0.0);
+            self.imp().dropped.borrow_mut().extend(items.iter().map(|i| i.downgrade()));
+        }
+        items
     }
 
     /// The tab dragged in was dropped here: it shows and settles into its place.
@@ -2052,6 +2884,23 @@ impl TabStripLayout {
         )
     }
 
+    /// `tab-link-changed`: a tab joined a unit ([`TabLink`]) or left it: unjoined, or
+    /// the last one left when the others closed or were unjoined.
+    pub fn connect_tab_link_changed<F: Fn(&Self, &AnimatedContainerItem) + 'static>(&self, f: F) -> glib::SignalHandlerId {
+        self.connect_closure(
+            "tab-link-changed",
+            false,
+            glib::closure_local!(move |layout: &Self, item: &AnimatedContainerItem| f(layout, item)),
+        )
+    }
+
+    /// For tests and tours: check the units of joined tabs now (normally after the
+    /// layout pass that saw a change).
+    #[doc(hidden)]
+    pub fn check_links(&self) {
+        self.imp().check_links();
+    }
+
     /// For tests: whether the pointer counts as over the strip (it holds widths after a
     /// close).
     #[doc(hidden)]
@@ -2128,7 +2977,7 @@ mod tests {
         // Tabs 100 wide, 6 apart: 0 at 0, 1 at 106, 2 at 212, 3 at 318; tab 1 dragged.
         let u = units(&[(0, 0), (2, 2), (3, 3)]);
         let centres = vec![Some(50.0), Some(262.0), Some(368.0)];
-        let at = |x: f64| drag_target(&u, &centres, 1, Rect::new(x, 0.0, 100.0, 30.0), 6.0);
+        let at = |x: f64| drag_target(&u, &centres, (1, 1), Rect::new(x, 0.0, 100.0, 30.0), 6.0);
         assert_eq!(at(106.0), None, "in its own place");
         assert_eq!(at(150.0), None, "not yet over tab 2's middle (262 > 256)");
         assert_eq!(at(160.0), Some(2), "covers it: takes its place");
@@ -2141,9 +2990,35 @@ mod tests {
         // Tab 0 dragged right past a group (header 1, tabs 2 and 3; tab 3 hidden).
         let u = units(&[(1, 3), (4, 4)]);
         let centres = vec![Some(200.0), Some(400.0)];
-        assert_eq!(drag_target(&u, &centres, 0, Rect::new(120.0, 0.0, 100.0, 30.0), 6.0), Some(3), "after the group's last tab");
+        assert_eq!(drag_target(&u, &centres, (0, 0), Rect::new(120.0, 0.0, 100.0, 30.0), 6.0), Some(3), "after the group's last tab");
         // Dragged left back past it: before its header.
         let u = units(&[(0, 2)]);
-        assert_eq!(drag_target(&u, &[Some(150.0)], 3, Rect::new(60.0, 0.0, 100.0, 30.0), 6.0), Some(0));
+        assert_eq!(drag_target(&u, &[Some(150.0)], (3, 3), Rect::new(60.0, 0.0, 100.0, 30.0), 6.0), Some(0));
+    }
+
+    #[test]
+    fn a_run_takes_a_place_as_a_whole() {
+        // Tabs 100 wide, 6 apart; tabs 1 and 2 dragged together (their box 206 wide from
+        // 106), tab 0 at 0 and tab 3 at 318.
+        let u = units(&[(0, 0), (3, 3)]);
+        let centres = vec![Some(50.0), Some(368.0)];
+        let at = |x: f64| drag_target(&u, &centres, (1, 2), Rect::new(x, 0.0, 206.0, 30.0), 6.0);
+        assert_eq!(at(106.0), None, "in its place");
+        assert_eq!(at(150.0), None, "not yet over tab 3's middle (368 > 362)");
+        assert_eq!(at(160.0), Some(3), "covers tab 3: the run's last tab takes its place");
+        assert_eq!(at(-60.0), Some(0), "back over tab 0: the run's first tab takes its place");
+        // Joined tabs passed as one unit: a tab dragged over units 1-2 lands after both.
+        let u = units(&[(1, 2), (3, 3)]);
+        let centres = vec![Some(209.0), Some(368.0)];
+        assert_eq!(drag_target(&u, &centres, (0, 0), Rect::new(120.0, 0.0, 100.0, 30.0), 6.0), Some(2));
+        assert_eq!(drag_target(&u, &centres, (0, 0), Rect::new(60.0, 0.0, 100.0, 30.0), 6.0), None, "short of the unit's middle");
+    }
+
+    #[test]
+    fn joined_tabs_take_less_room() {
+        // Three tabs, two joined (1 px apart instead of 6): 5 px more to share.
+        let w = widths_gapped(&[tab(20.0, 80.0); 3], 400.0, &WidthParams { expand: true, ..P }, 7.0);
+        assert_eq!(w.iter().sum::<f64>() + 7.0, 400.0);
+        assert_eq!(w, vec![131.0, 131.0, 131.0]);
     }
 }

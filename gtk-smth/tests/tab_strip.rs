@@ -2,7 +2,8 @@
 //! opening and closing sideways, pinned tabs, drag to reorder (on the row, past groups,
 //! dragged out), groups that collapse, the selection passing on, keyboard moves, smooth
 //! scrolling to the selected tab, accessible roles, right to left, the window-wide shortcuts
-//! one by one (real keys, in the headless session). GTK runs on the main
+//! one by one (real keys, in the headless session), joined tabs, a browser's multiple
+//! selection and its tabs dragged together, several tabs dropped in. GTK runs on the main
 //! thread, so this test has its own `main` (`harness = false`). Without a display it is
 //! skipped; any GTK warning or critical fails it.
 
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Navigation, TabGroup, TabStripLayout, TabStripShortcuts};
+
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -49,6 +51,11 @@ impl Strip {
 
     fn items(&self) -> Vec<AnimatedContainerItem> {
         self.container.layout_children_items()
+    }
+
+    /// Mid-drag: wait until only the dragged children are still on their way.
+    fn settle_drag(&self) {
+        iterate(300);
     }
 
     fn titles(&self) -> Vec<String> {
@@ -1322,6 +1329,286 @@ fn shortcuts_one_by_one() {
     window.destroy();
 }
 
+fn classes(item: &AnimatedContainerItem) -> Vec<&'static str> {
+    ["linked", "linked-start", "linked-end", "linked-selected", "tab-active", "tab-selected"].into_iter().filter(|c| item.has_css_class(c)).collect()
+}
+
+/// Tabs joined into a unit: closer together, drawn joined, always moving as one (drag,
+/// Escape, keyboard, pinning, groups), passed as a whole, and kept whole.
+fn joined_tabs() {
+    let s = strip(6, 900);
+    let changed: Rc<RefCell<Vec<String>>> = Rc::default();
+    let c = changed.clone();
+    s.tabs.connect_tab_link_changed(move |_, item| c.borrow_mut().push(item.child().and_downcast::<gtk::Label>().unwrap().label().to_string()));
+    assert!(s.tabs.link_tabs(&[s.tab("1")]).is_none(), "one tab is no unit");
+    let link = s.tabs.link_tabs(&[s.tab("3"), s.tab("1")]).expect("a unit");
+    s.settle();
+    // They gather beside the first, in order, 1 px apart.
+    assert_eq!(s.titles(), ["0", "1", "3", "2", "4", "5"]);
+    assert_eq!(*changed.borrow(), ["1", "3"]);
+    let (one, three) = (s.tab("1"), s.tab("3"));
+    assert_eq!(s.tabs.linked_tabs(&link), [one.clone(), three.clone()]);
+    assert_eq!(s.tabs.tab_link(&three).as_ref(), Some(&link));
+    assert_eq!(s.rect(&three).x - (s.rect(&one).x + s.rect(&one).w), 1.0, "joined tabs sit 1 px apart");
+    assert_eq!(s.rect(&s.tab("2")).x - (s.rect(&three).x + s.rect(&three).w), 6.0);
+    assert_eq!(classes(&one), ["linked", "linked-start"]);
+    assert_eq!(classes(&three), ["linked", "linked-end"]);
+    s.container.select_child(&three);
+    iterate(20);
+    assert!(one.has_css_class("linked-selected") && three.has_css_class("linked-selected"), "the whole unit lights up");
+
+    // Dragging any of them lifts both; over tab 2's middle the unit takes its place.
+    let (x, y) = centre(&s, &one);
+    let gap = s.rect(&three).x - s.rect(&one).x;
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 20.0, y));
+    iterate(30);
+    assert_eq!(s.container.dragged_children(), [one.clone(), three.clone()]);
+    assert!(three.has_css_class("dragging"), "the other one is lifted too");
+    let w2 = s.rect(&s.tab("2")).w;
+    s.container.script_drag_to((x + w2 * 0.8, y));
+    iterate(30);
+    assert_eq!(s.titles(), ["0", "2", "1", "3", "4", "5"], "the unit moved as one");
+    s.settle_drag();
+    let (p1, p3) = (s.container.position_of(&one).unwrap().0, s.container.position_of(&three).unwrap().0);
+    assert!((p3 - p1 - gap).abs() < 0.5, "drawn together: {p1} and {p3}");
+    // Escape: back where they were.
+    s.container.script_drag_end(false);
+    assert_eq!(s.titles(), ["0", "1", "3", "2", "4", "5"]);
+    s.settle();
+    assert!(!three.has_css_class("dragging"));
+    // Keyboard: the unit moves past tab 2 as one, and a lone tab passes the unit whole.
+    assert!(s.container.reorder_step(&three, Navigation::Right));
+    assert_eq!(s.titles(), ["0", "2", "1", "3", "4", "5"]);
+    assert!(s.container.reorder_step(&s.tab("2"), Navigation::Right));
+    assert_eq!(s.titles(), ["0", "1", "3", "2", "4", "5"], "tab 2 passed the unit in one step");
+    s.settle();
+    // A lone tab dragged over the unit lands after it, not inside.
+    let zero = s.tab("0");
+    let (x, y) = centre(&s, &zero);
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 20.0, y));
+    iterate(20);
+    s.container.script_drag_to((x + s.rect(&one).w * 0.9, y));
+    iterate(20);
+    assert_eq!(s.titles()[..3], ["0", "1", "3"], "short of the unit's middle");
+    s.container.script_drag_to((x + s.rect(&one).w * 1.6, y));
+    iterate(20);
+    assert_eq!(s.titles()[..3], ["1", "3", "0"], "past the unit's middle: after it");
+    s.container.script_drag_end(true);
+    s.settle();
+
+    // Pinned together, and drawn joined there.
+    s.tabs.set_tab_pinned(&three, true);
+    s.settle();
+    assert_eq!(s.titles()[..2], ["1", "3"]);
+    assert!(s.tabs.is_tab_pinned(&one) && s.tabs.is_tab_pinned(&three));
+    assert_eq!(s.rect(&three).x - (s.rect(&one).x + s.rect(&one).w), 1.0);
+    s.tabs.set_tab_pinned(&one, false);
+    s.settle();
+    assert!(!s.tabs.is_tab_pinned(&one) && !s.tabs.is_tab_pinned(&three));
+    // In a group together.
+    let group = TabGroup::new("g", &gdk::RGBA::BLUE);
+    s.tabs.set_tab_group(&one, Some(&group));
+    assert_eq!(s.tabs.tab_group(&three).as_ref(), Some(&group));
+    s.tabs.set_tab_group(&three, None);
+    assert!(s.tabs.tab_group(&one).is_none());
+    s.settle();
+
+    // Kept whole: one tab moved away alone (by the app or its model) brings the other.
+    let order = s.titles();
+    let at = order.iter().position(|t| t == "1").unwrap();
+    assert_eq!(order[at + 1], "3");
+    s.container.request_reorder(&three, 5);
+    s.tabs.check_links();
+    let t = s.titles();
+    assert_eq!(t[t.len() - 2..], ["1", "3"], "gathered beside the moved tab: {t:?}");
+    s.settle();
+    // A tab opened inside the unit goes after it.
+    let at = s.titles().iter().position(|x| x == "3").unwrap();
+    s.container.insert(&gtk::Label::builder().label("new").height_request(30).build(), at as i32, ChildLayout::default());
+    s.tabs.check_links();
+    let t = s.titles();
+    let n = t.iter().position(|x| x == "new").unwrap();
+    assert_eq!(t[n - 2..=n], ["1", "3", "new"], "{t:?}");
+    s.settle();
+    // Unjoined from the middle of a unit of three: after the unit.
+    let four = s.tab("4");
+    s.tabs.set_tab_link(&four, Some(&link));
+    let t = s.titles();
+    let n = t.iter().position(|x| x == "1").unwrap();
+    assert_eq!(t[n..n + 3], ["1", "3", "4"]);
+    s.settle();
+    s.tabs.set_tab_link(&three, None);
+    let t = s.titles();
+    assert_eq!(t[n..n + 3], ["1", "4", "3"], "after the unit: {t:?}");
+    assert!(!classes(&three).iter().any(|c| c.starts_with("linked")), "{:?}", classes(&three));
+    s.settle();
+    // Closed: the one left is a tab of its own again.
+    changed.borrow_mut().clear();
+    let four_widget = four.child().unwrap();
+    s.container.remove(&four_widget);
+    s.tabs.check_links();
+    assert!(s.tabs.tab_link(&one).is_none(), "the unit came apart");
+    assert_eq!(*changed.borrow(), ["1"]);
+    assert!(!classes(&one).iter().any(|c| c.starts_with("linked")), "{:?}", classes(&one));
+    s.settle();
+    s.window.destroy();
+}
+
+/// A browser's multiple selection: an active tab, Ctrl and Shift, and a selected set that
+/// drags, moves and leaves together.
+fn multiple_selection_like_a_browser() {
+    let s = strip(6, 900);
+    s.container.set_selection_mode(gtk::SelectionMode::Multiple);
+    let click = |title: &str, mods: gdk::ModifierType| {
+        let (x, y) = centre(&s, &s.tab(title));
+        s.container.script_click(x, y, 1, mods);
+    };
+    let selected = || s.tabs.selected_tabs().iter().map(|i| i.child().and_downcast::<gtk::Label>().unwrap().label().to_string()).collect::<Vec<_>>();
+    let active = || s.tabs.active_tab().map(|i| i.child().and_downcast::<gtk::Label>().unwrap().label().to_string());
+    let none = gdk::ModifierType::empty();
+    let (ctrl, shift) = (gdk::ModifierType::CONTROL_MASK, gdk::ModifierType::SHIFT_MASK);
+    click("1", none);
+    assert_eq!((selected(), active()), (vec!["1".to_string()], Some("1".into())));
+    click("3", ctrl);
+    assert_eq!((selected(), active()), (vec!["1".to_string(), "3".into()], Some("3".into())), "Ctrl adds and activates");
+    assert_eq!(classes(&s.tab("1")), ["tab-selected"]);
+    assert_eq!(classes(&s.tab("3")), ["tab-active"]);
+    click("5", shift);
+    assert_eq!(selected(), ["3", "4", "5"], "Shift: from the anchor");
+    assert_eq!(active(), Some("5".into()));
+    click("0", ctrl | shift);
+    assert_eq!(selected(), ["0", "1", "2", "3", "4", "5"], "Ctrl+Shift adds the range");
+    click("5", ctrl);
+    assert_eq!(selected(), ["0", "1", "2", "3", "4"], "Ctrl takes the active tab out");
+    assert_eq!(active(), Some("0".into()), "the first selected becomes active");
+    click("2", none);
+    assert_eq!((selected(), active()), (vec!["2".to_string()], Some("2".into())), "a click selects only it");
+    click("2", ctrl);
+    assert_eq!(selected(), ["2"], "the last one stays");
+    // Switching tabs (shortcuts, the app) selects only the new active tab.
+    click("4", ctrl);
+    assert!(s.tabs.select_next());
+    assert_eq!((selected(), active()), (vec!["5".to_string()], Some("5".into())));
+    s.tabs.set_active_tab(&s.tab("1"));
+    assert_eq!((selected(), active()), (vec!["1".to_string()], Some("1".into())));
+
+    // Dragging a selected tab takes the others: they gather beside it and keep their order.
+    click("4", ctrl);
+    let (one, four) = (s.tab("1"), s.tab("4"));
+    let (x, y) = centre(&s, &four);
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x - 20.0, y));
+    iterate(20);
+    assert_eq!(s.titles(), ["0", "2", "3", "1", "4", "5"], "gathered before the dragged tab");
+    assert_eq!(s.container.dragged_children(), [one.clone(), four.clone()]);
+    s.settle_drag();
+    let (p1, p4) = (s.container.position_of(&one).unwrap().0, s.container.position_of(&four).unwrap().0);
+    assert!((p4 - p1 - (s.rect(&one).w + 6.0)).abs() < 0.5, "drawn side by side: {p1} {p4}");
+    // Over tab 3's middle: the run takes its place.
+    s.container.script_drag_to((x - s.rect(&s.tab("3")).w * 0.8, y));
+    iterate(20);
+    assert_eq!(s.titles(), ["0", "2", "1", "4", "3", "5"]);
+    // Escape: each back where it was.
+    s.container.script_drag_end(false);
+    assert_eq!(s.titles(), ["0", "1", "2", "3", "4", "5"]);
+    s.settle();
+    assert_eq!(selected(), ["1", "4"], "still selected");
+    // A press on a tab that isn't selected drags it alone (and selects it).
+    let (x, y) = centre(&s, &s.tab("2"));
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 20.0, y));
+    iterate(20);
+    assert_eq!(s.container.dragged_children(), [s.tab("2")]);
+    s.container.script_drag_end(false);
+    s.settle();
+    // Keyboard: the selection moves together, gathered.
+    click("1", none);
+    click("3", ctrl);
+    assert!(s.container.reorder_step(&s.tab("3"), Navigation::Right));
+    assert_eq!(s.titles(), ["0", "2", "4", "1", "3", "5"]);
+    // Joined tabs count whole: with tab 5 joined to 0, selecting 0 drags 5 as well.
+    s.settle();
+    s.tabs.link_tabs(&[s.tab("0"), s.tab("5")]).unwrap();
+    s.settle();
+    click("0", none);
+    click("4", ctrl);
+    let (x, y) = centre(&s, &s.tab("4"));
+    s.container.set_can_drag_out(true);
+    let out: Rc<RefCell<Vec<AnimatedContainerItem>>> = Rc::default();
+    let o = out.clone();
+    let handler = s.container.connect_drag_out(move |c, _, _, _| {
+        o.replace(c.drag_out_children());
+    });
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x, y + 15.0));
+    iterate(20);
+    s.container.script_drag_to((x, y + 300.0));
+    let titles: Vec<String> = out.borrow().iter().map(|i| i.child().and_downcast::<gtk::Label>().unwrap().label().to_string()).collect();
+    assert_eq!(titles, ["0", "5", "4"], "all of them, in order");
+    assert!(s.container.drag_out_children().is_empty(), "only in the handler");
+    s.container.disconnect(handler);
+    s.settle();
+    s.window.destroy();
+}
+
+/// Several tabs dragged in together, without and with a bound model.
+fn drop_many_from_outside() {
+    let s = strip(4, 900);
+    let (r1, r2) = (s.rect(&s.tab("1")), s.rect(&s.tab("2")));
+    let y = r1.y + r1.h / 2.0;
+    let widgets: Vec<gtk::Widget> = ["a", "b"].iter().map(|t| gtk::Label::builder().label(*t).height_request(30).build().upcast()).collect();
+    // Held by the second.
+    let items = s.tabs.begin_drop_many(&widgets, 1, r2.x - 3.0, y, (60.0, 15.0));
+    assert_eq!(items.len(), 2);
+    assert_eq!(s.container.drop_children(), items);
+    assert_eq!(s.container.drop_child().as_ref(), Some(&items[1]));
+    assert_eq!(s.titles(), ["0", "1", "a", "b", "2", "3"]);
+    s.settle_drag();
+    s.container.drop_motion(s.rect(&s.tab("3")).x + 200.0, y);
+    iterate(20);
+    assert_eq!(s.titles(), ["0", "1", "2", "3", "a", "b"], "as one");
+    let kept = s.tabs.finish_drop_many();
+    assert_eq!(kept, items);
+    assert!(s.container.drop_child().is_none());
+    s.settle();
+    s.window.destroy();
+
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for k in 0..4 {
+        store.append(&gtk::StringObject::new(&k.to_string()));
+    }
+    let s = bound_strip(&store, 900);
+    let r1 = s.rect(&s.tab("1"));
+    let widgets: Vec<gtk::Widget> = ["a", "b"].iter().map(|t| gtk::Label::builder().label(*t).height_request(30).build().upcast()).collect();
+    s.tabs.begin_drop_many(&widgets, 0, r1.x + 10.0, y, (60.0, 15.0));
+    assert_eq!(s.titles(), ["0", "a", "b", "1", "2", "3"]);
+    assert_eq!(store.n_items(), 4);
+    // The model changes meanwhile: the stand-ins keep together.
+    store.remove(0);
+    assert_eq!(s.titles(), ["a", "b", "1", "2", "3"]);
+    let new = s.tabs.finish_drop_many_with(|position| {
+        assert_eq!(position, 0);
+        store.splice(position, 0, &[gtk::StringObject::new("a"), gtk::StringObject::new("b")]);
+    });
+    assert_eq!(new.len(), 2);
+    assert_eq!(s.titles(), ["a", "b", "1", "2", "3"]);
+    assert_eq!(store_titles(&store), ["a", "b", "1", "2", "3"]);
+    assert!(widgets.iter().all(|w| w.parent().is_none()), "the stand-ins left");
+    s.settle();
+    // Joined tabs in a bound strip: the model follows the unit's moves.
+    s.tabs.link_tabs(&[s.tab("1"), s.tab("3")]).unwrap();
+    s.settle();
+    assert_eq!(store_titles(&store), ["a", "b", "1", "3", "2"]);
+    assert!(s.container.reorder_step(&s.tab("1"), Navigation::End));
+    assert_eq!(store_titles(&store), ["a", "b", "2", "1", "3"]);
+    assert!(s.container.reorder_step(&s.tab("3"), Navigation::Start));
+    assert_eq!(store_titles(&store), ["1", "3", "a", "b", "2"]);
+    s.settle();
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -1346,7 +1633,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 20] = [
+    let tests: [(&str, fn()); 23] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -1367,6 +1654,9 @@ fn main() {
         ("drag_out_source_side", drag_out_source_side),
         ("shortcut_flags", shortcut_flags),
         ("shortcuts_one_by_one", shortcuts_one_by_one),
+        ("joined_tabs", joined_tabs),
+        ("multiple_selection_like_a_browser", multiple_selection_like_a_browser),
+        ("drop_many_from_outside", drop_many_from_outside),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);
