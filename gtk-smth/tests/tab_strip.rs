@@ -35,6 +35,23 @@ fn iterate(ms: u64) {
     }
 }
 
+/// Run until `widget`'s frame clock has drawn `n` more frames: a change made before is
+/// laid out and drawn then, however long the frames take (a fixed time can pass on a
+/// busy machine without a frame in it).
+fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    // (A draw is asked for only while waiting: one left pending would leave the
+    // widget's drawing empty until the next frame, which `alpha_at` reads.)
+    wait_for("frames", || {
+        let done = clock.frame_counter() >= start + n;
+        if !done {
+            widget.as_ref().queue_draw();
+        }
+        done
+    });
+}
+
 struct Strip {
     window: gtk::Window,
     container: AnimatedContainer,
@@ -44,8 +61,10 @@ struct Strip {
 
 impl Strip {
     fn settle(&self) {
-        // A change queues a layout pass; let it run first.
+        // A change queues a layout pass; let it run first. (And at least two frames: on
+        // a busy machine 40 ms can go by without one, and nothing animates yet then.)
         iterate(40);
+        frames(&self.container, 2);
         wait_for("settling", || !self.container.is_animating() && self.container.n_fading() == 0);
     }
 
@@ -218,7 +237,7 @@ fn pinned_tabs_stay_while_the_others_scroll() {
     let (x0, x1) = (on_screen(&s, &zero), on_screen(&s, &one));
     // Scrolled: the pinned tabs stay where they were on screen, at once (no animation).
     adjustment.set_value(400.0);
-    iterate(30);
+    frames(&s.container, 2);
     assert!(!s.container.is_animating(), "scrolling isn't a change to animate");
     assert!((on_screen(&s, &zero) - x0).abs() < 0.5 && (on_screen(&s, &one) - x1).abs() < 0.5, "pinned tabs stay put");
     // The others scroll under them, out of sight and out of reach.
@@ -239,14 +258,14 @@ fn pinned_tabs_stay_while_the_others_scroll() {
     wait_for("the scroll", || s.container.final_rects()[s.items().iter().position(|i| i == &under).unwrap()].unwrap().x >= s.container.visible_area().x - 0.5);
     // Back at the start nothing is covered.
     adjustment.set_value(0.0);
-    iterate(30);
+    frames(&s.container, 2);
     assert!(s.items().iter().all(|i| i.can_target()), "reachable again");
     assert!((on_screen(&s, &zero) - x0).abs() < 0.5);
     // Pinning a tab while scrolled: it glides from where it is to the pinned ones, without
     // a jump. (Not at the end of the strip: the pinned tab is narrower, so the strip gets
     // shorter and a view scrolled to its end would move, as in libadwaita.)
     adjustment.set_value(400.0);
-    iterate(30);
+    frames(&s.container, 2);
     let area = s.container.visible_area();
     let last = s
         .items()
@@ -258,7 +277,7 @@ fn pinned_tabs_stay_while_the_others_scroll() {
     s.container.set_time_scale(0.2);
     s.tabs.set_tab_pinned(&last, true);
     wait_for("the first frames", || s.container.is_animating());
-    iterate(20);
+    frames(&s.container, 1);
     let first = on_screen(&s, &last);
     assert!((first - before).abs() < 40.0, "no jump: {before} → {first}");
     s.container.set_time_scale(1.0);
@@ -267,7 +286,7 @@ fn pinned_tabs_stay_while_the_others_scroll() {
     assert!(after < before - 100.0, "it went to the pinned tabs: {after}");
     let scroll = adjustment.value();
     adjustment.set_value(scroll - 50.0);
-    iterate(30);
+    frames(&s.container, 2);
     assert!((on_screen(&s, &last) - after).abs() < 0.5, "and stays there");
     s.window.destroy();
 }
@@ -1945,10 +1964,17 @@ fn main() {
         ("joined_tabs_never_shown_apart", joined_tabs_never_shown_apart),
         ("joined_tabs_never_shown_apart_with_a_model", joined_tabs_never_shown_apart_with_a_model),
     ];
+    let only = std::env::args().nth(1);
     for (name, test) in tests {
+        if only.as_ref().is_some_and(|o| o != name) {
+            continue;
+        }
         let complaints = gtk_complaints(test);
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
+    }
+    if only.is_some() {
+        return;
     }
     // The same binary again on GTK's test backend (read once, at the first accessible).
     let status = std::process::Command::new(std::env::current_exe().unwrap())
