@@ -2113,7 +2113,7 @@ mod imp {
             let explicit = self.arriving.take();
             let explicit_taken = explicit.is_some();
             if let Some(departure) = explicit.or(by_key) {
-                let from_here = departure.source.as_ref().and_then(|(c, _)| c.upgrade()).is_some_and(|c| &c == obj.upcast_ref::<gtk::Widget>());
+                let from_here = departure.left(obj.upcast_ref());
                 if !adopted && !from_here {
                     self.take_source_picture(&departure);
                     slot.arrival = Some(departure);
@@ -2356,7 +2356,7 @@ mod imp {
                 shown: (slot.shown.value(now), slot.shown.velocity(now)),
                 picture: None,
                 time: glib::monotonic_time(),
-                source: Some((obj.upcast_ref::<gtk::Widget>().downgrade(), slot.widget.downgrade())),
+                source: Some(crate::departure::Source::Container(obj.upcast_ref::<gtk::Widget>().downgrade(), slot.widget.downgrade())),
             })
         }
 
@@ -2375,13 +2375,13 @@ mod imp {
             if self.level() != MotionLevel::Full || !departure.usable_for(obj.upcast_ref()) {
                 return;
             }
-            let Some((container, widget)) = departure.source.as_ref() else { return };
-            let (Some(container), Some(widget)) = (container.upgrade().and_downcast::<super::AnimatedContainer>(), widget.upgrade()) else {
-                return;
-            };
-            if container.imp().take_ghost(&widget).is_some() {
-                container.queue_draw();
-            }
+            departure.take_source_picture();
+        }
+
+        /// Take the fading picture of `widget` away, for a receiver that flies it
+        /// instead: the picture (drawn at its box's size).
+        pub(crate) fn take_fading_picture(&self, widget: &gtk::Widget) -> Option<gdk::Paintable> {
+            self.take_ghost(widget).map(|g| g.image)
         }
 
         /// Children flying in land where they are, with no layer drawing them any more

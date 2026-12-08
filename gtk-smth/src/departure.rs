@@ -17,6 +17,11 @@
 //! one list model and inserted into another, fly without any extra call. The receiver can
 //! turn that off (`AnimatedContainer:accept-arrivals`), and one move can opt out
 //! (`Departure::forget`).
+//!
+//! A `ListAnimator` takes part the same way, keyed by the model item: it leaves a
+//! departure for every item its list loses whose row is drawn (the row widget is the list
+//! view's and recycled, so the animator gives where it is drawn), and takes the one
+//! waiting for an item its list gains.
 
 use std::cell::{Cell, RefCell};
 
@@ -42,7 +47,11 @@ const MAX_AGE_US: i64 = 1_000_000;
 /// relm4 factory adds the child) or [`expect`](Self::expect) (keyed by a widget or a model
 /// item). Between two `AnimatedContainer`s none of that is needed: removing a child from
 /// one and adding it to another in the same turn, or moving a model item from one bound
-/// model to another, hands the departure over by itself.
+/// model to another, hands the departure over by itself. The same goes for the list of a
+/// [`ListAnimator`](crate::ListAnimator): out of one, the departure is
+/// [`ListAnimator::departure`](crate::ListAnimator::departure) (or left by itself for
+/// the item), into one, [`ListAnimator::arrive_with`](crate::ListAnimator::arrive_with)
+/// or `expect` with the item.
 #[derive(Clone, Debug)]
 pub struct Departure {
     pub(crate) native: glib::WeakRef<gtk::Native>,
@@ -58,9 +67,18 @@ pub struct Departure {
     /// old place), the size it is drawn at.
     pub(crate) picture: Option<gdk::Paintable>,
     pub(crate) time: i64,
-    /// The container it left and the widget it was, so the receiver can take away the
-    /// fading picture the container left there (the widget flies instead).
-    pub(crate) source: Option<(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>)>,
+    /// The container or list it left, so the receiver can take away the fading picture
+    /// left there (it flies instead).
+    pub(crate) source: Option<Source>,
+}
+
+/// Where a departure left from, when that place leaves a fading picture of it behind.
+#[derive(Clone, Debug)]
+pub(crate) enum Source {
+    /// An `AnimatedContainer` and the widget it removed.
+    Container(glib::WeakRef<gtk::Widget>, glib::WeakRef<gtk::Widget>),
+    /// A `ListAnimator` and the model item whose row it was.
+    List(glib::WeakRef<crate::ListAnimator>, glib::WeakRef<glib::Object>),
 }
 
 impl Departure {
@@ -143,8 +161,9 @@ impl Departure {
     }
 
     /// Let the next `AnimatedContainer` child with `key` (the widget itself, or the model
-    /// item it shows in a bound model) that joins in this main loop turn start from here.
-    /// A later departure for the same key replaces this one; whatever isn't picked up is
+    /// item it shows in a bound model) that joins in this main loop turn start from here;
+    /// for the list of a [`ListAnimator`](crate::ListAnimator), the model item put into
+    /// its model next. A later departure for the same key replaces this one; whatever isn't picked up is
     /// forgotten when the turn ends.
     pub fn expect(&self, key: &impl IsA<glib::Object>) {
         register(key.upcast_ref(), self.clone());
@@ -188,6 +207,30 @@ impl Departure {
     pub fn with_picture(mut self, picture: Option<gdk::Paintable>) -> Departure {
         self.picture = picture;
         self
+    }
+
+    /// Whether it left `place` (an `AnimatedContainer` or a `ListAnimator`).
+    pub(crate) fn left(&self, place: &gtk::Widget) -> bool {
+        match &self.source {
+            Some(Source::Container(c, _)) => c.upgrade().is_some_and(|c| &c == place),
+            Some(Source::List(a, _)) => a.upgrade().is_some_and(|a| a.upcast_ref::<gtk::Widget>() == place),
+            None => false,
+        }
+    }
+
+    /// The receiver flies it: take away the fading picture the place it left would draw
+    /// there, and give that picture (a texture of how it looked, drawn at the box's size),
+    /// if there is one.
+    pub(crate) fn take_source_picture(&self) -> Option<gdk::Paintable> {
+        match self.source.as_ref()? {
+            Source::Container(container, widget) => {
+                let (container, widget) = (container.upgrade().and_downcast::<crate::AnimatedContainer>()?, widget.upgrade()?);
+                let picture = container.imp().take_fading_picture(&widget);
+                container.queue_draw();
+                picture
+            }
+            Source::List(animator, item) => animator.upgrade()?.imp().hand_over(&item.upgrade()?),
+        }
     }
 
     /// Whether the receiver `to` can start from here: the same window, mapped, and not
@@ -253,6 +296,25 @@ pub(crate) fn claim(key: &glib::Object) -> Option<Departure> {
     PENDING.with_borrow_mut(|pending| {
         let n = pending.iter().position(|(k, _)| k.upgrade().as_ref() == Some(key))?;
         Some(pending.remove(n).1)
+    })
+}
+
+/// Take the departures waiting for any of `keys`, with their keys.
+pub(crate) fn claim_any(keys: &[glib::Object]) -> Vec<(glib::Object, Departure)> {
+    PENDING.with_borrow_mut(|pending| {
+        if pending.is_empty() || keys.is_empty() {
+            return Vec::new();
+        }
+        let wanted: std::collections::HashSet<usize> = keys.iter().map(|k| k.as_ptr() as usize).collect();
+        let mut found = Vec::new();
+        pending.retain(|(k, d)| match k.upgrade() {
+            Some(k) if wanted.contains(&(k.as_ptr() as usize)) => {
+                found.push((k, d.clone()));
+                false
+            }
+            _ => true,
+        });
+        found
     })
 }
 

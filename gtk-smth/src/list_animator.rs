@@ -37,9 +37,13 @@ use std::rc::Rc;
 
 use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
+use crate::channel::Channel;
+use crate::departure::{Departure, Source};
+use crate::flight::BoxChannels;
 use crate::layout_manager::Rect;
 use crate::list_animator_model::{Change, ListAnimatorModel};
-use crate::channel::Channel;
+use crate::resolve::edge_place;
+use crate::transition_layer::TransitionLayer;
 use crate::motion::{self, AnimationClock, Curve, EasingPreset, MotionLevel, Preset};
 use crate::spring::SpringParams;
 use crate::timed::{Easing, TimedParams};
@@ -49,6 +53,10 @@ use crate::timed::{Easing, TimedParams};
 const SHOWN: f64 = 100.0;
 /// Offsets below this (pixels) don't animate.
 const MIN_MOVE: f64 = 0.5;
+/// How far a row flying in is put aside (to the left) while the animator draws it in
+/// flight: out of every clip, so the list view draws nothing at its place. A power of
+/// two, so moving it back is exact.
+const PARK: f64 = 65536.0;
 
 /// Opacity for a `shown` value. Rows only fade in and out, like Android's
 /// `DefaultItemAnimator`: scaling a row draws its text anew every frame, which measured as
@@ -182,6 +190,63 @@ impl Ghost {
             self.rect.h,
         )
     }
+}
+
+/// An item flying into the list from elsewhere (another list, an `AnimatedContainer`, a
+/// `Departure`), drawn above everything (through the `TransitionLayer` above the
+/// animator, if there is one) until it lands in its row.
+struct Arrival {
+    key: Key,
+    item: glib::WeakRef<glib::Object>,
+    /// The box drawn, in content coordinates (list coordinates plus the scroll position,
+    /// so scrolling moves it with the rows).
+    geo: BoxChannels,
+    shown: Channel,
+    /// Where it left from (content coordinates): it is seen between there and the list.
+    from: Rect,
+    /// What it looks like without a row: the picture of where it left, then the last
+    /// drawing of its row.
+    picture: Option<gdk::Paintable>,
+    /// The item's position in the model, for where its row is when it has none.
+    position: Option<u32>,
+    /// Heading for its row (it has one, laid out), not for the edge of the list.
+    to_row: bool,
+    /// Only a picture fading out where it left (reduced motion).
+    leaving: bool,
+}
+
+impl Arrival {
+    fn settled(&self, now: f64) -> bool {
+        self.geo.is_settled(now) && self.shown.is_settled(now)
+    }
+
+    /// Where it is drawn now, in list coordinates.
+    fn drawn(&self, now: f64, scroll: (f64, f64)) -> Rect {
+        let r = self.geo.rect_at(now);
+        Rect::new(r.x - scroll.0, r.y - scroll.1, r.w, r.h)
+    }
+}
+
+/// A departure claimed for an item put into the model in this main loop turn, resolved
+/// in the next layout pass.
+struct Incoming {
+    item: glib::Object,
+    departure: Departure,
+    /// The picture the place it left would have drawn there (taken away: it flies).
+    picture: Option<gdk::Paintable>,
+    /// Fly it (full motion, and the list can see where it was); otherwise it fades in.
+    fly: bool,
+}
+
+/// The position after `steps` of `item`, which they put in.
+fn added_position(steps: &[Step], item: Ptr) -> Option<u32> {
+    let j = steps.iter().rposition(|s| s.added_index(item).is_some())?;
+    let q = steps[j].position + steps[j].added_index(item)?;
+    new_position(&steps[j + 1..], item, q)
+}
+
+fn shift(r: Rect, by: (f64, f64)) -> Rect {
+    Rect::new(r.x + by.0, r.y + by.1, r.w, r.h)
 }
 
 /// Where rows were drawn just before a change (or a resize).
@@ -425,6 +490,17 @@ mod imp {
         /// The rebind after the list view changed a factory, run once its setter has
         /// returned (see `connect_factories`).
         pub(super) pending_rebind: RefCell<Option<glib::SourceId>>,
+        /// Items from elsewhere fly in (the `accept-arrivals` property).
+        pub(super) accept_arrivals: Cell<bool>,
+        /// `arrive_with`: the departure for the first item put in during it.
+        pub(super) arriving: RefCell<Option<Departure>>,
+        pub(super) arrived: RefCell<Option<glib::Object>>,
+        pub(super) incoming: RefCell<Vec<Incoming>>,
+        pub(super) arrivals: RefCell<Vec<Arrival>>,
+        /// Items taken out here that fly on elsewhere: no picture of them is left.
+        pub(super) flown: RefCell<Vec<glib::WeakRef<glib::Object>>>,
+        /// The layer the flights are drawn in.
+        pub(super) flight_layer: RefCell<Option<glib::WeakRef<TransitionLayer>>>,
     }
 
     impl Default for ListAnimator {
@@ -453,6 +529,13 @@ mod imp {
                 warned: Cell::new(false),
                 rebinding: Cell::new(false),
                 pending_rebind: RefCell::default(),
+                accept_arrivals: Cell::new(true),
+                arriving: RefCell::default(),
+                arrived: RefCell::default(),
+                incoming: RefCell::default(),
+                arrivals: RefCell::default(),
+                flown: RefCell::default(),
+                flight_layer: RefCell::default(),
             }
         }
     }
@@ -481,6 +564,7 @@ mod imp {
                     glib::ParamSpecDouble::builder("time-scale").minimum(0.0).maximum(100.0).default_value(1.0).explicit_notify().build(),
                     glib::ParamSpecUInt::builder("timed-duration").maximum(60_000).default_value(0).explicit_notify().build(),
                     glib::ParamSpecEnum::builder_with_default("timed-easing", EasingPreset::Emphasized).explicit_notify().build(),
+                    glib::ParamSpecBoolean::builder("accept-arrivals").default_value(true).explicit_notify().build(),
                 ]
             })
         }
@@ -496,6 +580,12 @@ mod imp {
                         self.set_timed_easing(easing);
                     }
                 }
+                "accept-arrivals" => {
+                    let value: bool = value.get().unwrap();
+                    if self.accept_arrivals.replace(value) != value {
+                        self.obj().notify("accept-arrivals");
+                    }
+                }
                 _ => unreachable!(),
             }
         }
@@ -507,6 +597,7 @@ mod imp {
                 "time-scale" => self.time_scale.get().to_value(),
                 "timed-duration" => self.timed_duration.get().to_value(),
                 "timed-easing" => EasingPreset::for_easing(self.timed_easing.get()).to_value(),
+                "accept-arrivals" => self.accept_arrivals.get().to_value(),
                 _ => unreachable!(),
             }
         }
@@ -574,6 +665,21 @@ mod imp {
             if let Some(child) = self.child.borrow().as_ref() {
                 obj.snapshot_child(child, snapshot);
             }
+            self.snapshot_ghosts(snapshot);
+            self.snapshot_arrivals(snapshot);
+        }
+
+        fn unmap(&self) {
+            // Nothing is drawn while unmapped: finish everything.
+            self.finish();
+            self.parent_unmap();
+        }
+    }
+
+    impl ListAnimator {
+        /// The pictures of removed rows, over the list view.
+        fn snapshot_ghosts(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
             let ghosts = self.ghosts.borrow();
             let list = self.list.borrow().clone();
             let (Some(list), false) = (list, ghosts.is_empty()) else { return };
@@ -599,14 +705,87 @@ mod imp {
             snapshot.pop();
         }
 
-        fn unmap(&self) {
-            // Nothing is drawn while unmapped: finish everything.
-            self.finish();
-            self.parent_unmap();
+        /// Items flying in: above everything, through the layer above us if there is one
+        /// (outside the clips of scrolled windows and pages on the way), otherwise here,
+        /// on top. A row is drawn as itself (the list view's row widget, put aside so the
+        /// list draws nothing at its place), at its own size and cut to the box in
+        /// flight; without a row, the picture of it.
+        fn snapshot_arrivals(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let list = self.list.borrow().clone();
+            let mut arrivals = self.arrivals.borrow_mut();
+            let drawn = list.as_ref().filter(|_| !arrivals.is_empty()).and_then(|list| {
+                let bounds = list.compute_bounds(&*obj)?;
+                let origin = list.compute_point(&*obj, &graphene::Point::new(0.0, 0.0))?;
+                Some((list.clone(), bounds, origin))
+            });
+            let Some((list, bounds, origin)) = drawn else {
+                if let Some(layer) = self.flight_layer.take().and_then(|l| l.upgrade()) {
+                    layer.set_flight(obj.upcast_ref(), None);
+                }
+                return;
+            };
+            let layer = TransitionLayer::above(obj.upcast_ref());
+            let target = if layer.is_some() { gtk::Snapshot::new() } else { snapshot.clone() };
+            let now = self.now();
+            let scroll = scroll_of(&list);
+            let (ox, oy) = (origin.x() as f64, origin.y() as f64);
+            let seen = Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64);
+            let rows = self.arrival_rows(&list, &arrivals.iter().map(|a| a.key).collect());
+            for a in arrivals.iter_mut() {
+                let opacity = fade(a.shown.value(now));
+                if a.to_row
+                    && let Some(row) = rows.get(&a.key)
+                    && let Some(p) = row.compute_point(&list, &graphene::Point::new(0.0, 0.0))
+                {
+                    // The row as the list view would draw it, from its own drawing.
+                    let own = gtk::Snapshot::new();
+                    own.translate(&graphene::Point::new(-p.x(), -p.y()));
+                    list.snapshot_child(row, &own);
+                    a.picture = own.to_paintable(Some(&graphene::Size::new(row.width() as f32, row.height() as f32)));
+                }
+                let row_drawn = a.to_row && !a.leaving && rows.contains_key(&a.key);
+                let Some(picture) = a.picture.as_ref() else { continue };
+                if opacity <= 0.0 {
+                    continue;
+                }
+                let r = shift(a.drawn(now, scroll), (ox, oy));
+                let from = shift(Rect::new(a.from.x - scroll.0, a.from.y - scroll.1, a.from.w, a.from.h), (ox, oy));
+                let clip = from.union(&seen);
+                target.push_clip(&graphene::Rect::new(clip.x as f32, clip.y as f32, clip.w as f32, clip.h as f32));
+                target.save();
+                target.translate(&graphene::Point::new(r.x as f32, r.y as f32));
+                target.push_opacity(opacity);
+                if row_drawn {
+                    // At its own size, cut to the box.
+                    target.push_clip(&graphene::Rect::new(0.0, 0.0, r.w as f32, r.h as f32));
+                    picture.snapshot(&target, picture.intrinsic_width() as f64, picture.intrinsic_height() as f64);
+                    target.pop();
+                } else {
+                    picture.snapshot(&target, r.w, r.h);
+                }
+                target.pop();
+                target.restore();
+                target.pop();
+            }
+            if let Some(layer) = layer {
+                layer.set_flight(obj.upcast_ref(), target.to_node());
+                self.flight_layer.replace(Some(layer.downgrade()));
+            }
         }
-    }
 
-    impl ListAnimator {
+        /// The row widgets the list view laid out for items flying in, by key.
+        fn arrival_rows(&self, list: &gtk::Widget, keys: &HashSet<Key>) -> HashMap<Key, gtk::Widget> {
+            if keys.is_empty() {
+                return HashMap::new();
+            }
+            self.bound
+                .borrow()
+                .values()
+                .filter(|b| b.base.is_some() && b.key().is_some_and(|k| keys.contains(&k)))
+                .filter_map(|b| Some((b.key()?, b.widget().filter(|w| w.parent().as_ref() == Some(list))?)))
+                .collect()
+        }
         pub(super) fn set_child(&self, child: Option<gtk::Widget>) {
             if *self.child.borrow() == child {
                 return;
@@ -887,7 +1066,7 @@ mod imp {
                 let weak = self.obj().downgrade();
                 let id = adj.connect_value_changed(move |_| {
                     if let Some(obj) = weak.upgrade()
-                        && (obj.imp().is_animating() || !obj.imp().ghosts.borrow().is_empty())
+                        && (obj.imp().is_animating() || !obj.imp().ghosts.borrow().is_empty() || !obj.imp().arrivals.borrow().is_empty())
                     {
                         obj.queue_allocate();
                         obj.queue_draw();
@@ -936,6 +1115,11 @@ mod imp {
         /// The outer box of `b`'s widget as drawn now, in list coordinates.
         fn drawn_rect(&self, b: &Bound, widget: &gtk::Widget, list: &gtk::Widget) -> Option<Rect> {
             let base = self.current_base(b, widget, list)?;
+            if let Some(key) = b.key()
+                && let Some(a) = self.arrivals.borrow().iter().find(|a| a.key == key && a.to_row && !a.leaving)
+            {
+                return Some(a.drawn(self.now(), scroll_of(list)));
+            }
             let (dx, dy) = b.key().and_then(|k| self.anims.borrow().get(&k).map(|a| a.offset(self.now()))).unwrap_or((0.0, 0.0));
             Some(Rect::new(base.x + dx, base.y + dy, base.w, base.h))
         }
@@ -997,7 +1181,152 @@ mod imp {
             if !pending {
                 self.capture_rows(Some(change));
             }
+            // Items taken out: another list or container that puts them in during this
+            // main loop turn flies them from here. Items put in: from where they left.
+            // (Only rows that are drawn: a change may take out thousands of items.)
+            let drawn: HashSet<Key> = {
+                let capture = self.capture.borrow();
+                let arrivals = self.arrivals.borrow();
+                capture.iter().flat_map(|c| c.rows.keys().copied()).chain(arrivals.iter().filter(|a| !a.leaving).map(|a| a.key)).collect()
+            };
+            for item in change.removed.iter().filter(|i| drawn.contains(&Key::Row(ptr(i)))) {
+                if let Some(d) = self.departure_of_item(item) {
+                    crate::departure::register(item, d);
+                }
+            }
+            self.claim_arrivals(change.added);
             self.obj().queue_allocate();
+        }
+
+        /// Take the departures waiting for `added` (and the one `arrive_with` gives).
+        fn claim_arrivals(&self, added: &[glib::Object]) {
+            let obj = self.obj();
+            let mut claimed = Vec::new();
+            if let Some(first) = added.first()
+                && let Some(d) = self.arriving.take()
+            {
+                self.arrived.replace(Some(first.clone()));
+                claimed.push((first.clone(), d));
+            }
+            // (With `accept-arrivals` off they are taken all the same, and not used.)
+            let by_key = crate::departure::claim_any(added);
+            if self.accept_arrivals.get() {
+                let explicit = claimed.first().map(|(i, _)| i.clone());
+                claimed.extend(by_key.into_iter().filter(|(item, _)| explicit.as_ref() != Some(item)));
+            }
+            if claimed.is_empty() {
+                return;
+            }
+            let full = self.moves();
+            let mut incoming = self.incoming.borrow_mut();
+            for (item, departure) in claimed {
+                // Moved within this list: its own glide.
+                if departure.left(obj.upcast_ref()) {
+                    continue;
+                }
+                let fly = full && departure.usable_for(obj.upcast_ref());
+                // It flies: the place it left draws nothing more of it.
+                let picture = if fly { departure.take_source_picture() } else { departure.picture.clone() };
+                incoming.retain(|i| i.item != item);
+                incoming.push(Incoming { item, departure, picture, fly });
+            }
+        }
+
+        /// Where the row of `item` is drawn now, in the window, with its speed, for
+        /// another list or container to start it there. `None` when it isn't drawn (out
+        /// of view, not built), the list isn't shown, or animations are off.
+        pub(super) fn departure_of_item(&self, item: &glib::Object) -> Option<Departure> {
+            let obj = self.obj();
+            let list = self.list.borrow().clone()?;
+            if !list.is_mapped() || motion::level(&*obj) == MotionLevel::Off {
+                return None;
+            }
+            let key = Key::Row(ptr(item));
+            let now = self.now();
+            let scroll = scroll_of(&list);
+            // Where it is drawn: still flying in, as noted before this turn's change, or
+            // its row now.
+            let arrival = self.arrivals.borrow().iter().find(|a| a.key == key && !a.leaving).map(|a| (a.drawn(now, scroll), a.geo.velocity(now), (a.shown.value(now), a.shown.velocity(now))));
+            let in_flight = arrival.is_some();
+            let (rect, velocity, shown) = match arrival {
+                Some(found) => found,
+                None => {
+                    let captured = self.capture.borrow().as_ref().and_then(|c| c.rows.get(&key).map(|r| r.0));
+                    let rect = match captured {
+                        Some(r) => r,
+                        None => {
+                            let bound = self.bound.borrow();
+                            let b = bound.values().find(|b| b.key() == Some(key) && b.widget().is_some_and(|w| w.is_mapped()))?;
+                            self.drawn_rect(b, &b.widget()?, &list)?
+                        }
+                    };
+                    let anims = self.anims.borrow();
+                    let anim = anims.get(&key);
+                    let velocity = anim.map_or([0.0; 4], |a| [a.dx.velocity(now), a.dy.velocity(now), 0.0, 0.0]);
+                    let shown = anim.map_or((SHOWN, 0.0), |a| (a.shown.value(now), a.shown.velocity(now)));
+                    (rect, velocity, shown)
+                }
+            };
+            // Out of sight: nothing to start from (one in flight is drawn above
+            // everything).
+            if !in_flight && !rect.intersects(&Rect::new(0.0, 0.0, list.width() as f64, list.height() as f64)) {
+                return None;
+            }
+            let native = list.native()?;
+            let m = list.compute_transform(&native)?;
+            let b = m.transform_bounds(&graphene::Rect::new(rect.x as f32, rect.y as f32, rect.w as f32, rect.h as f32));
+            Some(Departure {
+                native: native.downgrade(),
+                rect: Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64),
+                velocity,
+                tf: None,
+                shown,
+                // (The list leaves its own picture where it was, for the crossfade.)
+                picture: None,
+                time: glib::monotonic_time(),
+                source: Some(Source::List(obj.downgrade(), item.downgrade())),
+            })
+        }
+
+        /// A list or container flies `item` from here: leave no picture of it, and give
+        /// the picture of its row.
+        pub(crate) fn hand_over(&self, item: &glib::Object) -> Option<gdk::Paintable> {
+            let key = Key::Row(ptr(item));
+            let list = self.list.borrow().clone()?;
+            {
+                let mut flown = self.flown.borrow_mut();
+                flown.retain(|i| i.upgrade().is_some_and(|i| &i != item));
+                flown.push(item.downgrade());
+            }
+            // Its picture: still flying in here, as noted before this turn's change, or
+            // its row now.
+            let now = self.now();
+            let scroll = scroll_of(&list);
+            let mut arrivals = self.arrivals.borrow_mut();
+            if let Some(n) = arrivals.iter().position(|a| a.key == key && !a.leaving) {
+                let a = arrivals.remove(n);
+                let r = a.drawn(now, scroll);
+                self.obj().queue_draw();
+                return a.picture.map(|p| to_texture(&p, r.w, r.h, 1.0, &list).unwrap_or(p));
+            }
+            drop(arrivals);
+            let n = self.ghosts.borrow().iter().position(|g| g.key == key && g.item.upgrade().as_ref() == Some(item));
+            if let Some(n) = n {
+                let ghost = self.ghosts.borrow_mut().remove(n);
+                self.obj().queue_draw();
+                return Some(ghost.image);
+            }
+            let captured = self.capture.borrow().as_ref().and_then(|c| c.rows.get(&key).map(|r| (r.0, r.2.clone())));
+            let (rect, image) = match captured {
+                Some((rect, Some(image))) => (rect, image),
+                _ => {
+                    let bound = self.bound.borrow();
+                    let b = bound.values().find(|b| b.key() == Some(key))?;
+                    let widget = b.widget()?;
+                    (self.drawn_rect(b, &widget, &list)?, gtk::WidgetPaintable::new(Some(&widget)).current_image())
+                }
+            };
+            Some(to_texture(&image, rect.w, rect.h, 1.0, &list).unwrap_or(image))
         }
 
         /// Note where the list view put each row, if it laid it out again.
@@ -1084,15 +1413,22 @@ mod imp {
             let Some(list) = self.list.borrow().clone() else { return };
             let capture = self.capture.take();
             // Nothing to do between animations (the list view scrolls without us).
-            if capture.is_none() && self.record.borrow().is_none() && self.anims.borrow().is_empty() && !self.bound.borrow().values().any(|b| b.touched) {
+            if capture.is_none()
+                && self.record.borrow().is_none()
+                && self.anims.borrow().is_empty()
+                && self.arrivals.borrow().is_empty()
+                && self.incoming.borrow().is_empty()
+                && !self.bound.borrow().values().any(|b| b.touched)
+            {
                 return;
             }
             self.refresh_bases(&list, capture.is_some());
             let level = motion::level(&*self.obj());
             if level == MotionLevel::Off || !list.is_mapped() {
-                if capture.is_some() {
+                if capture.is_some() || !self.arrivals.borrow().is_empty() {
                     self.finish();
                 }
+                self.incoming.borrow_mut().clear();
                 return;
             }
             let moves = level == MotionLevel::Full;
@@ -1109,6 +1445,10 @@ mod imp {
             } else {
                 self.start_newcomers(&list, vertical, scroll, moves);
             }
+            // (Claimed without a change seen: the list wasn't shown then.)
+            self.incoming.borrow_mut().clear();
+            self.flown.borrow_mut().clear();
+            self.update_arrivals(&list, vertical, rtl, scroll);
             let _ = now;
             self.apply(&list);
             if self.is_animating() || !self.ghosts.borrow().is_empty() {
@@ -1153,6 +1493,10 @@ mod imp {
                 view,
             };
 
+            // Items flying in from elsewhere: their rows are drawn in flight, not here.
+            let flying_in: HashSet<Key> = self.incoming.borrow().iter().filter(|i| i.fly).map(|i| Key::Row(ptr(&i.item))).collect();
+            let arriving: HashSet<Key> = self.arrivals.borrow().iter().filter(|a| !a.leaving).map(|a| a.key).collect();
+
             // Rows there now.
             let mut present: HashSet<Key> = HashSet::new();
             let mut crossfaded: Vec<(Key, Rect, gdk::Paintable)> = Vec::new();
@@ -1173,6 +1517,10 @@ mod imp {
                 present.insert(*key);
                 if matches!(key, Key::Row(_)) {
                     after_points.push((*position, *base));
+                }
+                if flying_in.contains(key) || arriving.contains(key) {
+                    // (Drawn in flight; an arrival heads for wherever its row is now.)
+                    continue;
                 }
                 if let Some((from, _, image)) = rows.get(key) {
                     if moves {
@@ -1228,8 +1576,22 @@ mod imp {
                 }
             }
 
+            // Items that went on to another list or container fly from here: no picture.
+            let flown: HashSet<Key> = self.flown.take().iter().filter_map(|i| i.upgrade()).map(|i| Key::Row(ptr(&i))).collect();
+            // Items flying in that went again before they landed.
+            for a in self.arrivals.borrow_mut().iter_mut().filter(|a| !a.leaving) {
+                let Key::Row(item) = a.key else { continue };
+                if record.steps.iter().any(|s| s.removed_index(item).is_some()) {
+                    // Taken out (and maybe put back somewhere else): its new place.
+                    a.position = added_position(&record.steps, item);
+                } else if let Some(p) = a.position {
+                    a.position = new_position(&record.steps, item, p);
+                }
+            }
+            self.arrivals.borrow_mut().retain(|a| a.leaving || a.position.is_some() || present.contains(&a.key));
+
             // Rows gone: removed, or moved out of view.
-            let gone: Vec<_> = rows.into_iter().filter(|(k, _)| !present.contains(k)).collect();
+            let gone: Vec<_> = rows.into_iter().filter(|(k, _)| !present.contains(k) && !flown.contains(k)).collect();
             if !gone.is_empty() {
                 self.clock.borrow_mut().started();
                 let lattice_after = Lattice::new(&after_points, vertical, rtl);
@@ -1265,8 +1627,126 @@ mod imp {
                     ghosts.push(ghost);
                 }
             }
-            let _ = list;
+            self.start_arrivals(list, &record.steps, &after_points, view, scroll, vertical, rtl);
             self.record.replace(Some(record));
+        }
+
+        /// Start the items claimed in this change flying in: from where they left to
+        /// their rows, or (no row laid out: far away in the list) to where the row is,
+        /// over the list's edge.
+        #[allow(clippy::too_many_arguments)]
+        fn start_arrivals(&self, list: &gtk::Widget, steps: &[Step], rows: &[(u32, Rect)], view: Rect, scroll: (f64, f64), vertical: bool, rtl: bool) {
+            let incoming = self.incoming.take();
+            if incoming.is_empty() {
+                return;
+            }
+            let obj = self.obj();
+            let now = self.now();
+            let curve = self.curve();
+            let fade = self.fade_curve();
+            for inc in incoming {
+                let key = Key::Row(ptr(&inc.item));
+                let from = inc.departure.usable_for(obj.upcast_ref()).then(|| inc.departure.rect_in(list)).flatten();
+                let Some(from) = from else {
+                    // Nowhere to start from: its row grows in, as a new one.
+                    if inc.fly {
+                        self.start_fade_in(key, now);
+                    }
+                    continue;
+                };
+                let from = shift(from, scroll);
+                if !inc.fly {
+                    // Reduced motion: its row fades in (as a new one); the picture taken
+                    // where it was fades out there.
+                    if let Some(picture) = inc.picture {
+                        self.arrivals.borrow_mut().push(Arrival {
+                            key,
+                            item: inc.item.downgrade(),
+                            geo: BoxChannels::at_rest(from),
+                            shown: Channel::moving(fade, now, 0.0, SHOWN, 0.0),
+                            from,
+                            picture: Some(picture),
+                            position: None,
+                            to_row: false,
+                            leaving: true,
+                        });
+                        self.clock.borrow_mut().started();
+                    }
+                    continue;
+                }
+                let position = added_position(steps, ptr(&inc.item));
+                let base = self.bound.borrow().values().find(|b| b.key() == Some(key)).and_then(|b| b.base);
+                let to_row = base.is_some();
+                let target = base.or_else(|| edge_place(view, rows, position?, vertical, rtl)).map(|t| shift(t, scroll));
+                let (shown, speed) = inc.departure.shown;
+                let mut arrival = Arrival {
+                    key,
+                    item: inc.item.downgrade(),
+                    geo: BoxChannels::moving(curve, now, target.unwrap_or(from), from, inc.departure.velocity),
+                    shown: if shown < SHOWN { Channel::moving(fade, now, SHOWN, shown, speed) } else { Channel::at_rest(SHOWN) },
+                    from,
+                    picture: inc.picture,
+                    position,
+                    to_row,
+                    leaving: false,
+                };
+                if target.is_none() {
+                    // Nowhere to go: it fades out where it is.
+                    arrival.shown.retarget(fade, now, 0.0);
+                }
+                self.anims.borrow_mut().remove(&key);
+                let mut arrivals = self.arrivals.borrow_mut();
+                arrivals.retain(|a| a.key != key);
+                arrivals.push(arrival);
+                drop(arrivals);
+                self.clock.borrow_mut().started();
+            }
+        }
+
+        /// Every layout pass: items flying in head for their rows where the list view put
+        /// them now, or (their rows went: scrolled away, recycled) over the list's edge
+        /// to where they are.
+        fn update_arrivals(&self, list: &gtk::Widget, vertical: bool, rtl: bool, scroll: (f64, f64)) {
+            let mut arrivals = self.arrivals.borrow_mut();
+            // (The key is the item's address, which another item may get once it is gone.)
+            arrivals.retain(|a| a.leaving || a.item.upgrade().is_some());
+            if arrivals.iter().all(|a| a.leaving) {
+                return;
+            }
+            let now = self.now();
+            let curve = self.curve();
+            let bound = self.bound.borrow();
+            let rows_now: HashMap<Key, (Rect, u32)> = bound
+                .values()
+                .filter(|b| b.widget().is_some_and(|w| w.parent().as_ref() == Some(list)))
+                .filter_map(|b| Some((b.key()?, (b.base?, b.position()))))
+                .collect();
+            let mut edge_rows: Option<Vec<(u32, Rect)>> = None;
+            let view = Rect::new(0.0, 0.0, list.width() as f64, list.height() as f64);
+            for a in arrivals.iter_mut().filter(|a| !a.leaving) {
+                let target = match rows_now.get(&a.key) {
+                    Some((base, position)) => {
+                        a.to_row = true;
+                        a.position = Some(*position);
+                        Some(*base)
+                    }
+                    None => {
+                        a.to_row = false;
+                        let rows = edge_rows.get_or_insert_with(|| rows_now.iter().filter(|(k, _)| matches!(k, Key::Row(_))).map(|(_, (r, p))| (*p, *r)).collect());
+                        a.position.and_then(|p| edge_place(view, rows, p, vertical, rtl))
+                    }
+                };
+                match target {
+                    Some(t) => {
+                        a.geo.retarget(curve, now, shift(t, scroll));
+                    }
+                    None => {
+                        if a.shown.target() != 0.0 {
+                            a.shown.retarget(self.fade_curve(), now, 0.0);
+                        }
+                    }
+                }
+            }
         }
 
         /// A resize: a grid view that changed its column count moves its rows there.
@@ -1308,7 +1788,7 @@ mod imp {
                     .collect()
             };
             for (key, base, position) in fresh {
-                if self.anims.borrow().contains_key(&key) {
+                if self.anims.borrow().contains_key(&key) || self.arrivals.borrow().iter().any(|a| a.key == key && !a.leaving) {
                     continue;
                 }
                 if let Some(ghost) = self.take_ghost(key) {
@@ -1360,6 +1840,16 @@ mod imp {
                     }
                     continue;
                 };
+                if let Some(key) = b.key()
+                    && self.arrivals.borrow().iter().any(|a| a.key == key && a.to_row && !a.leaving)
+                {
+                    // Flying in: drawn in flight by us; the list view draws nothing here.
+                    place(&widget, base, -PARK, 0.0);
+                    widget.set_opacity(1.0);
+                    b.applied = points(&widget, list);
+                    b.touched = true;
+                    continue;
+                }
                 let anim = b.key().and_then(|k| anims.get(&k));
                 match anim {
                     Some(anim) => {
@@ -1381,7 +1871,7 @@ mod imp {
         }
 
         pub(super) fn is_animating(&self) -> bool {
-            !self.anims.borrow().is_empty()
+            !self.anims.borrow().is_empty() || self.arrivals.borrow().iter().any(|a| !a.leaving)
         }
 
         fn ensure_tick(&self) {
@@ -1396,14 +1886,15 @@ mod imp {
         fn on_tick(&self, clock: &gdk::FrameClock) -> glib::ControlFlow {
             let now = self.clock.borrow_mut().tick(clock);
             self.anims.borrow_mut().retain(|_, a| !a.settled(now));
-            let had_ghosts = !self.ghosts.borrow().is_empty();
+            let had_ghosts = !self.ghosts.borrow().is_empty() || !self.arrivals.borrow().is_empty();
             self.ghosts.borrow_mut().retain(|g| !g.settled(now));
+            self.arrivals.borrow_mut().retain(|a| !a.settled(now));
             let touched = self.bound.borrow().values().any(|b| b.touched);
             let obj = self.obj();
             if had_ghosts {
                 obj.queue_draw();
             }
-            if self.anims.borrow().is_empty() && self.ghosts.borrow().is_empty() {
+            if self.anims.borrow().is_empty() && self.ghosts.borrow().is_empty() && self.arrivals.borrow().is_empty() {
                 if touched {
                     // One more layout puts the last rows back.
                     obj.queue_allocate();
@@ -1424,6 +1915,13 @@ mod imp {
             self.record.take();
             self.anims.borrow_mut().clear();
             self.ghosts.borrow_mut().clear();
+            self.arrivals.borrow_mut().clear();
+            self.incoming.borrow_mut().clear();
+            self.flown.borrow_mut().clear();
+            if let Some(layer) = self.flight_layer.take().and_then(|l| l.upgrade()) {
+                layer.set_flight(self.obj().upcast_ref(), None);
+                layer.queue_draw();
+            }
             let list = self.list.borrow().clone();
             if let Some(list) = list {
                 for b in self.bound.borrow_mut().values_mut() {
@@ -1535,6 +2033,17 @@ glib::wrapper! {
     /// selection background, focus ring and click area move with it. Removed rows and rows
     /// that move out of view are drawn as pictures on the animator's own layer, clipped to
     /// the list view. See the repository's TODO for what this approach can't do.
+    ///
+    /// Items fly in and out: an item removed from this list's model and inserted into a
+    /// bound [`AnimatedContainer`](crate::AnimatedContainer)'s model or another
+    /// animator's list in the same main loop turn (the same object), or the other way
+    /// round, flies from where it was drawn to its new place, above both through the
+    /// [`TransitionLayer`] above them (see [`departure`](Self::departure),
+    /// [`arrive_with`](Self::arrive_with) and `accept-arrivals`). Into the list, its row
+    /// (the list view's own widget, put aside meanwhile) is drawn in flight at its own
+    /// size, cut to the box growing from where it left; a row that isn't laid out (far
+    /// down) or goes mid-flight (scrolled away, recycled) is flown to over the list's
+    /// edge, drawn from a picture.
     pub struct ListAnimator(ObjectSubclass<imp::ListAnimator>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
@@ -1630,6 +2139,87 @@ impl ListAnimator {
     /// list).
     pub fn animator_model(&self) -> Option<ListAnimatorModel> {
         self.imp().model.borrow().clone()
+    }
+
+    /// Items from elsewhere fly in: an item removed from another `ListAnimator`'s list
+    /// or a bound `AnimatedContainer`'s model and put into this list's model in the same
+    /// main loop turn (the same object), or one a [`Departure`] was
+    /// [expected](Departure::expect) for, flies from where it was drawn to its row,
+    /// above everything (through the [`TransitionLayer`] above the animator, if there is
+    /// one). Off: it grows in as a new item, and the place it left keeps its fading
+    /// picture. Explicit departures ([`arrive_with`](Self::arrive_with)) still fly. On by
+    /// default.
+    pub fn set_accept_arrivals(&self, accept: bool) {
+        self.set_property("accept-arrivals", accept);
+    }
+
+    /// Whether items from elsewhere fly in.
+    pub fn accepts_arrivals(&self) -> bool {
+        self.imp().accept_arrivals.get()
+    }
+
+    /// Where the row of `item` is drawn now, in its window, with its speed: for an item
+    /// that leaves this list and appears as a new widget somewhere else (an
+    /// `AnimatedContainer` the app fills itself, a relm4 factory, another list whose
+    /// model gets a new object for it) to start there, with
+    /// [`AnimatedContainer::insert_from`](crate::AnimatedContainer::insert_from),
+    /// [`AnimatedContainer::arrive_with`](crate::AnimatedContainer::arrive_with) or
+    /// [`arrive_with`](Self::arrive_with). Take it before removing the item. The row
+    /// widget is the list view's and is recycled, so this, not
+    /// [`Departure::capture`] of a widget in the row, is where a list item leaves
+    /// from. `None` when its row isn't drawn (scrolled out of view, not built), the list
+    /// isn't shown, or animations are off.
+    ///
+    /// Moving the same item object to another bound model or list in the same main loop
+    /// turn needs none of this: the list leaves a departure for every item it loses
+    /// whose row is drawn.
+    pub fn departure(&self, item: &impl IsA<glib::Object>) -> Option<Departure> {
+        self.imp().departure_of_item(item.upcast_ref())
+    }
+
+    /// Run `insert` and start the first item it puts into the list's model from
+    /// `departure` (see [`Departure`]): it flies from there to its row, even with
+    /// `accept-arrivals` off. For an item that is a new object here (relm4's
+    /// `TypedListView` wraps every value it is given anew), or that comes from a place
+    /// with no model (a plain widget, a drag). Returns the item that took it.
+    ///
+    /// ```no_run
+    /// # use gtk::{gio, glib, prelude::*};
+    /// # fn f(from: &gtk_smth::ListAnimator, to: &gtk_smth::ListAnimator, a: &gio::ListStore, b: &gio::ListStore, n: u32) {
+    /// let item = a.item(n).unwrap();
+    /// let departure = from.departure(&item);
+    /// a.remove(n);
+    /// let copy = glib::BoxedAnyObject::new(42); // a new object for the same thing
+    /// match departure {
+    ///     Some(d) => {
+    ///         to.arrive_with(d, || b.insert(0, &copy));
+    ///     }
+    ///     None => b.insert(0, &copy),
+    /// }
+    /// # }
+    /// ```
+    pub fn arrive_with<F: FnOnce()>(&self, departure: Departure, insert: F) -> Option<glib::Object> {
+        let imp = self.imp();
+        imp.arriving.replace(Some(departure));
+        imp.arrived.take();
+        insert();
+        imp.arriving.take();
+        imp.arrived.take()
+    }
+
+    #[doc(hidden)]
+    pub fn n_arrivals(&self) -> usize {
+        self.imp().arrivals.borrow().iter().filter(|a| !a.leaving).count()
+    }
+
+    /// For tests: where `item` is drawn flying in (list coordinates), and whether it is
+    /// heading for its row (not for the edge).
+    #[doc(hidden)]
+    pub fn arrival_rect(&self, item: &impl IsA<glib::Object>) -> Option<(Rect, bool)> {
+        let imp = self.imp();
+        let key = Key::Row(ptr(item.upcast_ref()));
+        let list = imp.list.borrow().clone()?;
+        imp.arrivals.borrow().iter().find(|a| a.key == key && !a.leaving).map(|a| (a.drawn(imp.now(), scroll_of(&list)), a.to_row))
     }
 
     #[doc(hidden)]
