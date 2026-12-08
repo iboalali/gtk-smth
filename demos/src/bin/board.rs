@@ -3,6 +3,14 @@
 //! there from where it was, above both columns (not cut off by their scrolled windows),
 //! and keeps its speed if it is sent on mid-flight.
 //!
+//! On the left, a long **Backlog**: a stock `GtkListView` animated by a `ListAnimator`.
+//! A row's → button moves it into To do, and To do's ← moves a card into the backlog:
+//! it flies between the list's row and the column (the row widget is the list view's
+//! own and recycled; the departure comes from the animator), the list's rows glide
+//! apart or close the gap, and nothing is drawn twice. A card sent to a place in the
+//! backlog that isn't shown (**Far down**: To do's first card to the backlog's 40th
+//! place) flies over the list's edge to where its row is.
+//!
 //! Move a card with its ← → buttons, with Ctrl+← / Ctrl+→ on a focused card (focus goes
 //! with it), or drag it. The drag is the container's own (`reorderable`): within a column
 //! the others make room; dragged well out of its column (the container's `can-drag-out`) it
@@ -16,8 +24,10 @@
 //! once) instead of re-wrapping every frame. **+** adds a card.
 //!
 //! `SMTH_BOARD_MODEL=1` binds each column to a `GListStore`: moves remove the item from
-//! one store and insert the same item into the other, and the containers match it by
-//! identity; a drop goes through `finish_drop_with`. `SMTH_RTL=1`,
+//! one store and insert the same item into the other, and the containers (and the
+//! backlog) match it by identity; a drop goes through `finish_drop_with`. Without it, a
+//! move into or out of the backlog hands the departure over explicitly
+//! (`ListAnimator::arrive_with`, `ListAnimator::departure` and `insert_from`). `SMTH_RTL=1`,
 //! `SMTH_REDUCED_MOTION=1` (crossfade) and `SMTH_TIMED` work as in the other demos.
 //!
 //! `SMTH_BOARD=<file.mp4>` (or `-` for no video) runs a scripted tour and prints what it
@@ -35,8 +45,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
-use gtk::{gdk, glib, graphene};
-use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Departure, DragReturn, ListLayout, SizeMode, TransitionLayer};
+use gtk::{gdk, glib, graphene, pango};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Departure, DragReturn, ListAnimator, ListLayout, Rect, SizeMode, TransitionLayer};
 use gtk_smth_demos::tour::Tour;
 
 /// What a dragged card carries: a type of this app's own, so only this app can take it.
@@ -67,6 +77,7 @@ const CSS: &str = "
 .board-column { background: alpha(currentColor, 0.04); border-radius: 12px; }
 .board-column animatedcontainer { padding: 8px; }
 .board-card { padding: 10px 12px; }
+.backlog-row { padding: 4px 4px 4px 10px; min-height: 36px; }
 .drag-card { border-radius: 12px; box-shadow: 0 6px 18px alpha(black, 0.25); margin: 24px; }
 ";
 
@@ -83,6 +94,47 @@ struct Column {
     heading: gtk::Label,
     name: &'static str,
     store: Option<gtk::gio::ListStore>,
+}
+
+/// The backlog: a long stock list view, animated by a `ListAnimator`, always over a
+/// store (a list view shows a model).
+struct Backlog {
+    animator: ListAnimator,
+    list: gtk::ListView,
+    store: gtk::gio::ListStore,
+    heading: gtk::Label,
+}
+
+const IDEAS: [&str; 8] = ["Learn to sail", "Paint the fence", "Visit the coast", "Try the new bakery", "Make a herb box", "Fix the attic window", "Frame the posters", "Plan a picnic"];
+
+fn backlog_object(n: usize) -> glib::Object {
+    gtk::StringObject::new(&format!("{} ({})\nSomeday.", IDEAS[n % IDEAS.len()], n + 1)).upcast()
+}
+
+/// The backlog's rows: the title and a → button that moves it into To do.
+fn backlog_factory(board: Rc<RefCell<Weak<Board>>>) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(move |_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let row = gtk::Box::builder().spacing(6).css_classes(["backlog-row"]).build();
+        let label = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
+        let on = gtk::Button::builder().icon_name("go-next-symbolic").tooltip_text("Move to To do").css_classes(["flat", "circular"]).valign(gtk::Align::Center).build();
+        row.append(&label);
+        row.append(&on);
+        item.set_child(Some(&row));
+        let (me, weak) = (board.clone(), item.downgrade());
+        on.connect_clicked(move |_| {
+            if let (Some(me), Some(item)) = (me.borrow().upgrade(), weak.upgrade().and_then(|i| i.item())) {
+                me.from_backlog(&item);
+            }
+        });
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let label = item.child().and_then(|c| c.first_child()).and_downcast::<gtk::Label>().unwrap();
+        label.set_label(&item.item().map(|o| card_text(&o).0).unwrap_or_default());
+    });
+    factory
 }
 
 /// A card in a drag and drop (it left its column when it was dragged out): what it
@@ -121,6 +173,7 @@ struct Board {
     window: adw::ApplicationWindow,
     layer: TransitionLayer,
     columns: Vec<Column>,
+    backlog: Backlog,
     /// Card widget → the object it shows ("title\ndescription").
     objects: RefCell<Vec<(glib::WeakRef<gtk::Widget>, glib::Object)>>,
     scale: Cell<bool>,
@@ -283,6 +336,9 @@ impl Board {
     /// end). It flies from where it is; focus in it goes with it.
     fn move_card(self: &Rc<Self>, card: &gtk::Widget, by: i32) -> Option<gtk::Widget> {
         let (from, n) = self.place_of(card)?;
+        if from == 0 && by < 0 {
+            return self.to_backlog(card, 0);
+        }
         let to = usize::try_from(from as i32 + by).ok().filter(|&t| t < self.columns.len())?;
         let (a, b) = (&self.columns[from], &self.columns[to]);
         let at = n.min(b.container.layout_children().len());
@@ -318,6 +374,65 @@ impl Board {
         for c in &self.columns {
             c.heading.set_label(&format!("{} · {}", c.name, c.container.layout_children().len()));
         }
+        self.backlog.heading.set_label(&format!("Backlog · {}", self.backlog.store.n_items()));
+    }
+
+    /// A backlog row into To do (at the top): it flies from its row to the new card.
+    /// Returns the card.
+    fn from_backlog(self: &Rc<Self>, item: &glib::Object) -> Option<gtk::Widget> {
+        let n = self.backlog.store.find(item)?;
+        let c = &self.columns[0];
+        let card = match &c.store {
+            Some(store) => {
+                // The same item out of the list's store and into the column's: the column
+                // matches it by identity and flies it from the row.
+                self.backlog.store.remove(n);
+                store.insert(0, item);
+                c.container.layout_children().first().cloned()
+            }
+            None => {
+                // The column makes a new widget: the departure is the list's (its row
+                // widget is the list view's, and is recycled).
+                let departure = self.backlog.animator.departure(item);
+                self.backlog.store.remove(n);
+                let card = self.build_card(item);
+                match departure {
+                    Some(d) => c.container.insert_from(&card, 0, ChildLayout::default(), d),
+                    None => c.container.insert(&card, 0, ChildLayout::default()),
+                };
+                Some(card)
+            }
+        };
+        self.update_headings();
+        card
+    }
+
+    /// A card of To do into the backlog at `at`: it flies to its row (or, if that row
+    /// isn't shown, over the list's edge to where it is). Returns `None` (no card).
+    fn to_backlog(self: &Rc<Self>, card: &gtk::Widget, at: u32) -> Option<gtk::Widget> {
+        let object = self.object_of(card)?;
+        let c = &self.columns[0];
+        let n = c.container.layout_children().iter().position(|w| w == card)?;
+        let at = at.min(self.backlog.store.n_items());
+        match &c.store {
+            Some(store) => {
+                store.remove(n as u32);
+                self.backlog.store.insert(at, &object);
+            }
+            None => {
+                // Where the card is drawn, before it goes; the list starts its row there.
+                let departure = Departure::capture(card);
+                c.container.remove(card);
+                match departure {
+                    Some(d) => {
+                        self.backlog.animator.arrive_with(d, || self.backlog.store.insert(at, &object));
+                    }
+                    None => self.backlog.store.insert(at, &object),
+                }
+            }
+        }
+        self.update_headings();
+        None
     }
 
     fn set_scale(&self, on: bool) {
@@ -517,6 +632,25 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
     let model = std::env::var_os("SMTH_BOARD_MODEL").is_some();
     let timed = gtk_smth_demos::toggles::timed_from_env();
     let row = gtk::Box::builder().spacing(12).margin_start(12).margin_end(12).margin_top(12).margin_bottom(12).build();
+    // The backlog, on the left: a long stock list view, animated.
+    let me_later: Rc<RefCell<Weak<Board>>> = Rc::default();
+    let backlog_store = gtk::gio::ListStore::new::<gtk::StringObject>();
+    for n in 0..60 {
+        backlog_store.append(&backlog_object(n));
+    }
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(backlog_store.clone()))), Some(backlog_factory(me_later.clone())));
+    let animator = ListAnimator::new();
+    animator.set_child(Some(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build()));
+    animator.set_list(Some(&list));
+    if let Some(t) = timed {
+        animator.set_timed(Some(t));
+    }
+    let backlog_heading = gtk::Label::builder().xalign(0.0).css_classes(["title-4"]).margin_start(12).margin_top(8).build();
+    let backlog_column = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).width_request(220).css_classes(["board-column"]).build();
+    backlog_column.append(&backlog_heading);
+    backlog_column.append(&animator);
+    row.append(&backlog_column);
+    let backlog = Backlog { animator, list, store: backlog_store, heading: backlog_heading };
     let mut columns = Vec::new();
     for (k, name) in ["To do", "Doing", "Done"].into_iter().enumerate() {
         let container = AnimatedContainer::new();
@@ -552,8 +686,9 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
     // The layer above everything a card flies across: both scrolled windows and the
     // toolbar view clip.
     layer.set_child(Some(&view));
-    let window = adw::ApplicationWindow::builder().application(app).title("Board").default_width(1000).default_height(640).content(&layer).build();
-    let board = Rc::new(Board { app: app.clone(), window: window.clone(), layer: layer.clone(), columns, objects: RefCell::default(), scale: Cell::new(false) });
+    let window = adw::ApplicationWindow::builder().application(app).title("Board").default_width(1200).default_height(640).content(&layer).build();
+    let board = Rc::new(Board { app: app.clone(), window: window.clone(), layer: layer.clone(), columns, backlog, objects: RefCell::default(), scale: Cell::new(false) });
+    *me_later.borrow_mut() = Rc::downgrade(&board);
     for (k, c) in board.columns.iter().enumerate() {
         if let Some(store) = &c.store {
             let me = Rc::downgrade(&board);
@@ -636,8 +771,18 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
             new_board(&me.app, 2).window.present();
         }
     });
+    let far = gtk::Button::builder().label("Far down").tooltip_text("To do's first card into the backlog, at a place further down than the list shows").build();
+    let me = Rc::downgrade(&board);
+    far.connect_clicked(move |_| {
+        if let Some(me) = me.upgrade()
+            && let Some(card) = me.columns[0].container.layout_children().first().cloned()
+        {
+            me.to_backlog(&card, 39);
+        }
+    });
     header.pack_start(&add);
     header.pack_start(&scale);
+    header.pack_start(&far);
     header.pack_end(&another);
 
     let shortcuts = gtk::ShortcutController::new();
@@ -718,11 +863,65 @@ fn point_in(from: &impl IsA<gtk::Widget>, to: &impl IsA<gtk::Widget>, p: (f64, f
 
 /// Nothing moves on the board any more (no animation, no flight, no fading picture).
 fn calm(board: &Board) -> bool {
-    board.layer.n_flights() == 0 && board.columns.iter().all(|c| !c.container.is_animating() && c.container.n_fading() == 0)
+    board.layer.n_flights() == 0
+        && board.columns.iter().all(|c| !c.container.is_animating() && c.container.n_fading() == 0)
+        && !board.backlog.animator.is_animating()
+        && board.backlog.animator.n_ghosts() == 0
 }
 
 fn counts(board: &Board) -> Vec<usize> {
     board.columns.iter().map(|c| c.container.layout_children().len()).collect()
+}
+
+/// What one frame of a watched move showed.
+enum Frame {
+    Going,
+    Done,
+    Wrong(String),
+}
+
+/// Check every frame painted from now on with `frame` (given the frame's number, from 1)
+/// until it says `Done` (reported as ok) or `Wrong` (reported as failed, with why).
+fn every_frame(board: &Rc<Board>, tour: &Tour, what: &str, frame: impl FnMut(&Rc<Board>, u32) -> Frame + 'static) {
+    let Some(clock) = board.window.frame_clock() else {
+        tour.report(what, false);
+        return;
+    };
+    let id: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+    let (i, b, t, what) = (id.clone(), board.clone(), tour.clone(), what.to_string());
+    let (n, frame) = (Cell::new(0u32), RefCell::new(frame));
+    *id.borrow_mut() = Some(clock.connect_after_paint(move |clock| {
+        n.set(n.get() + 1);
+        let result = if n.get() > 600 { Frame::Wrong("it never ended".into()) } else { (frame.borrow_mut())(&b, n.get()) };
+        let end = |ok: bool, why: String| {
+            if let Some(id) = i.borrow_mut().take() {
+                clock.disconnect(id);
+            }
+            t.report(&if ok { format!("{what} ({} frames)", n.get()) } else { format!("{what}: {why}") }, ok);
+        };
+        match result {
+            Frame::Going => b.window.queue_draw(),
+            Frame::Done => end(true, String::new()),
+            Frame::Wrong(why) => end(false, why),
+        }
+    }));
+    board.window.queue_draw();
+}
+
+/// A box in `widget`'s coordinates, in the board's window.
+fn rect_in_window(board: &Board, widget: &impl IsA<gtk::Widget>, r: Rect) -> Rect {
+    let p = point_in(widget, &board.window, (r.x, r.y));
+    Rect::new(p.0, p.1, r.w, r.h)
+}
+
+fn far(a: Rect, b: Rect) -> f64 {
+    ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+
+/// Whether the list view draws `item`'s backlog row at its place (not put aside while
+/// the animator draws it in flight). True if it has no row.
+fn backlog_row_in_place(board: &Board, item: &glib::Object) -> bool {
+    board.backlog.animator.row_widget(item).and_then(|w| w.compute_point(&board.backlog.list, &graphene::Point::new(0.0, 0.0))).is_none_or(|p| p.x() > -1000.0)
 }
 
 /// A check on a board.
@@ -1224,9 +1423,145 @@ fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBu
             && w2.columns[1].container.layout_children().first().is_some_and(|w| w2.columns[1].container.accessible_position(w) == Some((1, now[4] as i32)))
     });
     shot(13300, "10-other-window.png");
-    report(13400, "end");
+
+    // Out of the backlog (a stock list view) into To do: the new card flies from the row,
+    // drawn once (by the layer; the list leaves no picture), from the first frame until
+    // it lands.
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(13500, move || {
+        let Some(item) = b.backlog.store.item(1) else { return t.report("a backlog row", false) };
+        let from = b.backlog.animator.row_rects(&item).map(|(r, _)| rect_in_window(&b, &b.backlog.list, r));
+        let Some(card) = b.from_backlog(&item) else { return t.report("the card from the backlog", false) };
+        let full = full();
+        every_frame(&b, &t, "out of the backlog: drawn once in every frame, from its row into To do", move |b, n| {
+            let c = &b.columns[0].container;
+            if !full {
+                let ok = !c.is_flying(&card) && c.shown_fraction(&card).is_some_and(|f| f < 1.0);
+                return if ok { Frame::Done } else { Frame::Wrong("reduced: it should fade in at its place".into()) };
+            }
+            if b.backlog.animator.n_ghosts() > 0 {
+                return Frame::Wrong(format!("frame {n}: a picture left in the list"));
+            }
+            if c.is_flying(&card) {
+                if b.layer.n_flights() != 1 {
+                    return Frame::Wrong(format!("frame {n}: {} flights", b.layer.n_flights()));
+                }
+                if n == 1 {
+                    let (Some(at), Some(from)) = (on_screen(b, &card), from) else { return Frame::Wrong("no place".into()) };
+                    if (at.0 - from.x).abs() > 60.0 || (at.1 - from.y).abs() > 60.0 {
+                        return Frame::Wrong(format!("starts at {at:?}, the row was at {from:?}"));
+                    }
+                }
+                Frame::Going
+            } else if n == 1 {
+                Frame::Wrong("not flying in the first frame".into())
+            } else if b.layer.n_flights() == 0 {
+                Frame::Done
+            } else {
+                Frame::Wrong(format!("frame {n}: landed, and still a flight"))
+            }
+        });
+    });
+    shot(13560, "11-out-of-the-backlog.png");
+    check(13600, "out of the backlog: landed in To do", Box::new(|b| calm(b)));
+
+    // To do into the backlog's top: it flies to its new row, drawn once in every frame
+    // (the list view's row is put aside, no picture in To do), and lands in the row's box
+    // while the rows below make room.
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(14600, move || {
+        let c = &b.columns[0].container;
+        let Some(card) = c.layout_children().first().cloned() else { return t.report("a card in To do", false) };
+        let (Some(item), Some(p)) = (b.object_of(&card), c.drawn_placement(&card)) else { return t.report("a card in To do", false) };
+        let from = rect_in_window(&b, c, p.rect);
+        b.to_backlog(&card, 0);
+        let full = full();
+        let (last, step) = (Cell::new(None::<Rect>), Cell::new(0.0));
+        every_frame(&b, &t, "into the backlog: drawn once in every frame, lands in its row's box", move |b, n| {
+            let a = &b.backlog.animator;
+            if !full {
+                let ok = a.n_arrivals() == 0 && backlog_row_in_place(b, &item) && a.row_widget(&item).is_some_and(|w| w.opacity() < 1.0);
+                return if ok { Frame::Done } else { Frame::Wrong("reduced: it should fade in at its row".into()) };
+            }
+            if b.columns[0].container.n_fading() > 0 {
+                return Frame::Wrong(format!("frame {n}: a picture left in To do"));
+            }
+            match a.arrival_rect(&item) {
+                Some((r, to_row)) => {
+                    let r = rect_in_window(b, &b.backlog.list, r);
+                    if b.layer.n_flights() != 1 {
+                        return Frame::Wrong(format!("frame {n}: {} flights", b.layer.n_flights()));
+                    }
+                    if to_row && backlog_row_in_place(b, &item) {
+                        return Frame::Wrong(format!("frame {n}: the row is drawn at its place too"));
+                    }
+                    if n == 1 && far(r, from) > 60.0 {
+                        return Frame::Wrong(format!("starts at {r:?}, the card was at {from:?}"));
+                    }
+                    if let Some(l) = last.get() {
+                        step.set(far(l, r) + (l.w - r.w).abs() + (l.h - r.h).abs());
+                    }
+                    last.set(Some(r));
+                    Frame::Going
+                }
+                None if n == 1 => Frame::Wrong("not flying in the first frame".into()),
+                None => {
+                    // The row, in place, is the flight's next step: no jump (a spring ends
+                    // on it, a timed curve one frame's step before it).
+                    let row = a.row_rects(&item).map(|(r, _)| rect_in_window(b, &b.backlog.list, r));
+                    let lands = |l: Rect, row: Rect| far(l, row) + (l.w - row.w).abs() + (l.h - row.h).abs() <= step.get() * 1.2 + 2.0;
+                    match (last.get(), row) {
+                        (Some(l), Some(row)) if lands(l, row) && b.layer.n_flights() == 0 && backlog_row_in_place(b, &item) => Frame::Done,
+                        (l, row) => Frame::Wrong(format!("landed at {l:?}, the row is at {row:?}, {} flights", b.layer.n_flights())),
+                    }
+                }
+            }
+        });
+    });
+    shot(14680, "12-into-the-backlog.png");
+    check(14700, "into the backlog: landed in its row", Box::new(|b| calm(b)));
+
+    // Into a place further down than the list shows: it flies to where the row is, over
+    // the list's bottom edge, drawn in every frame, and is gone.
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(15700, move || {
+        let c = &b.columns[0].container;
+        let Some(card) = c.layout_children().first().cloned() else { return t.report("a card in To do", false) };
+        let Some(item) = b.object_of(&card) else { return t.report("a card in To do", false) };
+        b.to_backlog(&card, 39);
+        let full = full();
+        let (last, step) = (Cell::new(None::<Rect>), Cell::new(0.0));
+        every_frame(&b, &t, "far down the backlog: flies over the list's edge, drawn in every frame", move |b, n| {
+            let a = &b.backlog.animator;
+            if !full {
+                return if a.n_arrivals() == 0 { Frame::Done } else { Frame::Wrong("reduced: nothing should fly".into()) };
+            }
+            match a.arrival_rect(&item) {
+                Some((r, to_row)) if !to_row && b.layer.n_flights() == 1 => {
+                    if let Some(l) = last.get() {
+                        step.set((l.y - r.y).abs());
+                    }
+                    last.set(Some(r));
+                    Frame::Going
+                }
+                Some(_) => Frame::Wrong(format!("frame {n}: heading for a row, or {} flights", b.layer.n_flights())),
+                None if n == 1 => Frame::Wrong("not flying in the first frame".into()),
+                None => {
+                    let edge = b.backlog.list.height() as f64;
+                    match last.get() {
+                        Some(l) if (l.y - edge).abs() <= step.get() * 1.2 + 3.0 && b.layer.n_flights() == 0 => Frame::Done,
+                        l => Frame::Wrong(format!("ended at {l:?}, the edge is at {edge}")),
+                    }
+                }
+            }
+        });
+    });
+    shot(15800, "13-far-down.png");
+    check(15800, "far down the backlog: gone, the board calm", Box::new(|b| calm(b) && b.backlog.store.n_items() > 39));
+
+    report(16800, "end");
     let (a, r, w, t) = (app.clone(), recorder.clone(), board.window.clone(), tour.clone());
-    tour.at(13600, move || {
+    tour.at(17000, move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }

@@ -28,7 +28,7 @@ More here:
 | `tiles-model` | The same driven by a `gio::ListStore` through `bind_model`, with a filter and sort model. |
 | `panes` | `PaneLayout`: panes side by side that become a snap-scrolling row when the view is too narrow. |
 | `tabs` | `TabStripLayout`: a browser-like tab strip with pinned tabs, groups, attention marks, and tabs dragged between windows or torn off. `SMTH_TABS_MODEL=1` binds it to a `GListStore`. |
-| `board` | Cards flying between three columns under a `TransitionLayer`, by button, keyboard or drag and drop, also into a second window. `SMTH_BOARD_MODEL=1` binds the columns to models. |
+| `board` | Cards flying between three columns under a `TransitionLayer`, by button, keyboard or drag and drop, also into a second window, and into and out of a Backlog that is a stock `GtkListView` with a `ListAnimator`. `SMTH_BOARD_MODEL=1` binds the columns to models. |
 | `expensive` | Long documents in a grid, moved Exact, reflowed, clipped, scaled or as pictures, with the CPU time per frame shown. |
 | `gallery` | Shared elements: a photo grid and a detail page in an `AdwNavigationView`, with swipe back, slow photos and a details dialog. `SMTH_GALLERY_STACK=1` uses a `GtkStack` and lets the photo be dragged down to close. |
 | `mail` | Container transforms: a mail row or the Compose button opens into a page. `SMTH_MAIL_EXPLICIT=1` runs it without a navigation view. |
