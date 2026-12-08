@@ -586,6 +586,52 @@ Gotchas:
 - Reduced motion crossfades. With animations off the child jumps. Into another window,
   or into a container that is shown only later, the child fades in.
 
+#### Into and out of a list view
+
+A `GtkListView` or `GtkGridView` run by a `ListAnimator` takes part too. Move the same
+item object from its model to a bound `AnimatedContainer`'s model, to another animated
+list, or back, in one main loop turn: it flies from its row, or to it. Remove it first,
+then insert it.
+
+```rust
+use gtk::{gio, prelude::*};
+use gtk_smth::{AnimatedContainer, ChildLayout, Departure, ListAnimator};
+
+pub fn list_moves(backlog: &ListAnimator, items: &gio::ListStore, cards: &gio::ListStore, column: &AnimatedContainer, card: &gtk::Widget) {
+    // The same object out of one model, into the other: it flies, both ways.
+    let item = items.item(3).unwrap();
+    items.remove(3);
+    cards.insert(0, &item); // `cards` is bound to `column`
+
+    // A new widget for the item (a container the app fills, a relm4 factory): the list
+    // gives the departure, the row widget being the list view's own.
+    let item = items.item(0).unwrap();
+    let departure = backlog.departure(&item);
+    items.remove(0);
+    let new = gtk::Label::new(Some("card"));
+    match departure {
+        Some(d) => column.insert_from(&new, 0, ChildLayout::default(), d),
+        None => column.insert(&new, 0, ChildLayout::default()),
+    };
+
+    // Into the list from a widget of the app's own: a departure for the item it gets.
+    let item = gtk::StringObject::new("from a card");
+    if let Some(d) = Departure::capture(card) {
+        backlog.arrive_with(d, || items.insert(0, &item)); // or d.expect(&item) and insert
+    }
+}
+```
+
+- relm4's `TypedListView` and `TypedGridView` wrap each value in a new object, so a move
+  between two of them, or to a factory, hands the departure over explicitly: take
+  `animator.departure(&animator.animator_model().unwrap().item(n).unwrap())`, remove the
+  row, then `arrive_with` on the receiving animator or container.
+- When the new row isn't laid out (far down the list) or scrolls away mid-flight, the
+  item flies over the list's edge to where its row is. Without a `TransitionLayer` the
+  flight is drawn on top of the list and cut off by what clips the animator.
+- `set_accept_arrivals(false)` on the animator, or `Departure::forget(&item)` for one move,
+  turns flying in off (the row grows in).
+
 ### Drag out, drop in and DragReturn
 
 Any layout can hand a dragged child over to drag and drop:

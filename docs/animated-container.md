@@ -130,7 +130,8 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   From a plain GTK container: `Departure::remember(&widget)` before removing it; for a
   widget the app or a relm4 factory makes anew: `insert_from` / `arrive_with` with a
   `Departure::capture`d one. Reduced motion crossfades, animations off jump, another window
-  or a container shown only later fades in.
+  or a container shown only later fades in. The same works into and out of a stock list
+  view run by a `ListAnimator` (below).
 - **Expensive children.** `size-mode` `scale` lays a moving child out once at its final size
   and scales it into its box (`scale-fit`, `scale-xalign`, `scale-yalign`), per container or
   per item; `move-as-picture` draws it as a texture while it moves.
@@ -316,6 +317,29 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   reflows.
 - `set_spring`, `time-scale` (the demo's **Slow**), `is_animating`, `finish`. Reduced
   motion: fades only; animations off: nothing.
+- **Items flying in and out.** An item removed from the list's model and inserted into a
+  bound `AnimatedContainer`'s model or another `ListAnimator`'s list in the same main loop
+  turn (the same object) flies from its row to its new place, and the other way round,
+  drawn above both through the `TransitionLayer` above them; between two lists too. The
+  row widget is the list view's and is recycled, so the departure comes from the
+  animator: it notes one for every item it loses whose row is drawn, and
+  `ListAnimator::departure(&item)` gives one for an item that appears somewhere else as
+  a new object or widget (relm4's `TypedListView` wraps every value anew; a container
+  the app fills itself: `insert_from` / `arrive_with`). Into a list, a departure is
+  matched by the item: the same object, `Departure::expect(&item)` (a drop: a
+  `Departure::from_bounds` where it was let go), or `ListAnimator::arrive_with(departure,
+  || store.insert(..))` for the first item put in during it. The arriving row is the
+  list view's own row widget, drawn in flight by the animator (put aside meanwhile, so
+  nothing shows at its place), at its own size and cut to the box that grows from where
+  it left; it keeps its speed when it is sent on mid-flight. When its row isn't laid out
+  (far down the list) or goes mid-flight (scrolled away, recycled), it flies to where the
+  row is, over the list's edge, cut off by the list's visible part (as a shared element's
+  `Resolve::Auto`), drawn from the picture of where it left or its row's last drawing;
+  a row that turns up meanwhile is flown to. The other rows glide apart or close the gap
+  as for any insert or removal. `accept-arrivals` off: it grows in as a new row while
+  the place it left fades out its picture; `Departure::forget(&item)` opts one move out.
+  Reduced motion: the row fades in, the place it left fades out; animations off: it is
+  just there. Remove the item first, then insert it (as between containers).
 
 What it can't do, the benchmark against the stock list view, and whether a virtualized
 `AnimatedContainer` is still needed: [findings.md](../findings.md#findings-from-animating-a-stock-list-view-listanimator).

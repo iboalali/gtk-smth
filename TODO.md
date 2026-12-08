@@ -42,8 +42,14 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 From [moving children](findings.md#findings-from-moving-children):
 
-- [ ] A flight into a `GtkListView` / `GtkGridView` (`ListAnimator`), and out of one (the
-      row widget is recycled, so the departure would have to come from the animator)
+- [ ] Drag and drop with a live gap over a list view run by `ListAnimator` (as
+      `begin_drop` makes room in a container): a list view can't hold a stand-in widget;
+      the app would have to put a placeholder item into its model. Today a drop flies the
+      item from where it was let go into its row (`Departure::from_bounds` + `expect`)
+      ([findings](findings.md#findings-from-flights-into-and-out-of-a-list-view))
+- [ ] A row flying into a list view is drawn at its own size and cut to the box growing
+      from where it left (the container's `Clip`); no `Scale` or re-flowing size mode for
+      it (the list view allocates its rows)
 - [ ] Velocities across a scale between the two containers (now carried unscaled)
 - [ ] The picture is static: content that changes while a child moves as a picture shows
       when it settles; a live child scaled with much text costs rendering

@@ -6,6 +6,22 @@ bumps the patch version.
 
 ## Unreleased
 
+### Added
+
+- Items fly into and out of a stock `GtkListView` / `GtkGridView` run by a
+  `ListAnimator`: an item removed from one model and inserted into another in the same
+  main loop turn (a bound `AnimatedContainer`'s, another animated list's, or back) flies
+  from where it was drawn to where it lands, above both through the `TransitionLayer`,
+  keeping its speed when sent on mid-flight, while the list's other rows glide apart or
+  close the gap. The departure comes from the animator (the row widget is recycled):
+  `ListAnimator::departure`, and one is left for every item the list loses whose row is
+  drawn. Into a list the item's own row is drawn in flight (put aside in the list
+  meanwhile); a row that isn't laid out, or is scrolled away or recycled mid-flight, is
+  flown to over the list's edge. New: `ListAnimator::departure`, `arrive_with`, the
+  `accept-arrivals` property (`set_accept_arrivals`, `accepts_arrivals`); `Departure::expect`
+  and `Departure::forget` take a list item too. Reduced motion crossfades, animations off
+  jump, as between containers.
+
 ### Fixed
 
 - Joined tabs are never drawn apart, not even for one frame: a change that would split a

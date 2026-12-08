@@ -1884,6 +1884,13 @@ Five interleaved rounds each, median (range), CPU ms per frame:
 
 ## Done: closed from the to-do list on 2026-12-08
 
+- A flight into a `GtkListView` / `GtkGridView` run by `ListAnimator`, and out of one:
+  done. The departure comes from the animator (`ListAnimator::departure`, and one left
+  for every item the list loses whose row is drawn); into a list the item's own row is
+  drawn in flight by the animator, or flown to over the list's edge when it isn't laid
+  out; `arrive_with` and `accept-arrivals` as on the container
+  ([findings](#findings-from-flights-into-and-out-of-a-list-view)).
+
 - The gallery's frames reaching the screen late with shared elements in the headless
   shell (40 frames a second against 59 without): the same measuring error in the stats
   as on the ThinkPad, fixed on 2026-12-07. `bench-all.py --cases gallery` at v0.4.0 on
@@ -1901,3 +1908,79 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   decides the order) takes the tabs out of the unit instead. Checked on every painted
   frame in `gtk-smth/tests/tab_strip.rs` (`joined_tabs_never_shown_apart`, with and
   without a model).
+
+## Findings from flights into and out of a list view
+
+Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`
+(both ways), and between two such lists, fly as between two containers. What it took:
+
+**Out of a list.** The row widget is the list view's and is recycled, so nothing in it
+says which item it showed a moment later, and `Departure::capture` of a widget in it
+knows nothing of the list's own glide or the picture the list leaves. The animator
+already notes, before the list view hears of a change, where every drawn row is (and
+takes its picture); for every item a change takes out whose row is drawn, it leaves a
+departure keyed by the item (its box in the window, the glide's speed, how far it had
+faded in). Only rows that are drawn: a filter change can take out thousands of items.
+`ListAnimator::departure(&item)` gives one for an item that appears elsewhere as a new
+object or widget (relm4's `TypedListView` wraps every value anew, so a move between two
+typed views always goes this way). `Departure`'s source became the container *or* the
+list (`Source`): a receiver that flies the item takes the source's fading picture away
+(`take_source_picture`); for a list that marks the item so that, when the list lays out
+the change in the next frame, it makes no picture of the gone row, and it gives the
+picture of the row to the receiver.
+
+**Into a list.** The animator takes the departure waiting for an item its model gains
+(`claim_any`, one pass over the waiting departures for a whole change), or the one
+`arrive_with` gives. GTK only lets a widget draw its own children, so the animator can't
+draw the list view's row above the scrolled window while the list view draws it as well.
+What works: put the row aside, out of every clip (its allocation translated 65536 px to
+the left, a power of two so that moving it back is exact in floats; nothing of it shows
+inside the list's clip), and draw it ourselves with
+`gtk_widget_snapshot_child(list, row, …)`, which any code may call for a child of a
+widget: it appends the row's render node (cached by GTK while the row doesn't change)
+under our own transform. So the row in flight is the real row,
+selection background, focus ring and all, drawn once. Its opacity can't be used to hide
+it at its place: `gtk_widget_snapshot` draws nothing for a widget at opacity 0, our
+call included. Each frame's drawing is kept as a paintable (`GtkSnapshot::to_paintable`,
+no rendering), the picture to fly on with if the row goes. The flight's box is in
+content coordinates (list coordinates plus the scroll position), so scrolling moves it
+with the rows, like a container's flight in a scrolled container; it is drawn at the
+row's own size, cut to the box growing from where it left (a card into a narrower row).
+The list view rebuilds rows on scrolling and resets their allocation; the animator puts
+the row aside again in the same frame (as it puts its glide offsets back).
+
+**Targets that aren't there.** A row that isn't laid out (far down the list) has no
+widget; the item's position after the change and the rows that are there say where it
+is (`Lattice`, as for shared elements), and the item flies to just outside the edge on
+that side (`resolve::edge_place`, the same as a shared element's `Resolve::Auto`), drawn
+from the picture the source gave, cut off by the list's visible part, and is gone; when
+the row appears on the way (the list view built it), the flight heads for it. A row
+scrolled away or recycled mid-flight: the same, from its last drawing. Without the edge
+the flight would head for the row's real place thousands of pixels away (the test
+catches that). Without a position or a picture there is nothing to draw: it fades out.
+
+**Sent on mid-flight.** A departure from a list takes the flight's box and speed when the
+item is still flying in, and one from a container its slot as before; a flight drawn
+outside the list counts as seen.
+
+**Frames.** The arrival is started in the layout pass after the change (the animator's
+allocation runs right after the list view's), before the frame is drawn: the row is
+never drawn at its place first, and the first frame already has the flight. It lands
+when its springs settle (on a timed curve, one frame's step before the row; the row in
+place is the next step). The tests check every frame (one flight in the layer, the row
+put aside, no picture left where it was); `board`'s tour does the same on every painted
+frame, with a model, right to left, at reduced motion and on timed curves.
+
+**Limits.** A row put aside has its allocation 65536 px to the left while it flies (a
+few hundred milliseconds), so its accessible bounds should be there too (not checked
+over AT-SPI); a container's flying child reports its moving box. The order matters as between containers: remove first, then
+insert, in one main loop turn. No live gap while dragging over a list (to
+[TODO.md](TODO.md#moving-children-and-drag-and-drop)); a drop flies from where it was let
+go with `Departure::from_bounds` + `expect`.
+
+**Tests that fail if a piece is undone** (`gtk-smth/tests/list_moves.rs`, checked by
+mutating the code): no putting aside (the row is drawn at its place too, frame 1), no
+departures left by the list (the column doesn't fly the item), the list's picture kept
+(a picture left in the list), no edge target after the row went (it ends thousands of
+pixels beyond the edge).
+

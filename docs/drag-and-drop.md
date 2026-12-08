@@ -34,6 +34,15 @@ column.connect_drag_out(|column, item, x, y| {
 // emits that before a drop target in the same app gets its `drop`.
 ```
 
+**Lists.** A stock list view run by a `ListAnimator` has no `begin_drop`: a list view
+can't make room for a stand-in widget (only the app can, with an item of its own in the
+model). A drop into one flies the item from where it was let go: in the list's
+`GtkDropTarget`, `Departure::from_bounds(&list, rect, picture)` at the dropped box (in
+the list's coordinates), then `expect(&item)` (or the animator's `arrive_with`), then
+insert the item; the rows glide apart as it lands. A drag out of a list is the app's
+`GtkDragSource` on the row; for a cancel, `DragReturn::departure()` and `expect(&item)`
+put it back the same way.
+
 `DragReturn` follows the pointer over every window of the app, so a drag cancelled over
 another of its windows flies back from where it was let go there (from outside the
 window, if that place is outside it); windows don't know where they are on screen, so it
