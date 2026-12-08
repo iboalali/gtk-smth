@@ -1450,6 +1450,7 @@ fn joined_tabs() {
     s.container.remove(&four_widget);
     s.tabs.check_links();
     assert!(s.tabs.tab_link(&one).is_none(), "the unit came apart");
+    wait_for("tab-link-changed", || !changed.borrow().is_empty());
     assert_eq!(*changed.borrow(), ["1"]);
     assert!(!classes(&one).iter().any(|c| c.starts_with("linked")), "{:?}", classes(&one));
     s.settle();
@@ -1609,6 +1610,285 @@ fn drop_many_from_outside() {
     s.window.destroy();
 }
 
+/// Checks every painted frame: each unit of joined tabs is laid out side by side (by the
+/// boxes the last layout pass gave, and in the container's order), and the GTK sibling
+/// order (what keyboard focus and screen readers follow) is the container's order.
+struct UnitWatch {
+    clock: gdk::FrameClock,
+    handler: Option<glib::SignalHandlerId>,
+    bad: Rc<RefCell<Vec<String>>>,
+    frames: Rc<Cell<u32>>,
+}
+
+impl UnitWatch {
+    fn new(s: &Strip) -> Self {
+        let clock = s.container.frame_clock().expect("a frame clock");
+        let (container, tabs) = (s.container.clone(), s.tabs.clone());
+        let bad: Rc<RefCell<Vec<String>>> = Rc::default();
+        let frames: Rc<Cell<u32>> = Rc::default();
+        let (b, f) = (bad.clone(), frames.clone());
+        let handler = clock.connect_after_paint(move |_| {
+            f.set(f.get() + 1);
+            let items = container.layout_children_items();
+            let title = |i: &AnimatedContainerItem| i.child().and_downcast::<gtk::Label>().map(|l| l.label().to_string()).unwrap_or_default();
+            let rects = container.final_rects();
+            let mut placed: Vec<(f64, usize)> = (0..items.len()).filter_map(|n| rects.get(n).copied().flatten().map(|r| (r.x, n))).collect();
+            placed.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let by_place: Vec<usize> = placed.iter().map(|p| p.1).collect();
+            let by_order: Vec<usize> = (0..items.len()).collect();
+            let mut seen = Vec::new();
+            for item in &items {
+                let Some(link) = tabs.tab_link(item) else { continue };
+                if seen.contains(&link) {
+                    continue;
+                }
+                seen.push(link.clone());
+                for (what, order) in [("on screen", &by_place), ("in order", &by_order)] {
+                    let at: Vec<usize> = (0..order.len()).filter(|&k| tabs.tab_link(&items[order[k]]).as_ref() == Some(&link)).collect();
+                    if at.len() > 1 && at[at.len() - 1] - at[0] + 1 != at.len() {
+                        let shown: Vec<String> = order.iter().map(|&n| title(&items[n])).collect();
+                        b.borrow_mut().push(format!("a unit apart {what}: {shown:?}"));
+                    }
+                }
+            }
+            let mut siblings = Vec::new();
+            let mut child = container.first_child();
+            while let Some(c) = child {
+                if let Some(item) = c.downcast_ref::<AnimatedContainerItem>()
+                    && items.contains(item)
+                {
+                    siblings.push(item.clone());
+                }
+                child = c.next_sibling();
+            }
+            if siblings != items {
+                b.borrow_mut().push("the sibling order isn't the container's".to_string());
+            }
+        });
+        UnitWatch { clock, handler: Some(handler), bad, frames }
+    }
+
+    /// Run `step`, let everything settle and check every frame drawn meanwhile.
+    fn step(&self, s: &Strip, what: &str, step: impl FnOnce()) {
+        let frames = self.frames.get();
+        step();
+        s.settle();
+        assert!(self.frames.get() > frames, "{what}: no frame was drawn");
+        let bad = self.bad.take();
+        assert!(bad.is_empty(), "{what}: {bad:?}");
+    }
+}
+
+impl Drop for UnitWatch {
+    fn drop(&mut self) {
+        if let Some(handler) = self.handler.take() {
+            self.clock.disconnect(handler);
+        }
+    }
+}
+
+/// The tabs of every unit in the strip side by side, in the container and on screen.
+fn units_whole(s: &Strip) -> bool {
+    let items = s.items();
+    items.iter().filter_map(|i| s.tabs.tab_link(i)).all(|link| {
+        let at: Vec<usize> = (0..items.len()).filter(|&n| s.tabs.tab_link(&items[n]).as_ref() == Some(&link)).collect();
+        at[at.len() - 1] - at[0] + 1 == at.len()
+    })
+}
+
+/// A unit of joined tabs is never drawn apart, not even for a frame: whatever splits it
+/// (the app's moves and inserts, the keyboard, a drag, joining, unjoining, pinning,
+/// groups) is put right before the strip is laid out, and the tabs glide to their places
+/// in one movement.
+fn joined_tabs_never_shown_apart() {
+    let s = strip(8, 1000);
+    let w = UnitWatch::new(&s);
+    w.step(&s, "join", || {
+        s.tabs.link_tabs(&[s.tab("1"), s.tab("2")]).unwrap();
+    });
+    let (one, two) = (s.tab("1"), s.tab("2"));
+    // The app moves one tab of the unit alone, through `reorder` and directly.
+    w.step(&s, "request_reorder", || {
+        s.container.request_reorder(&two, 6);
+    });
+    assert_eq!(s.titles()[5..], ["1", "2", "7"], "gathered beside the moved tab");
+    w.step(&s, "move_to", || s.container.move_to(&one, 0));
+    assert_eq!(s.titles()[..2], ["1", "2"]);
+    w.step(&s, "move_after", || s.container.move_after(&two, Some(&s.tab("5"))));
+    assert!(units_whole(&s));
+    // A tab opened or moved inside the unit goes after it.
+    w.step(&s, "insert inside", || {
+        let at = s.items().iter().position(|i| i == &two).unwrap();
+        s.container.insert(&gtk::Label::builder().label("new").height_request(30).build(), at as i32, ChildLayout::default());
+    });
+    let t = s.titles();
+    let n = t.iter().position(|x| x == "new").unwrap();
+    assert_eq!(t[n - 2..=n], ["1", "2", "new"], "{t:?}");
+    w.step(&s, "move inside", || {
+        let at = s.items().iter().position(|i| i == &two).unwrap();
+        s.container.move_to(&s.tab("0"), at - 1);
+    });
+    assert!(units_whole(&s), "{:?}", s.titles());
+    // The keyboard: a lone tab passes the unit whole, the unit moves as one.
+    w.step(&s, "keyboard", || {
+        let before = s.items().iter().position(|i| i == &one).unwrap();
+        let lone = s.items()[before - 1].clone();
+        assert!(s.container.reorder_step(&lone, Navigation::Right));
+        assert!(s.container.reorder_step(&two, Navigation::Start));
+        assert!(s.container.reorder_step(&one, Navigation::End));
+    });
+    assert!(units_whole(&s));
+    // A drag of a lone tab over the unit, dropped there.
+    w.step(&s, "drag", || {
+        let first = s.items()[0].clone();
+        let at = s.items().iter().position(|i| i == &one).unwrap();
+        s.container.move_to(&first, 0);
+        let (x, y) = centre(&s, &first);
+        assert!(s.container.script_drag_begin((x, y)));
+        s.container.script_drag_to((x + 20.0, y));
+        iterate(20);
+        let target = s.rect(&s.items()[at]);
+        s.container.script_drag_to((target.x + target.w * 0.5, y));
+        iterate(30);
+        s.container.script_drag_end(true);
+    });
+    assert!(units_whole(&s));
+    // Joining a tab from afar, two apart from each other, unjoining from the middle.
+    w.step(&s, "set_tab_link", || {
+        let link = s.tabs.tab_link(&one).unwrap();
+        s.tabs.set_tab_link(&s.tab("0"), Some(&link));
+    });
+    assert_eq!(s.tabs.linked_tabs(&s.tabs.tab_link(&one).unwrap()).len(), 3);
+    w.step(&s, "unjoin from the middle", || s.tabs.set_tab_link(&two, None));
+    w.step(&s, "link_tabs", || {
+        s.tabs.link_tabs(&[s.tab("3"), s.tab("6")]).unwrap();
+    });
+    // Pinning and groups take the unit along.
+    w.step(&s, "pin", || s.tabs.set_tab_pinned(&s.tab("6"), true));
+    w.step(&s, "unpin", || s.tabs.set_tab_pinned(&s.tab("3"), false));
+    let group = TabGroup::new("g", &gdk::RGBA::BLUE);
+    w.step(&s, "group", || s.tabs.set_tab_group(&s.tab("6"), Some(&group)));
+    w.step(&s, "ungroup", || s.tabs.set_tab_group(&s.tab("3"), None));
+    // Closing a tab of a unit of three keeps the other two together.
+    w.step(&s, "join a third", || {
+        let link = s.tabs.tab_link(&one).unwrap();
+        s.tabs.set_tab_link(&s.tab("7"), Some(&link));
+    });
+    w.step(&s, "close", || s.container.remove(&s.tab("0").child().unwrap()));
+    assert!(units_whole(&s), "{:?}", s.titles());
+
+    // An app that keeps the order itself and moves the tabs later (a `reorder` handler
+    // that answers in its own time, as a relm4 factory does): shown whole meanwhile.
+    let container = s.container.clone();
+    let handler = s.container.connect_reorder(move |_, item, position| {
+        let (container, item) = (container.clone(), item.clone());
+        glib::timeout_add_local_once(Duration::from_millis(50), move || container.move_to(&item, position as usize));
+        true
+    });
+    w.step(&s, "an app that moves later", || {
+        let link = s.tabs.tab_link(&one).unwrap();
+        let members = s.tabs.linked_tabs(&link);
+        let last = s.items().len() - 1;
+        container_move_later(&s.container, &members[0], last);
+        iterate(150);
+    });
+    assert!(units_whole(&s), "{:?}", s.titles());
+    s.container.disconnect(handler);
+
+    // A sort decides the order: a unit it splits comes apart instead.
+    w.step(&s, "sorted", || {
+        s.container.set_sort_func(|a, b| {
+            let n = |i: &AnimatedContainerItem| i.child().and_downcast::<gtk::Label>().unwrap().label().parse::<i32>().unwrap_or(99);
+            n(a).cmp(&n(b))
+        });
+    });
+    assert!(units_whole(&s), "{:?}", s.titles());
+    s.container.unset_sort_func();
+    drop(w);
+    s.window.destroy();
+}
+
+/// What an app does when it keeps the order itself and moves later: the move it makes.
+fn container_move_later(container: &AnimatedContainer, item: &AnimatedContainerItem, to: usize) {
+    let (container, item) = (container.clone(), item.clone());
+    glib::timeout_add_local_once(Duration::from_millis(10), move || container.move_to(&item, to));
+}
+
+/// The same with a bound model: a change of the model that splits a unit (a move in one
+/// `items-changed`, a remove and an insert, an item inserted inside) is put right in the
+/// model before the strip is laid out, so the model's order and the strip's agree, and
+/// no frame shows the unit apart.
+fn joined_tabs_never_shown_apart_with_a_model() {
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for k in 0..7 {
+        store.append(&gtk::StringObject::new(&k.to_string()));
+    }
+    let s = bound_strip(&store, 1000);
+    let w = UnitWatch::new(&s);
+    w.step(&s, "join", || {
+        s.tabs.link_tabs(&[s.tab("1"), s.tab("2")]).unwrap();
+    });
+    assert_eq!(store_titles(&store), ["0", "1", "2", "3", "4", "5", "6"]);
+    let object = |t: &str| (0..store.n_items()).find_map(|k| store.item(k).and_downcast::<gtk::StringObject>().filter(|o| o.string() == t)).unwrap();
+    let position = |t: &str| store_titles(&store).iter().position(|x| x == t).unwrap() as u32;
+    // One `items-changed` that moves a tab of the unit to the end.
+    w.step(&s, "splice", || {
+        let two = object("2");
+        let at = position("2");
+        let mut rest: Vec<gtk::StringObject> = (at + 1..store.n_items()).map(|k| store.item(k).and_downcast().unwrap()).collect();
+        rest.push(two);
+        store.splice(at, store.n_items() - at, &rest);
+    });
+    assert_eq!(store_titles(&store), ["0", "3", "4", "5", "6", "1", "2"]);
+    assert_eq!(s.titles(), store_titles(&store));
+    // Taken out and put back elsewhere in two changes.
+    w.step(&s, "remove and insert", || {
+        let one = object("1");
+        store.remove(position("1"));
+        store.insert(1, &one);
+    });
+    assert_eq!(store_titles(&store), ["0", "1", "2", "3", "4", "5", "6"]);
+    assert_eq!(s.titles(), store_titles(&store));
+    // A new item inside the unit goes after it, in the model too.
+    w.step(&s, "insert inside", || store.insert(2, &gtk::StringObject::new("new")));
+    assert_eq!(store_titles(&store), ["0", "1", "2", "new", "3", "4", "5", "6"]);
+    assert_eq!(s.titles(), store_titles(&store));
+    // The keyboard and the app's own moves through `reorder`.
+    w.step(&s, "keyboard", || {
+        assert!(s.container.reorder_step(&s.tab("0"), Navigation::Right));
+        assert!(s.container.reorder_step(&s.tab("2"), Navigation::End));
+    });
+    assert_eq!(s.titles(), store_titles(&store));
+    w.step(&s, "request_reorder", || {
+        s.container.request_reorder(&s.tab("1"), 0);
+    });
+    assert_eq!(s.titles(), store_titles(&store));
+    assert!(units_whole(&s), "{:?}", s.titles());
+    // A change made while a frame is under way (in a tick callback, maybe after the
+    // container's own): shown whole in that frame, the model put right after.
+    w.step(&s, "in a frame", || {
+        let store = store.clone();
+        let done = Rc::new(Cell::new(false));
+        let d = done.clone();
+        s.container.add_tick_callback(move |_, _| {
+            let two = (0..store.n_items()).find(|&k| store.item(k).and_downcast::<gtk::StringObject>().unwrap().string() == "2").unwrap();
+            let object = store.item(two).unwrap();
+            store.remove(two);
+            store.append(&object);
+            d.set(true);
+            glib::ControlFlow::Break
+        });
+        wait_for("the tick", || done.get());
+    });
+    assert_eq!(s.titles(), store_titles(&store));
+    assert!(units_whole(&s), "{:?}", s.titles());
+    w.step(&s, "pin", || s.tabs.set_tab_pinned(&s.tab("2"), true));
+    assert_eq!(s.titles(), store_titles(&store));
+    assert_eq!(s.titles()[..2], ["1", "2"]);
+    drop(w);
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -1633,7 +1913,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 23] = [
+    let tests: [(&str, fn()); 25] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -1657,6 +1937,8 @@ fn main() {
         ("joined_tabs", joined_tabs),
         ("multiple_selection_like_a_browser", multiple_selection_like_a_browser),
         ("drop_many_from_outside", drop_many_from_outside),
+        ("joined_tabs_never_shown_apart", joined_tabs_never_shown_apart),
+        ("joined_tabs_never_shown_apart_with_a_model", joined_tabs_never_shown_apart_with_a_model),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);

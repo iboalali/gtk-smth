@@ -44,10 +44,17 @@
 //!   selected), with style classes for the app's own look (`linked`, `linked-start`,
 //!   `linked-end`, `linked-selected`). They always move as one: a drag of any of them
 //!   lifts all, keyboard moves, drag out (all of them, see
-//!   [`AnimatedContainer::drag_out_children`]), pinning and groups. A unit that comes
-//!   apart (the app or its model moved one tab alone, or put another tab inside it) is
-//!   put together again; a closed tab leaves its unit, and a unit with one tab left comes
-//!   apart (`tab-link-changed`).
+//!   [`AnimatedContainer::drag_out_children`]), pinning and groups. A change that would
+//!   split a unit (the app or its model moved one tab alone, or put another tab inside
+//!   it) is put right before the strip is laid out, so no frame shows the unit apart and
+//!   the tabs glide to their places in one movement: the rest of the unit gathers beside
+//!   the tab that moved, a tab that landed inside goes after it. The repair goes through
+//!   the container's `reorder`, so a bound model (or a handler that keeps the order)
+//!   follows before the frame is drawn; an app that moves its tabs later sees them shown
+//!   in the repaired order meanwhile, and one that refuses the move (a sorted model)
+//!   takes the tabs out of the unit instead (see
+//!   [`settle_order`](crate::AnimatedLayoutManagerImpl::settle_order)). A closed tab
+//!   leaves its unit, and a unit with one tab left comes apart (`tab-link-changed`).
 //! - **Multiple selection** (`selection-mode` multiple), as in a browser: a click selects
 //!   only that tab, Ctrl+click adds or takes away one, Shift+click selects the range from
 //!   the anchor, Ctrl+Shift+click adds it. The active tab (`active-tab`, the one the app
@@ -650,8 +657,6 @@ mod imp {
         links: RefCell<Vec<(TabLink, glib::SignalHandlerId)>>,
         /// The order when every unit was last whole: what a repair goes back to.
         pub(super) link_order: RefCell<Vec<glib::WeakRef<AnimatedContainerItem>>>,
-        /// A check of the units is queued (after the layout pass that noticed a change).
-        links_queued: Cell<bool>,
         /// Where Shift+click extends the selection from (multiple selection).
         anchor: RefCell<Option<glib::WeakRef<AnimatedContainerItem>>>,
         /// The node joined tabs take their colour from (an overlay).
@@ -710,7 +715,6 @@ mod imp {
                 groups: RefCell::default(),
                 links: RefCell::default(),
                 link_order: RefCell::default(),
-                links_queued: Cell::new(false),
                 anchor: RefCell::default(),
                 link_node: RefCell::default(),
                 prune_queued: Cell::new(false),
@@ -1041,7 +1045,7 @@ mod imp {
             if opened || closed {
                 self.sync_groups();
             }
-            self.queue_link_check();
+            self.note_order();
             let frozen_now = self.frozen.borrow().is_some();
             if frozen_now && opened && !last.is_empty() {
                 drop(last);
@@ -1056,93 +1060,117 @@ mod imp {
             }
         }
 
-        /// After a layout pass that saw the order or the children change: check the units
-        /// of joined tabs once it is over (see `check_links`).
-        fn queue_link_check(&self) {
+        /// After a layout pass that saw the order or the children change: note the active
+        /// tab's place (to pass the selection on from there if it closes).
+        fn note_order(&self) {
             let Some(container) = self.obj().container() else { return };
             let items = container.layout_children_items();
-            // The active tab's place, to pass the selection on from there.
             if let Some((weak, index)) = self.selected.borrow_mut().as_mut()
                 && let Some(n) = weak.upgrade().and_then(|a| items.iter().position(|i| i == &a))
             {
                 *index = n;
             }
-            let same = {
-                let order = self.link_order.borrow();
-                order.len() == items.len() && order.iter().zip(&items).all(|(w, i)| w.upgrade().as_ref() == Some(i))
-            };
-            let any = !self.links.borrow().is_empty() || items.iter().any(|i| self.info(i).link.is_some());
-            if same || (!any && self.link_order.borrow().is_empty()) || self.links_queued.replace(true) {
-                return;
-            }
-            let weak = self.obj().downgrade();
-            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
-                if let Some(layout) = weak.upgrade() {
-                    layout.imp().links_queued.set(false);
-                    layout.imp().check_links();
-                }
-                glib::ControlFlow::Break
-            });
         }
 
-        /// Keep the units of joined tabs whole: tabs that left the strip leave their unit,
-        /// a unit with one tab left comes apart, and one that came apart (a tab of it moved
-        /// alone, or another tab moved or opened inside it, by the app or its model) is put
-        /// together again: the rest gathers beside the tab that moved, in the unit's order,
-        /// and a tab that landed inside goes after it. Moves go through `reorder`.
-        pub(super) fn check_links(&self) {
+        /// Keep the units of joined tabs whole (`settle_order`, asked before anything is
+        /// laid out after the order or the children changed): tabs that left the strip
+        /// leave their unit, a unit with one tab left comes apart, and one that came apart
+        /// (a tab of it moved alone, or another tab moved or opened inside it, by the app
+        /// or its model) is put together again: the rest gathers beside the tab that moved,
+        /// in the unit's order, and a tab that landed inside goes after it. The answer is
+        /// the order that does it; the container gets there (through `reorder`, so a bound
+        /// model follows) before the strip is measured. With `fixed` (the order can't
+        /// change: a sort decides it, or the app refused the move) the tabs out of a unit's
+        /// longest whole run leave it instead.
+        pub(super) fn settle_links(&self, items: &[AnimatedContainerItem], fixed: bool) -> Option<Vec<AnimatedContainerItem>> {
             let obj = self.obj();
-            let Some(container) = obj.container() else { return };
+            let container = obj.container()?;
+            let same = {
+                let order = self.link_order.borrow();
+                order.len() == items.len() && order.iter().zip(items).all(|(w, i)| w.upgrade().as_ref() == Some(i))
+            };
+            let any = !self.links.borrow().is_empty() || items.iter().any(|i| self.info(i).link.is_some());
+            if (same && !fixed) || (!any && self.link_order.borrow().is_empty()) {
+                return None;
+            }
             // Not while tabs are dragged: the drag keeps its run together.
             if container.dragged_child().is_some() {
-                return;
+                return None;
             }
             // Gone: out of the unit.
             {
                 let mut infos = self.infos.borrow_mut();
                 for (w, info) in infos.iter_mut() {
-                    if info.link.is_some() && w.upgrade().is_none_or(|i| i.parent().as_ref() != Some(container.upcast_ref())) {
+                    if info.link.is_some() && w.upgrade().is_none_or(|i| !items.contains(&i)) {
                         info.link = None;
                     }
                 }
             }
-            let items = container.layout_children_items();
+            let mut changed: Vec<AnimatedContainerItem> = Vec::new();
+            if fixed {
+                // Only the longest whole run of each unit stays in it.
+                let mut done: Vec<TabLink> = Vec::new();
+                for item in items {
+                    let Some(link) = self.info(item).link else { continue };
+                    if done.contains(&link) {
+                        continue;
+                    }
+                    done.push(link.clone());
+                    let mut runs: Vec<Vec<usize>> = Vec::new();
+                    for n in (0..items.len()).filter(|&n| self.info(&items[n]).link.as_ref() == Some(&link)) {
+                        match runs.last_mut() {
+                            Some(run) if run.last() == Some(&(n - 1)) => run.push(n),
+                            _ => runs.push(vec![n]),
+                        }
+                    }
+                    let keep = runs.iter().enumerate().max_by_key(|(k, r)| (r.len(), std::cmp::Reverse(*k))).map_or(0, |(k, _)| k);
+                    for (k, run) in runs.iter().enumerate() {
+                        if k != keep {
+                            for &n in run {
+                                self.update_info(&items[n], |info| info.link = None);
+                                changed.push(items[n].clone());
+                            }
+                        }
+                    }
+                }
+            }
             // One left: the unit comes apart.
-            let mut alone: Vec<AnimatedContainerItem> = Vec::new();
-            for item in &items {
+            for item in items {
                 if let Some(link) = self.info(item).link
                     && items.iter().filter(|i| self.info(i).link.as_ref() == Some(&link)).count() == 1
                 {
-                    alone.push(item.clone());
+                    self.update_info(item, |info| info.link = None);
+                    changed.push(item.clone());
                 }
             }
-            for item in &alone {
-                self.update_info(item, |info| info.link = None);
-            }
-            let current: Vec<(AnimatedContainerItem, Option<TabLink>)> = items.iter().map(|i| (i.clone(), self.info(i).link)).collect();
-            let previous: Vec<AnimatedContainerItem> = self.link_order.borrow().iter().filter_map(|w| w.upgrade()).collect();
-            let target = crate::runs::repaired(&current, &previous);
-            if target != items {
-                let moving: Vec<AnimatedContainerItem> = target.iter().enumerate().filter(|(n, t)| items.get(*n) != Some(*t)).map(|(_, t)| t.clone()).collect();
-                let moving: Vec<AnimatedContainerItem> = items.iter().filter(|i| self.info(i).link.is_some() || moving.contains(i)).cloned().collect();
-                self.move_items(&container, &target, &moving);
-            }
-            let order = container.layout_children_items();
-            self.link_order.replace(order.iter().map(|i| i.downgrade()).collect());
-            self.update_classes(&container);
+            let target = if fixed {
+                items.to_vec()
+            } else {
+                let current: Vec<(AnimatedContainerItem, Option<TabLink>)> = items.iter().map(|i| (i.clone(), self.info(i).link)).collect();
+                let previous: Vec<AnimatedContainerItem> = self.link_order.borrow().iter().filter_map(|w| w.upgrade()).collect();
+                crate::runs::repaired(&current, &previous)
+            };
+            self.link_order.replace(target.iter().map(|i| i.downgrade()).collect());
+            self.update_classes_for(&target);
             self.sync_groups();
-            for item in &alone {
-                obj.emit_by_name::<()>("tab-link-changed", &[item]);
-            }
             container.queue_draw();
+            if !changed.is_empty() {
+                // (Not from inside a layout pass.)
+                let obj = obj.clone();
+                glib::idle_add_local_once(move || {
+                    for item in &changed {
+                        obj.emit_by_name::<()>("tab-link-changed", &[item]);
+                    }
+                });
+            }
+            (target != items).then_some(target)
         }
 
         /// Put the children in `target`'s order, moving those in `moving`, through
-        /// `reorder` (so a bound model follows).
+        /// `reorder` (so a bound model follows; one that follows later has them shown
+        /// there meanwhile).
         pub(super) fn move_items(&self, container: &AnimatedContainer, target: &[AnimatedContainerItem], moving: &[AnimatedContainerItem]) {
-            for (item, to) in crate::runs::plan_moves(&container.layout_children_items(), target, moving) {
-                container.request_reorder(&item, to as u32);
-            }
+            container.move_to_order(target, moving);
         }
 
         /// The tabs of `item`'s unit in order (just `item` outside one).
@@ -1805,7 +1833,11 @@ mod imp {
         /// order: on the right in right to left) and `linked-selected` on every tab of a
         /// unit with a selected tab.
         pub(super) fn update_classes(&self, container: &AnimatedContainer) {
-            let items = container.layout_children_items();
+            self.update_classes_for(&container.layout_children_items());
+        }
+
+        /// `update_classes` for the children in `items`' order.
+        fn update_classes_for(&self, items: &[AnimatedContainerItem]) {
             let active = self.selected.borrow().as_ref().and_then(|(w, _)| w.upgrade());
             let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
             let toggle = |item: &AnimatedContainerItem, class: &str, on: bool| {
@@ -2040,6 +2072,10 @@ mod imp {
 
         fn child_accessible_role_for(&self, item: &AnimatedContainerItem) -> gtk::AccessibleRole {
             if self.info(item).header_of.is_some() { gtk::AccessibleRole::Button } else { gtk::AccessibleRole::Tab }
+        }
+
+        fn settle_order(&self, items: &[AnimatedContainerItem], fixed: bool) -> Option<Vec<AnimatedContainerItem>> {
+            self.settle_links(items, fixed)
         }
 
         fn features(&self) -> LayoutFeatures {
@@ -2894,11 +2930,13 @@ impl TabStripLayout {
         )
     }
 
-    /// For tests and tours: check the units of joined tabs now (normally after the
-    /// layout pass that saw a change).
+    /// For tests and tours: check the units of joined tabs now (normally before the
+    /// next layout pass after a change).
     #[doc(hidden)]
     pub fn check_links(&self) {
-        self.imp().check_links();
+        if let Some(container) = self.container() {
+            container.settle_order_now();
+        }
     }
 
     /// For tests: whether the pointer counts as over the strip (it holds widths after a
