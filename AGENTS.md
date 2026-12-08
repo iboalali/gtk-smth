@@ -115,9 +115,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
 - The display is 60 Hz. The frame stats count frames drawn and, separately, frames
   presented (the rate on screen and the refreshes without a new frame); the CPU time per
   frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
-- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`, `declarative`'s `SMTH_TOUR`) use
+- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`, `declarative`'s `SMTH_TOUR`, `tiles-prototype`'s `SMTH_HIDE_TOUR`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
-  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR` and `long-list`'s `SMTH_LIST_TOUR` exit with 1
+  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR`, `long-list`'s `SMTH_LIST_TOUR` and `tiles-prototype`'s `SMTH_HIDE_TOUR` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
   board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
   `demos/testing.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's

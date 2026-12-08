@@ -882,7 +882,7 @@ pub fn run_with_layouts(variant: Variant, extra: Vec<(String, AnimatedLayoutMana
     };
     // Scripted runs must not hand off to an already open instance of the same app.
     let scripted =
-        ["SMTH_BENCH", "SMTH_DRAG", "SMTH_SHOWCASE", "SMTH_FEATURES", "SMTH_SELECTION", "SMTH_FLOWBOX", "SMTH_LAYOUTS"].iter().any(|v| std::env::var_os(v).is_some());
+        ["SMTH_BENCH", "SMTH_DRAG", "SMTH_SHOWCASE", "SMTH_FEATURES", "SMTH_SELECTION", "SMTH_FLOWBOX", "SMTH_LAYOUTS", "SMTH_HIDE_TOUR"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id(id).flags(flags).build();
     app.connect_startup(|_| {
@@ -893,7 +893,13 @@ pub fn run_with_layouts(variant: Variant, extra: Vec<(String, AnimatedLayoutMana
         }
     });
     app.connect_activate(move |app| build_ui(app, variant, extra.clone()));
-    app.run_with_args::<&str>(&[])
+    let code = app.run_with_args::<&str>(&[]);
+    if TOUR_FAILED.get() { glib::ExitCode::FAILURE } else { code }
+}
+
+thread_local! {
+    /// A check of `SMTH_HIDE_TOUR` failed: the process exits with 1.
+    static TOUR_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, AnimatedLayoutManager)>) {
@@ -1213,6 +1219,11 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
             Ok("clip") => size_mode.set_selected(2),
             _ => {}
         }
+        // SMTH_ANIMATE_HIDING=0: hidden tiles go at once and no drawings are kept (to
+        // compare the cost).
+        if std::env::var("SMTH_ANIMATE_HIDING").as_deref() == Ok("0") {
+            grid.set_animate_hiding(false);
+        }
     }
 
     // Frame stats, measured the same way for both variants.
@@ -1295,12 +1306,14 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         run_showcase(app, &window, &demo, &columns, &layout, path.into());
     } else if let (Some(path), Some(menu)) = (std::env::var_os("SMTH_FEATURES"), view_menu.clone()) {
         run_features(app, &window, &demo, menu, path.into());
-    } else if let (Some(path), Some((rtl, _, _))) = (std::env::var_os("SMTH_SELECTION"), view_menu) {
+    } else if let (Some(path), Some((rtl, _, _))) = (std::env::var_os("SMTH_SELECTION"), view_menu.clone()) {
         run_selection(app, &window, &demo, rtl, path.into());
     } else if let Some(path) = std::env::var_os("SMTH_FLOWBOX") {
         run_flowbox(app, &window, &demo, &columns, &layout, path.into());
     } else if let Some(path) = std::env::var_os("SMTH_LAYOUTS") {
         run_layouts(app, &window, &demo, &layout, path.into());
+    } else if let (Some(path), Some((_, hide, _))) = (std::env::var_os("SMTH_HIDE_TOUR"), view_menu) {
+        run_hide_tour(app, &window, &demo, hide, path.into());
     }
     window.present();
 }
@@ -2016,6 +2029,297 @@ fn capture_now(window: &gtk::Window, path: &std::path::Path) {
     if let Err(err) = renderer.render_texture(&node, None).save_to_png(path) {
         eprintln!("capture failed: {err}");
     }
+}
+
+/// What one frame of a watched step showed.
+enum Frame {
+    Going,
+    Done,
+    Wrong(String),
+}
+
+/// Check every frame painted from now on with `frame` (given the frame's number, from 1)
+/// until it says `Done` (reported as ok) or `Wrong` (reported as failed, with why).
+fn every_frame(window: &adw::ApplicationWindow, tour: &crate::tour::Tour, what: &str, frame: impl FnMut(u32) -> Frame + 'static) {
+    let Some(clock) = window.frame_clock() else {
+        tour.report(what, false);
+        return;
+    };
+    let id: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+    let (i, w, t, what) = (id.clone(), window.clone(), tour.clone(), what.to_string());
+    let (n, frame) = (Cell::new(0u32), RefCell::new(frame));
+    *id.borrow_mut() = Some(clock.connect_after_paint(move |clock| {
+        n.set(n.get() + 1);
+        let result = if n.get() > 900 { Frame::Wrong("it never ended".into()) } else { (frame.borrow_mut())(n.get()) };
+        let end = |ok: bool, why: String| {
+            if let Some(id) = i.borrow_mut().take() {
+                clock.disconnect(id);
+            }
+            t.report(&if ok { format!("{what} ({} frames)", n.get()) } else { format!("{what}: {why}") }, ok);
+        };
+        match result {
+            Frame::Going => w.queue_draw(),
+            Frame::Done => end(true, String::new()),
+            Frame::Wrong(why) => end(false, why),
+        }
+    }));
+    window.queue_draw();
+}
+
+/// The pictures of hidden tiles, watched frame by frame: each tile that was in view leaves
+/// exactly one picture that is drawn from the first frame on and fades all the way out,
+/// none is drawn live meanwhile, and tiles out of sight leave none. `from` is where each
+/// was drawn in the last frame before it hid: a tile at rest leaves its picture there; a
+/// moving one (`before`: where they were drawn a frame earlier) leaves it further along its
+/// way, between there and where it was heading.
+struct HideWatch {
+    grid: AnimatedContainer,
+    tiles: Vec<(gtk::Widget, bool, Option<Rect>)>,
+    last: Vec<f64>,
+    ended: Vec<bool>,
+    /// Whether each tile was moving, and where it was heading.
+    moving: Vec<bool>,
+    target: Vec<Option<Rect>>,
+    /// Pictures of each tile already fading before it hid (at reduced motion a tile that
+    /// changed place leaves one where it was while it fades in at its new place): not
+    /// the hide's.
+    earlier: Vec<Vec<Rect>>,
+    falling: Vec<bool>,
+}
+
+impl HideWatch {
+    /// The places of `widgets` as drawn now, and the animation time: for `before`.
+    fn places(grid: &AnimatedContainer, widgets: &[gtk::Widget]) -> (f64, Vec<Option<Rect>>) {
+        (grid.animation_time(), widgets.iter().map(|w| grid.drawn_placement(w).map(|p| p.rect)).collect())
+    }
+
+    fn new(grid: &AnimatedContainer, widgets: Vec<gtk::Widget>, before: Option<(f64, Vec<Option<Rect>>)>) -> Self {
+        let seen = grid.visible_area();
+        let tiles: Vec<(gtk::Widget, bool, Option<Rect>)> = widgets
+            .into_iter()
+            .map(|w| {
+                let drawn = grid.drawn_placement(&w).map(|p| p.rect);
+                let in_view = drawn.is_some_and(|r| r.intersects(&seen));
+                (w, in_view, drawn)
+            })
+            .collect();
+        let n = tiles.len();
+        let moving = match before {
+            Some((_, rects)) => tiles.iter().zip(rects).map(|((_, _, from), r)| from.zip(r).is_some_and(|(a, b)| a != b)).collect(),
+            None => vec![false; n],
+        };
+        let (children, finals) = (grid.layout_children(), grid.final_rects());
+        let target = tiles.iter().map(|(w, _, _)| children.iter().position(|c| c == w).and_then(|k| finals.get(k).copied().flatten())).collect();
+        let earlier = tiles.iter().map(|(w, _, _)| grid.fading_of(w).into_iter().map(|(r, _)| r).collect()).collect();
+        HideWatch { grid: grid.clone(), tiles, last: vec![1.0; n], ended: vec![false; n], moving, target, earlier, falling: vec![false; n] }
+    }
+
+    fn frame(&mut self, n: u32) -> Frame {
+        for (k, (w, in_view, from)) in self.tiles.iter().enumerate() {
+            let pictures: Vec<(Rect, f64)> = self.grid.fading_of(w).into_iter().filter(|(r, _)| !self.earlier[k].contains(r)).collect();
+            if self.grid.item_for(w).is_some_and(|i| i.is_mapped()) {
+                return Frame::Wrong(format!("frame {n}: a hidden tile is drawn live"));
+            }
+            if pictures.len() > 1 {
+                return Frame::Wrong(format!("frame {n}: {} pictures of one tile", pictures.len()));
+            }
+            if !in_view {
+                if !pictures.is_empty() {
+                    return Frame::Wrong(format!("frame {n}: a picture of a tile out of sight"));
+                }
+                continue;
+            }
+            match (pictures.first(), self.ended[k]) {
+                (Some(_), true) => return Frame::Wrong(format!("frame {n}: a picture came back")),
+                (Some(&(r, shown)), false) => {
+                    if n == 1
+                        && let Some(f) = from
+                    {
+                        let d = |a: &Rect, b: &Rect| (a.x - b.x).hypot(a.y - b.y);
+                        let ok = match (self.moving[k], self.target[k]) {
+                            // On the way from where it was drawn to where it was going
+                            // (the way round through the picture no longer than the
+                            // straight one, give or take a few pixels).
+                            (true, Some(t)) => d(f, &r) + d(&r, &t) <= d(f, &t) * 1.05 + 4.0,
+                            _ => d(f, &r) <= 1.0,
+                        };
+                        if !ok {
+                            return Frame::Wrong(format!("its picture starts at {r:?}, the tile was drawn at {f:?} heading for {:?}", self.target[k]));
+                        }
+                    }
+                    // (A tile still fading in when it hid carries that speed for a moment,
+                    // like a removed one: only once it fades may it not come back.)
+                    if self.falling[k] && shown > self.last[k] + 1e-6 {
+                        return Frame::Wrong(format!("frame {n}: a picture got more visible ({} → {shown})", self.last[k]));
+                    }
+                    self.falling[k] |= n > 1 && shown < self.last[k];
+                    self.last[k] = shown;
+                }
+                (None, false) if n == 1 => return Frame::Wrong("a tile in view left no picture in the first frame".into()),
+                (None, false) if self.last[k] > 0.05 => return Frame::Wrong(format!("frame {n}: a picture cut short at {:.2}", self.last[k])),
+                (None, false) => self.ended[k] = true,
+                (None, true) => {}
+            }
+        }
+        let all_gone = self.tiles.iter().zip(&self.ended).all(|((_, in_view, _), ended)| !in_view || *ended);
+        if all_gone && !self.grid.is_animating() {
+            if !self.tiles.iter().any(|t| t.1) {
+                return Frame::Wrong("no hidden tile was in view".into());
+            }
+            Frame::Done
+        } else {
+            Frame::Going
+        }
+    }
+}
+
+/// `SMTH_HIDE_TOUR=<file.mp4>` (`tiles-prototype`): hidden tiles fade out as pictures
+/// (`AnimatedContainer:animate-hiding`). Hides every third tile, shows them again (they
+/// grow in), hides them and shows them again mid-fade (they turn around), hides them while
+/// the tiles move, and hides one tile and removes it at once; every painted frame checked
+/// (one picture per tile in view, drawn from the first frame where the tile was, fading
+/// all the way out, never two, never the tile live meanwhile). `-` for no video. Ends with
+/// `checks: N ok, M failed`, exit status 1 if one failed.
+fn run_hide_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>, hide: gtk::CheckButton, path: std::path::PathBuf) {
+    use crate::record::Recorder;
+    use crate::tour::Tour;
+    let Host::Prototype(grid) = &demo.host else { return };
+    let tour = Tour::new(800);
+    let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
+    if path.as_os_str() != "-" {
+        let (r, w) = (recorder.clone(), window.clone());
+        tour.at(0, move || match Recorder::start(&w, &path) {
+            Ok(rec) => *r.borrow_mut() = Some(rec),
+            Err(err) => eprintln!("can't start ffmpeg: {err}"),
+        });
+    }
+    let to_hide = |d: &Demo| -> Vec<gtk::Widget> { d.tiles.borrow().iter().skip(2).step_by(3).map(|t| t.widget().clone()).collect() };
+    let settled = |g: &AnimatedContainer| {
+        let g = g.clone();
+        move || !g.is_animating() && g.n_fading() == 0
+    };
+    tour.check(300, "settled at the start", settled(grid));
+
+    // Every third tile hides: a picture of each tile in view fades out where it was.
+    let (g, d, h, w, t) = (grid.clone(), demo.clone(), hide.clone(), window.clone(), tour.clone());
+    tour.at(400, move || {
+        let mut watch = HideWatch::new(&g, to_hide(&d), None);
+        h.set_active(true);
+        every_frame(&w, &t, "hidden tiles fade out as pictures where they were", move |n| watch.frame(n));
+    });
+    tour.check(500, "the hide settles", settled(grid));
+
+    // Shown again: they grow in, drawn live, no picture.
+    let (g, d, h, w, t) = (grid.clone(), demo.clone(), hide.clone(), window.clone(), tour.clone());
+    tour.at(600, move || {
+        let shown = to_hide(&d);
+        h.set_active(false);
+        every_frame(&w, &t, "shown again: drawn live, no picture", move |n| {
+            for tile in &shown {
+                if !g.fading_of(tile).is_empty() {
+                    return Frame::Wrong(format!("frame {n}: a picture of a shown tile"));
+                }
+                if !g.item_for(tile).is_some_and(|i| i.is_mapped()) {
+                    return Frame::Wrong(format!("frame {n}: a shown tile isn't drawn"));
+                }
+            }
+            if g.is_animating() { Frame::Going } else { Frame::Done }
+        });
+    });
+    tour.check(700, "the show settles", settled(grid));
+
+    // Hidden, and shown again while the pictures fade: they turn around from there.
+    let (g, d, h, w, t) = (grid.clone(), demo.clone(), hide.clone(), window.clone(), tour.clone());
+    tour.at(800, move || {
+        let tiles = to_hide(&d);
+        let seen = g.visible_area();
+        let watched = tiles.iter().find(|t| g.drawn_placement(*t).is_some_and(|p| p.rect.intersects(&seen))).cloned();
+        let Some(watched) = watched else {
+            t.report("a tile to hide in view", false);
+            return;
+        };
+        h.set_active(true);
+        let (mut back, mut before) = (false, 1.0);
+        let h = h.clone();
+        every_frame(&w, &t, "shown again mid-fade: it turns around from its picture", move |n| {
+            let pictures = g.fading_of(&watched);
+            let live = g.item_for(&watched).is_some_and(|i| i.is_mapped());
+            if !back {
+                match pictures.first() {
+                    None => return Frame::Wrong(format!("frame {n}: no picture while hidden")),
+                    Some(_) if live => return Frame::Wrong(format!("frame {n}: drawn twice")),
+                    Some(&(_, shown)) if shown < 0.6 => {
+                        before = shown;
+                        back = true;
+                        h.set_active(false);
+                    }
+                    Some(_) => {}
+                }
+                return Frame::Going;
+            }
+            if !pictures.is_empty() {
+                return Frame::Wrong(format!("frame {n}: the picture is still there after the show"));
+            }
+            let Some(now) = g.shown_fraction(&watched) else { return Frame::Wrong("not placed".into()) };
+            if before >= 0.0 {
+                if (now - before).abs() > 0.25 {
+                    return Frame::Wrong(format!("it jumped from {before:.2} to {now:.2}"));
+                }
+                before = -1.0;
+            }
+            if g.is_animating() { Frame::Going } else { Frame::Done }
+        });
+    });
+    tour.check(900, "the turn settles", settled(grid));
+
+    // Hidden while the tiles move: each picture starts where its tile was drawn.
+    let (g, d, h, w, t) = (grid.clone(), demo.clone(), hide.clone(), window.clone(), tour.clone());
+    tour.at(1000, move || {
+        d.shuffle();
+        let (mut k, mut watch, mut before) = (0, None::<HideWatch>, None);
+        let (d, h, g) = (d.clone(), h.clone(), g.clone());
+        every_frame(&w, &t, "hidden mid-flight: the pictures start where the tiles were drawn and fade out", move |n| {
+            k += 1;
+            match &mut watch {
+                None if k < 4 => {
+                    before = Some(HideWatch::places(&g, &to_hide(&d)));
+                    Frame::Going
+                }
+                None => {
+                    watch = Some(HideWatch::new(&g, to_hide(&d), before.take()));
+                    h.set_active(true);
+                    Frame::Going
+                }
+                Some(watch) => watch.frame(n - 4),
+            }
+        });
+    });
+    tour.check(1100, "the mid-flight hide settles", settled(grid));
+    let h = hide.clone();
+    tour.at(1200, move || h.set_active(false));
+    tour.check(1300, "shown again", settled(grid));
+
+    // Hidden and removed in one turn: its picture fades out all the same.
+    let (g, d, w, t) = (grid.clone(), demo.clone(), window.clone(), tour.clone());
+    tour.at(1400, move || {
+        let Some(tile) = d.tile_at_index(0) else { return };
+        let mut watch = HideWatch::new(&g, vec![tile.widget().clone()], None);
+        tile.root.set_visible(false);
+        d.remove_tile(&tile);
+        every_frame(&w, &t, "hidden and removed: its picture fades out", move |n| watch.frame(n));
+    });
+    tour.check(1500, "the removal settles", settled(grid));
+
+    let (r, w, app, t) = (recorder, window.clone(), app.clone(), tour.clone());
+    tour.at(1700, move || {
+        if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
+            rec.finish(clock.frame_time());
+        }
+        t.summary();
+        TOUR_FAILED.set(t.results().1 > 0);
+        app.quit();
+    });
+    tour.start();
 }
 
 /// `SMTH_BENCH=<seconds>`: add 20 tiles, then every 120 ms shuffle, change the column
