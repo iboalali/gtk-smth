@@ -33,8 +33,6 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [ ] Tab strip, multiple selection: a dragged selection stays in the held tab's section
       (pinned or not) and group, like a single tab; a browser lets one drag mix pinned and
       unpinned tabs and join or leave a group with them
-- [ ] Tab strip, joined tabs: a reorder that splits a unit is repaired after the layout
-      pass (one frame may show it apart); a browser never lets it split
 - [ ] Tab strip, joined tabs: no context menu or "unjoin" gesture of its own (the app
       provides them, as the demo's buttons); a browser has a menu on the tab
 - [ ] `DragReturn::departure_part` has no picture: at reduced motion each of several tabs

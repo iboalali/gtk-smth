@@ -1890,3 +1890,14 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   the i7-7700HQ (headless shell on the HD 630, three rounds) shows 59.8 frames a second
   on screen with and without shared elements, one or five, on the GPU renderer; with
   Cairo 51.3 → 51.1 (one element) and 50.5 (five), the same as without.
+- Tab strip, joined tabs: a reorder that split a unit was repaired after the layout pass,
+  so one frame could show it apart. Now the layout settles the order before anything is
+  laid out (`AnimatedLayoutManagerImpl::settle_order`): the container asks for it in a
+  tick before the frame's layout pass and gets there through `reorder`, so a bound model
+  is put right before the frame is drawn and the tabs glide to their places in one
+  movement. A change made during a layout pass (or an app that moves its tabs later) is
+  shown repaired at once and the model asked in the next tick; the model's own order is
+  put back before its next change, so its positions stay its own. A refused move (a sort
+  decides the order) takes the tabs out of the unit instead. Checked on every painted
+  frame in `gtk-smth/tests/tab_strip.rs` (`joined_tabs_never_shown_apart`, with and
+  without a model).

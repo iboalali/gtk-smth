@@ -4,6 +4,16 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- Joined tabs are never drawn apart, not even for one frame: a change that would split a
+  unit (the app's moves and inserts, a bound model's `items-changed`, the keyboard, a drag,
+  joining, pinning, groups) is put right before the strip is laid out, in the model too,
+  and the tabs glide to their places in one movement. New layout hook
+  `AnimatedLayoutManagerImpl::settle_order` (default: keep the order).
+
 ## 0.4.0 — 2026-12-08
 
 Joined tabs and a browser's multiple selection in the tab strip, on children that move
