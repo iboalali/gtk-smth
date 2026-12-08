@@ -17,12 +17,20 @@
 //! - Keyboard, as in libadwaita: Ctrl+Page Up/Down, Ctrl+Tab, Alt+1…9 select;
 //!   Ctrl+Shift+Page Up/Down move the selected tab; in the strip, arrows move between
 //!   tabs and Shift+arrows move the focused one.
+//! - **Join** (Ctrl+J) joins the selected tabs (with one selected, the active tab and
+//!   the next) into one unit (`TabLink`, at most four here): drawn as one, with an
+//!   underline, they drag, move with the keyboard, pin and leave the strip together.
+//!   **Unjoin** (Ctrl+Shift+J) takes the active tab's unit apart.
+//! - **Select several** turns on multiple selection, as in a browser: a click selects
+//!   only that tab, Ctrl+click adds or takes one out, Shift+click selects a range,
+//!   Ctrl+Shift+click adds one. Dragging a selected tab drags them all (to another window
+//!   too); Ctrl+W closes them all. `SMTH_TABS_MULTIPLE=1` starts with it on.
 //! - **Natural widths** sizes tabs by their titles instead of all alike.
 //! - **Ping** marks the tab furthest out of sight as wanting attention: a mark under it
 //!   (sized from its icon and title, `set_tab_content`) and at the view's edge.
 //! - `SMTH_TABS_MODEL=1` binds every window's strip to a list model (a `GListStore`):
 //!   opening, closing, pinning and dragging tabs between windows go through the model
-//!   (a tab dropped in is inserted with `finish_drop_with`); groups need headers outside
+//!   (tabs dropped in are inserted with `finish_drop_many_with`); groups need headers outside
 //!   the model, so **Group** is off then.
 //!
 //! `SMTH_TABS=<file.mp4>` (or `-` for no video) runs a scripted tour and prints what it
@@ -38,7 +46,7 @@ use std::time::Duration;
 use adw::prelude::*;
 use gtk::{gdk, glib};
 use gtk_smth::timed::{Easing, TimedAnimation, TimedParams};
-use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, DragReturn, Navigation, TabGroup, TabStripLayout, TransitionLayer};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, DragReturn, Navigation, TabGroup, TabLink, TabStripLayout, TransitionLayer};
 
 const TITLES: [&str; 16] = [
     "Inbox", "Calendar", "Notes", "Recipes", "Weather", "Maps", "Music", "Photos", "Reading list", "Projects", "Travel", "Budget",
@@ -52,6 +60,8 @@ const ICONS: [&str; 6] = [
     "folder-music-symbolic",
     "image-x-generic-symbolic",
 ];
+/// How many tabs this app lets join one unit (the strip has no limit of its own).
+const JOIN_LIMIT: usize = 4;
 const GROUP_COLOURS: [(f32, f32, f32); 4] = [(0.21, 0.52, 0.89), (0.15, 0.64, 0.41), (0.88, 0.43, 0.16), (0.57, 0.25, 0.67)];
 
 const CSS: &str = "
@@ -59,9 +69,12 @@ animatedcontainer.tab-strip { padding: 4px 6px; }
 animatedcontainer.tab-strip > animatedcontaineritem { border-radius: 8px; min-height: 34px; }
 animatedcontainer.tab-strip > animatedcontaineritem:hover { background: alpha(currentColor, 0.07); }
 animatedcontainer.tab-strip > animatedcontaineritem:selected { background: alpha(currentColor, 0.14); }
+animatedcontainer.tab-strip > animatedcontaineritem.tab-selected { background: alpha(currentColor, 0.08); box-shadow: 0 0 0 2px alpha(@accent_bg_color, 0.45); }
 animatedcontainer.tab-strip > animatedcontaineritem.dragging { background: @card_bg_color; box-shadow: 0 2px 6px alpha(black, 0.25); }
 .tab-close { min-width: 22px; min-height: 22px; padding: 0; }
-.drag-tab { background: @card_bg_color; border-radius: 8px; box-shadow: 0 2px 6px alpha(black, 0.25); min-height: 34px; margin: 8px; }
+.drag-run { margin: 8px; }
+.drag-tab { background: @card_bg_color; border-radius: 8px; box-shadow: 0 2px 6px alpha(black, 0.25); min-height: 34px; }
+.drag-tab.linked { box-shadow: inset 0 -2px @accent_color, 0 2px 6px alpha(black, 0.25); }
 .group-dot { min-width: 10px; min-height: 10px; border-radius: 5px; }
 ";
 
@@ -81,6 +94,8 @@ struct Window {
     store: Option<gtk::gio::ListStore>,
     objects: RefCell<Vec<(glib::WeakRef<gtk::Widget>, glib::Object)>>,
     windows: Rc<RefCell<Vec<Rc<Window>>>>,
+    /// **Select several**: multiple selection on.
+    multiple: gtk::ToggleButton,
 }
 
 thread_local! {
@@ -118,21 +133,50 @@ struct TabDrag {
     title: String,
 }
 
-/// A tab being dragged between strips (drag and drop): what it is, where the pointer holds
-/// it, and its picture under the pointer, which takes the width it would have in the strip
-/// it hovers over (as libadwaita's does).
+/// One of the tabs a drag carries.
+#[derive(Clone, Debug)]
+struct DraggedTab {
+    title: String,
+    icon: String,
+    /// Which unit of joined tabs it was in (an index among the drag's units).
+    unit: Option<usize>,
+    selected: bool,
+    active: bool,
+    /// Where it is in the dragged run, from the run's start, and how wide.
+    offset: f64,
+    width: f64,
+}
+
+impl DraggedTab {
+    fn alone(title: &str, icon: &str) -> Vec<Self> {
+        vec![Self { title: title.into(), icon: icon.into(), unit: None, selected: true, active: true, offset: 0.0, width: 160.0 }]
+    }
+}
+
+/// Tabs being dragged between strips (drag and drop): what they are (one, joined tabs, or
+/// the selected tabs), where the pointer holds them, and their picture under the pointer,
+/// which takes the width they would have in the strip it hovers over (as libadwaita's
+/// does).
 struct CurrentDrag {
     /// Which drag and drop this is: GDK may report a cancel after the drag ended (on
     /// Wayland a `cancel` follows `dnd-finished`), which must not end a later one.
     id: u64,
-    title: String,
-    icon: String,
+    tabs: Vec<DraggedTab>,
+    /// The tab the pointer holds, and where (from its top left corner).
+    lead: usize,
     hotspot: (f64, f64),
+    /// The width of the whole picture.
     width: TimedAnimation<f64>,
     source_width: f64,
     /// For a tab dragged out of this app's strip: where the pointer last had it, so a
     /// cancelled drag flies it back from there.
     back: Option<DragReturn>,
+}
+
+impl CurrentDrag {
+    fn lead_title(&self) -> &str {
+        &self.tabs[self.lead].title
+    }
 }
 
 thread_local! {
@@ -238,7 +282,7 @@ impl Window {
         };
         self.adopt(&tab, &item, title);
         if select {
-            self.container.select_child(&item);
+            self.tabs.set_active_tab(&item);
         }
         self.update_state();
         tab.upcast()
@@ -275,22 +319,130 @@ impl Window {
         self.update_state();
     }
 
+    /// The active tab (with multiple selection, the one whose page shows).
     fn selected_tab(&self) -> Option<gtk::Widget> {
-        self.container.selected_children().into_iter().next().and_then(|i| self.tab_widget(&i))
+        self.tabs.active_tab().and_then(|i| self.tab_widget(&i))
+    }
+
+    /// The tabs Ctrl+W closes, or a drag takes: the selected ones.
+    fn selected_tabs(&self) -> Vec<gtk::Widget> {
+        self.tabs.selected_tabs().iter().filter_map(|i| self.tab_widget(i)).collect()
     }
 
     fn toggle_pin(&self) {
         let Some(tab) = self.selected_tab() else { return };
-        let pinned = !self.tabs.is_tab_pinned(&tab);
-        // A pinned tab shows its icon only: no title, no close button.
-        let content = tab.first_child();
-        if let Some(title) = content.as_ref().and_then(|c| c.last_child()) {
-            title.set_visible(!pinned);
+        // Joined tabs are pinned together.
+        self.tabs.set_tab_pinned(&tab, !self.tabs.is_tab_pinned(&tab));
+        self.show_pinned();
+    }
+
+    /// A pinned tab shows its icon only: no title, no close button.
+    fn show_pinned(&self) {
+        for tab in self.container.layout_children() {
+            if self.tabs.group_header_of(&tab).is_some() {
+                continue;
+            }
+            let pinned = self.tabs.is_tab_pinned(&tab);
+            let content = tab.first_child();
+            if let Some(title) = content.as_ref().and_then(|c| c.last_child()) {
+                title.set_visible(!pinned);
+            }
+            if let Some(close) = content.and_then(|c| c.next_sibling()) {
+                close.set_visible(!pinned);
+            }
         }
-        if let Some(close) = content.and_then(|c| c.next_sibling()) {
-            close.set_visible(!pinned);
+    }
+
+    /// Join the selected tabs into one unit; with one selected, the active tab and the
+    /// tab after it (or its unit). Up to [`JOIN_LIMIT`] tabs.
+    fn join_selected(&self) {
+        let mut tabs = self.selected_tabs();
+        if tabs.len() < 2 {
+            let Some(active) = self.selected_tab() else { return };
+            let children = self.container.layout_children();
+            let Some(k) = children.iter().position(|c| c == &active) else { return };
+            let next = children[k + 1..].iter().find(|c| self.tabs.group_header_of(*c).is_none() && (self.tabs.tab_link(*c).is_none() || self.tabs.tab_link(*c) != self.tabs.tab_link(&active)));
+            let Some(next) = next else { return };
+            // The active tab's unit, if it is in one, and the next tab's.
+            let unit = |t: &gtk::Widget| match self.tabs.tab_link(t) {
+                Some(link) => self.tabs.linked_tabs(&link).into_iter().filter_map(|i| i.child()).collect(),
+                None => vec![t.clone()],
+            };
+            tabs = unit(&active);
+            tabs.extend(unit(next));
         }
-        self.tabs.set_tab_pinned(&tab, pinned);
+        if tabs.len() > JOIN_LIMIT {
+            self.state.set_label(&format!("At most {JOIN_LIMIT} tabs join"));
+            return;
+        }
+        self.tabs.link_tabs(&tabs);
+    }
+
+    /// Take the active tab's unit apart.
+    fn unjoin(&self) {
+        if let Some(link) = self.selected_tab().and_then(|t| self.tabs.tab_link(&t)) {
+            self.tabs.unlink_tabs(&link);
+        }
+    }
+
+    /// Multiple selection on or off.
+    fn set_multiple(&self, on: bool) {
+        self.multiple.set_active(on);
+        self.container.set_selection_mode(if on { gtk::SelectionMode::Multiple } else { gtk::SelectionMode::Browse });
+        // Back to one: the active tab.
+        if !on && let Some(tab) = self.selected_tab() {
+            self.tabs.set_active_tab(&tab);
+        }
+    }
+
+    /// Join tabs that were joined before a drag: `widgets` are the tabs `dragged`
+    /// describes, in order.
+    fn relink(&self, widgets: &[gtk::Widget], dragged: &[DraggedTab]) {
+        let mut units: Vec<usize> = dragged.iter().filter_map(|t| t.unit).collect();
+        units.dedup();
+        for unit in units {
+            let members: Vec<gtk::Widget> = widgets.iter().zip(dragged).filter(|(_, t)| t.unit == Some(unit)).map(|(w, _)| w.clone()).collect();
+            self.tabs.link_tabs(&members);
+        }
+    }
+
+    /// Select tabs as they were before a drag: the active one, and the others selected
+    /// with it (with multiple selection).
+    fn reselect(&self, widgets: &[gtk::Widget], dragged: &[DraggedTab]) {
+        let Some(active) = widgets.iter().zip(dragged).find(|(_, t)| t.active).map(|(w, _)| w.clone()) else { return };
+        self.tabs.set_active_tab(&active);
+        if self.container.selection_mode() == gtk::SelectionMode::Multiple {
+            for (w, _) in widgets.iter().zip(dragged).filter(|(w, t)| t.selected && **w != active) {
+                if let Some(item) = self.container.item_for(w) {
+                    self.container.select_child(&item);
+                }
+            }
+        }
+    }
+
+    /// What a drag carries of `items` (a run of tabs): titles, units, selection, and where
+    /// each is drawn in the run.
+    fn describe(&self, items: &[AnimatedContainerItem]) -> Vec<DraggedTab> {
+        let mut links: Vec<TabLink> = Vec::new();
+        let rect = |i: &AnimatedContainerItem| self.container.drawn_placement(i).map(|p| p.rect).unwrap_or_default();
+        let start = items.first().map_or(0.0, |i| rect(i).x);
+        let active = self.tabs.active_tab();
+        items
+            .iter()
+            .filter_map(|i| {
+                let tab = i.child()?;
+                let (icon, title) = tab_parts(&tab);
+                let unit = self.tabs.tab_link(&tab).map(|l| match links.iter().position(|k| k == &l) {
+                    Some(n) => n,
+                    None => {
+                        links.push(l);
+                        links.len() - 1
+                    }
+                });
+                let r = rect(i);
+                Some(DraggedTab { title, icon, unit, selected: i.is_selected(), active: active.as_ref() == Some(i), offset: r.x - start, width: r.w })
+            })
+            .collect()
     }
 
     /// Put the selected tab in a new group, with a header before it.
@@ -333,38 +485,60 @@ impl Window {
         let frozen = if self.tabs.resize_frozen() { " · widths held until the pointer leaves" } else { "" };
         let h = self.scrolled.hadjustment();
         let scrolls = if h.upper() > h.page_size() + 1.0 { " · scrolls" } else { "" };
-        self.state.set_label(&format!("{n} tabs{scrolls}{frozen}"));
+        let selected = self.tabs.selected_tabs().len();
+        let selected = if selected > 1 { format!(" · {selected} selected") } else { String::new() };
+        self.state.set_label(&format!("{n} tabs{selected}{scrolls}{frozen}"));
     }
 
-    /// The tab was dragged off the strip: a real drag and drop from here. Over a strip
-    /// (this window's or another's) the others make room for it as it moves; dropped there,
-    /// that window takes it; dropped on no window, it opens in a new window; dropped on
-    /// another window or cancelled (Escape), it comes back where it was.
+    /// The tab was dragged off the strip: a real drag and drop from here, with the tabs
+    /// that left with it (its joined tabs, or the selected tabs it was one of). Over a
+    /// strip (this window's or another's) the others make room for them as they move;
+    /// dropped there, that window takes them; dropped on no window, they open in a new
+    /// window; dropped on another window or cancelled (Escape), they come back where they
+    /// were.
     fn drag_out(self: &Rc<Self>, item: &AnimatedContainerItem, x: f64, y: f64) {
-        let Some(tab) = self.tab_widget(item) else { return };
-        let (icon, title) = tab_parts(&tab);
+        let mut items = self.container.drag_out_children();
+        if items.is_empty() {
+            items = vec![item.clone()];
+        }
+        let lead = items.iter().position(|i| i == item).unwrap_or(0);
+        let tabs = self.describe(&items);
+        if tabs.len() != items.len() {
+            return;
+        }
+        let rect = self.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
+        // Where the pointer holds it (the strip kept its drawn place on the row, so not the
+        // pointer minus that), and where that is on the whole run.
+        let hotspot = self.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
+        let run_hotspot = (hotspot.0 + tabs[lead].offset, hotspot.1);
+        let last = &tabs[tabs.len() - 1];
+        let size = (last.offset + last.width, rect.h);
+        // Follows the pointer over the app's windows; on a cancel GTK's icon doesn't slide
+        // back, the tabs themselves fly back.
+        let back = DragReturn::new(&self.container, x, y, run_hotspot, size);
+        let index = self.container.layout_children().iter().position(|w| Some(w) == items[0].child().as_ref()).unwrap_or(0);
+        let title = tabs[lead].title.clone();
+        let close = |me: &Rc<Self>| {
+            for tab in items.iter().filter_map(|i| i.child()) {
+                me.close_tab(&tab);
+            }
+        };
         if SCRIPTED.get() {
             // The tour: what a drag and drop would do here, without a real pointer.
-            pretend_drag(&title, &icon, &self.window);
-            let rect = self.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
-            // Where the pointer holds it (the strip kept its drawn place on the row).
-            let hotspot = self.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
-            let back = DragReturn::new(&self.container, x, y, hotspot, (rect.w, rect.h));
+            pretend_drag(tabs.clone(), lead, &self.window);
             DRAG.with_borrow_mut(|d| {
                 if let Some(d) = d.as_mut() {
                     d.hotspot = hotspot;
                     d.back = Some(back.clone());
                 }
             });
-            let index = self.container.layout_children().iter().position(|w| w == &tab).unwrap_or(0);
-            let was_selected = item.is_selected();
-            self.close_tab(&tab);
+            close(self);
             let me = Rc::downgrade(self);
             CANCEL_DRAG.with_borrow_mut(|c| {
                 *c = Some(Box::new(move || {
                     DRAG.with_borrow_mut(|d| d.take());
                     if let Some(me) = me.upgrade() {
-                        me.put_back(&title, &icon, index, was_selected, &back);
+                        me.put_back(&tabs, index, &back);
                     }
                 }))
             });
@@ -375,51 +549,25 @@ impl Window {
         let (Some(surface), Some(device)) = (self.window.surface(), device) else { return };
         let Some(p) = self.container.compute_point(&self.window, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
         let (sx, sy) = self.window.surface_transform();
-        let rect = self.container.drawn_placement(item).map(|p| p.rect).unwrap_or_default();
-        // Where the pointer holds it (the strip kept its drawn place on the row, so not the
-        // pointer minus that).
-        let hotspot = self.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
-        // Follows the pointer over the app's windows; on a cancel GTK's icon doesn't slide
-        // back, the tab itself flies back.
-        let back = DragReturn::new(&self.container, x, y, hotspot, (rect.w, rect.h));
-        // The tab, and a way to tell a drop on no window at all (on GNOME's Wayland, where
+        // The tabs, and a way to tell a drop on no window at all (on GNOME's Wayland, where
         // a cancel doesn't say why).
         let content = back.with_drop_on_nothing(&gdk::ContentProvider::for_value(&TabDrag { title: title.clone() }.to_value()));
         let Some(drag) = gdk::Drag::begin(&surface, &device, &content, gdk::DragAction::MOVE, p.x() as f64 + sx, p.y() as f64 + sy) else {
             probe(|| "drag-begin failed".into());
             return;
         };
-        probe(|| format!("drag-begin {title}"));
-        // The picture under the pointer: a tab like this one, as wide.
-        let picture = gtk::Box::builder().css_classes(["drag-tab"]).build();
-        let inner = tab_widget(&title, &icon);
-        inner.set_hexpand(true);
-        // The drag icon takes its child's natural size: a title asking for its full width
-        // would make the picture wider than the tab was. It gets the width it is given.
-        if let Some(label) = find_label(inner.upcast_ref()) {
-            label.set_max_width_chars(label.width_chars());
-        }
-        picture.append(&inner);
-        picture.set_size_request(rect.w as i32, rect.h as i32);
-        let width = TimedAnimation::new(&picture, rect.w);
-        width.set_params(TimedParams::new(0.2, Easing::EASE));
-        let pic = picture.clone();
-        width.connect_value_changed(move |w| pic.set_size_request(w.round() as i32, -1));
+        probe(|| format!("drag-begin {title}{}", if tabs.len() > 1 { format!(" and {} more", tabs.len() - 1) } else { String::new() }));
+        let (picture, width) = drag_picture(&tabs, rect.h);
         let icon_widget = gtk::DragIcon::for_drag(&drag);
         icon_widget.set_child(Some(&picture));
         // The picture has a margin for its shadow.
-        drag.set_hotspot((hotspot.0 + DRAG_MARGIN) as i32, (hotspot.1 + DRAG_MARGIN) as i32);
+        drag.set_hotspot((run_hotspot.0 + DRAG_MARGIN) as i32, (run_hotspot.1 + DRAG_MARGIN) as i32);
         back.track(&drag);
         let id = next_drag_id();
-        DRAG.with_borrow_mut(|d| {
-            *d = Some(CurrentDrag { id, title: title.clone(), icon: icon.clone(), hotspot, width, source_width: rect.w, back: Some(back.clone()) })
-        });
-        let index = self.container.layout_children().iter().position(|w| w == &tab).unwrap_or(0);
-        let was_selected = item.is_selected();
-        self.close_tab(&tab);
+        DRAG.with_borrow_mut(|d| *d = Some(CurrentDrag { id, tabs: tabs.clone(), lead, hotspot, width, source_width: size.0, back: Some(back.clone()) }));
+        close(self);
         let me = Rc::downgrade(self);
-        let (t, i) = (title.clone(), icon.clone());
-        let (me2, t2, i2, back2) = (me.clone(), t.clone(), i.clone(), back.clone());
+        let (me2, tabs2, back2) = (me.clone(), tabs.clone(), back.clone());
         // After `back.track`, so `dropped_on_nothing` has its answer here.
         drag.connect_cancel(move |_, reason| {
             // Already over (dropped, or a cancel reported twice): nothing to do.
@@ -432,20 +580,20 @@ impl Window {
             let Some(me) = me.upgrade() else { return };
             match reason {
                 // Dropped nowhere (X11): a window of its own.
-                gdk::DragCancelReason::NoTarget if nothing => me.tear_off(&t, &i),
+                gdk::DragCancelReason::NoTarget if nothing => me.tear_off(&tabs, lead),
                 // Escape, dropped on a window that refused it (or, on X11, over a window
                 // of this app before GDK asked it), an error (on Wayland every cancel):
-                // back where it was, flying from where the pointer let it go.
-                _ => me.put_back(&t, &i, index, was_selected, &back),
+                // back where they were, flying from where the pointer let them go.
+                _ => me.put_back(&tabs, index, &back),
             }
         });
         // Not on `drop-performed`: GTK emits that before a drop target in this process
         // gets its `drop` (which needs the drag's state). A drop taken here clears it, a
         // refused one ends in `cancel`. A drag that ends here still holding it wasn't
         // taken by a strip: dropped on no window at all (GNOME's compositor took it,
-        // `dropped_on_nothing`) it opens in a window of its own; otherwise a GTK window
-        // took the drop-on-nothing format and did nothing with it (or, on X11, another app
-        // took the drop and failed it), and it comes back as from a cancel.
+        // `dropped_on_nothing`) the tabs open in a window of their own; otherwise a GTK
+        // window took the drop-on-nothing format and did nothing with it (or, on X11,
+        // another app took the drop and failed it), and they come back as from a cancel.
         drag.connect_dnd_finished(move |_| {
             let held = DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.id == id));
             let nothing = back2.dropped_on_nothing();
@@ -454,58 +602,75 @@ impl Window {
                 && let Some(me) = me2.upgrade()
             {
                 if nothing {
-                    me.tear_off(&t2, &i2);
+                    me.tear_off(&tabs2, lead);
                 } else {
-                    me.put_back(&t2, &i2, index, was_selected, &back2);
+                    me.put_back(&tabs2, index, &back2);
                 }
             }
         });
     }
 
-    /// A tab dragged out and dropped outside every window: a window of its own.
-    fn tear_off(&self, title: &str, icon: &str) {
-        probe(|| format!("tear-off {title}"));
+    /// Tabs dragged out and dropped outside every window: a window of their own, joined as
+    /// they were, the one the pointer held active.
+    fn tear_off(&self, tabs: &[DraggedTab], lead: usize) {
+        probe(|| format!("tear-off {}", tabs[lead].title));
         let w = new_window(&self.app, &self.windows, false);
-        w.open_tab(title, icon, None, true);
+        w.set_multiple(self.multiple.is_active());
+        let widgets: Vec<gtk::Widget> = tabs.iter().map(|t| w.open_tab(&t.title, &t.icon, None, false)).collect();
+        w.relink(&widgets, tabs);
+        w.tabs.set_active_tab(&widgets[lead]);
         w.window.present();
     }
 
-    /// A tab dragged out and cancelled comes back at `index`, flying from where the
-    /// pointer let it go.
-    fn put_back(self: &Rc<Self>, title: &str, icon: &str, index: usize, select: bool, back: &DragReturn) {
+    /// Tabs dragged out and cancelled come back from `index` on, each flying from where
+    /// the pointer let it go (its part of the drag's picture), joined and selected as
+    /// they were.
+    fn put_back(self: &Rc<Self>, tabs: &[DraggedTab], index: usize, back: &DragReturn) {
         probe(|| {
             let b = back.bounds();
             let p = self.container.compute_point(&self.window, &gtk::graphene::Point::new(b.x as f32, b.y as f32)).map_or((f64::NAN, f64::NAN), |p| (p.x() as f64, p.y() as f64));
-            format!("put-back {title} at {index} from {:.0} {:.0}", p.0, p.1)
+            format!("put-back {} at {index} from {:.0} {:.0}", tabs[0].title, p.0, p.1)
         });
-        match back.departure() {
-            Some(d) => {
-                self.container.arrive_with(d, || {
-                    self.open_tab(title, icon, Some(index), select);
-                });
+        let height = back.bounds().h;
+        let mut widgets = Vec::new();
+        for (k, t) in tabs.iter().enumerate() {
+            // One tab flies back as its picture; of several, each from its part of it.
+            let departure = if tabs.len() == 1 { back.departure() } else { back.departure_part((t.offset, 0.0), (t.width, height)) };
+            let mut widget = None;
+            match departure {
+                Some(d) => {
+                    self.container.arrive_with(d, || widget = Some(self.open_tab(&t.title, &t.icon, Some(index + k), false)));
+                }
+                None => widget = Some(self.open_tab(&t.title, &t.icon, Some(index + k), false)),
             }
-            None => {
-                self.open_tab(title, icon, Some(index), select);
-            }
+            widgets.extend(widget);
         }
+        self.relink(&widgets, tabs);
+        self.reselect(&widgets, tabs);
     }
 
-    /// A tab dragged over this strip (from here or another window): make room for it.
+    /// Tabs dragged over this strip (from here or another window): make room for them.
     fn drop_enter(self: &Rc<Self>, x: f64, y: f64) -> bool {
-        let Some((title, icon, hotspot)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.icon.clone(), d.hotspot))) else {
+        let Some((tabs, lead, hotspot)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.tabs.clone(), d.lead, d.hotspot))) else {
             return false;
         };
         let (x, y) = self.to_strip(x, y);
-        let tab = self.build_tab(&title, &icon);
-        let Some(item) = self.tabs.begin_drop(&tab, x, y, hotspot) else { return false };
-        // The picture under the pointer takes the width the tab will have here.
-        let n = self.container.layout_children_items().iter().position(|i| i == &item);
-        let width = n.and_then(|n| self.container.final_rects()[n]).map(|r| r.w);
-        DRAG.with_borrow(|d| {
-            if let (Some(d), Some(w)) = (d.as_ref(), width) {
-                d.width.animate_to(w);
-            }
-        });
+        let widgets: Vec<gtk::Widget> = tabs.iter().map(|t| self.build_tab(&t.title, &t.icon).upcast()).collect();
+        let items = self.tabs.begin_drop_many(&widgets, lead, x, y, hotspot);
+        if items.is_empty() {
+            return false;
+        }
+        // The picture under the pointer takes the width the tabs will have here.
+        let all = self.container.layout_children_items();
+        let rects = self.container.final_rects();
+        let rect = |i: &AnimatedContainerItem| all.iter().position(|a| a == i).and_then(|n| rects[n]);
+        if let (Some(first), Some(last)) = (rect(&items[0]), rect(&items[items.len() - 1])) {
+            DRAG.with_borrow(|d| {
+                if let Some(d) = d.as_ref() {
+                    d.width.animate_to(last.x + last.w - first.x);
+                }
+            });
+        }
         true
     }
 
@@ -525,20 +690,33 @@ impl Window {
         }
     }
 
-    /// Dropped here: the tab stays where it made room, with its page.
+    /// Dropped here: the tabs stay where they made room, with their pages, joined as they
+    /// were; the one the pointer held is active, the others selected with it.
     fn drop_done(&self) -> bool {
-        let Some((title, icon)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.title.clone(), d.icon.clone()))) else { return false };
-        let item = match &self.store {
-            // Into the model, where the drop made room; the new tab takes over from there.
-            Some(store) => self.tabs.finish_drop_with(|position| store.insert(position, &tab_object(&icon, &title))),
-            None => self.tabs.finish_drop(),
+        let Some((tabs, lead)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.tabs.clone(), d.lead))) else { return false };
+        let items = match &self.store {
+            // Into the model, where the drop made room; the new tabs take over from there.
+            Some(store) => {
+                let objects: Vec<glib::Object> = tabs.iter().map(|t| tab_object(&t.icon, &t.title)).collect();
+                self.tabs.finish_drop_many_with(|position| store.splice(position, 0, &objects))
+            }
+            None => self.tabs.finish_drop_many(),
         };
-        let Some(item) = item else { return false };
+        if items.len() != tabs.len() {
+            return false;
+        }
         // Taken: the drag is over (a refused drop leaves it for the source's `cancel`).
         DRAG.with_borrow_mut(|d| d.take());
-        let Some(tab) = item.child().and_downcast::<gtk::Box>() else { return false };
-        self.adopt(&tab, &item, &title);
-        self.container.select_child(&item);
+        let mut widgets = Vec::new();
+        for (item, t) in items.iter().zip(&tabs) {
+            let Some(tab) = item.child().and_downcast::<gtk::Box>() else { return false };
+            self.adopt(&tab, item, &t.title);
+            widgets.push(tab.upcast::<gtk::Widget>());
+        }
+        self.relink(&widgets, &tabs);
+        // As a browser does: what came in is selected, the held tab active.
+        let selected: Vec<DraggedTab> = tabs.iter().enumerate().map(|(k, t)| DraggedTab { active: k == lead, selected: true, ..t.clone() }).collect();
+        self.reselect(&widgets, &selected);
         self.update_state();
         self.window.present();
         true
@@ -596,6 +774,7 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
     let header = adw::HeaderBar::new();
     let window = adw::ApplicationWindow::builder().application(app).title("Tabs").default_width(if first { 1000 } else { 700 }).default_height(480).build();
     let store = std::env::var_os("SMTH_TABS_MODEL").map(|_| gtk::gio::ListStore::new::<gtk::StringObject>());
+    let multiple = gtk::ToggleButton::builder().label("Select several").tooltip_text("Multiple selection: Ctrl+click and Shift+click select tabs, a drag takes them all").build();
     let me = Rc::new(Window {
         app: app.clone(),
         window: window.clone(),
@@ -608,6 +787,7 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
         store: store.clone(),
         objects: RefCell::default(),
         windows: windows.clone(),
+        multiple: multiple.clone(),
     });
     if let Some(store) = &store {
         let m = Rc::downgrade(&me);
@@ -663,12 +843,37 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
             me.ping();
         }
     });
+    let join = button("", Some("Join"), "Join the selected tabs, or the active tab and the next (Ctrl+J)");
+    let m = Rc::downgrade(&me);
+    join.connect_clicked(move |_| {
+        if let Some(me) = m.upgrade() {
+            me.join_selected();
+        }
+    });
+    let unjoin = button("", Some("Unjoin"), "Take the active tab's joined tabs apart (Ctrl+Shift+J)");
+    let m = Rc::downgrade(&me);
+    unjoin.connect_clicked(move |_| {
+        if let Some(me) = m.upgrade() {
+            me.unjoin();
+        }
+    });
+    let m = Rc::downgrade(&me);
+    multiple.connect_toggled(move |b| {
+        if let Some(me) = m.upgrade()
+            && (me.container.selection_mode() == gtk::SelectionMode::Multiple) != b.is_active()
+        {
+            me.set_multiple(b.is_active());
+        }
+    });
     let natural = gtk::ToggleButton::builder().label("Natural widths").tooltip_text("Size tabs by their titles").build();
     natural.bind_property("active", &tabs, "homogeneous").invert_boolean().sync_create().build();
     let another = button("window-new-symbolic", None, "New window (drag tabs between them)");
     let (a, w) = (app.clone(), windows.clone());
     another.connect_clicked(move |_| {
         let other = new_window(&a, &w, false);
+        if let Some(first) = w.borrow().first() {
+            other.set_multiple(first.multiple.is_active());
+        }
         let (t, i) = next_title();
         other.open_tab(&t, i, None, true);
         other.window.present();
@@ -677,19 +882,34 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
     header.pack_start(&pin);
     header.pack_start(&group);
     header.pack_start(&attention);
+    header.pack_start(&join);
+    header.pack_start(&unjoin);
     header.pack_end(&another);
     header.pack_end(&natural);
+    header.pack_end(&multiple);
 
-    // Selection shows the page.
+    // The active tab shows its page.
     let m = Rc::downgrade(&me);
-    container.connect_selected_children_changed(move |c| {
+    tabs.connect_active_tab_notify(move |tabs| {
         let Some(me) = m.upgrade() else { return };
-        if let Some(page) = c.selected_children().first().and_then(|i| i.child()).and_then(|t| me.page_of(&t)) {
+        let Some(active) = tabs.active_tab() else { return };
+        if let Some(page) = active.child().and_then(|t| me.page_of(&t)) {
             me.stack.set_visible_child(&page);
         }
         // Seen: it no longer needs attention.
-        if let Some(selected) = c.selected_children().first() {
-            selected.set_needs_attention(false);
+        active.set_needs_attention(false);
+    });
+    let m = Rc::downgrade(&me);
+    container.connect_selected_children_changed(move |_| {
+        if let Some(me) = m.upgrade() {
+            me.update_state();
+        }
+    });
+    // Pinning a joined tab pins its unit: titles show as they should.
+    let m = Rc::downgrade(&me);
+    tabs.connect_tab_link_changed(move |_, _| {
+        if let Some(me) = m.upgrade() {
+            me.show_pinned();
         }
     });
     // A group header collapses or opens its group.
@@ -752,9 +972,9 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
     });
     let m = Rc::downgrade(&me);
     drop.connect_drop(move |_, value, _, _| {
-        // The tab dropped is the one this app is dragging (the drag state has the rest).
+        // The tabs dropped are the ones this app is dragging (the drag state has the rest).
         let Ok(TabDrag { title }) = value.get::<TabDrag>() else { return false };
-        if DRAG.with_borrow(|d| d.as_ref().is_none_or(|d| d.title != title)) {
+        if DRAG.with_borrow(|d| d.as_ref().is_none_or(|d| d.lead_title() != title)) {
             return false;
         }
         m.upgrade().is_some_and(|me| me.drop_done())
@@ -775,18 +995,31 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
             glib::Propagation::Stop
         })),
     ));
+    // Ctrl+W closes every selected tab, as a browser does.
     let m = Rc::downgrade(&me);
     keys.add_shortcut(gtk::Shortcut::new(
         gtk::ShortcutTrigger::parse_string("<Control>w"),
         Some(gtk::CallbackAction::new(move |_, _| {
-            if let Some(me) = m.upgrade()
-                && let Some(tab) = me.selected_tab()
-            {
-                me.close_tab(&tab);
+            if let Some(me) = m.upgrade() {
+                for tab in me.selected_tabs() {
+                    me.close_tab(&tab);
+                }
             }
             glib::Propagation::Stop
         })),
     ));
+    for (trigger, unjoin) in [("<Control>j", false), ("<Control><Shift>j", true)] {
+        let m = Rc::downgrade(&me);
+        keys.add_shortcut(gtk::Shortcut::new(
+            gtk::ShortcutTrigger::parse_string(trigger),
+            Some(gtk::CallbackAction::new(move |_, _| {
+                if let Some(me) = m.upgrade() {
+                    if unjoin { me.unjoin() } else { me.join_selected() }
+                }
+                glib::Propagation::Stop
+            })),
+        ));
+    }
     window.add_controller(keys);
 
     let bar = gtk::Box::builder().orientation(gtk::Orientation::Vertical).build();
@@ -822,12 +1055,13 @@ fn main() -> glib::ExitCode {
         }
         let windows: Rc<RefCell<Vec<Rc<Window>>>> = Rc::default();
         let w = new_window(app, &windows, true);
+        w.set_multiple(std::env::var_os("SMTH_TABS_MULTIPLE").is_some());
         for _ in 0..5 {
             let (t, i) = next_title();
             w.open_tab(&t, i, None, false);
         }
         if let Some(first) = w.container.child_at_index(0) {
-            w.container.select_child(&first);
+            w.tabs.set_active_tab(&first);
         }
         let slow = gtk_smth_demos::toggles::SlowStart::from_env();
         let c = w.container.clone();
@@ -911,6 +1145,35 @@ fn on_screen(w: &Window, n: usize) -> f64 {
     w.container.compute_point(&w.scrolled, &gtk::graphene::Point::new(r.x as f32, 0.0)).map_or(f64::NAN, |p| p.x() as f64)
 }
 
+/// A tab's title (its tooltip).
+fn title_of(item: &AnimatedContainerItem) -> String {
+    item.child().and_then(|t| t.tooltip_text()).map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// The tab titled `title`.
+fn find_tab(w: &Window, title: &str) -> Option<AnimatedContainerItem> {
+    w.container.layout_children_items().into_iter().find(|i| title_of(i) == title)
+}
+
+/// The middle of a tab's place (container coordinates).
+fn centre_of(w: &Window, item: &AnimatedContainerItem) -> Option<(f64, f64)> {
+    let n = w.container.layout_children_items().iter().position(|i| i == item)?;
+    w.container.final_rects()[n].map(|r| (r.x + r.w / 2.0, r.y + r.h / 2.0))
+}
+
+/// The tabs titled `titles` are in the strip side by side, in that order.
+fn side_by_side(w: &Window, titles: &[String]) -> bool {
+    let all: Vec<String> = w.container.layout_children_items().iter().map(title_of).collect();
+    let at: Vec<Option<usize>> = titles.iter().map(|t| all.iter().position(|a| a == t)).collect();
+    !titles.is_empty() && at.iter().all(Option::is_some) && at.windows(2).all(|p| p[1] == p[0].map(|a| a + 1))
+}
+
+/// The tabs titled `titles` are one unit of joined tabs, and only they.
+fn joined(w: &Window, titles: &[String]) -> bool {
+    let Some(link) = find_tab(w, &titles[0]).and_then(|i| w.tabs.tab_link(&i)) else { return false };
+    w.tabs.linked_tabs(&link).iter().map(title_of).collect::<Vec<_>>() == titles
+}
+
 fn next_drag_id() -> u64 {
     let id = DRAG_ID.get() + 1;
     DRAG_ID.set(id);
@@ -924,11 +1187,50 @@ fn take_drag(id: u64) -> Option<CurrentDrag> {
 }
 
 /// The drag state a real drag out of a strip sets up, for the scripted tour.
-fn pretend_drag(title: &str, icon: &str, window: &adw::ApplicationWindow) {
-    let width = TimedAnimation::new(window, 160.0);
-    DRAG.with_borrow_mut(|d| {
-        *d = Some(CurrentDrag { id: next_drag_id(), title: title.into(), icon: icon.into(), hotspot: (60.0, 15.0), width, source_width: 160.0, back: None })
+fn pretend_drag(tabs: Vec<DraggedTab>, lead: usize, window: &adw::ApplicationWindow) {
+    let source_width = tabs.last().map_or(160.0, |t| t.offset + t.width);
+    let width = TimedAnimation::new(window, source_width);
+    DRAG.with_borrow_mut(|d| *d = Some(CurrentDrag { id: next_drag_id(), tabs, lead, hotspot: (60.0, 15.0), width, source_width, back: None }));
+}
+
+/// The picture under the pointer while tabs are dragged: each like its tab, side by side
+/// as on the strip (joined ones underlined), and the animation of its whole width, which
+/// scales them all.
+fn drag_picture(tabs: &[DraggedTab], height: f64) -> (gtk::Box, TimedAnimation<f64>) {
+    let picture = gtk::Box::builder().css_classes(["drag-run"]).build();
+    let total = tabs.last().map_or(0.0, |t| t.offset + t.width);
+    let mut panes = Vec::new();
+    let mut end = 0.0;
+    for t in tabs {
+        let pane = gtk::Box::builder().css_classes(["drag-tab"]).build();
+        if t.unit.is_some() {
+            pane.add_css_class("linked");
+        }
+        let inner = tab_widget(&t.title, &t.icon);
+        inner.set_hexpand(true);
+        // The drag icon takes its child's natural size: a title asking for its full width
+        // would make the picture wider than the tab was. It gets the width it is given.
+        if let Some(label) = find_label(inner.upcast_ref()) {
+            label.set_max_width_chars(label.width_chars());
+        }
+        pane.append(&inner);
+        pane.set_size_request(t.width.round() as i32, height as i32);
+        let gap = (t.offset - end).max(0.0);
+        pane.set_margin_start(gap.round() as i32);
+        end = t.offset + t.width;
+        picture.append(&pane);
+        panes.push((pane, gap, t.width));
+    }
+    let width = TimedAnimation::new(&picture, total);
+    width.set_params(TimedParams::new(0.2, Easing::EASE));
+    width.connect_value_changed(move |w| {
+        let scale = if total > 0.0 { w / total } else { 1.0 };
+        for (pane, gap, width) in &panes {
+            pane.set_margin_start((gap * scale).round() as i32);
+            pane.set_size_request((width * scale).round() as i32, -1);
+        }
     });
+    (picture, width)
 }
 
 fn capture(window: &adw::ApplicationWindow, name: &str) {
@@ -957,7 +1259,9 @@ fn capture(window: &adw::ApplicationWindow, name: &str) {
 /// The scripted tour: open tabs until the strip scrolls, select the last (it scrolls
 /// there), close two with the pointer held over the strip (widths held), let go, pin one,
 /// group two and collapse the group, drag a tab past the group, move one with the
-/// keyboard, and check each step.
+/// keyboard, drag tabs between windows; then select two tabs (multiple selection), join
+/// them, drag them with a third, drop all three on the other window, drag the joined
+/// ones out and back, unjoin them; and check each step.
 fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     use gtk_smth_demos::record::Recorder;
     // Steps at their times on an idle machine; checks wait for their condition and the
@@ -1181,7 +1485,7 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     let o = other.clone();
     at(13100, Box::new(move || {
         let Some(w2) = o.borrow().clone() else { return };
-        pretend_drag("Dragged in", "mail-unread-symbolic", &w2.window);
+        pretend_drag(DraggedTab::alone("Dragged in", "mail-unread-symbolic"), 0, &w2.window);
         let r = w2.container.final_rects()[1].unwrap();
         let p = w2.container.compute_point(&w2.scrolled, &gtk::graphene::Point::new((r.x + 10.0) as f32, (r.y + 10.0) as f32)).unwrap();
         let (x, y) = (p.x() as f64, p.y() as f64);
@@ -1204,7 +1508,7 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     let o = other.clone();
     at(14200, Box::new(move || {
         let Some(w2) = o.borrow().clone() else { return };
-        pretend_drag("Passing by", "folder-music-symbolic", &w2.window);
+        pretend_drag(DraggedTab::alone("Passing by", "folder-music-symbolic"), 0, &w2.window);
         let r = w2.container.final_rects()[2].unwrap();
         let p = w2.container.compute_point(&w2.scrolled, &gtk::graphene::Point::new((r.x + 10.0) as f32, (r.y + 10.0) as f32)).unwrap();
         w2.drop_enter(p.x() as f64, p.y() as f64);
@@ -1304,8 +1608,168 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
         });
         !title.is_empty() && back.is_some_and(|(_, r)| r.is_some_and(|r| r.x >= area.x - 0.5 && r.x + r.w <= area.x + area.w + 0.5))
     }));
-    let (r, window, app, t) = (recorder, w.window.clone(), app.clone(), tour.clone());
+    // Multiple selection, as in a browser: a click selects a tab, Ctrl+click a second
+    // one; Join puts them side by side, joined.
+    let unit: Rc<RefCell<Vec<String>>> = Rc::default();
+    let extra: Rc<RefCell<String>> = Rc::default();
+    let (ww, u, e) = (w.clone(), unit.clone(), extra.clone());
+    let ww2 = w.clone();
     at(16900, Box::new(move || {
+        ww2.set_multiple(true);
+        ww2.scrolled.hadjustment().set_value(0.0);
+    }));
+    at(17100, Box::new(move || {
+        let c = &ww.container;
+        // Tabs of their own, not pinned, in no group.
+        let free: Vec<AnimatedContainerItem> = c
+            .layout_children_items()
+            .into_iter()
+            .filter(|i| ww.tabs.group_header_of(i).is_none() && !ww.tabs.is_tab_pinned(i) && ww.tabs.tab_group(i).is_none() && !i.is_hidden_by_layout())
+            .collect();
+        if free.len() < 5 {
+            return;
+        }
+        *u.borrow_mut() = vec![title_of(&free[0]), title_of(&free[2])];
+        *e.borrow_mut() = title_of(&free[4]);
+        let (x, y) = centre_of(&ww, &free[0]).unwrap();
+        c.script_click(x, y, 1, gdk::ModifierType::empty());
+        let (x, y) = centre_of(&ww, &free[2]).unwrap();
+        c.script_click(x, y, 1, gdk::ModifierType::CONTROL_MASK);
+    }));
+    let u = unit.clone();
+    check(17300, "Ctrl+click selects a second tab, which is active", Box::new(move |w| {
+        let u = u.borrow();
+        let selected: Vec<String> = w.tabs.selected_tabs().iter().map(title_of).collect();
+        !u.is_empty()
+            && selected == *u
+            && w.tabs.active_tab().is_some_and(|a| title_of(&a) == u[1])
+            && find_tab(w, &u[0]).is_some_and(|i| i.has_css_class("tab-selected"))
+    }));
+    let ww = w.clone();
+    at(17400, Box::new(move || ww.join_selected()));
+    shot(17700, "16-joined.png");
+    let u = unit.clone();
+    check(17800, "the selected tabs joined, side by side and drawn as one", Box::new(move |w| {
+        let u = u.borrow();
+        let ends = find_tab(w, &u[0]).is_some_and(|i| i.has_css_class("linked-start")) && find_tab(w, &u[1]).is_some_and(|i| i.has_css_class("linked-end"));
+        joined(w, &u) && side_by_side(w, &u) && ends && !w.container.is_animating()
+    }));
+    // Select the unit and one more tab, and drag them by the unit's first tab: they
+    // gather beside it and move as one.
+    let most: Rc<Cell<usize>> = Rc::default();
+    let (ww, u, e, mx) = (w.clone(), unit.clone(), extra.clone(), most.clone());
+    at(18000, Box::new(move || {
+        let c = &ww.container;
+        let (Some(first), Some(other)) = (find_tab(&ww, &u.borrow()[0]), find_tab(&ww, &e.borrow())) else { return };
+        let (x, y) = centre_of(&ww, &first).unwrap();
+        c.script_click(x, y, 1, gdk::ModifierType::empty());
+        let (ox, oy) = centre_of(&ww, &other).unwrap();
+        c.script_click(ox, oy, 1, gdk::ModifierType::CONTROL_MASK);
+        let (x, y) = centre_of(&ww, &first).unwrap();
+        c.script_drag_begin((x, y));
+        for step in 1..=16 {
+            let (c, mx) = (c.clone(), mx.clone());
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || {
+                c.script_drag_to((x + step as f64 * 4.0, y + 4.0));
+                mx.set(mx.get().max(c.dragged_children().len()));
+            });
+        }
+        let c = c.clone();
+        glib::timeout_add_local_once(Duration::from_millis(600), move || c.script_drag_end(true));
+    }));
+    shot(18300, "17-dragging-selected.png");
+    let (u, e, mx) = (unit.clone(), extra.clone(), most.clone());
+    check(19000, "the selected tabs dragged as one: gathered, side by side, still joined", Box::new(move |w| {
+        let mut all = u.borrow().clone();
+        all.push(e.borrow().clone());
+        // The unit is highlighted as one through its selected tab.
+        let lit = u.borrow().iter().all(|t| find_tab(w, t).is_some_and(|i| i.has_css_class("linked-selected")));
+        mx.get() == 3 && side_by_side(w, &all) && joined(w, &u.borrow()) && !w.container.is_animating() && lit
+    }));
+    // Dragged out together (here without a real drag and drop) and dropped on the other
+    // window's strip: all three move there, the held one active, the two still joined.
+    let (ww, u) = (w.clone(), unit.clone());
+    at(19200, Box::new(move || {
+        let c = &ww.container;
+        let Some(first) = find_tab(&ww, &u.borrow()[0]) else { return };
+        let (x, y) = centre_of(&ww, &first).unwrap();
+        c.script_drag_begin((x, y));
+        for step in 1..=12 {
+            let c = c.clone();
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || c.script_drag_to((x + step as f64 * 2.0, y + step as f64 * 12.0)));
+        }
+    }));
+    check(19700, "the selected tabs left the strip together", Box::new(|_| DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.tabs.len() == 3))));
+    let o = other.clone();
+    at(19800, Box::new(move || {
+        let Some(w2) = o.borrow().clone() else { return };
+        // The drag's picture is wider than the strip's tabs: the other strip is short.
+        let r = w2.container.final_rects()[1].unwrap();
+        let p = w2.container.compute_point(&w2.scrolled, &gtk::graphene::Point::new((r.x + 10.0) as f32, (r.y + 10.0) as f32)).unwrap();
+        let (x, y) = (p.x() as f64, p.y() as f64);
+        w2.drop_enter(x, y);
+        for step in 1..=8 {
+            let w2 = w2.clone();
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || w2.drop_motion(x + step as f64 * 10.0, y));
+        }
+        glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            w2.drop_done();
+            // Taken: the source's cancel has nothing left to do.
+            CANCEL_DRAG.with_borrow_mut(|c| c.take());
+        });
+    }));
+    let (o, u, e) = (other.clone(), unit.clone(), extra.clone());
+    check(20600, "dropped on the other window: side by side, joined, the held tab active", Box::new(move |w| {
+        let Some(w2) = o.borrow().clone() else { return false };
+        let mut all = u.borrow().clone();
+        all.push(e.borrow().clone());
+        side_by_side(&w2, &all) && joined(&w2, &u.borrow()) && w2.tabs.active_tab().is_some_and(|a| title_of(&a) == u.borrow()[0]) && all.iter().all(|t| find_tab(w, t).is_none())
+    }));
+    // From there the joined tabs are dragged out alone and the drag cancelled: they fly
+    // back to their places, still joined.
+    let (o, u) = (other.clone(), unit.clone());
+    at(20800, Box::new(move || {
+        let Some(w2) = o.borrow().clone() else { return };
+        let c = &w2.container;
+        let Some(first) = find_tab(&w2, &u.borrow()[0]) else { return };
+        let (x, y) = centre_of(&w2, &first).unwrap();
+        c.script_click(x, y, 1, gdk::ModifierType::empty());
+        c.script_drag_begin((x, y));
+        for step in 1..=12 {
+            let c = c.clone();
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || c.script_drag_to((x + step as f64 * 2.0, y + step as f64 * 12.0)));
+        }
+    }));
+    check(21300, "the joined tabs left the strip together", Box::new(|_| DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.tabs.len() == 2))));
+    at(21400, Box::new(|| {
+        if let Some(cancel) = CANCEL_DRAG.with_borrow_mut(|c| c.take()) {
+            cancel();
+        }
+    }));
+    shot(21500, "18-joined-back.png");
+    let (o, u, e) = (other.clone(), unit.clone(), extra.clone());
+    check(21600, "cancelled: they came back to their places, joined", Box::new(move |_| {
+        let Some(w2) = o.borrow().clone() else { return false };
+        let mut all = u.borrow().clone();
+        all.push(e.borrow().clone());
+        side_by_side(&w2, &all) && joined(&w2, &u.borrow()) && !w2.container.is_animating()
+    }));
+    // Unjoin: tabs of their own again.
+    let (o, u) = (other.clone(), unit.clone());
+    at(21800, Box::new(move || {
+        let Some(w2) = o.borrow().clone() else { return };
+        if let Some(first) = find_tab(&w2, &u.borrow()[0]) {
+            w2.tabs.set_active_tab(&first);
+        }
+        w2.unjoin();
+    }));
+    let (o, u) = (other.clone(), unit.clone());
+    check(22000, "unjoined", Box::new(move |_| {
+        let Some(w2) = o.borrow().clone() else { return false };
+        u.borrow().iter().all(|t| find_tab(&w2, t).is_some_and(|i| w2.tabs.tab_link(&i).is_none() && !i.has_css_class("linked")))
+    }));
+    let (r, window, app, t) = (recorder, w.window.clone(), app.clone(), tour.clone());
+    at(22200, Box::new(move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), window.frame_clock()) {
             rec.finish(clock.frame_time());
         }
