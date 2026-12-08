@@ -862,7 +862,8 @@ pub fn tab_strip(pages: &gtk::Stack) -> (AnimatedContainer, TabStripLayout, gtk:
 
 Gotchas:
 
-- Use `browse` selection mode: the selection is the open tab.
+- Use `browse` selection mode (the selection is the open tab), or `multiple` for a
+  browser's multiple selection; then the open tab is `active-tab`.
 - Put the container in a scrolled window that scrolls sideways. When the tabs don't fit
   at `min-tab-width`, the strip gets wider than the view.
 - The shortcuts are window-wide and are caught before the focused widget sees them, as
@@ -872,9 +873,52 @@ Gotchas:
 - `can-drag-out` is a property of the container, not of the layout (it moved in 0.2).
   A pinned tab is never dragged out.
 - A tab dropped in from another strip: `TabStripLayout::begin_drop`, `finish_drop`, or
-  `finish_drop_with` for a bound model or a relm4 factory.
+  `finish_drop_with` for a bound model or a relm4 factory; several (joined or selected
+  tabs): the `_many` variants.
 - To size the attention mark like `AdwTab`, name each tab's middle with
   `set_tab_content`.
+
+#### Joined tabs and multiple selection
+
+A `TabLink` joins tabs into one unit, drawn as one (1px apart, a shared tint and
+underline) and moved as one: a drag, a keyboard move, pinning, a group and a drag out all
+take the whole unit. Each tab keeps its own close button, selection and accessible name.
+With `multiple` selection the strip follows a browser: a click selects only that tab,
+Ctrl+click adds or takes one out, Shift+click selects a range from the anchor. The page
+to show is the `active-tab`'s, and a drag of a selected tab takes all selected tabs:
+
+```rust
+use gtk::{glib, prelude::*};
+use gtk_smth::{AnimatedContainer, TabStripLayout};
+
+pub fn joined_and_selected(strip: &AnimatedContainer, tabs: &TabStripLayout, pages: &gtk::Stack) {
+    strip.set_selection_mode(gtk::SelectionMode::Multiple);
+    // The page is the active tab's, not the first selected one's.
+    tabs.connect_active_tab_notify(glib::clone!(#[weak] pages, move |tabs| {
+        let title = tabs.active_tab().and_then(|i| i.child()).and_downcast::<gtk::Label>().map(|l| l.label());
+        if let Some(title) = title {
+            pages.set_visible_child_name(&title);
+        }
+    }));
+    // "Join selected tabs": the strip has no limit, the app keeps its own.
+    let selected = tabs.selected_tabs();
+    if (2..=4).contains(&selected.len()) {
+        tabs.link_tabs(&selected);
+    }
+    // A unit left with one tab (the others closed) comes apart by itself.
+    tabs.connect_tab_link_changed(|tabs, item| {
+        let joined = tabs.tab_link(item).is_some();
+        item.update_property(&[gtk::accessible::Property::Description(if joined { "Joined" } else { "" })]);
+    });
+}
+```
+
+In a `drag-out` handler, `AnimatedContainer::drag_out_children` lists every tab that left
+(the dragged tab's unit, or all selected tabs), in order. The receiving strip makes room
+for all of them with `TabStripLayout::begin_drop_many` and takes them with
+`finish_drop_many`, or `finish_drop_many_with` (one `splice` into a bound model); join them
+again there with `link_tabs`. A cancelled drag flies each tab back from its part of the
+drag's picture with `DragReturn::departure_part`.
 
 The `tabs` demo is a full browser-like strip with tabs moving between windows. The
 layout's module docs (`gtk_smth::TabStripLayout` in the API docs) list every behaviour.

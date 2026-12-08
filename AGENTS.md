@@ -35,7 +35,7 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   the layouts, the motion presets, the `AnimatedContainer` widget, springs and timed curves
   on a frame clock, reduced motion and slow first frames (`gtk-smth/tests/widget.rs`),
   `ListAnimator` on real list and grid views (`gtk-smth/tests/list_animator.rs`),
-  `TabStripLayout` in a real container, its window-wide shortcuts one by one with real keys from the headless shell (`gtk-smth/tests/tab_strip.rs`), the scale size
+  `TabStripLayout` in a real container (joined tabs, multiple selection, several tabs dropped in), its window-wide shortcuts one by one with real keys from the headless shell (`gtk-smth/tests/tab_strip.rs`), the scale size
   mode, pictures while moving, children flying between containers and the receiver's
   opt-out (`accept-arrivals`, `Departure::forget`), drag out of every built-in layout
   (the container's `can-drag-out`, left to right and right to left, kept across layout

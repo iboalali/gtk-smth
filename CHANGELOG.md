@@ -4,6 +4,41 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+Joined tabs and a browser's multiple selection in the tab strip, on children that move
+together as one run in `AnimatedContainer`. Nothing breaks code written for 0.3.
+
+### Added
+
+- `TabLink` joins two or more tabs into one unit (`TabStripLayout::link_tabs`,
+  `set_tab_link`, `unlink_tabs`, `tab_link`, `linked_tabs`, signal `tab-link-changed`):
+  drawn 1px apart with rounded outer ends, a shared tint and underline (the link's
+  `color`, or the accent) and no separators inside; style classes `linked`,
+  `linked-start`, `linked-end`, `linked-selected`. The unit drags, moves with the
+  keyboard, pins, joins groups and leaves the strip as one; after any reorder that splits
+  it, it gathers again beside the tab that moved, and a tab landing inside goes after it.
+  Closing tabs until one is left takes the unit apart. Works with bound models.
+- Multiple selection in the tab strip, as a browser has it: `selection-mode = multiple`
+  gives an active tab (read-only `active-tab`, `set_active_tab`), a selected set
+  (`selected_tabs`) and an anchor; a click selects only that tab, Ctrl+click toggles,
+  Shift+click selects the range from the anchor, Ctrl+Shift+click adds it. Style classes
+  `tab-active` and `tab-selected`. Dragging a selected tab takes all selected tabs (and
+  their units): they gather, move and land together, Escape puts each back. `browse`
+  works as before.
+- Runs in `AnimatedContainer`: `AnimatedLayoutManagerImpl::drag_companions` lets a layout
+  move children together with the dragged or keyboard-moved one;
+  `dragged_children`, `drag_out_children` (in `drag-out`), `begin_drop_many`,
+  `finish_drop_many`, `finish_drop_many_with`, `drop_children`, and the same on
+  `TabStripLayout`.
+- `DragReturn::departure_part`: where one of several dragged children flies back from.
+- The `tabs` demo: **Join** / **Unjoin** (Ctrl+J, Ctrl+Shift+J), **Select several**,
+  several tabs dragged out, between windows and torn off together; the tour checks them.
+
+### Changed
+
+- `AnimatedContainer::drop_child` is the held child of a drop of several.
+
 ## 0.3.0 — 2026-12-07
 
 Fixes from a full code review (drags, layout, light shadows, list animation, shared
