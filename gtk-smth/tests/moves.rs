@@ -685,7 +685,11 @@ fn cancelled_drag_flies_back() {
         // The pointer goes on (over the other column), then the drag is cancelled there.
         ret.moved(a, a.width() as f64 + 150.0, 120.0);
         let held = ret.bounds();
+        // A part of the drag icon (one child of several it carries): offset in it.
+        let part = ret.departure_part((10.0, 2.0), (held.w / 2.0, held.h)).expect("a part").bounds();
         let d = ret.departure().expect("a departure");
+        let whole = d.bounds();
+        assert!((part.x - whole.x - 10.0).abs() < 0.5 && (part.y - whole.y - 2.0).abs() < 0.5 && (part.w - held.w / 2.0).abs() < 0.5, "{part:?} in {whole:?}");
         a.insert_from(&w, index as i32, ChildLayout::default(), d);
         frames(a, 1);
         (w, held)

@@ -323,6 +323,9 @@ struct Slot {
     placed: bool,
     /// While dragged: drawn at this position, on top, instead of its slot.
     pinned: Option<(f64, f64)>,
+    /// Moving with a dragged child in a run: where it is drawn from that child (pinned
+    /// there), heading for the distance between their places.
+    follow: Option<[Channel; 2]>,
     /// Dragged (pinned) and not yet settled back into its slot: drawn above everything,
     /// through the `TransitionLayer` if there is one (not under the containers next to
     /// this one, nor cut off by a scrolled window on the way).
@@ -416,6 +419,7 @@ impl Slot {
             clipped: false,
             placed: false,
             pinned: None,
+            follow: None,
             lifted: false,
             model_item: None,
             sticky: None,
@@ -616,6 +620,11 @@ fn sorted_position(sort: &dyn Fn(&AnimatedContainerItem, &AnimatedContainerItem)
 }
 
 /// A bound list model.
+/// A layout's own selection rules for a click: the item, whether it is the press (else
+/// the release that makes a click), Ctrl, Shift. True from the release: handled (the
+/// container's own rules are skipped; it still gets the keyboard cursor).
+pub(crate) type ClickHook = std::rc::Rc<dyn Fn(&AnimatedContainerItem, bool, bool, bool) -> bool>;
+
 struct Binding {
     model: gio::ListModel,
     handler: glib::SignalHandlerId,
@@ -653,6 +662,12 @@ struct ReorderDrag {
     /// Driven by a drag and drop from outside (`begin_drop`), not by the container's own
     /// gesture: it can't be dragged out.
     external: bool,
+    /// The children moving with it as one run (the layout's `drag_companions`, or the
+    /// stand-ins of `begin_drop_many`), in order, `item` among them; empty when it moves
+    /// alone.
+    run: Vec<AnimatedContainerItem>,
+    /// Every child in order when the drag started: where Escape puts a run back.
+    origin: Vec<AnimatedContainerItem>,
 }
 
 /// Autoscroll while a rubber band or a drag is past the view's edge: pixels per frame
@@ -916,6 +931,8 @@ mod imp {
         pub(super) cursor: RefCell<Option<AnimatedContainerItem>>,
         /// The child under a press, until the release.
         pub(super) pressed: RefCell<Option<AnimatedContainerItem>>,
+        /// A layout's own selection rules for clicks (a tab strip's multiple selection).
+        pub(super) click_hook: RefCell<Option<ClickHook>>,
         pub(super) rubberband: RefCell<Option<RubberBand>>,
         pub(super) reorder_drag: RefCell<Option<ReorderDrag>>,
         /// The next layout pass uses the reorder spring (a drag was let go).
@@ -931,9 +948,9 @@ mod imp {
         pub(super) batch: Cell<Option<bool>>,
         pub(super) binding: RefCell<Option<Binding>>,
         pub(super) recent: RefCell<Vec<Recent>>,
-        /// `finish_drop_with` is waiting for the app to add the dropped child: `Some(None)`
-        /// until the first child joins, then that child.
-        pub(super) handover: RefCell<Option<Option<AnimatedContainerItem>>>,
+        /// `finish_drop_with` is waiting for the app to add the dropped children: the
+        /// children that joined since.
+        pub(super) handover: RefCell<Option<Vec<AnimatedContainerItem>>>,
         /// What the layout wants (cached when it is set or says it changed).
         pub(super) features: Cell<LayoutFeatures>,
         /// The roles applied to the container and the items.
@@ -996,6 +1013,8 @@ mod imp {
         /// The child whose `drag-out` is being emitted: taken away in the handler, it
         /// leaves no picture (the drag icon carries it on).
         pub(super) dragged_out: RefCell<Option<AnimatedContainerItem>>,
+        /// And every child of its run (itself too), in order.
+        pub(super) dragged_out_run: RefCell<Vec<AnimatedContainerItem>>,
         /// While `drag-out` is emitted: where the pointer held the child when the drag
         /// started, from its top left corner.
         pub(super) dragged_out_hotspot: Cell<Option<(f64, f64)>>,
@@ -1075,6 +1094,8 @@ mod imp {
                 arrived: RefCell::default(),
                 flight_layer: RefCell::default(),
                 dragged_out: RefCell::default(),
+                dragged_out_run: RefCell::default(),
+                click_hook: RefCell::default(),
                 dragged_out_hotspot: Cell::new(None),
                 adding_stand_in: Cell::new(false),
             }
@@ -1263,7 +1284,7 @@ mod imp {
             let click = gtk::GestureClick::new();
             click.set_button(gdk::BUTTON_PRIMARY);
             click.connect_pressed(glib::clone!(#[weak] obj, move |g, n, x, y| {
-                if obj.imp().press(n, x, y) {
+                if obj.imp().press(n, x, y, g.current_event_state()) {
                     g.set_state(gtk::EventSequenceState::Claimed);
                 }
             }));
@@ -1927,11 +1948,8 @@ mod imp {
             if explicit_taken {
                 self.arrived.replace(Some(item.clone()));
             }
-            {
-                let mut handover = self.handover.borrow_mut();
-                if matches!(*handover, Some(None)) {
-                    *handover = Some(Some(item.clone()));
-                }
+            if let Some(joined) = self.handover.borrow_mut().as_mut() {
+                joined.push(item.clone());
             }
             self.content_changed();
         }
@@ -1980,8 +1998,22 @@ mod imp {
             // The child being dragged to a new place goes: the drag ends with it (no
             // autoscroll under the pointer for it any more).
             if self.reorder_drag.borrow().as_ref().is_some_and(|d| d.item == item) {
-                self.reorder_drag.take();
+                let drag = self.reorder_drag.take();
                 self.stop_autoscroll();
+                item.remove_css_class("dragging");
+                // The rest of its run settles where it is.
+                for other in drag.into_iter().flat_map(|d| d.run) {
+                    if other != item {
+                        other.remove_css_class("dragging");
+                        self.unpin_run_member(&other);
+                    }
+                }
+            } else if let Some(drag) = self.reorder_drag.borrow_mut().as_mut()
+                && drag.run.contains(&item)
+            {
+                // One of a run goes: the others move on without it.
+                drag.run.retain(|i| i != &item);
+                drag.origin.retain(|i| i != &item);
                 item.remove_css_class("dragging");
             }
 
@@ -1995,7 +2027,7 @@ mod imp {
             // Dragged out and taken away by the `drag-out` handler: the drag icon under the
             // pointer is the child now (as when `AdwTabBox` detaches a dragged tab: it goes
             // transparent and closes), so nothing is left behind.
-            if self.dragged_out.borrow().as_ref() != Some(&item) {
+            if self.dragged_out.borrow().as_ref() != Some(&item) && !self.dragged_out_run.borrow().contains(&item) {
                 self.fade_out(&slot);
             }
 
@@ -2859,6 +2891,35 @@ mod imp {
             let mut landed = false;
             let mut slots = self.slots.borrow_mut();
 
+            // A run follows its dragged child: each of the others is drawn at that child's
+            // place plus a distance, which heads for the distance between their places
+            // (they gather when the drag starts, and keep together as widths change).
+            let mut following = false;
+            let run = self.reorder_drag.borrow().as_ref().filter(|d| d.active && !d.run.is_empty()).map(|d| (d.item.clone(), d.run.clone()));
+            if let Some((lead, run)) = run
+                && let Some(l) = slots.iter().position(|s| s.item == lead)
+                && let (Some(pin), Some(lt)) = (slots[l].pinned, targets[l].as_ref().map(|p| p.rect))
+            {
+                for n in 0..slots.len() {
+                    if n == l || !run.contains(&slots[n].item) {
+                        continue;
+                    }
+                    let Some(t) = targets[n].as_ref().map(|p| p.rect) else { continue };
+                    let (dx, dy) = (t.x - lt.x, t.y - lt.y);
+                    let slot = &mut slots[n];
+                    let follow = slot.follow.get_or_insert_with(|| [Channel::at_rest(dx), Channel::at_rest(dy)]);
+                    if level == MotionLevel::Full {
+                        follow[0].retarget(p, now, dx);
+                        follow[1].retarget(p, now, dy);
+                    } else {
+                        *follow = [Channel::at_rest(dx), Channel::at_rest(dy)];
+                    }
+                    following |= !follow.iter().all(|c| c.is_settled(now));
+                    slot.pinned = Some((pin.0 + follow[0].value(now), pin.1 + follow[1].value(now)));
+                    slot.lifted = true;
+                }
+            }
+
             for (index, (slot, target)) in slots.iter_mut().zip(targets).enumerate() {
                 let Some(mut placement) = target else {
                     // Hidden: takes no space. Shown again later, it grows in like a new child.
@@ -3152,6 +3213,7 @@ mod imp {
             if level == MotionLevel::Off {
                 self.ghosts.borrow_mut().clear();
             }
+            any_moving |= following;
             self.only_ghosts.set(!any_moving);
             any_moving |= self.step_ghosts(now);
 
@@ -3587,8 +3649,23 @@ mod imp {
             let Some(from) = self.index_of(item.upcast_ref()) else { return false };
             let navigated = self.navigate(from, direction, 1, &|_| false);
             let parts = self.reorder_parts();
-            let target = self.ask_reorder(&parts, from, ReorderKind::Step { step: direction, navigated }, |layout, cx| layout.reorder_target(cx));
+            let kind = ReorderKind::Step { step: direction, navigated };
+            let target = self.ask_reorder(&parts, from, kind, |layout, cx| layout.reorder_target(cx));
             let Some(to) = target.filter(|&to| to != from) else { return false };
+            // Children the layout moves with it go as one run, gathered.
+            let run: Vec<AnimatedContainerItem> = self.ask_reorder(&parts, from, kind, |layout, cx| layout.drag_companions(cx)).into_iter().map(|n| parts.0[n].clone()).collect();
+            if !run.is_empty() {
+                let order = crate::runs::run_moved_to(&parts.0, &run, to);
+                if order == parts.0 {
+                    return false;
+                }
+                self.pending_move.replace(Some((item.clone(), from)));
+                if !self.apply_order(&order, &run) {
+                    self.pending_move.take();
+                    return false;
+                }
+                return true;
+            }
             // Announced and scrolled to once the move has landed (checked after the
             // next allocation): the container or a handler may do it right away, an app
             // through its model later (relm4 handles the message after this returns),
@@ -3959,9 +4036,15 @@ mod imp {
         }
 
         /// A press; true to claim it (a double click that activates).
-        pub(super) fn press(&self, n_press: i32, x: f64, y: f64) -> bool {
+        pub(super) fn press(&self, n_press: i32, x: f64, y: f64, modifiers: gdk::ModifierType) -> bool {
             let obj = self.obj();
             let Some(item) = obj.child_at_pos(x, y) else { return false };
+            let hook = self.click_hook.borrow().clone();
+            if n_press == 1
+                && let Some(hook) = hook
+            {
+                hook(&item, true, modifiers.contains(gdk::ModifierType::CONTROL_MASK), modifiers.contains(gdk::ModifierType::SHIFT_MASK));
+            }
             // Only a first press starts a rubber band.
             if n_press != 1
                 && let Some(drag) = self.drag_gesture.borrow().as_ref()
@@ -3983,6 +4066,13 @@ mod imp {
         }
 
         pub(super) fn click(&self, item: &AnimatedContainerItem, modify: bool, extend: bool) {
+            let hook = self.click_hook.borrow().clone();
+            if let Some(hook) = hook
+                && hook(item, false, modify, extend)
+            {
+                self.update_cursor(item);
+                return;
+            }
             if self.activate_on_single_click.get() {
                 self.select_and_activate(item);
             } else {
@@ -4179,8 +4269,8 @@ mod imp {
         fn default_reorder(&self, item: &AnimatedContainerItem, position: usize) -> bool {
             let model = self.binding.borrow().as_ref().map(|b| b.model.clone());
             let Some(from) = self.index_of(item.upcast_ref()) else { return false };
-            let placeholder = self.slots.borrow().iter().position(|s| s.placeholder);
-            if model.is_none() || placeholder == Some(from) {
+            let stand_ins: Vec<bool> = self.slots.borrow().iter().map(|s| s.placeholder).collect();
+            if model.is_none() || stand_ins[from] {
                 // The child making room for a drop isn't in the model: it only moves here.
                 if model.is_none() && self.sort.borrow().is_some() {
                     return false;
@@ -4189,15 +4279,12 @@ mod imp {
                 return true;
             }
             let Some(model) = model else { return false };
-            // Model positions don't count the child making room for a drop.
-            let (from, position) = match placeholder {
-                Some(p) => {
-                    // `position` is an index once the moved child is out.
-                    let p_out = p - usize::from(from < p);
-                    (from - usize::from(p < from), position - usize::from(p_out < position))
-                }
-                None => (from, position),
-            };
+            // Model positions don't count the children making room for a drop.
+            // (`position` is an index once the moved child is out.)
+            let mut rest = stand_ins.clone();
+            rest.remove(from);
+            let before = |flags: &[bool], n: usize| flags[..n.min(flags.len())].iter().filter(|&&p| p).count();
+            let (from, position) = (from - before(&stand_ins, from), position - before(&rest, position));
             let to = position.min((model.n_items() as usize).saturating_sub(1));
             let (Some(moved), Some(target)) = (model.item(from as u32), model.item(to as u32)) else { return false };
             let Some(store) = underlying_store(&model) else { return false };
@@ -4246,27 +4333,32 @@ mod imp {
         /// for a drop (`begin_drop`) isn't in the model: it steps out while the model's
         /// positions are followed, and comes back between the same neighbours.
         fn model_changed(&self, model: &gio::ListModel, position: u32, removed: u32, added: u32) {
-            let placeholder = {
+            // (Several, for a drop of several children: they sit together.)
+            let stand_ins = {
                 let mut slots = self.slots.borrow_mut();
-                slots.iter().position(|s| s.placeholder).map(|p| {
-                    let before = p.checked_sub(1).map(|n| slots[n].item.clone());
-                    let after = slots.get(p + 1).map(|s| s.item.clone());
-                    (slots.remove(p), p, before, after)
+                let at: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].placeholder).collect();
+                at.first().map(|&p| {
+                    let before = (0..p).rev().find(|&n| !slots[n].placeholder).map(|n| slots[n].item.clone());
+                    let after = (p..slots.len()).find(|&n| !slots[n].placeholder).map(|n| slots[n].item.clone());
+                    let taken: Vec<Slot> = at.iter().rev().map(|&n| slots.remove(n)).collect();
+                    (taken.into_iter().rev().collect::<Vec<Slot>>(), p, before, after)
                 })
             };
             self.follow_model(model, position, removed, added);
-            if let Some((slot, p, before, after)) = placeholder {
+            if let Some((taken, p, before, after)) = stand_ins {
                 let at = match (after.and_then(|a| self.index_of(a.upcast_ref())), before.and_then(|b| self.index_of(b.upcast_ref()))) {
                     (Some(n), _) => n,
                     (None, Some(n)) => n + 1,
                     (None, None) => p.min(self.slots.borrow().len()),
                 };
-                let item = slot.item.clone();
-                let mut slots = self.slots.borrow_mut();
-                slots.insert(at, slot);
-                let sibling = at.checked_sub(1).map(|n| slots[n].item.clone());
-                drop(slots);
-                item.insert_after(&*self.obj(), sibling.as_ref());
+                for (k, slot) in taken.into_iter().enumerate() {
+                    let item = slot.item.clone();
+                    let mut slots = self.slots.borrow_mut();
+                    slots.insert(at + k, slot);
+                    let sibling = (at + k).checked_sub(1).map(|n| slots[n].item.clone());
+                    drop(slots);
+                    item.insert_after(&*self.obj(), sibling.as_ref());
+                }
                 self.content_changed();
             }
         }
@@ -4563,6 +4655,72 @@ mod imp {
             f(&layout, &cx)
         }
 
+        /// The children the layout moves together with `item` (its `drag_companions`), in
+        /// order, `item` among them; empty when it moves alone.
+        fn run_of(&self, item: &AnimatedContainerItem, kind: ReorderKind) -> Vec<AnimatedContainerItem> {
+            let parts = self.reorder_parts();
+            let Some(moving) = parts.0.iter().position(|i| i == item) else { return Vec::new() };
+            let run = self.ask_reorder(&parts, moving, kind, |layout, cx| layout.drag_companions(cx));
+            run.into_iter().map(|n| parts.0[n].clone()).collect()
+        }
+
+        /// Put the children in `target`'s order, moving only those in `moving`, through
+        /// `reorder`: one signal per move, in turn (planned on the order now, so a handler
+        /// that applies them later, in turn, gets the same result). False if one was
+        /// refused.
+        fn apply_order(&self, target: &[AnimatedContainerItem], moving: &[AnimatedContainerItem]) -> bool {
+            let obj = self.obj();
+            let moves = crate::runs::plan_moves(&self.items(), target, moving);
+            moves.iter().fold(true, |ok, (item, to)| obj.emit_by_name::<bool>("reorder", &[item, &(*to as u32)]) && ok)
+        }
+
+        /// A drag got going: the children the layout moves with it gather beside it (in
+        /// their order, through `reorder`), lifted, from where they are drawn now.
+        fn start_run(&self, item: &AnimatedContainerItem, kind: ReorderKind) {
+            let run = self.run_of(item, kind);
+            if run.is_empty() {
+                return;
+            }
+            let obj = self.obj();
+            let lead = obj.position_of(item).unwrap_or_default();
+            let starts: Vec<(f64, f64)> = run.iter().map(|i| obj.position_of(i).unwrap_or(lead)).collect();
+            {
+                let mut slots = self.slots.borrow_mut();
+                for (other, at) in run.iter().zip(starts).filter(|(i, _)| *i != item) {
+                    if let Some(slot) = slots.iter_mut().find(|s| &s.item == other) {
+                        slot.follow = Some([Channel::at_rest(at.0 - lead.0), Channel::at_rest(at.1 - lead.1)]);
+                        slot.lifted = true;
+                    }
+                }
+            }
+            for i in &run {
+                i.add_css_class("dragging");
+            }
+            let origin = self.items();
+            if let Some(drag) = self.reorder_drag.borrow_mut().as_mut() {
+                drag.run = run.clone();
+                drag.origin = origin.clone();
+            }
+            self.apply_order(&crate::runs::gathered(&origin, &run, item), &run);
+            self.content_dirty.set(true);
+            obj.queue_allocate();
+        }
+
+        /// A child of a run that ends settles from where it is drawn into its place.
+        fn unpin_run_member(&self, item: &AnimatedContainerItem) {
+            if let Some(slot) = self.slots.borrow_mut().iter_mut().find(|s| &s.item == item) {
+                slot.pinned = None;
+                slot.follow = None;
+            }
+            self.content_dirty.set(true);
+            self.obj().queue_allocate();
+        }
+
+        /// The children of the drag (its run, or the dragged child alone).
+        pub(super) fn drag_members(drag: &ReorderDrag) -> Vec<AnimatedContainerItem> {
+            if drag.run.is_empty() { vec![drag.item.clone()] } else { drag.run.clone() }
+        }
+
         /// A press at (x, y): on a child of a `reorderable` container, it may become a drag
         /// to reorder. True if it may.
         pub(super) fn reorder_drag_begin(&self, x: f64, y: f64) -> bool {
@@ -4591,31 +4749,41 @@ mod imp {
                 last_swap: None,
                 size,
                 external: false,
+                run: Vec::new(),
+                origin: Vec::new(),
             }));
             true
         }
 
         /// The pointer is at (x, y). Past the drag threshold the child follows it (where
-        /// the layout's `drag_position` lets it), on top of the others; where the layout's
-        /// `reorder_target` says it takes another place, it asks (through `reorder`) to
-        /// move there, and the others make room. Dragged out (the layout says so), the drag
-        /// ends and `drag-out` is emitted. True once it is a drag.
+        /// the layout's `drag_position` lets it), on top of the others, and the children
+        /// the layout moves with it (`drag_companions`) gather beside it and follow; where
+        /// the layout's `reorder_target` says it takes another place, it asks (through
+        /// `reorder`) to move there (the run as a block), and the others make room.
+        /// Dragged out (the layout says so), the drag ends and `drag-out` is emitted. True
+        /// once it is a drag.
         pub(super) fn reorder_drag_update(&self, x: f64, y: f64) -> bool {
             let obj = self.obj();
-            let (item, proposed, size) = {
+            let (item, proposed, size, started) = {
                 let mut guard = self.reorder_drag.borrow_mut();
                 let Some(drag) = guard.as_mut() else { return false };
                 drag.pointer = (x, y);
                 let (dx, dy) = (x - drag.pointer_start.0, y - drag.pointer_start.1);
+                let mut started = false;
                 if !drag.active {
                     if dx.hypot(dy) < obj.settings().gtk_dnd_drag_threshold() as f64 {
                         return false;
                     }
                     drag.active = true;
                     drag.item.add_css_class("dragging");
+                    started = !drag.external;
                 }
-                (drag.item.clone(), (drag.item_start.0 + dx, drag.item_start.1 + dy), drag.size)
+                (drag.item.clone(), (drag.item_start.0 + dx, drag.item_start.1 + dy), drag.size, started)
             };
+            if started {
+                let drawn = Rect::new(proposed.0, proposed.1, size.0, size.1);
+                self.start_run(&item, ReorderKind::Drag { drawn, pointer: (x, y), last_swap: None });
+            }
             let Some(index) = self.index_of(item.upcast_ref()) else { return true };
             let last_swap = self.reorder_drag.borrow().as_ref().and_then(|d| d.last_swap.clone()).and_then(|l| self.index_of(l.upcast_ref()));
             let drawn = Rect::new(proposed.0, proposed.1, size.0, size.1);
@@ -4629,16 +4797,22 @@ mod imp {
                 // nothing leaves while `can-drag-out` is off (whatever the layout says).
                 DragPosition::Out if external || !self.can_drag_out.get() => self.slots.borrow()[index].pinned.unwrap_or(proposed),
                 DragPosition::Out => {
-                    // Out of the container: the drag ends here (the child settles in its
-                    // place), and the app can take it from there. No rubber band from this
-                    // press either.
+                    // Out of the container: the drag ends here (the children settle in
+                    // their places), and the app can take them from there. No rubber band
+                    // from this press either.
                     self.rubberband_cancelled.set(true);
-                    let hotspot = self.reorder_drag.borrow().as_ref().map(|d| (d.pointer_start.0 - d.item_start.0, d.pointer_start.1 - d.item_start.1));
+                    let (hotspot, members) = {
+                        let drag = self.reorder_drag.borrow();
+                        let hotspot = drag.as_ref().map(|d| (d.pointer_start.0 - d.item_start.0, d.pointer_start.1 - d.item_start.1));
+                        (hotspot, drag.as_ref().map(Self::drag_members).unwrap_or_default())
+                    };
                     self.reorder_drag_end(true);
                     let outer = self.dragged_out.replace(Some(item.clone()));
+                    let outer_run = self.dragged_out_run.replace(members);
                     let outer_hotspot = self.dragged_out_hotspot.replace(hotspot);
                     obj.emit_by_name::<()>("drag-out", &[&item, &x, &y]);
                     self.dragged_out.replace(outer);
+                    self.dragged_out_run.replace(outer_run);
                     self.dragged_out_hotspot.set(outer_hotspot);
                     return true;
                 }
@@ -4657,58 +4831,84 @@ mod imp {
                 Some(to) if to == index => {}
                 Some(to) => {
                     let swapped = self.slots.borrow().get(to).map(|s| s.item.clone());
-                    if let Some(drag) = self.reorder_drag.borrow_mut().as_mut() {
+                    let run = {
+                        let mut guard = self.reorder_drag.borrow_mut();
+                        let Some(drag) = guard.as_mut() else { return true };
                         drag.last_swap = swapped;
+                        drag.run.clone()
+                    };
+                    if run.is_empty() {
+                        obj.emit_by_name::<bool>("reorder", &[&item, &(to as u32)]);
+                    } else {
+                        self.apply_order(&crate::runs::run_moved_to(&parts.0, &run, to), &run);
                     }
-                    obj.emit_by_name::<bool>("reorder", &[&item, &(to as u32)]);
                 }
             }
             true
         }
 
-        /// Let go (`drop`) or cancel (Escape: back to where it started, through
-        /// `reorder`) a drag to reorder. The child settles into its place with the
+        /// Let go (`drop`) or cancel (Escape: back to where they started, through
+        /// `reorder`) a drag to reorder. The children settle into their places with the
         /// reorder spring.
         pub(super) fn reorder_drag_end(&self, drop: bool) {
             let Some(drag) = self.reorder_drag.take() else { return };
             if !drag.active {
                 return;
             }
+            let members = Self::drag_members(&drag);
+            self.stop_autoscroll();
+            for i in &members {
+                i.remove_css_class("dragging");
+            }
             if drag.external {
                 // A drag from outside that something else ends (a layout swap, a press):
                 // it didn't drop here.
-                self.stop_autoscroll();
-                drag.item.remove_css_class("dragging");
-                if let Some(n) = self.index_of(drag.item.upcast_ref()) {
-                    self.remove_index(n);
+                for i in &members {
+                    if let Some(n) = self.index_of(i.upcast_ref()) {
+                        self.remove_index(n);
+                    }
                 }
                 return;
             }
-            self.stop_autoscroll();
-            drag.item.remove_css_class("dragging");
             self.reorder_settle.set(true);
             let obj = self.obj();
-            if !drop && self.index_of(drag.item.upcast_ref()).is_some_and(|n| n != drag.from) {
-                obj.emit_by_name::<bool>("reorder", &[&drag.item, &(drag.from as u32)]);
+            if !drop {
+                if drag.run.is_empty() {
+                    if self.index_of(drag.item.upcast_ref()).is_some_and(|n| n != drag.from) {
+                        obj.emit_by_name::<bool>("reorder", &[&drag.item, &(drag.from as u32)]);
+                    }
+                } else {
+                    self.apply_order(&drag.origin, &drag.run);
+                }
+            }
+            for i in members.iter().filter(|i| **i != drag.item) {
+                self.unpin_run_member(i);
             }
             self.set_pinned(&drag.item, None);
         }
 
-        /// `begin_drop`: add `widget` as an invisible child at the end, then drag it from
-        /// the pointer like one of ours, so the layout's reorder rule puts it in place.
-        pub(super) fn begin_drop(&self, widget: &gtk::Widget, x: f64, y: f64, hotspot: (f64, f64)) -> Option<AnimatedContainerItem> {
+        /// `begin_drop_many`: add `widgets` as invisible children at the end, then drag
+        /// them from the pointer as one run like ours, held by `widgets[lead]`, so the
+        /// layout's reorder rule puts them in place.
+        pub(super) fn begin_drop_many(&self, widgets: &[gtk::Widget], lead: usize, x: f64, y: f64, hotspot: (f64, f64)) -> Vec<AnimatedContainerItem> {
             self.end_drop(false);
             self.rubberband_end(false);
             self.reorder_drag_end(true);
-            let at = self.slots.borrow().len();
-            self.adding_stand_in.set(true);
-            let item = self.insert(widget, None, at);
-            self.adding_stand_in.set(false);
-            let item = item?;
-            let index = self.index_of(item.upcast_ref())?;
+            let mut items = Vec::new();
+            for widget in widgets {
+                let at = self.slots.borrow().len();
+                self.adding_stand_in.set(true);
+                let item = self.insert(widget, None, at);
+                self.adding_stand_in.set(false);
+                items.extend(item);
+            }
+            let Some(item) = items.get(lead.min(items.len().saturating_sub(1))).cloned() else { return items };
+            let Some(index) = self.index_of(item.upcast_ref()) else { return items };
             let size = self.final_rects()[index].map_or((0.0, 0.0), |r| (r.w, r.h));
             let start = (x - hotspot.0, y - hotspot.1);
-            item.add_css_class("dragging");
+            for i in &items {
+                i.add_css_class("dragging");
+            }
             self.reorder_drag.replace(Some(ReorderDrag {
                 item: item.clone(),
                 item_start: start,
@@ -4719,27 +4919,33 @@ mod imp {
                 last_swap: None,
                 size,
                 external: true,
+                run: if items.len() > 1 { items.clone() } else { Vec::new() },
+                origin: Vec::new(),
             }));
             self.reorder_drag_update(x, y);
-            Some(item)
+            items
         }
 
-        /// End a drag from outside: dropped (`keep`: the child shows and settles into its
-        /// place) or gone (its place closes, the widget leaves). The item, if kept.
+        /// The stand-ins of a drag from outside (all of its run), in order.
+        pub(super) fn drop_members(&self) -> Vec<AnimatedContainerItem> {
+            self.reorder_drag.borrow().as_ref().filter(|d| d.external).map(Self::drag_members).unwrap_or_default()
+        }
+
+        /// End a drag from outside: dropped (`keep`: the children show and settle into
+        /// their places) or gone (their places close, the widgets leave). The dragged
+        /// item, if kept.
         pub(super) fn end_drop(&self, keep: bool) -> Option<AnimatedContainerItem> {
-            let external = self.reorder_drag.borrow().as_ref().is_some_and(|d| d.external);
-            if !external {
-                return None;
-            }
-            let item = self.reorder_drag.borrow().as_ref().map(|d| d.item.clone())?;
-            let index = self.index_of(item.upcast_ref());
+            let members = self.drop_members();
+            let item = self.reorder_drag.borrow().as_ref().filter(|d| d.external).map(|d| d.item.clone())?;
             if keep {
-                if let Some(n) = index {
-                    self.slots.borrow_mut()[n].placeholder = false;
+                for member in &members {
+                    if let Some(n) = self.index_of(member.upcast_ref()) {
+                        self.slots.borrow_mut()[n].placeholder = false;
+                    }
+                    // A child now: screen readers meet it (its position comes with the
+                    // layout pass the end of the drag queues).
+                    member.set_drop_stand_in(false);
                 }
-                // A child now: screen readers meet it (its position comes with the layout
-                // pass the end of the drag queues).
-                item.set_drop_stand_in(false);
                 // From here on like the end of one of our own drags.
                 if let Some(d) = self.reorder_drag.borrow_mut().as_mut() {
                     d.external = false;
@@ -4753,35 +4959,49 @@ mod imp {
             }
         }
 
-        /// `finish_drop_with`: the app adds the dropped child itself (to its model, its
-        /// relm4 factory, ...) at the place the drop made; the first child that joins takes
-        /// over the place's motion, so it settles from where the pointer let it go.
-        pub(super) fn finish_drop_with(&self, insert: Box<dyn FnOnce(u32) + '_>) -> Option<AnimatedContainerItem> {
-            let placeholder = self.reorder_drag.borrow().as_ref().filter(|d| d.external).map(|d| d.item.clone())?;
-            let position = self.index_of(placeholder.upcast_ref())?;
-            self.handover.replace(Some(None));
+        /// `finish_drop_with`: the app adds the dropped children itself (to its model, its
+        /// relm4 factory, ...) at the place the drop made; the children that join take
+        /// over the stand-ins' places and motion, in order, so they settle from where the
+        /// pointer let them go. The children that took over.
+        pub(super) fn finish_drop_with(&self, insert: Box<dyn FnOnce(u32) + '_>) -> Vec<AnimatedContainerItem> {
+            let stand_ins = self.drop_members();
+            let Some(lead) = self.reorder_drag.borrow().as_ref().filter(|d| d.external).map(|d| d.item.clone()) else { return Vec::new() };
+            let lead_k = stand_ins.iter().position(|i| i == &lead).unwrap_or(0);
+            let Some(position) = stand_ins.iter().filter_map(|i| self.index_of(i.upcast_ref())).min() else { return Vec::new() };
+            self.handover.replace(Some(Vec::new()));
             insert(position as u32);
-            let new = self.handover.take().flatten();
+            let joined = self.handover.take().unwrap_or_default();
             // The drop may have ended meanwhile (the app swapped the layout, say).
-            let still = self.reorder_drag.borrow().as_ref().is_some_and(|d| d.external && d.item == placeholder);
-            match new {
-                Some(new) if still && new != placeholder && self.index_of(new.upcast_ref()).is_some() => {
-                    self.hand_over(&placeholder, &new);
-                    if let Some(drag) = self.reorder_drag.borrow_mut().as_mut() {
-                        drag.item = new.clone();
-                        drag.external = false;
-                    }
-                    self.reorder_drag_end(true);
-                    self.obj().queue_draw();
-                    Some(new)
-                }
-                Some(new) if still && new == placeholder => self.end_drop(true),
-                new => {
-                    // Nothing joined: the place closes, as if the drag had left.
-                    self.end_drop(false);
-                    new
+            let still = self.reorder_drag.borrow().as_ref().is_some_and(|d| d.external && d.item == lead);
+            if still && joined.iter().any(|j| stand_ins.contains(j)) {
+                self.end_drop(true);
+                return stand_ins;
+            }
+            let joined: Vec<AnimatedContainerItem> = joined.into_iter().filter(|j| self.index_of(j.upcast_ref()).is_some()).collect();
+            if !still || joined.is_empty() {
+                // Nothing joined: the places close, as if the drag had left.
+                self.end_drop(false);
+                return joined;
+            }
+            let taken = stand_ins.len().min(joined.len());
+            for (stand_in, new) in stand_ins.iter().zip(&joined) {
+                self.hand_over(stand_in, new);
+            }
+            // More stand-ins than children: the rest close.
+            for stand_in in &stand_ins[taken..] {
+                if let Some(n) = self.index_of(stand_in.upcast_ref()) {
+                    self.remove_index(n);
                 }
             }
+            let new_run: Vec<AnimatedContainerItem> = joined[..taken].to_vec();
+            if let Some(drag) = self.reorder_drag.borrow_mut().as_mut() {
+                drag.item = new_run[lead_k.min(taken - 1)].clone();
+                drag.run = if new_run.len() > 1 { new_run.clone() } else { Vec::new() };
+                drag.external = false;
+            }
+            self.reorder_drag_end(true);
+            self.obj().queue_draw();
+            new_run
         }
 
         /// The child making room for a drop hands its place, motion and drag over to `new`
@@ -5416,9 +5636,38 @@ impl AnimatedContainer {
         }
     }
 
+    /// For a layout's own selection rules (see `ClickHook`).
+    pub(crate) fn set_click_hook(&self, hook: Option<ClickHook>) {
+        self.imp().click_hook.replace(hook);
+    }
+
+    /// Select exactly `items` (the selectable ones), with `anchor` where Shift extends
+    /// from: one `selected-children-changed` if anything changed.
+    pub(crate) fn set_selection(&self, items: &[AnimatedContainerItem], anchor: Option<&AnimatedContainerItem>) {
+        let imp = self.imp();
+        if imp.effective_selection_mode() == gtk::SelectionMode::None {
+            return;
+        }
+        let dirty = imp.items().iter().fold(false, |dirty, i| i.set_selected(i.selectable() && items.contains(i)) | dirty);
+        if let Some(anchor) = anchor {
+            imp.anchor.replace(Some(anchor.clone()));
+        }
+        if dirty {
+            imp.selection_changed();
+        }
+    }
+
     /// The child being dragged to a new place (`reorderable`), once the drag started.
     pub fn dragged_child(&self) -> Option<AnimatedContainerItem> {
         self.imp().reorder_drag.borrow().as_ref().filter(|d| d.active).map(|d| d.item.clone())
+    }
+
+    /// Every child moving in the drag to a new place, once it started: the dragged child
+    /// and those the layout moves with it (see
+    /// [`AnimatedLayoutManagerImpl::drag_companions`](crate::subclass::prelude::AnimatedLayoutManagerImpl::drag_companions)),
+    /// in order. Empty without a drag.
+    pub fn dragged_children(&self) -> Vec<AnimatedContainerItem> {
+        self.imp().reorder_drag.borrow().as_ref().filter(|d| d.active).map(imp::AnimatedContainer::drag_members).unwrap_or_default()
     }
 
     /// Make room for a child dragged in from outside, while a drag and drop hovers over the
@@ -5436,7 +5685,17 @@ impl AnimatedContainer {
     /// same function, so it has the right size): it isn't in the model, and the model's
     /// positions don't count it. Returns the new item.
     pub fn begin_drop(&self, widget: &impl IsA<gtk::Widget>, x: f64, y: f64, hotspot: (f64, f64)) -> Option<AnimatedContainerItem> {
-        self.imp().begin_drop(widget.as_ref(), x, y, hotspot)
+        self.imp().begin_drop_many(&[widget.as_ref().clone()], 0, x, y, hotspot).into_iter().next()
+    }
+
+    /// [`begin_drop`](Self::begin_drop) for several children dragged in together (a drag
+    /// that carries a run, see [`drag_out_children`](Self::drag_out_children)): `widgets`
+    /// join as invisible children side by side, in order, and move as one run held at
+    /// `hotspot` on `widgets[lead]`. End it as for one child; with a bound model
+    /// [`finish_drop_many_with`](Self::finish_drop_many_with) gets the position for all of
+    /// them. Returns the new items, in order.
+    pub fn begin_drop_many(&self, widgets: &[gtk::Widget], lead: usize, x: f64, y: f64, hotspot: (f64, f64)) -> Vec<AnimatedContainerItem> {
+        self.imp().begin_drop_many(widgets, lead, x, y, hotspot)
     }
 
     /// The drag from outside moved to `(x, y)` (container coordinates).
@@ -5459,6 +5718,17 @@ impl AnimatedContainer {
         self.imp().end_drop(true)
     }
 
+    /// [`finish_drop`](Self::finish_drop) for a drop of several children
+    /// ([`begin_drop_many`](Self::begin_drop_many)): they all show and settle into their
+    /// places. Returns their items, in order.
+    pub fn finish_drop_many(&self) -> Vec<AnimatedContainerItem> {
+        let members = self.imp().drop_members();
+        match self.finish_drop() {
+            Some(_) => members,
+            None => Vec::new(),
+        }
+    }
+
     /// The drag from outside was dropped here, and the app adds the dropped child itself:
     /// `insert` gets the position the drop made (the index among the children, not
     /// counting the stand-in; with a bound model, the position in that model) and adds
@@ -5477,6 +5747,14 @@ impl AnimatedContainer {
     /// # }
     /// ```
     pub fn finish_drop_with<F: FnOnce(u32)>(&self, insert: F) -> Option<AnimatedContainerItem> {
+        self.imp().finish_drop_with(Box::new(insert)).into_iter().next()
+    }
+
+    /// [`finish_drop_with`](Self::finish_drop_with) for a drop of several children
+    /// ([`begin_drop_many`](Self::begin_drop_many)): `insert` adds them all at the position
+    /// (a `GListStore` splice, say), and the children that join take over the stand-ins'
+    /// places in order. Returns them, in order.
+    pub fn finish_drop_many_with<F: FnOnce(u32)>(&self, insert: F) -> Vec<AnimatedContainerItem> {
         self.imp().finish_drop_with(Box::new(insert))
     }
 
@@ -5495,6 +5773,15 @@ impl AnimatedContainer {
         self.imp().dragged_out_hotspot.get()
     }
 
+    /// In a `drag-out` handler: every child dragged out, in order: the signal's child and
+    /// those the layout moved with it (a tab strip's joined tabs, the selected tabs; see
+    /// [`AnimatedLayoutManagerImpl::drag_companions`](crate::subclass::prelude::AnimatedLayoutManagerImpl::drag_companions)),
+    /// or just the signal's child. Taken away in the handler, none of them leaves a
+    /// picture. Empty outside the handler.
+    pub fn drag_out_children(&self) -> Vec<AnimatedContainerItem> {
+        self.imp().dragged_out_run.borrow().clone()
+    }
+
     /// In a `drag-out` handler: the device that drags the child (a mouse or touchpad's
     /// pointer, or a touchscreen), for `gdk::Drag::begin`, as `GtkDragSource` uses its
     /// gesture's device. Not the seat's pointer: on Wayland a drag starts from the press
@@ -5507,11 +5794,21 @@ impl AnimatedContainer {
         imp.drag_gesture.borrow().as_ref()?.device()
     }
 
-    /// The child a drag from outside is making room for, if one is.
+    /// The children a drag from outside is making room for (several with
+    /// [`begin_drop_many`](Self::begin_drop_many)), in order.
+    pub fn drop_children(&self) -> Vec<AnimatedContainerItem> {
+        self.imp().slots.borrow().iter().filter(|s| s.placeholder).map(|s| s.item.clone()).collect()
+    }
+
+    /// The child a drag from outside is making room for, if one is (the one the pointer
+    /// holds, of several).
     pub fn drop_child(&self) -> Option<AnimatedContainerItem> {
         // The slot's flag, not the drag: a layout asked about the new child from inside
         // `begin_drop` (its first size) knows it already.
-        self.imp().slots.borrow().iter().find(|s| s.placeholder).map(|s| s.item.clone())
+        let imp = self.imp();
+        let held = imp.reorder_drag.borrow().as_ref().filter(|d| d.external).map(|d| d.item.clone());
+        let slots = imp.slots.borrow();
+        held.filter(|h| slots.iter().any(|s| s.placeholder && &s.item == h)).or_else(|| slots.iter().find(|s| s.placeholder).map(|s| s.item.clone()))
     }
 
     /// Add a widget drawn above the children that stays in view while they scroll (an
@@ -5767,7 +6064,7 @@ impl AnimatedContainer {
     #[doc(hidden)]
     pub fn script_click(&self, x: f64, y: f64, n_press: i32, modifiers: gdk::ModifierType) {
         let imp = self.imp();
-        imp.press(n_press, x, y);
+        imp.press(n_press, x, y, modifiers);
         if let Some(item) = imp.release_target(x, y) {
             imp.click(&item, modifiers.contains(gdk::ModifierType::CONTROL_MASK), modifiers.contains(gdk::ModifierType::SHIFT_MASK));
         }

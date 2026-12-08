@@ -904,6 +904,7 @@ pub struct AnimatedLayoutManagerClass {
     exit_rect: Option<fn(&AnimatedLayoutManager, Rect) -> Option<Rect>>,
     reorder_target: Option<fn(&AnimatedLayoutManager, &ReorderContext) -> Option<usize>>,
     drag_position: Option<fn(&AnimatedLayoutManager, &ReorderContext) -> DragPosition>,
+    drag_companions: Option<fn(&AnimatedLayoutManager, &ReorderContext) -> Vec<usize>>,
     snapshot_below: Option<fn(&AnimatedLayoutManager, &DecorationContext, &gtk::Snapshot)>,
     scroll_animated: Option<fn(&AnimatedLayoutManager) -> bool>,
     accessible_positions: Option<PositionsFn>,
@@ -1050,6 +1051,23 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
         self.parent_drag_position(cx)
     }
 
+    /// The children that move together with `cx.moving` (a tab strip's joined tabs, or
+    /// the selected children dragged together): indices into all children, in the order
+    /// they sit side by side, `cx.moving` among them. Asked when a drag starts and for
+    /// each keyboard step. The container first gathers them beside the moving child (the
+    /// ones before it in this order right before it, the others after it, through
+    /// `reorder`), then they move as one run: drawn together, lifted, wherever the drag
+    /// puts the moving child, and [`reorder_target`](Self::reorder_target) and
+    /// [`drag_position`](Self::drag_position) are asked about the moving child, which
+    /// stands for the run (a target past the run's end puts its last child there, one
+    /// before its start its first child; the layout keeps the whole run in place). Escape
+    /// puts every one back, and `drag-out` hands over all of them
+    /// ([`AnimatedContainer::drag_out_children`]). Default: none (an empty list, or just
+    /// `cx.moving`, moves the child alone).
+    fn drag_companions(&self, cx: &ReorderContext) -> Vec<usize> {
+        self.parent_drag_companions(cx)
+    }
+
     /// Draw decorations under the children (separators, a group's colour), where the
     /// children are drawn now. Default nothing. Ask for a redraw with `queue_draw` on the
     /// container when what they depend on changes outside a layout pass.
@@ -1184,6 +1202,11 @@ pub trait AnimatedLayoutManagerImplExt: AnimatedLayoutManagerImpl {
         (parent_class_of::<Self>().drag_position.expect("vfunc"))(&manager_of(self), cx)
     }
 
+    /// The parent class's `drag_companions`.
+    fn parent_drag_companions(&self, cx: &ReorderContext) -> Vec<usize> {
+        (parent_class_of::<Self>().drag_companions.expect("vfunc"))(&manager_of(self), cx)
+    }
+
     /// The parent class's `snapshot_below`.
     fn parent_snapshot_below(&self, cx: &DecorationContext, snapshot: &gtk::Snapshot) {
         (parent_class_of::<Self>().snapshot_below.expect("vfunc"))(&manager_of(self), cx, snapshot)
@@ -1250,6 +1273,7 @@ unsafe impl<T: AnimatedLayoutManagerImpl> IsSubclassable<T> for AnimatedLayoutMa
         klass.exit_rect = Some(|o, r| imp_of::<T>(o).exit_rect(r));
         klass.reorder_target = Some(|o, cx| imp_of::<T>(o).reorder_target(cx));
         klass.drag_position = Some(|o, cx| imp_of::<T>(o).drag_position(cx));
+        klass.drag_companions = Some(|o, cx| imp_of::<T>(o).drag_companions(cx));
         klass.snapshot_below = Some(|o, cx, s| imp_of::<T>(o).snapshot_below(cx, s));
         klass.scroll_animated = Some(|o| imp_of::<T>(o).scroll_animated());
         klass.accessible_positions = Some(|o, items| imp_of::<T>(o).accessible_positions(items));
@@ -1336,6 +1360,10 @@ mod defaults {
         }
     }
 
+    pub(super) fn drag_companions(_: &AnimatedLayoutManager, _: &ReorderContext) -> Vec<usize> {
+        Vec::new()
+    }
+
     pub(super) fn snapshot_below(_: &AnimatedLayoutManager, _: &DecorationContext, _: &gtk::Snapshot) {}
 
     pub(super) fn scroll_animated(_: &AnimatedLayoutManager) -> bool {
@@ -1375,6 +1403,7 @@ impl imp::AnimatedLayoutManager {
         klass.exit_rect = Some(defaults::exit_rect);
         klass.reorder_target = Some(defaults::reorder_target);
         klass.drag_position = Some(defaults::drag_position);
+        klass.drag_companions = Some(defaults::drag_companions);
         klass.snapshot_below = Some(defaults::snapshot_below);
         klass.scroll_animated = Some(defaults::scroll_animated);
         klass.accessible_positions = Some(defaults::accessible_positions);
@@ -1489,6 +1518,22 @@ pub trait AnimatedLayoutManagerExt: IsA<AnimatedLayoutManager> {
     /// Where a dragged child is drawn.
     fn drag_position(&self, cx: &ReorderContext) -> DragPosition {
         (class_of(self.upcast_ref()).drag_position.expect("vfunc"))(self.upcast_ref(), cx)
+    }
+
+    /// The children that move with a child being reordered (see
+    /// [`AnimatedLayoutManagerImpl::drag_companions`]): valid indices, in order, the moving
+    /// child among them; empty when it moves alone.
+    fn drag_companions(&self, cx: &ReorderContext) -> Vec<usize> {
+        let mut run: Vec<usize> = (class_of(self.upcast_ref()).drag_companions.expect("vfunc"))(self.upcast_ref(), cx);
+        let mut seen = Vec::with_capacity(run.len());
+        run.retain(|&n| n < cx.items.len() && !seen.contains(&n) && {
+            seen.push(n);
+            true
+        });
+        if run.len() < 2 || !run.contains(&cx.moving) {
+            run.clear();
+        }
+        run
     }
 
     /// Draw decorations under the children.

@@ -355,6 +355,18 @@ impl DragReturn {
         Departure::from_bounds(&origin, self.bounds(), self.inner.picture.borrow().clone())
     }
 
+    /// Where one of several children the drag carries flies back from (joined tabs, or
+    /// selected tabs, side by side in the drag icon; see
+    /// [`AnimatedContainer::drag_out_children`](crate::AnimatedContainer::drag_out_children)):
+    /// the part of the drag icon's last box at `offset` from its top left corner, `size`
+    /// big. Give the box of the whole run as `size` to [`new`](Self::new). Without a
+    /// picture: at reduced motion the child fades in at its place.
+    pub fn departure_part(&self, offset: (f64, f64), size: (f64, f64)) -> Option<Departure> {
+        let origin = self.inner.origin.upgrade()?;
+        let b = self.bounds();
+        Departure::from_bounds(&origin, Rect::new(b.x + offset.0, b.y + offset.1, size.0, size.1), None)
+    }
+
     /// `content` with one more format that tells a drop on no window at all from the
     /// other ways a drag ends, for [`dropped_on_nothing`](Self::dropped_on_nothing): give
     /// the result to `gdk::Drag::begin`.
