@@ -20,7 +20,7 @@ A Cargo workspace:
 | [demos/](demos/) | Crate `gtk-smth-demos`: a demo for each feature, the benchmarks and the scripted tours. How to run them: [demos/README.md](demos/README.md) |
 | [shaping-cache.md](shaping-cache.md), [pango-patches/](pango-patches/) | The Pango shaping cache, published as the [fork](https://github.com/iboalali/pango) |
 | [docs/](docs/) | Guides: [using it in an app](docs/guide.md) (start here), [the container, layouts and `ListAnimator`](docs/animated-container.md), [shared element transitions](docs/shared-elements.md), [drag and drop](docs/drag-and-drop.md) |
-| [research.md](research.md), [shared-elements.md](shared-elements.md), [shared-element-design.md](shared-element-design.md) | The research and design logs, with what was built and measured |
+| [research.md](research.md), [shared-elements-research.md](shared-elements-research.md), [shared-element-design.md](shared-element-design.md) | The research and design logs, with what was built and measured |
 
 ## Using it in an app
 

@@ -5,7 +5,7 @@ one to its place on the other, drawn above both, instead of the old screen cutti
 sliding to the new one. Going back runs it in reverse. This guide is how to use it in an
 app built with `gtk-smth`; the reasons behind it are in the
 [design](../shared-element-design.md), the research in
-[shared-elements.md](../shared-elements.md), and every type and method is in the crate's
+[shared-elements-research.md](../shared-elements-research.md), and every type and method is in the crate's
 rustdoc (`cargo doc -p gtk-smth --open`).
 
 Examples are Rust first, then relm4; `.ui` files come last and briefly (every setting is

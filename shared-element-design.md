@@ -3,7 +3,7 @@
 Drafted 2026-12-04, decided by the owner 2026-12-05 (see [Decisions](#decisions)); built
 in phases 0–8, all done by 2026-12-06 (see the [plan](#phased-plan) and
 [as built](#as-built)). How to use it: the [user guide](docs/shared-elements.md). The research
-behind it is in [shared-elements.md](shared-elements.md) (Android Views, Jetpack Compose,
+behind it is in [shared-elements-research.md](shared-elements-research.md) (Android Views, Jetpack Compose,
 GTK 4.22 / libadwaita 1.9); the to-do item is in [TODO.md](TODO.md#animation-features).
 Two throwaway spikes checked the riskiest assumptions before anything was built; their
 results are in [the last section](#spike-results) and quoted where they matter.

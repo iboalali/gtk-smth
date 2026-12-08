@@ -136,10 +136,6 @@ Behaviour:
       meanwhile). Look again with an AT-SPI check and a flight whose ends change mid-way
 - [ ] Re-record the showcase videos on an idle machine (the current ones still show the
       settle jump and the shadow pop)
-- [ ] Docs: the root `shared-elements.md` (research notes) and `docs/shared-elements.md`
-      (the user guide) share a name; rename the root one (e.g.
-      `shared-elements-research.md`) and fix its links. `findings.md` "Done: architecture"
-      still points to the prototype README, which is gone
 
 ## Deferred
 

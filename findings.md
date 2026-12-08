@@ -67,7 +67,10 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       `bind_model`, filter and sort); the arrangement is a public, pluggable layout object,
       `AnimatedLayoutManager` (an abstract GObject class apps subclass, like
       `GtkLayoutManager`), set with the container's `layout` property and switchable at run
-      time with animation. See the prototype README for the interface and migration
+      time with animation. See
+      [docs/animated-container.md](docs/animated-container.md#an-apps-own-layout) for the
+      interface and [docs/migrating-from-the-prototype.md](docs/migrating-from-the-prototype.md)
+      for the migration
   - [x] Measure in both directions (minimum and natural, height-for-width and
         width-for-height) and place each child with a box, a full transform (translate,
         rotate, scale, skew, 3D tilt with perspective, around a pivot), opacity and
@@ -1375,7 +1378,7 @@ this round, so not caused by it):
         (scale to bounds vs re-measure to bounds), overlay rendering, and how it builds on
         lookahead layout and `AnimatedVisibility` / `AnimatedContent`
   - Notes for both, plus what GTK 4.22 / libadwaita 1.9 offer, are in
-    [shared-elements.md](shared-elements.md); the design in
+    [shared-elements-research.md](shared-elements-research.md); the design in
     [shared-element-design.md](shared-element-design.md)
   - [x] Take the best ideas from both and design it for GTK4 / libadwaita: matching
         elements by key across widget trees, drawing the element above both views while it
