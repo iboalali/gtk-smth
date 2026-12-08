@@ -2719,7 +2719,10 @@ fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(g
     if !whole_page {
         return None;
     }
-    let upper = run.upper.compute_bounds(layer)?.intersection(&area)?;
+    // (A page still all out at the edge, as in the first frame of a push, covers nothing
+    // of the view yet; the box still takes the place of the slide. Without it the view's
+    // shade was put back for that frame, at the opacity it had when it was left out.)
+    let upper = run.upper.compute_bounds(layer)?.intersection(&area).unwrap_or_else(graphene::Rect::zero);
     Some((run.view.clone(), run.lower.clone(), graphene::Point::new(area.x(), area.y()), upper))
 }
 
