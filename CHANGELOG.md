@@ -4,10 +4,11 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.4.0 — 2026-12-08
 
 Joined tabs and a browser's multiple selection in the tab strip, on children that move
-together as one run in `AnimatedContainer`. Nothing breaks code written for 0.3.
+together as one run in `AnimatedContainer`. Nothing breaks code written for 0.3; the minor
+version marks the size of the new feature.
 
 ### Added
 
