@@ -186,6 +186,13 @@ GSK_RENDERER=cairo systemd-run --user --scope -q -p CPUQuota=50% taskset -c 1 \
 Clicks and rubber bands go through the same code as the gestures (`script_click`,
 `script_rubberband_*`; GTK 4 can't synthesize pointer events).
 
+Checks that something moving doesn't jump judge each step per refresh interval of the
+frame clock's time (`frame_time`), not per frame: after a frame that came late (a busy
+machine, a slow first frame) an animation on frame time is as much further on as the
+time that went by, which is no jump, while a step in a frame that came on time counts in
+full. Waits for a change to be laid out or drawn count frames (`frames(widget, n)`),
+not a fixed time, which can go by without a frame on a busy machine.
+
 - **Unit tests**: the layouts, springs, motion, keyboard targets and rubber band; the
   default navigation, transforms (matrix round trip, pivots, mirroring), the `GtkFlowBox`
   port, the pane arithmetic, the easing curves (exact ends, monotonic, against a densely

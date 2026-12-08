@@ -75,8 +75,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   mid-flight, every answer of `resolve`; `gtk-smth/tests/shared_lists.rs`), in the
   cells of a stock column view (over the edge below the header, sorted by a header,
   cut off by the header and the columns; `gtk-smth/tests/shared_columns.rs`), the same
-  following a navigation view, with the interruptions, what is under the scrim after
-  a turn and the focus after the return compared with stock
+  following a navigation view, with the interruptions, a frame that comes late just
+  before a turn, what is under the scrim after a turn and the focus after the return
+  compared with stock
   (`demos/tests/shared_nav_lists.rs`), and boxes of a canvas (`register_bounds`,
   `element-hidden`: source and target, moved mid-flight, a place without a drawing,
   cut off and dropped, interrupted, the boxes' accessible objects;

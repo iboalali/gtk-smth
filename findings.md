@@ -1986,6 +1986,69 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   scaled text once content keeps changing, and the pictures a child leaves when it hides
   or flies mid-crossfade (its new look only).
 
+- Flaky frame checks (2026-12-08): three checks failed once each in full runs and passed
+  alone. Reproduced with each test run 30–100 times in the headless session, idle and
+  with a busy loop on every core, and with frames made late on purpose.
+  - `shared_nav_lists::under_the_scrim_after_a_turn`, "no jump": **a library bug**. At a
+    pop in the middle of a push libadwaita finishes the push and pops from the end, so
+    its page jumps (0.48 → 0.91 in one frame; a bare `AdwNavigationView` without
+    gtk-smth does the same). The element is meant to go on from where it was drawn at
+    its speed instead. Its speed was measured on the layer's paced clock, which counts a
+    slow frame right after a start as one refresh interval (`AnimationClock`), while the
+    page moves on plain frame time: after a late frame the element's step looked twice
+    as fast, the page's jump looked like it going on, and it jumped with the page (250 →
+    442 px high in one frame). A followed transition's speed is now measured on the
+    clock's unpaced time (`AnimationClock::unpaced_now`). New test
+    `a_late_frame_before_the_turn` holds the main loop so the frame before the turn
+    comes one refresh late: without the fix it fails every time (steps 2× the pace
+    before the turn), with it never (30 idle, 80 under load).
+  - The same test, "the view's shade is left out" (5–8 in 100 under load, before and
+    after the first fix): **a library bug**. In a frame where the re-pushed page was
+    still all out at the edge, the upper page's box in the view was empty, `backdrop`
+    gave up taking the place of the slide, and the view's shade was put back at the
+    opacity it had when it was left out: a flash of the shade over the list for a
+    frame. The empty box now still counts.
+  - The same test's step check, and the steps in `shared_lists` ("to another row", "over
+    the edge", "scrolled away"), `shared_columns`, `shared_nav`'s two turn checks and
+    `shared_nav_lists`' interruptions: **the tests**. They compared steps between frames
+    as if every frame came one refresh after the one before. After a late frame an
+    animation on frame time is as much further on as the time that went by (held 66 ms,
+    a flight moved 157 px in a frame at its pace of 33 px a refresh, over the limit of
+    105). They now judge each step per refresh interval of the frame's time, which they
+    take in the frame (the clock's `after-paint`): `frame_time()` read after the frame,
+    late on a busy machine, is an updated time, and the timings' frame time is when the
+    frame began, not the smoothed time the animations ran on. A step in a frame that came
+    on time counts in full; a jump put in on purpose (150 px at a retarget, the turn
+    guard switched off) still fails. Left as it is: a jump that falls exactly into a
+    late frame is judged per refresh too (the 150 px one in a 66 ms frame passes), and
+    `interrupted_once_and_twice` doesn't see the turn guard switched off (its jump stays
+    under its limit), as before.
+  - Before the first turn the element is in step with the page, whatever the page does:
+    under load libadwaita's page itself can come in a third of the way in one frame at
+    the start of a push (0.01 → 0.34, the element's progress the page's in both). That
+    part is checked as "in step with the page" now, the no-jump check runs from the turn.
+  - `tab_strip::pinned_tabs_stay_while_the_others_scroll`: **the test**. After a scroll
+    it waited a fixed 30 ms and then read the layout; with no frame in that time (a busy
+    machine) the scroll wasn't laid out yet (with the wait made 0 it fails the same way:
+    the visible area still at 0). It now waits for two frames; `Strip::settle` waits for
+    two frames as well as its 40 ms. The tests' `frames` helper asks for a draw only
+    while it waits: one left pending empties the widget's drawing until the next frame,
+    which `alpha_at` reads.
+  - Rates, each test alone, before → after: `under_the_scrim_after_a_turn` 5 failures in
+    37 runs idle on the old code, and 13 in 100 under load with the library as before
+    (already with the new step check) → 0 in 50 idle and 0 in 100 under load; `a_row_given_another_item_mid_flight`, the tab strip test: 0 in 60 and 0
+    in 100 before and after (too rare to measure; the causes shown with frames held
+    late or left out on purpose). The whole suite: four runs, two of them with every
+    core busy, no failure.
+  - `shared_nav::libadwaita_behaves_as_assumed` failed once in a full run under load:
+    **the test**. It pops once the pushed page is less than 60 % out and needs it more
+    than 30 % out then, so that libadwaita's jump in is seen; a late frame took the page
+    past both in one step. It pushes again then (up to five times); the checks of the
+    jump are the same.
+  - Left: the other tests' fixed waits (`iterate(ms)` in `widget.rs`,
+    `list_animator.rs`, `tab_strip.rs` and `relm4_tabs.rs`) weren't all changed;
+    `demos/testing.md` now says how new frame checks and waits are written.
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`

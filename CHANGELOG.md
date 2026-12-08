@@ -59,6 +59,17 @@ bumps the patch version.
   joining, pinning, groups) is put right before the strip is laid out, in the model too,
   and the tabs glide to their places in one movement. New layout hook
   `AnimatedLayoutManagerImpl::settle_order` (default: keep the order).
+- Following a navigation view: a frame that came late just before the view was turned
+  around (a pop in the middle of a push) made the element jump with libadwaita's page
+  instead of going on from where it was drawn. The element's speed is now measured on
+  the view's own time (plain frame time, slow frames and all) rather than the layer's
+  paced clock, which counts a slow frame after a start as one refresh: measured that
+  way, the step after a late frame looked twice as fast and the page's jump looked like
+  the element going on.
+- A container transform that is the whole page: in a frame where the upper page was
+  still all out at the edge (the first frame of a push, here after a turn), the layer
+  stopped taking the place of the slide, and the view's shade came back for that frame
+  at the opacity it had when it was left out.
 
 ## 0.4.0 — 2026-12-08
 
