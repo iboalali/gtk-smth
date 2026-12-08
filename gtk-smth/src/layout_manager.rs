@@ -26,6 +26,9 @@
 //! - **Keyboard.** `navigate` picks the next child for a direction, Home/End and pages;
 //!   the default steps through the order left and right and goes to the nearest child up
 //!   and down, on the children's final places.
+//! - **Order.** `settle_order` can ask for another order before anything is laid out
+//!   (a tab strip keeps its joined tabs together): the container gets there through
+//!   `reorder` (a bound model follows) before the frame's layout pass.
 //! - **Accessibility.** The container's role and the children's roles, whether children
 //!   get a position in a set, and which (`accessible_positions`: a header can stay out).
 //! - **Features.** Which tile features the layout wants: selection, the rubber band, drag
@@ -880,6 +883,7 @@ type NavigateFn = fn(&AnimatedLayoutManager, &NavigationContext, usize, Navigati
 type MarginsFn = fn(&AnimatedLayoutManager) -> (f64, f64);
 type MaskFn = fn(&AnimatedLayoutManager, &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)>;
 type PositionsFn = fn(&AnimatedLayoutManager, &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>>;
+type SettleFn = fn(&AnimatedLayoutManager, &[AnimatedContainerItem], bool) -> Option<Vec<AnimatedContainerItem>>;
 
 /// The class structure of [`AnimatedLayoutManager`]: the virtual methods, filled in
 /// for each subclass. Only needed by the subclassing machinery.
@@ -910,6 +914,7 @@ pub struct AnimatedLayoutManagerClass {
     accessible_positions: Option<PositionsFn>,
     motion: Option<fn(&AnimatedLayoutManager) -> Option<LayoutMotion>>,
     children_mask: Option<MaskFn>,
+    settle_order: Option<SettleFn>,
 }
 
 unsafe impl ClassStruct for AnimatedLayoutManagerClass {
@@ -1107,6 +1112,22 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
     fn children_mask(&self, cx: &DecorationContext) -> Option<(gsk::RenderNode, gsk::MaskMode)> {
         self.parent_children_mask(cx)
     }
+
+    /// The order the children have to be in, asked before anything is measured, allocated
+    /// or drawn after the children or their order changed (a tab strip keeps its joined
+    /// tabs together). `items` are all the children in order, hidden ones too. Return them
+    /// in the order they need (the same items), or `None` to keep it.
+    ///
+    /// The container asks the order's owner first, through `reorder` (so a bound model, or
+    /// a handler that keeps the order elsewhere, follows), before the frame's layout pass;
+    /// a change that comes in during a layout pass, or an owner that moves them later,
+    /// gets the new order on screen at once and the owner asked (or waited for) after.
+    /// With `fixed` the order can't change (a sort function decides it, or the owner
+    /// refused a move): adjust the layout's own state instead (the answer is ignored).
+    /// Don't emit signals from here (it can run inside a layout pass). Default `None`.
+    fn settle_order(&self, items: &[AnimatedContainerItem], fixed: bool) -> Option<Vec<AnimatedContainerItem>> {
+        self.parent_settle_order(items, fixed)
+    }
 }
 
 /// Chaining up to the parent class's implementation.
@@ -1227,6 +1248,11 @@ pub trait AnimatedLayoutManagerImplExt: AnimatedLayoutManagerImpl {
         (parent_class_of::<Self>().motion.expect("vfunc"))(&manager_of(self))
     }
 
+    /// The parent class's `settle_order`.
+    fn parent_settle_order(&self, items: &[AnimatedContainerItem], fixed: bool) -> Option<Vec<AnimatedContainerItem>> {
+        (parent_class_of::<Self>().settle_order.expect("vfunc"))(&manager_of(self), items, fixed)
+    }
+
     /// The parent class's `accessible_positions`.
     fn parent_accessible_positions(&self, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
         (parent_class_of::<Self>().accessible_positions.expect("vfunc"))(&manager_of(self), items)
@@ -1279,6 +1305,7 @@ unsafe impl<T: AnimatedLayoutManagerImpl> IsSubclassable<T> for AnimatedLayoutMa
         klass.accessible_positions = Some(|o, items| imp_of::<T>(o).accessible_positions(items));
         klass.motion = Some(|o| imp_of::<T>(o).motion());
         klass.children_mask = Some(|o, cx| imp_of::<T>(o).children_mask(cx));
+        klass.settle_order = Some(|o, items, fixed| imp_of::<T>(o).settle_order(items, fixed));
     }
 }
 
@@ -1381,6 +1408,10 @@ mod defaults {
     pub(super) fn accessible_positions(_: &AnimatedLayoutManager, items: &[AnimatedContainerItem]) -> Vec<Option<(i32, i32)>> {
         default_accessible_positions(items)
     }
+
+    pub(super) fn settle_order(_: &AnimatedLayoutManager, _: &[AnimatedContainerItem], _: bool) -> Option<Vec<AnimatedContainerItem>> {
+        None
+    }
 }
 
 impl imp::AnimatedLayoutManager {
@@ -1409,6 +1440,7 @@ impl imp::AnimatedLayoutManager {
         klass.accessible_positions = Some(defaults::accessible_positions);
         klass.motion = Some(defaults::motion);
         klass.children_mask = Some(defaults::children_mask);
+        klass.settle_order = Some(defaults::settle_order);
     }
 }
 
@@ -1589,6 +1621,14 @@ impl<O: IsA<AnimatedLayoutManager>> AnimatedLayoutManagerExt for O {}
 impl AnimatedLayoutManager {
     pub(crate) fn set_container(&self, container: Option<&AnimatedContainer>) {
         self.imp().container.set(container);
+    }
+
+    /// The order the children have to be in (`settle_order`): `None`, or the same items
+    /// in another order.
+    pub(crate) fn settle_order(&self, items: &[AnimatedContainerItem], fixed: bool) -> Option<Vec<AnimatedContainerItem>> {
+        let order = (class_of(self).settle_order.expect("vfunc"))(self, items, fixed)?;
+        let same_items = order.len() == items.len() && items.iter().all(|i| order.contains(i));
+        (same_items && order != items && !fixed).then_some(order)
     }
 }
 

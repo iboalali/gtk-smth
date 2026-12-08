@@ -631,6 +631,17 @@ struct Binding {
     create: CreateWidget,
 }
 
+/// Children shown in the order the layout needs (`settle_order`) while the order's owner
+/// (a bound model, or a `reorder` handler) still has them in its own.
+struct Diverged {
+    /// The owner's order.
+    owner: Vec<AnimatedContainerItem>,
+    /// The order shown.
+    shown: Vec<AnimatedContainerItem>,
+    /// Whether the owner was asked to move them (and is still to do it).
+    asked: bool,
+}
+
 /// A rubber band being dragged (container coordinates).
 struct RubberBand {
     widget: gtk::Widget,
@@ -959,6 +970,13 @@ mod imp {
         /// Something in the content changed since the last layout pass (children, order,
         /// spans, the layout's settings), as opposed to only the size.
         pub(super) content_dirty: Cell<bool>,
+        /// The children or their order changed since the layout last settled the order
+        /// (`settle_order`), and the tick that settles it before the next layout pass.
+        pub(super) order_check: Cell<bool>,
+        settle_tick: RefCell<Option<gtk::TickCallbackId>>,
+        settling: Cell<bool>,
+        /// Shown in the layout's order, the owner's still to follow.
+        diverged: RefCell<Option<Diverged>>,
         /// The layout object was swapped since the last layout pass.
         pub(super) layout_swapped: Cell<bool>,
         /// The last arrangement's key, and whether a change of arrangement is still
@@ -1069,6 +1087,10 @@ mod imp {
                 role: Cell::new(gtk::AccessibleRole::List),
                 child_role: Cell::new(gtk::AccessibleRole::ListItem),
                 content_dirty: Cell::new(false),
+                order_check: Cell::new(false),
+                settle_tick: RefCell::default(),
+                settling: Cell::new(false),
+                diverged: RefCell::default(),
                 layout_swapped: Cell::new(false),
                 arrangement_key: Cell::new(None),
                 resize_animating: Cell::new(false),
@@ -1391,6 +1413,9 @@ mod imp {
             if let Some(id) = self.tick.take() {
                 id.remove();
             }
+            if let Some(id) = self.settle_tick.take() {
+                id.remove();
+            }
             self.stop_scroll_animation();
             self.set_snap(None, Vec::new());
             for (adjustment, handler) in self.extent_watch.take() {
@@ -1434,6 +1459,7 @@ mod imp {
         }
 
         fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            self.settle(true);
             let layout = self.layout.borrow().clone();
             self.measuring.set(true);
             let (min, nat) = self.with_children(|children| layout.measure(children, orientation, for_size));
@@ -1442,6 +1468,7 @@ mod imp {
         }
 
         fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
+            self.settle(true);
             self.layout_and_place(width, height);
             self.check_measure_extent();
         }
@@ -1608,7 +1635,161 @@ mod imp {
         /// animate even if the size changes with it.
         pub(super) fn content_changed(&self) {
             self.content_dirty.set(true);
+            self.queue_settle();
             self.obj().queue_resize();
+        }
+
+        /// Have the layout settle the order (`settle_order`) before the next layout pass:
+        /// in a tick, which runs before it in the frame, so the order's owner can be asked
+        /// first. (A layout pass settles it too, for changes that come later.)
+        fn queue_settle(&self) {
+            self.order_check.set(true);
+            if self.settle_tick.borrow().is_some() {
+                return;
+            }
+            let id = self.obj().add_tick_callback(|obj, _| {
+                let imp = obj.imp();
+                imp.settle_tick.take();
+                imp.settle(false);
+                glib::ControlFlow::Break
+            });
+            self.settle_tick.replace(Some(id));
+        }
+
+        /// Put the children in the order the layout needs (`settle_order`), if it changed
+        /// since the last time. Outside a layout pass the order's owner (a bound model or a
+        /// `reorder` handler) is asked through `reorder` and follows at once (a refused
+        /// move leaves the order to the layout's own state); inside one, or while the owner
+        /// is still to move them, the children are shown in the new order now and the
+        /// owner asked in the next tick. Nothing is measured, allocated or drawn in
+        /// between.
+        pub(super) fn settle(&self, in_layout: bool) {
+            // (An owner still to be asked is asked outside a layout pass, changed or not.)
+            let ask = !in_layout && self.diverged.borrow().as_ref().is_some_and(|d| !d.asked);
+            if self.settling.get() || !(self.order_check.get() || ask) {
+                return;
+            }
+            self.order_check.set(false);
+            self.settling.set(true);
+            self.settle_now(in_layout);
+            self.settling.set(false);
+        }
+
+        fn settle_now(&self, in_layout: bool) {
+            // An order shown ahead of its owner that the owner wasn't asked about yet: ask
+            // now (outside a layout pass), from the owner's order.
+            if !in_layout {
+                let pending = self.diverged.borrow().as_ref().is_some_and(|d| !d.asked);
+                if pending && let Some(d) = self.diverged.take() {
+                    let items = self.items();
+                    if d.shown == items {
+                        self.reorder_quietly(&d.owner);
+                        self.ask_owner(&d.shown, None);
+                        return;
+                    }
+                }
+            }
+            let layout = self.layout.borrow().clone();
+            let items = self.items();
+            let owned = self.order_owned();
+            // A sort function decides the order: the layout makes do.
+            if !owned && self.sort.borrow().is_some() {
+                layout.settle_order(&items, true);
+                return;
+            }
+            let Some(target) = layout.settle_order(&items, false) else { return };
+            if !owned {
+                // The order is the container's own.
+                self.reorder_quietly(&target);
+                return;
+            }
+            let asked = self.diverged.borrow().as_ref().is_some_and(|d| d.asked);
+            if in_layout || asked {
+                self.show_ahead(&items, &target, asked);
+            } else {
+                self.ask_owner(&target, None);
+            }
+        }
+
+        /// Show `target` now while the owner still has `items`' order (or the order it had
+        /// when it was asked), asking it in the next tick unless it was asked already.
+        fn show_ahead(&self, items: &[AnimatedContainerItem], target: &[AnimatedContainerItem], asked: bool) {
+            let owner = self.diverged.take().map_or_else(|| items.to_vec(), |d| d.owner);
+            self.reorder_quietly(target);
+            self.diverged.replace(Some(Diverged { owner, shown: target.to_vec(), asked }));
+            if !asked {
+                self.queue_settle();
+            }
+        }
+
+        /// Ask the order's owner to put the children in `target`'s order, through `reorder`
+        /// (moving only those in `moving`, or as few as possible). If it refuses, the order
+        /// stays its own and the layout makes do (`settle_order` with `fixed`); if it moves
+        /// them later, they are shown in `target`'s order meanwhile.
+        pub(super) fn ask_owner(&self, target: &[AnimatedContainerItem], moving: Option<&[AnimatedContainerItem]>) {
+            let items = self.items();
+            let moving: Vec<AnimatedContainerItem> = match moving {
+                Some(m) => m.to_vec(),
+                None => {
+                    let still = crate::runs::unmoved(&items, target, &|_| false);
+                    (0..items.len()).filter(|&n| !still[n]).map(|n| items[n].clone()).collect()
+                }
+            };
+            let obj = self.obj();
+            let mut refused = false;
+            for (item, to) in crate::runs::plan_moves(&items, target, &moving) {
+                if !obj.emit_by_name::<bool>("reorder", &[&item, &(to as u32)]) {
+                    refused = true;
+                    break;
+                }
+            }
+            let now = self.items();
+            if refused {
+                let layout = self.layout.borrow().clone();
+                layout.settle_order(&now, true);
+            } else if now != target && now.len() == target.len() && now.iter().all(|i| target.contains(i)) {
+                // The owner moves them later: show them there now.
+                self.show_ahead(&now, target, true);
+            }
+        }
+
+        /// Whether someone else keeps the order: a bound model, or a `reorder` handler.
+        fn order_owned(&self) -> bool {
+            if self.binding.borrow().is_some() {
+                return true;
+            }
+            let obj = self.obj();
+            glib::subclass::SignalId::lookup("reorder", super::AnimatedContainer::static_type())
+                .is_some_and(|id| glib::signal::signal_has_handler_pending(&*obj, id, None, false))
+        }
+
+        /// The owner changes the order itself (a model change, a mutator): back to its
+        /// order first, the layout settles it again after.
+        pub(super) fn back_to_owner_order(&self) {
+            if let Some(d) = self.diverged.take() {
+                self.reorder_quietly(&d.owner);
+                self.order_check.set(true);
+            }
+        }
+
+        /// Put the children in `order` without asking anyone (the ones it leaves out stay
+        /// after the child before them), for the next layout pass: it animates from where
+        /// they are drawn.
+        fn reorder_quietly(&self, order: &[AnimatedContainerItem]) {
+            let items = self.items();
+            let mut wanted: Vec<AnimatedContainerItem> = order.iter().filter(|i| items.contains(i)).cloned().collect();
+            for (n, item) in items.iter().enumerate() {
+                if wanted.contains(item) {
+                    continue;
+                }
+                let at = items[..n].iter().rev().find_map(|p| wanted.iter().position(|w| w == p)).map_or(0, |p| p + 1);
+                wanted.insert(at, item.clone());
+            }
+            if wanted == items {
+                return;
+            }
+            let order: Vec<usize> = wanted.iter().filter_map(|w| items.iter().position(|i| i == w)).collect();
+            self.reorder_slots_quietly(&order);
         }
 
         fn set_reorderable(&self, reorderable: bool) {
@@ -4305,6 +4486,7 @@ mod imp {
 
         pub(super) fn bind_model(&self, model: Option<gio::ListModel>, create: Option<CreateWidget>) {
             self.end_drop(false);
+            self.diverged.take();
             if let Some(binding) = self.binding.take() {
                 binding.model.disconnect(binding.handler);
             }
@@ -4333,6 +4515,8 @@ mod imp {
         /// for a drop (`begin_drop`) isn't in the model: it steps out while the model's
         /// positions are followed, and comes back between the same neighbours.
         fn model_changed(&self, model: &gio::ListModel, position: u32, removed: u32, added: u32) {
+            // The model's positions are its own order's.
+            self.back_to_owner_order();
             // (Several, for a drop of several children: they sit together.)
             let stand_ins = {
                 let mut slots = self.slots.borrow_mut();
@@ -4472,6 +4656,8 @@ mod imp {
 
         /// Public mutators are not for a container bound to a model (as in GtkFlowBox).
         pub(super) fn bound(&self) -> bool {
+            // (The app's positions are in its own order.)
+            self.back_to_owner_order();
             let bound = self.binding.borrow().is_some();
             if bound {
                 glib::g_critical!("AnimatedContainer", "The container is bound to a model; change the model instead");
@@ -4590,6 +4776,12 @@ mod imp {
         /// Put the slots in `order` (their indices now, each once) in one pass. GTK's
         /// sibling order (focus order) follows, like `gtk_flow_box_reorder_foreach`.
         pub(super) fn reorder_slots(&self, order: &[usize]) {
+            self.reorder_slots_quietly(order);
+            self.content_changed();
+        }
+
+        /// `reorder_slots` without queueing a layout pass (from inside one, or before it).
+        fn reorder_slots_quietly(&self, order: &[usize]) {
             let items: Vec<AnimatedContainerItem> = {
                 let mut slots = self.slots.borrow_mut();
                 let mut old: Vec<Option<Slot>> = slots.drain(..).map(Some).collect();
@@ -4604,7 +4796,7 @@ mod imp {
                 }
                 previous = Some(item);
             }
-            self.content_changed();
+            self.content_dirty.set(true);
         }
 
         /// `gtk_flow_box_child_changed`: sort and filter one item again.
@@ -5403,6 +5595,7 @@ impl AnimatedContainer {
 
     /// Remove every child. Does nothing while bound to a model (as in GtkFlowBox).
     pub fn remove_all(&self) {
+        self.imp().back_to_owner_order();
         if self.imp().binding.borrow().is_some() {
             return;
         }
@@ -5506,6 +5699,18 @@ impl AnimatedContainer {
         let base = heading.unwrap_or(adjustment.value());
         let target = (base + delta).clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower()));
         imp.animate_scroll(adjustment, target);
+    }
+
+    /// Have the layout settle the order now (`settle_order`), outside a layout pass.
+    pub(crate) fn settle_order_now(&self) {
+        self.imp().order_check.set(true);
+        self.imp().settle(false);
+    }
+
+    /// Put the children in `target`'s order through `reorder`, moving those in `moving`
+    /// (see `ask_owner`).
+    pub(crate) fn move_to_order(&self, target: &[AnimatedContainerItem], moving: &[AnimatedContainerItem]) {
+        self.imp().ask_owner(target, Some(moving));
     }
 
     /// The layout says something it depends on changed (`layout_changed`).

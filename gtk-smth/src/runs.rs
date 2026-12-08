@@ -66,7 +66,7 @@ pub(crate) fn run_moved_to<K: PartialEq + Clone>(current: &[K], run: &[K], to: u
 /// The keys of `current` that kept their order from `previous`, as many as possible,
 /// those `keep` says first (a longest common subsequence, weighted): the others are the
 /// ones that moved (or are new).
-fn unmoved<K: PartialEq>(current: &[K], previous: &[K], keep: &dyn Fn(&K) -> bool) -> Vec<bool> {
+pub(crate) fn unmoved<K: PartialEq>(current: &[K], previous: &[K], keep: &dyn Fn(&K) -> bool) -> Vec<bool> {
     let (n, m) = (current.len(), previous.len());
     let weight = |k: &K| if keep(k) { 3 } else { 2 };
     let mut best = vec![vec![0u32; m + 1]; n + 1];
