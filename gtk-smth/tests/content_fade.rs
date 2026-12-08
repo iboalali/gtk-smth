@@ -1,0 +1,584 @@
+//! `content-fade`: a child whose content changes while it moves crossfades from its old
+//! look to its new one. A resize in the `scale` and `clip` size modes, new content while a
+//! child moves as a picture (and again, mid-crossfade: live from then on), a size change
+//! in the middle of a crossfade, `crossfade_content` (at rest, from the child's own
+//! allocation while it reflows), the item's own mode, reduced motion and animations off;
+//! read from what is drawn (the opacities, the render nodes and the pixels: no jump). GTK
+//! runs on the main thread, so this test has its own `main` (`harness = false`). Without
+//! a display it is skipped.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use gtk_smth::{AnimatedContainer, ChildLayout, ContentFade, Rect, SizeMode, TileLayout};
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+    }
+}
+
+/// Run until `widget`'s frame clock has drawn `n` more frames.
+fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    wait_for("frames", || {
+        widget.as_ref().queue_draw();
+        clock.frame_counter() >= start + n
+    });
+}
+
+fn tiles(c: &AnimatedContainer) -> TileLayout {
+    c.layout().downcast().expect("a tile layout")
+}
+
+fn animations() -> bool {
+    gtk::Settings::default().unwrap().is_gtk_enable_animations()
+}
+
+/// A card of one colour, which the test changes (its new content).
+fn swatch(colour: &Rc<Cell<(f64, f64, f64)>>) -> gtk::DrawingArea {
+    let area = gtk::DrawingArea::builder().content_width(120).content_height(90).build();
+    let c = colour.clone();
+    area.set_draw_func(move |_, cr, w, h| {
+        let (r, g, b) = c.get();
+        cr.set_source_rgb(r, g, b);
+        cr.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = cr.fill();
+    });
+    area
+}
+
+const BLUE: (f64, f64, f64) = (0.1, 0.2, 0.9);
+const RED: (f64, f64, f64) = (0.9, 0.1, 0.1);
+const GREEN: (f64, f64, f64) = (0.1, 0.8, 0.2);
+
+struct Grid {
+    window: gtk::Window,
+    c: AnimatedContainer,
+    areas: Vec<gtk::DrawingArea>,
+    colours: Vec<Rc<Cell<(f64, f64, f64)>>>,
+}
+
+/// A window with a 2-column grid of four swatches, settled.
+fn grid() -> Grid {
+    let c = AnimatedContainer::new();
+    tiles(&c).set_columns(2);
+    let colours: Vec<_> = (0..4).map(|_| Rc::new(Cell::new(BLUE))).collect();
+    let areas: Vec<gtk::DrawingArea> = colours.iter().map(swatch).collect();
+    for area in &areas {
+        c.append(area, ChildLayout::default());
+    }
+    let window = gtk::Window::builder().child(&c).default_width(600).default_height(500).build();
+    window.present();
+    wait_for("settled", || c.width() > 0 && c.is_mapped() && !c.is_animating());
+    frames(&c, 2);
+    Grid { window, c, areas, colours }
+}
+
+/// The container's drawing in the last frame (GTK keeps it until it draws again), in its
+/// parent's coordinates (it sits at the window's origin).
+fn drawn(c: &AnimatedContainer) -> gsk::RenderNode {
+    let snapshot = gtk::Snapshot::new();
+    c.parent().expect("in a window").snapshot_child(c, &snapshot);
+    snapshot.to_node().expect("drawn")
+}
+
+/// The container as drawn in the last frame, rendered, over `r`: RGBA bytes.
+fn pixels(c: &AnimatedContainer, r: Rect) -> Vec<u8> {
+    let node = drawn(c);
+    let renderer = c.native().unwrap().renderer().unwrap();
+    let texture = renderer.render_texture(node, Some(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)));
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, _) = downloader.download_bytes();
+    bytes.to_vec()
+}
+
+/// How far two pictures of the same box are apart: the mean difference per channel (0 to
+/// 255).
+fn difference(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
+}
+
+/// The mean colour of a picture (0 to 1 a channel).
+fn mean(p: &[u8]) -> (f64, f64, f64) {
+    let n = (p.len() / 4) as f64;
+    let sum = |k: usize| p.iter().skip(k).step_by(4).map(|v| *v as f64).sum::<f64>() / n / 255.0;
+    (sum(0), sum(1), sum(2))
+}
+
+/// The render nodes drawn under an opacity, with the opacity: (opacity, textures under it).
+fn faded_textures(node: &gsk::RenderNode, opacity: f64, out: &mut Vec<(f64, usize)>) {
+    let children: Vec<gsk::RenderNode> = match node.node_type() {
+        gsk::RenderNodeType::OpacityNode => {
+            let n = node.downcast_ref::<gsk::OpacityNode>().unwrap();
+            let o = opacity * n.opacity() as f64;
+            let mut count = 0;
+            count_textures(&n.child(), &mut count);
+            out.push((o, count));
+            vec![n.child()]
+        }
+        gsk::RenderNodeType::ContainerNode => {
+            let n = node.downcast_ref::<gsk::ContainerNode>().unwrap();
+            (0..n.n_children()).map(|k| n.child(k)).collect()
+        }
+        gsk::RenderNodeType::TransformNode => vec![node.downcast_ref::<gsk::TransformNode>().unwrap().child()],
+        gsk::RenderNodeType::ClipNode => vec![node.downcast_ref::<gsk::ClipNode>().unwrap().child()],
+        gsk::RenderNodeType::RoundedClipNode => vec![node.downcast_ref::<gsk::RoundedClipNode>().unwrap().child()],
+        _ => vec![],
+    };
+    for child in children {
+        faded_textures(&child, opacity, out);
+    }
+}
+
+fn count_textures(node: &gsk::RenderNode, count: &mut usize) {
+    match node.node_type() {
+        gsk::RenderNodeType::TextureNode | gsk::RenderNodeType::TextureScaleNode => *count += 1,
+        gsk::RenderNodeType::ContainerNode => {
+            let n = node.downcast_ref::<gsk::ContainerNode>().unwrap();
+            (0..n.n_children()).for_each(|k| count_textures(&n.child(k), count));
+        }
+        gsk::RenderNodeType::TransformNode => count_textures(&node.downcast_ref::<gsk::TransformNode>().unwrap().child(), count),
+        gsk::RenderNodeType::OpacityNode => count_textures(&node.downcast_ref::<gsk::OpacityNode>().unwrap().child(), count),
+        gsk::RenderNodeType::ClipNode => count_textures(&node.downcast_ref::<gsk::ClipNode>().unwrap().child(), count),
+        gsk::RenderNodeType::RoundedClipNode => count_textures(&node.downcast_ref::<gsk::RoundedClipNode>().unwrap().child(), count),
+        _ => {}
+    }
+}
+
+/// Every frame until the container settles: the opacities `widget`'s two looks are drawn
+/// with, in order.
+fn watch(c: &AnimatedContainer, widget: &impl IsA<gtk::Widget>) -> Vec<Option<(f64, f64)>> {
+    let mut seen = Vec::new();
+    let start = Instant::now();
+    loop {
+        frames(c, 1);
+        seen.push(c.content_fade_drawn(widget));
+        if !c.is_animating() {
+            return seen;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "never settled");
+    }
+}
+
+/// A resize in the `scale` size mode crossfades from the old look to the new, both drawn
+/// (the old one as a texture under its opacity), the opacities as the mode says in every
+/// frame, and ends on the live child. Without `content-fade`, nothing crossfades.
+fn resize_crossfades() {
+    if !animations() {
+        return;
+    }
+    let g = grid();
+    let (c, card) = (&g.c, &g.areas[1]);
+    c.set_size_mode(SizeMode::Scale);
+    let item = c.item_for(card).unwrap();
+    item.set_column_span(2);
+    let seen = watch(c, card);
+    assert!(seen.iter().all(Option::is_none), "off by default");
+    assert_eq!(c.content_fades_begun(card), 0);
+
+    for mode in [ContentFade::Cross, ContentFade::In, ContentFade::Out, ContentFade::Through] {
+        c.set_content_fade(mode);
+        let begun = c.content_fades_begun(card);
+        item.set_column_span(if item.column_span() == 1 { 2 } else { 1 });
+        frames(c, 2);
+        // Both looks are drawn: the old one a texture under its opacity.
+        let node = drawn(c);
+        let (old, _) = c.content_fade_drawn(card).expect("crossfading");
+        let mut faded = Vec::new();
+        faded_textures(&node, 1.0, &mut faded);
+        if old < 1.0 {
+            assert!(faded.iter().any(|&(o, n)| n > 0 && (o - old).abs() < 0.02), "{mode:?}: the old look under {old}: {faded:?}");
+        }
+        let seen = watch(c, card);
+        assert_eq!(c.content_fades_begun(card), begun + 1, "{mode:?}: one crossfade");
+        let drawn: Vec<(f64, f64)> = seen.iter().flatten().copied().collect();
+        assert!(drawn.len() >= 5, "{mode:?}: crossfaded over the move ({} frames)", drawn.len());
+        for (k, &(old, new)) in drawn.iter().enumerate() {
+            let expected = mode.opacities(0.0);
+            let ok = match mode {
+                ContentFade::Cross => (old + new - 1.0).abs() < 1e-9,
+                ContentFade::In => old == 1.0,
+                ContentFade::Out => new == 1.0,
+                ContentFade::Through => old == 0.0 || new == 0.0,
+                _ => unreachable!(),
+            };
+            assert!(ok, "{mode:?}: frame {k}: {old} {new}");
+            if k > 0 {
+                assert!(new >= drawn[k - 1].1 - 1e-9 && old <= drawn[k - 1].0 + 1e-9, "{mode:?}: back and forth at frame {k}");
+                assert!((new - drawn[k - 1].1).abs() < 0.35 && (old - drawn[k - 1].0).abs() < 0.35, "{mode:?}: a jump at frame {k}");
+            } else {
+                // (`Out` draws the new look whole under the old one from the start.)
+                let new_ok = mode == ContentFade::Out || new <= expected.1 + 0.35;
+                assert!(old >= expected.0 - 0.35 && new_ok, "{mode:?}: begins on the old look: {old} {new}");
+            }
+        }
+        assert!(seen.last().unwrap().is_none(), "{mode:?}: ends on the live child");
+        assert!(!c.is_drawn_as_picture(card));
+    }
+    g.window.destroy();
+}
+
+/// `clip` with `content-fade` lays a shrinking child out at its final size from the start
+/// (without it, at its old size until it settles, then it jumps).
+fn clip_lays_out_the_end() {
+    if !animations() {
+        return;
+    }
+    let g = grid();
+    let (c, card) = (&g.c, &g.areas[1]);
+    c.set_size_mode(SizeMode::Clip);
+    let item = c.item_for(card).unwrap();
+    item.set_column_span(2);
+    frames(c, 1);
+    wait_for("settled", || !c.is_animating());
+    let wide = item.width();
+    for (fade, at_once) in [(ContentFade::None, false), (ContentFade::Cross, true)] {
+        c.set_content_fade(fade);
+        item.set_column_span(if item.column_span() == 1 { 2 } else { 1 });
+        frames(c, 2);
+        let end = c.final_rects()[1].unwrap().w;
+        assert!(c.is_animating());
+        if at_once {
+            assert_eq!(item.width() as f64, end.ceil(), "{fade:?}: laid out at the end's size");
+            assert!(c.content_fade_drawn(card).is_some());
+        } else if (end - wide as f64).abs() > 2.0 && (end as i32) < wide {
+            assert_eq!(item.width(), wide, "{fade:?}: shrinking under the clip at its old size");
+        }
+        wait_for("settled", || !c.is_animating());
+        item.set_column_span(2);
+        frames(c, 1);
+        wait_for("settled", || !c.is_animating());
+    }
+    g.window.destroy();
+}
+
+/// Moving as a picture: new content crossfades from the picture to a new picture (no
+/// jump in the pixels); new content again in the middle of that crossfade fades from the
+/// mix to the live child (no jump), which it stays until it settles. Without
+/// `content-fade` the live child (`scale`) jumps: what the measure catches.
+fn picture_crossfades_to_new_content() {
+    if !animations() {
+        return;
+    }
+    let g = grid();
+    let (c, card) = (&g.c, &g.areas[0]);
+    c.set_size_mode(SizeMode::Scale);
+    c.set_time_scale(0.2);
+    let rect = |c: &AnimatedContainer| {
+        let r = c.drawn_placement(card).unwrap().rect;
+        Rect::new(r.x.floor() + 4.0, r.y.floor() + 4.0, (r.w - 8.0).max(1.0).floor(), (r.h - 8.0).max(1.0).floor())
+    };
+
+    // The measure: a live child without a crossfade jumps.
+    c.move_to(card, 3);
+    wait_for("moving", || c.is_animating());
+    frames(c, 3);
+    let r = rect(c);
+    let before = pixels(c, r);
+    g.colours[0].set(RED);
+    card.queue_draw();
+    frames(c, 1);
+    let jump = difference(&before, &pixels(c, r));
+    assert!(jump > 40.0, "a jump is seen: {jump}");
+    c.set_time_scale(1.0);
+    wait_for("settled", || !c.is_animating());
+    c.set_time_scale(0.2);
+
+    c.set_move_as_picture(true);
+    c.set_content_fade(ContentFade::Cross);
+    c.move_to(card, 0);
+    wait_for("a picture", || c.is_drawn_as_picture(card));
+    frames(c, 2);
+    let r = rect(c);
+    let before = pixels(c, r);
+    g.colours[0].set(BLUE);
+    card.queue_draw();
+    frames(c, 1);
+    assert_eq!(c.content_fades_begun(card), 1, "new content: a crossfade");
+    let step = difference(&before, &pixels(c, r));
+    assert!(step < jump / 4.0, "no jump to the new content: {step} (a jump: {jump})");
+    frames(c, 2);
+    assert!(c.is_drawn_as_picture(card), "to a new picture");
+    // Half way: new content again.
+    wait_for("half way", || {
+        frames(c, 1);
+        c.content_fade_drawn(card).is_some_and(|(_, new)| new > 0.3)
+    });
+    let r = rect(c);
+    let before = pixels(c, r);
+    g.colours[0].set(GREEN);
+    card.queue_draw();
+    frames(c, 1);
+    assert_eq!(c.content_fades_begun(card), 2, "again: a new crossfade");
+    let step = difference(&before, &pixels(c, r));
+    assert!(step < jump / 4.0, "no jump from the mix: {step}");
+    let (old, new) = c.content_fade_drawn(card).unwrap();
+    assert!(old > 0.95 && new < 0.05, "from the mix as it was drawn: {old} {new}");
+    frames(c, 2);
+    assert!(!c.is_drawn_as_picture(card), "content that keeps changing: live");
+    c.set_time_scale(1.0);
+    wait_for("settled", || !c.is_animating());
+    frames(c, 2);
+    assert!(c.content_fade_drawn(card).is_none() && !c.is_drawn_as_picture(card), "ends on the live child");
+    let (r_, g_, b_) = mean(&pixels(c, rect(c)));
+    assert!(g_ > 0.4 && g_ > 2.0 * r_ && g_ > 2.0 * b_, "showing the last content (green): {r_} {g_} {b_}");
+
+    // Moving again, as a picture: one change crossfades to a picture again.
+    c.move_to(card, 3);
+    wait_for("a picture", || c.is_drawn_as_picture(card));
+    g.colours[0].set(RED);
+    card.queue_draw();
+    frames(c, 3);
+    assert_eq!(c.content_fades_begun(card), 3);
+    assert!(c.is_drawn_as_picture(card), "a new move starts as a picture again");
+    wait_for("settled", || !c.is_animating());
+    g.window.destroy();
+}
+
+/// A size change in the middle of a crossfade begins a new one from the mix as drawn.
+fn retarget_mid_crossfade() {
+    if !animations() {
+        return;
+    }
+    let g = grid();
+    let (c, card) = (&g.c, &g.areas[1]);
+    c.set_size_mode(SizeMode::Scale);
+    c.set_content_fade(ContentFade::Cross);
+    c.set_time_scale(0.3);
+    let item = c.item_for(card).unwrap();
+    item.set_column_span(2);
+    wait_for("half way", || {
+        frames(c, 1);
+        c.content_fade_drawn(card).is_some_and(|(_, new)| new > 0.4)
+    });
+    let before = c.content_fades_begun(card);
+    item.set_column_span(1);
+    frames(c, 1);
+    assert_eq!(c.content_fades_begun(card), before + 1);
+    let (old, new) = c.content_fade_drawn(card).unwrap();
+    assert!(old > 0.9 && new < 0.1, "from the mix: {old} {new}");
+    c.set_time_scale(1.0);
+    wait_for("settled", || !c.is_animating());
+    assert!(c.content_fade_drawn(card).is_none());
+    g.window.destroy();
+}
+
+/// The item's own `content-fade` (and unsetting it).
+fn per_item_mode() {
+    if !animations() {
+        return;
+    }
+    let g = grid();
+    let c = &g.c;
+    c.set_size_mode(SizeMode::Scale);
+    let item = c.item_for(&g.areas[1]).unwrap();
+    item.set_content_fade(ContentFade::Cross);
+    assert!(item.content_fade_set());
+    let other = c.item_for(&g.areas[2]).unwrap();
+    item.set_column_span(2);
+    other.set_column_span(2);
+    frames(c, 3);
+    assert!(c.content_fade_drawn(&g.areas[1]).is_some(), "its own mode");
+    assert!(c.content_fade_drawn(&g.areas[2]).is_none(), "the container's: none");
+    wait_for("settled", || !c.is_animating());
+    item.set_content_fade_set(false);
+    item.set_column_span(1);
+    frames(c, 3);
+    assert!(c.content_fade_drawn(&g.areas[1]).is_none(), "unset: the container's");
+    wait_for("settled", || !c.is_animating());
+    g.window.destroy();
+}
+
+mod switcher {
+    use super::*;
+
+    /// A card with a compact look and a wide one, switched at a width while it is laid
+    /// out (the switch is drawn: no new size request), which asks its container to
+    /// crossfade when it switches.
+    #[derive(Default)]
+    pub struct Switcher {
+        pub wide: Cell<Option<bool>>,
+        pub switches: Cell<u32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for Switcher {
+        const NAME: &'static str = "TestContentFadeSwitcher";
+        type Type = super::Switcher;
+        type ParentType = gtk::Widget;
+    }
+
+    impl ObjectImpl for Switcher {}
+
+    impl WidgetImpl for Switcher {
+        fn measure(&self, orientation: gtk::Orientation, _: i32) -> (i32, i32, i32, i32) {
+            match orientation {
+                gtk::Orientation::Horizontal => (40, 120, -1, -1),
+                _ => (90, 90, -1, -1),
+            }
+        }
+
+        fn size_allocate(&self, width: i32, _: i32, _: i32) {
+            let wide = width > 200;
+            if self.wide.replace(Some(wide)).is_some_and(|w| w != wide) {
+                self.switches.set(self.switches.get() + 1);
+                let obj = self.obj();
+                if let Some(c) = obj.ancestor(AnimatedContainer::static_type()).and_downcast::<AnimatedContainer>() {
+                    c.crossfade_content(&*obj);
+                }
+            }
+        }
+
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let obj = self.obj();
+            let colour = if self.wide.get() == Some(true) { gdk::RGBA::new(0.9, 0.1, 0.1, 1.0) } else { gdk::RGBA::new(0.1, 0.2, 0.9, 1.0) };
+            snapshot.append_color(&colour, &graphene::Rect::new(0.0, 0.0, obj.width() as f32, obj.height() as f32));
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct Switcher(ObjectSubclass<switcher::Switcher>) @extends gtk::Widget, @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// `crossfade_content` from the child's own allocation while it reflows (the default
+/// size mode): the frame that first draws the new look already crossfades.
+fn crossfade_from_allocation() {
+    if !animations() {
+        return;
+    }
+    let c = AnimatedContainer::new();
+    tiles(&c).set_columns(2);
+    let s: Switcher = glib::Object::new();
+    c.append(&s, ChildLayout::default());
+    let others: Vec<gtk::DrawingArea> = (0..3).map(|_| swatch(&Rc::new(Cell::new(BLUE)))).collect();
+    for o in &others {
+        c.append(o, ChildLayout::default());
+    }
+    let window = gtk::Window::builder().child(&c).default_width(600).default_height(500).build();
+    window.present();
+    wait_for("settled", || c.width() > 0 && c.is_mapped() && !c.is_animating());
+    frames(&c, 2);
+    c.set_content_fade(ContentFade::Cross);
+    let item = c.item_for(&s).unwrap();
+    assert_eq!(s.imp().wide.get(), Some(true));
+    item.set_column_span(1);
+    tiles(&c).set_columns(3);
+    // Every frame: once it has switched, it is crossfading in that very frame.
+    let start = Instant::now();
+    let mut switched_at = None;
+    while switched_at.is_none() || c.is_animating() {
+        frames(&c, 1);
+        if switched_at.is_none() && s.imp().switches.get() > 0 {
+            let drawn = c.content_fade_drawn(&s);
+            let (old, new) = drawn.expect("crossfading in the frame it switched");
+            assert!(old > 0.9 && new < 0.15, "from the old look: {old} {new}");
+            switched_at = Some(c.content_fades_begun(&s));
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    assert!(switched_at.is_some(), "it switched to its compact look");
+    assert!(c.content_fade_drawn(&s).is_none());
+    window.destroy();
+}
+
+/// `crossfade_content` at rest; at reduced motion it still crossfades (a fade, not
+/// motion); with animations off the new content is there at once and resizes don't
+/// crossfade.
+fn at_rest_reduced_and_off() {
+    let settings = gtk::Settings::default().unwrap();
+    if !settings.is_gtk_enable_animations() {
+        return;
+    }
+    let g = grid();
+    let (c, card) = (&g.c, &g.areas[1]);
+    // At rest, with no mode set: the default fade.
+    g.colours[1].set(RED);
+    card.queue_draw();
+    c.crossfade_content(card);
+    let seen = watch(c, card);
+    let drawn: Vec<(f64, f64)> = seen.iter().flatten().copied().collect();
+    assert!(drawn.len() >= 5, "at rest: a crossfade ({} frames)", drawn.len());
+    assert!(drawn.iter().all(|&(old, _)| old == 1.0), "the default: the new look fades in above the old one");
+    assert!(seen.last().unwrap().is_none());
+
+    if let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") {
+        let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+        let before = settings.property_value("gtk-interface-reduced-motion");
+        settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+        frames(c, 3);
+        wait_for("calm", || !c.is_animating() && c.n_fading() == 0);
+        c.set_content_fade(ContentFade::Cross);
+        g.colours[1].set(GREEN);
+        card.queue_draw();
+        c.crossfade_content(card);
+        let drawn: Vec<(f64, f64)> = watch(c, card).into_iter().flatten().collect();
+        assert!(drawn.len() >= 5, "reduced: still a crossfade ({} frames)", drawn.len());
+        assert!(drawn.iter().all(|&(o, n)| (o + n - 1.0).abs() < 1e-9));
+        settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+        frames(c, 3);
+        wait_for("calm", || !c.is_animating() && c.n_fading() == 0);
+    }
+
+    c.set_content_fade(ContentFade::Cross);
+    c.set_size_mode(SizeMode::Scale);
+    settings.set_gtk_enable_animations(false);
+    frames(c, 2);
+    c.crossfade_content(card);
+    c.item_for(card).unwrap().set_column_span(2);
+    frames(c, 2);
+    assert!(!c.is_animating() && c.content_fade_drawn(card).is_none(), "off: at once");
+    settings.set_gtk_enable_animations(true);
+    g.window.destroy();
+}
+
+fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
+    LOGGED.lock().unwrap().clear();
+    f();
+    std::mem::take(&mut *LOGGED.lock().unwrap())
+}
+
+fn main() {
+    if gtk::init().is_err() {
+        println!("no display: skipping the content fade tests");
+        return;
+    }
+    glib::log_set_writer_func(|level, fields| {
+        if matches!(level, glib::LogLevel::Warning | glib::LogLevel::Critical) {
+            let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default().to_string();
+            LOGGED.lock().unwrap().push(format!("{}: {}", field("GLIB_DOMAIN"), field("MESSAGE")));
+        }
+        glib::log_writer_default(level, fields)
+    });
+    let tests: [(&str, fn()); 6] = [
+        ("resize_crossfades", resize_crossfades),
+        ("clip_lays_out_the_end", clip_lays_out_the_end),
+        ("picture_crossfades_to_new_content", picture_crossfades_to_new_content),
+        ("retarget_mid_crossfade", retarget_mid_crossfade),
+        ("per_item_mode", per_item_mode),
+        ("crossfade_from_allocation", crossfade_from_allocation),
+    ];
+    for (name, test) in tests {
+        let complaints = gtk_complaints(test);
+        assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
+        println!("test {name} ... ok");
+    }
+    // This one changes the motion settings, which reloads the theme (a theme the test
+    // session can't find complains then).
+    let mut complaints = gtk_complaints(at_rest_reduced_and_off);
+    complaints.retain(|c| !c.contains("Theme parser error"));
+    assert!(complaints.is_empty(), "at_rest_reduced_and_off: GTK complained: {complaints:?}");
+    println!("test at_rest_reduced_and_off ... ok");
+}

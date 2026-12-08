@@ -10,6 +10,7 @@ use std::rc::Rc;
 use gtk::{cairo, gdk, glib, graphene, gsk, prelude::*};
 
 /// A picture of a widget's drawing.
+#[derive(Clone)]
 pub(crate) struct Picture {
     /// It, drawn where the widget's drawing is (the widget's coordinates).
     node: gsk::RenderNode,
@@ -22,6 +23,12 @@ pub(crate) struct Picture {
 }
 
 impl Picture {
+    /// A drawing of a widget of `size` (its coordinates) used as it is, not rendered: for
+    /// drawing it once, into another picture.
+    pub(crate) fn of_drawing(node: &gsk::RenderNode, size: (f64, f64)) -> Picture {
+        Picture { node: node.clone(), size, bytes: 0, raster: None }
+    }
+
     /// Draw it where the widget's drawing would be (the snapshot is in the widget's
     /// coordinates).
     pub(crate) fn snapshot(&self, snapshot: &gtk::Snapshot) {
@@ -67,9 +74,14 @@ pub(crate) fn take(
 /// with `widget`'s window's renderer at its surface's scale: for a drawing whose widget
 /// isn't shown any more. `seen` as in [`take`].
 pub(crate) fn of_node(widget: &gtk::Widget, node: &gsk::RenderNode, size: (f64, f64), seen: Option<graphene::Rect>) -> Option<Picture> {
+    of_node_at(widget, node, size, 1.0, seen)
+}
+
+/// [`of_node`], sharp when drawn `max_scale` times as large (at least 1).
+pub(crate) fn of_node_at(widget: &gtk::Widget, node: &gsk::RenderNode, size: (f64, f64), max_scale: f64, seen: Option<graphene::Rect>) -> Option<Picture> {
     let native = widget.native()?;
     let renderer = native.renderer()?;
-    let zoom = native.surface().map_or(1.0, |s| s.scale()) as f32;
+    let zoom = (native.surface().map_or(1.0, |s| s.scale()) * max_scale.max(1.0)) as f32;
     let tmp = gtk::Snapshot::new();
     tmp.scale(zoom, zoom);
     tmp.append_node(node);

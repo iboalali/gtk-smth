@@ -213,7 +213,8 @@ use crate::layout_manager::{
     LayoutChildren, LayoutFeatures, LayoutMotion, Navigation, NavigationContext, ReorderContext, ReorderKind, Sticky,
 };
 use crate::channel::Channel;
-use crate::fit::ScaleFit;
+use crate::content_fade::ContentFade;
+use crate::fit::{Fitted, ScaleFit};
 use crate::flight::{BoxChannels, TransformChannels};
 use crate::picture::{self, Picture};
 use crate::departure::Departure;
@@ -376,7 +377,42 @@ struct Slot {
     /// Its drawing as last drawn here (`animate-hiding`): GTK unmaps a child the moment
     /// it hides, so the picture that fades out is made from this.
     drawing: RefCell<Option<Drawing>>,
+    /// Its content crossfading from an old look to the new one (`content-fade`).
+    crossfade: RefCell<Option<Crossfade>>,
+    /// The transform of its box (its place, the layout's transform, the shrink of a
+    /// fade), without the `Scale` size mode's fit; and that fit (none in other modes).
+    box_transform: Option<gsk::Transform>,
+    content_fitted: Fitted,
+    /// How an old look is fitted into its box: like the child in the `Scale` and reflowing
+    /// size modes (its fit and alignment), unscaled in `Clip`.
+    look_fit: Option<(ScaleFit, (f64, f64))>,
+    /// The item's `redraws` when its picture was taken: a new drawing while it moves as a
+    /// picture is new content (`content-fade`).
+    picture_redraws: Cell<u64>,
+    /// Its content changed again while it crossfaded as a picture: drawn live until it
+    /// settles.
+    live_until_settled: Cell<bool>,
+    /// The opacities its old and new look were drawn with in the last frame, and how many
+    /// crossfades of its content began (for tests and the demos' checks).
+    drawn_fade: Cell<Option<(f64, f64)>>,
+    fades_begun: Cell<u32>,
 }
+
+/// A child's content crossfading (`content-fade`): its old look, a picture fitted into the
+/// box it is drawn in now, fades into what the child draws now.
+struct Crossfade {
+    /// The old look, in its own coordinates (its size is the box it was drawn in).
+    old: Picture,
+    mode: ContentFade,
+    /// From 0 to `SHOWN`, on the curve for fading.
+    progress: Channel,
+    /// How far it is in this frame (0 to 1), and where the old look goes in the box.
+    fraction: f64,
+    fitted: Fitted,
+}
+
+/// No fit: content as it is, at the box's origin.
+const UNFITTED: Fitted = Fitted { sx: 1.0, sy: 1.0, dx: 0.0, dy: 0.0 };
 
 /// A child's own drawing (its coordinates) as the container last drew it.
 struct Drawing {
@@ -456,6 +492,22 @@ impl Slot {
             arrival: None,
             flying: None,
             drawing: RefCell::new(None),
+            crossfade: RefCell::new(None),
+            box_transform: None,
+            content_fitted: UNFITTED,
+            look_fit: None,
+            picture_redraws: Cell::new(0),
+            live_until_settled: Cell::new(false),
+            drawn_fade: Cell::new(None),
+            fades_begun: Cell::new(0),
+        }
+    }
+
+    /// Where a look of `size` goes in the box it is drawn in now.
+    fn fit_look(&self, size: (f64, f64)) -> Fitted {
+        match self.look_fit {
+            Some((fit, align)) => fit.place(size, (self.current.w, self.current.h), align),
+            None => UNFITTED,
         }
     }
 
@@ -863,6 +915,27 @@ fn node_texture(node: &gsk::RenderNode, w: f64, h: f64, zoom: f64, widget: &gtk:
     Some(renderer.render_texture(node, Some(&bounds)).upcast())
 }
 
+/// Draw `look` placed by `fitted` (in the coordinates of the box it is drawn in) at
+/// `opacity`.
+fn draw_look(look: &Picture, fitted: Fitted, opacity: f64, snapshot: &gtk::Snapshot) {
+    if opacity <= 0.0 {
+        return;
+    }
+    if opacity < 1.0 {
+        snapshot.push_opacity(opacity);
+    }
+    snapshot.save();
+    if !fitted.is_identity() {
+        snapshot.translate(&graphene::Point::new(fitted.dx as f32, fitted.dy as f32));
+        snapshot.scale(fitted.sx as f32, fitted.sy as f32);
+    }
+    look.snapshot(snapshot);
+    snapshot.restore();
+    if opacity < 1.0 {
+        snapshot.pop();
+    }
+}
+
 fn fade(shown: f64) -> (f64, f64) {
     let p = (shown / SHOWN).clamp(0.0, 1.0);
     (p, EXIT_SCALE + (1.0 - EXIT_SCALE) * p)
@@ -908,6 +981,13 @@ mod imp {
         /// How a child's size is drawn while it animates.
         #[property(get, set = Self::set_size_mode, explicit_notify, builder(SizeMode::ReflowAll))]
         pub(super) size_mode: Cell<SizeMode>,
+        /// How the old look of a child and its new look fade into each other when its
+        /// content changes while it moves (its size, its look at another size, new content
+        /// while it moves as a picture), or when the app asks with `crossfade_content`.
+        /// `none` (the default): no crossfade. See [`ContentFade`](crate::ContentFade); an
+        /// item's own `content-fade` overrides it.
+        #[property(get, set = Self::set_content_fade, explicit_notify, builder(ContentFade::None))]
+        pub(super) content_fade: Cell<ContentFade>,
         /// How a child in the `scale` size mode is fitted into its animated box.
         #[property(get, set = Self::set_scale_fit, explicit_notify, builder(ScaleFit::FillWidth))]
         pub(super) scale_fit: Cell<ScaleFit>,
@@ -1101,6 +1181,7 @@ mod imp {
                 reorder_spring_mass: Cell::new(1.0),
                 reorder_spring_stiffness: Cell::new(246.740_110_027_233_96),
                 size_mode: Cell::new(SizeMode::default()),
+                content_fade: Cell::new(ContentFade::None),
                 scale_fit: Cell::new(ScaleFit::default()),
                 scale_xalign: Cell::new(0.5),
                 scale_yalign: Cell::new(0.0),
@@ -1920,6 +2001,15 @@ mod imp {
             }
         }
 
+        fn set_content_fade(&self, fade: ContentFade) {
+            if self.content_fade.replace(fade) != fade {
+                // (The `clip` size mode lays a child out differently with it.)
+                self.obj().queue_allocate();
+                self.obj().queue_draw();
+                self.obj().notify_content_fade();
+            }
+        }
+
         fn set_move_as_picture(&self, value: bool) {
             if self.move_as_picture.replace(value) != value {
                 self.obj().queue_draw();
@@ -2704,15 +2794,159 @@ mod imp {
             }
         }
 
-        /// Draw a child's item: live, or as its picture while it moves (`move-as-picture`).
+        /// Draw a child's item: live, or as its picture while it moves (`move-as-picture`),
+        /// and its old look while its content crossfades (`content-fade`).
         fn draw_child(&self, slot: &Slot, snapshot: &gtk::Snapshot) {
+            if slot.picture_mode {
+                self.check_picture_content(slot);
+            }
+            let crossfade = slot.crossfade.borrow();
+            let Some((cf, bt)) = crossfade.as_ref().zip(slot.box_transform.as_ref()) else {
+                slot.drawn_fade.set(None);
+                self.draw_new_look(slot, snapshot);
+                return;
+            };
+            let (old, new) = cf.mode.opacities(cf.fraction);
+            slot.drawn_fade.set(Some((old, new)));
+            let draw_old = |snapshot: &gtk::Snapshot| {
+                if old > 0.0 {
+                    snapshot.save();
+                    snapshot.transform(Some(bt));
+                    draw_look(&cf.old, cf.fitted, old, snapshot);
+                    snapshot.restore();
+                }
+            };
+            let draw_new = |snapshot: &gtk::Snapshot| {
+                if new <= 0.0 {
+                    // Not drawn yet, but its drawing is kept all the same.
+                    self.keep_drawing(slot);
+                    return;
+                }
+                if new < 1.0 {
+                    snapshot.push_opacity(new);
+                }
+                self.draw_new_look(slot, snapshot);
+                if new < 1.0 {
+                    snapshot.pop();
+                }
+            };
+            if cf.mode.new_on_top() {
+                draw_old(snapshot);
+                draw_new(snapshot);
+            } else {
+                draw_new(snapshot);
+                draw_old(snapshot);
+            }
+        }
+
+        /// While a child moves as a picture with `content-fade`: if its content changed
+        /// (GTK drew it anew), crossfade from its picture to a new one; when it changes
+        /// again during that crossfade, from what is drawn (the mix) to the live child,
+        /// which it stays until it settles (content that keeps changing would need a new
+        /// picture every frame).
+        fn check_picture_content(&self, slot: &Slot) {
+            let fade = slot.item.content_fade_or(self.content_fade.get());
+            if fade == ContentFade::None || slot.picture.borrow().is_none() {
+                return;
+            }
+            // GTK reuses the child's drawing while nothing in it changed: then this costs
+            // next to nothing.
+            self.obj().snapshot_child(&slot.item, &gtk::Snapshot::new());
+            if slot.item.redraws() == slot.picture_redraws.get() {
+                return;
+            }
+            let again = slot.crossfade.borrow().is_some();
+            let old = if again { self.drawn_look(slot) } else { slot.picture.borrow().clone() };
+            slot.picture.take();
+            if again {
+                slot.live_until_settled.set(true);
+            }
+            self.start_crossfade(slot, old, fade, self.now());
+        }
+
+        /// Begin crossfading `slot`'s content from the look it was drawn with in the last
+        /// frame; false when there is none (never drawn, out of sight).
+        fn begin_crossfade(&self, slot: &Slot, fade: ContentFade, now: f64) -> bool {
+            let obj = self.obj();
+            if !obj.is_mapped() || !slot.placed || !slot.item.is_mapped() || !slot.drawn_bounds().intersects(&self.visible_rect()) {
+                return false;
+            }
+            let old = self.drawn_look(slot);
+            self.start_crossfade(slot, old, fade, now)
+        }
+
+        fn start_crossfade(&self, slot: &Slot, old: Option<Picture>, mode: ContentFade, now: f64) -> bool {
+            let Some(old) = old else { return false };
+            let mut progress = Channel::at_rest(0.0);
+            progress.retarget(self.fade_curve(), now, SHOWN);
+            let fitted = slot.fit_look(old.size);
+            slot.crossfade.replace(Some(Crossfade { old, mode, progress, fraction: 0.0, fitted }));
+            slot.fades_begun.set(slot.fades_begun.get() + 1);
+            true
+        }
+
+        /// Move a crossfade on to `now`: how far it is, and where its old look goes in the
+        /// box drawn now. Whether the old look sticks out of the box (it is clipped then).
+        fn step_crossfade(slot: &Slot, now: f64) -> bool {
+            let mut crossfade = slot.crossfade.borrow_mut();
+            let Some(cf) = crossfade.as_mut() else { return false };
+            cf.fraction = (cf.progress.value(now) / SHOWN).clamp(0.0, 1.0);
+            cf.fitted = slot.fit_look(cf.old.size);
+            cf.fitted.overflows(cf.old.size, (slot.current.w, slot.current.h))
+        }
+
+        /// A picture of `slot` as it was drawn in the last frame, in its box's coordinates
+        /// when it was crossfading (both looks as they were mixed), otherwise in the
+        /// child's: its picture while it moves as one, else its kept drawing. Sharp at the
+        /// size it is heading for. `None` without a drawing.
+        fn drawn_look(&self, slot: &Slot) -> Option<Picture> {
+            let obj = self.obj();
+            let t = slot.target();
+            let zoom = |size: (f64, f64)| (t.w / size.0.max(1.0)).max(t.h / size.1.max(1.0)).clamp(1.0, 4.0);
+            if let Some(cf) = slot.crossfade.borrow().as_ref() {
+                let size = (slot.current.w, slot.current.h);
+                let (old, new) = cf.mode.opacities(cf.fraction);
+                let snapshot = gtk::Snapshot::new();
+                let picture = slot.picture.borrow();
+                let drawing = slot.drawing.borrow();
+                let draw_new = |snapshot: &gtk::Snapshot| {
+                    let new_look = picture.clone().or_else(|| drawing.as_ref().map(|d| Picture::of_drawing(&d.node, d.size)));
+                    if let Some(look) = &new_look {
+                        draw_look(look, slot.content_fitted, new, snapshot);
+                    }
+                };
+                if cf.mode.new_on_top() {
+                    draw_look(&cf.old, cf.fitted, old, &snapshot);
+                    draw_new(&snapshot);
+                } else {
+                    draw_new(&snapshot);
+                    draw_look(&cf.old, cf.fitted, old, &snapshot);
+                }
+                let node = snapshot.to_node()?;
+                let seen = slot.box_transform.as_ref().and_then(|bt| self.seen_of(slot, bt));
+                return picture::of_node_at(obj.upcast_ref(), &node, size, zoom(size), seen);
+            }
+            if let Some(p) = slot.picture.borrow().as_ref() {
+                return Some(p.clone());
+            }
+            let drawing = slot.drawing.borrow();
+            let d = drawing.as_ref()?;
+            let seen = slot.alloc_transform.as_ref().and_then(|at| self.seen_of(slot, at));
+            picture::of_node_at(obj.upcast_ref(), &d.node, d.size, zoom(d.size), seen)
+        }
+
+        /// Draw a child's item as its size mode draws it now: live, or as its picture while
+        /// it moves (`move-as-picture`).
+        fn draw_new_look(&self, slot: &Slot, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
             if slot.picture_mode
+                && !slot.live_until_settled.get()
                 && let Some(t) = &slot.alloc_transform
             {
                 if slot.picture.borrow().is_none() {
                     let picture = self.take_picture(slot, t);
                     slot.picture.replace(picture);
+                    slot.picture_redraws.set(slot.item.redraws());
                 }
                 if let Some(p) = slot.picture.borrow().as_ref() {
                     snapshot.save();
@@ -2739,7 +2973,8 @@ mod imp {
         /// changes, so this only records again when the item was drawn anew (a second
         /// `snapshot_child` then costs next to nothing: the drawing is fresh).
         fn keep_drawing(&self, slot: &Slot) {
-            if !self.animate_hiding.get() {
+            // (A crossfade of its content starts from it as well.)
+            if !self.animate_hiding.get() && slot.item.content_fade_or(self.content_fade.get()) == ContentFade::None {
                 return;
             }
             let redraws = slot.item.redraws();
@@ -2863,20 +3098,22 @@ mod imp {
         /// scrolled partly out of view isn't rendered whole). `None` when it can't be
         /// rendered (no renderer yet, nothing drawn, nothing in view).
         fn take_picture(&self, slot: &Slot, transform: &gsk::Transform) -> Option<Picture> {
-            let inverse = transform.clone().invert().ok()?;
-            // What can be seen of it (child coordinates): where it is now and where it
-            // lands.
-            let seen = {
-                let v = self.visible_rect();
-                let v = graphene::Rect::new(v.x as f32, v.y as f32, v.w as f32, v.h as f32);
-                let now = inverse.transform_bounds(&v);
-                let t = slot.target();
-                let end = graphene::Rect::new(v.x() - (t.x + slot.offset.0) as f32, v.y() - (t.y + slot.offset.1) as f32, v.width(), v.height());
-                let margin = 32.0;
-                let u = now.union(&end);
-                graphene::Rect::new(u.x() - margin, u.y() - margin, u.width() + 2.0 * margin, u.height() + 2.0 * margin)
-            };
+            let seen = self.seen_of(slot, transform)?;
             picture::take(self.obj().upcast_ref(), slot.item.upcast_ref(), Some(transform), 1.0, Some(seen))
+        }
+
+        /// What can be seen of a child drawn under `transform` (in the coordinates it
+        /// maps from): where it is now and where it lands, with a margin.
+        fn seen_of(&self, slot: &Slot, transform: &gsk::Transform) -> Option<graphene::Rect> {
+            let inverse = transform.clone().invert().ok()?;
+            let v = self.visible_rect();
+            let v = graphene::Rect::new(v.x as f32, v.y as f32, v.w as f32, v.h as f32);
+            let now = inverse.transform_bounds(&v);
+            let t = slot.target();
+            let end = graphene::Rect::new(v.x() - (t.x + slot.offset.0) as f32, v.y() - (t.y + slot.offset.1) as f32, v.width(), v.height());
+            let margin = 32.0;
+            let u = now.union(&end);
+            Some(graphene::Rect::new(u.x() - margin, u.y() - margin, u.width() + 2.0 * margin, u.height() + 2.0 * margin))
         }
 
         /// Draw one child where it is now.
@@ -3155,6 +3392,7 @@ mod imp {
             let size_mode = self.size_mode.get();
             let scale_fit = self.scale_fit.get();
             let move_as_picture = self.move_as_picture.get();
+            let content_fade = self.content_fade.get();
             let scale_align = {
                 let x = self.scale_xalign.get();
                 (if self.obj().direction() == gtk::TextDirection::Rtl { 1.0 - x } else { x }, self.scale_yalign.get())
@@ -3266,6 +3504,10 @@ mod imp {
                     placement.sticky = None;
                 }
                 let t = placement.rect;
+                if level == MotionLevel::Off {
+                    // At once: no crossfade either.
+                    slot.crossfade.take();
+                }
                 // A child is drawn at its animated place in the content plus how far sticking
                 // moves its final place now. When that changes with the layout (it starts or
                 // stops sticking, its final place moves), the motion shifts so that it stays
@@ -3357,6 +3599,14 @@ mod imp {
                     }
                 } else if animate {
                     if slot.target() != t {
+                        // Its size changes: its content crossfades from the look it has
+                        // now (`content-fade`), drawn as it was in the last frame.
+                        let was = slot.target();
+                        // (Its first frame counts as a start already.)
+                        let fade = slot.item.content_fade_or(content_fade);
+                        if fade != ContentFade::None && slot.pinned.is_none() && ((was.w - t.w).abs() >= 0.5 || (was.h - t.h).abs() >= 0.5) {
+                            self.begin_crossfade(slot, fade, now);
+                        }
                         let before = slot.rect_at(now);
                         slot.geo.retarget(p, now, t);
                         // Shrinking: keep the larger size allocated and let the clip shrink.
@@ -3390,8 +3640,20 @@ mod imp {
                     slot.shown = Channel::at_rest(SHOWN);
                 }
 
-                let settled = slot.springs_mut().all(|s| s.is_settled(now));
+                // A crossfade that has ended goes; one still running keeps the child
+                // moving (also once it is in place).
+                let fading = {
+                    let mut cf = slot.crossfade.borrow_mut();
+                    if cf.as_ref().is_some_and(|c| c.progress.is_settled(now)) {
+                        cf.take();
+                    }
+                    cf.is_some()
+                };
+                let settled = !fading && slot.springs_mut().all(|s| s.is_settled(now));
                 slot.settled = settled;
+                if settled {
+                    slot.live_until_settled.set(false);
+                }
                 if settled && slot.pinned.is_none() && slot.lifted {
                     // Back in place after a drag: drawn by the container again.
                     slot.lifted = false;
@@ -3417,8 +3679,12 @@ mod imp {
                 slot.current_opacity = layout_opacity;
 
                 let mode = slot.item.size_mode_or(size_mode);
+                let content = slot.item.content_fade_or(content_fade);
                 let (aw, ah) = match mode {
                     _ if slot.settled => (slot.alloc_w, slot.alloc_h),
+                    // Crossfading content: laid out at its final size from the start, also
+                    // while it shrinks (the old look fades out over it).
+                    SizeMode::Clip if content != ContentFade::None => (t.w, t.h),
                     SizeMode::Clip => (slot.alloc_w, slot.alloc_h),
                     // Laid out once at its final size; the box is drawn by scaling.
                     SizeMode::Scale => (t.w, t.h),
@@ -3444,9 +3710,13 @@ mod imp {
                     Some(fitted) => fitted.overflows((aw, ah), (cur.w, cur.h)),
                     None => aw - cur.w >= 1.0 || ah - cur.h >= 1.0,
                 };
+                slot.look_fit = (mode != SizeMode::Clip).then(|| (slot.item.scale_fit_or(scale_fit), scale_align));
+                slot.content_fitted = scaled.unwrap_or(UNFITTED);
+                slot.clipped |= Self::step_crossfade(slot, now);
                 slot.picture_mode = !slot.settled
                     && matches!(mode, SizeMode::Scale | SizeMode::Clip)
-                    && slot.item.move_as_picture_or(move_as_picture);
+                    && slot.item.move_as_picture_or(move_as_picture)
+                    && !slot.live_until_settled.get();
                 if !slot.picture_mode || slot.picture.borrow().as_ref().is_some_and(|p| p.size != (aw, ah)) {
                     slot.picture.take();
                 }
@@ -3471,6 +3741,7 @@ mod imp {
                     plain = false;
                 }
                 slot.hit = (!plain).then(|| transform.clone());
+                slot.box_transform = Some(transform.clone());
                 if let Some(f) = scaled
                     && !f.is_identity()
                 {
@@ -3478,6 +3749,17 @@ mod imp {
                 }
                 slot.alloc_transform = Some(transform.clone());
                 slot.item.allocate(aw as i32, ah as i32, -1, Some(transform));
+                // The app asked for a crossfade (`crossfade_content`), maybe from the
+                // child's own allocation just now: from the look drawn in the last frame.
+                if slot.item.request_content_fade(false) && level != MotionLevel::Off {
+                    let content = if content == ContentFade::None { ContentFade::In } else { content };
+                    if self.begin_crossfade(slot, content, now) {
+                        slot.clipped |= Self::step_crossfade(slot, now);
+                        slot.settled = false;
+                        any_moving = true;
+                        started = true;
+                    }
+                }
             }
 
             // A drop's stand-in isn't there for screen readers: it doesn't count in the
@@ -5628,6 +5910,47 @@ impl AnimatedContainer {
     pub fn is_drawn_as_picture(&self, widget: &impl IsA<gtk::Widget>) -> bool {
         let imp = self.imp();
         imp.index_of(widget.as_ref()).is_some_and(|n| imp.slots.borrow()[n].picture.borrow().is_some())
+    }
+
+    /// Crossfade `widget`'s content (a child of this container, or its item) from how it
+    /// was last drawn to how it draws from now on, with its
+    /// [`content-fade`](crate::ContentFade) ([`ContentFade::In`](crate::ContentFade::In)
+    /// while that is `None`). Call it in the main loop turn in which its content changes
+    /// (before or after the change, or from the child's own `size_allocate` while the
+    /// container lays it out): for content that changes at a moment the container can't
+    /// see, like a card that switches to another look at a width while it reflows, or at
+    /// rest. The crossfade runs on the container's curve for fading, also at reduced
+    /// motion; with animations off, out of sight, or without a kept drawing of the child
+    /// (it was never drawn, or both `animate-hiding` and `content-fade` are off) the new
+    /// content just shows.
+    pub fn crossfade_content(&self, widget: &impl IsA<gtk::Widget>) {
+        // (Through the widget tree: this may be called while the container lays out.)
+        let widget = widget.as_ref();
+        let item = widget.downcast_ref::<AnimatedContainerItem>().cloned().or_else(|| widget.parent().and_downcast::<AnimatedContainerItem>());
+        let Some(item) = item.filter(|i| i.parent().as_ref() == Some(self.upcast_ref())) else {
+            glib::g_critical!("AnimatedContainer", "Tried to crossfade a widget that isn't a child");
+            return;
+        };
+        item.request_content_fade(true);
+        self.queue_allocate();
+    }
+
+    /// The opacities `widget`'s old look and new look were drawn with in the last frame,
+    /// while its content crossfades (`content-fade`; for tests and the demos' checks).
+    #[doc(hidden)]
+    pub fn content_fade_drawn(&self, widget: &impl IsA<gtk::Widget>) -> Option<(f64, f64)> {
+        let imp = self.imp();
+        imp.index_of(widget.as_ref()).and_then(|n| {
+            let slots = imp.slots.borrow();
+            slots[n].crossfade.borrow().as_ref().and(slots[n].drawn_fade.get())
+        })
+    }
+
+    /// How many crossfades of `widget`'s content began (for tests and the demos' checks).
+    #[doc(hidden)]
+    pub fn content_fades_begun(&self, widget: &impl IsA<gtk::Widget>) -> u32 {
+        let imp = self.imp();
+        imp.index_of(widget.as_ref()).map_or(0, |n| imp.slots.borrow()[n].fades_begun.get())
     }
 
     /// Insert `widget` after `sibling` (`None`: at the start).

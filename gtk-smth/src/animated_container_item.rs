@@ -162,6 +162,16 @@ mod imp {
         /// Whether `move-as-picture` applies (otherwise the container's does).
         #[property(get, set = Self::set_move_as_picture_set, explicit_notify)]
         pub(super) move_as_picture_set: Cell<bool>,
+        /// How its old look and its new look fade into each other when its content
+        /// changes while it moves, instead of the container's `content-fade` (setting it
+        /// sets `content-fade-set`). See [`ContentFade`](crate::ContentFade).
+        #[property(get, set = Self::set_content_fade, explicit_notify, builder(crate::content_fade::ContentFade::None))]
+        pub(super) content_fade: Cell<crate::content_fade::ContentFade>,
+        /// Whether `content-fade` applies (otherwise the container's does).
+        #[property(get, set = Self::set_content_fade_set, explicit_notify)]
+        pub(super) content_fade_set: Cell<bool>,
+        /// `AnimatedContainer::crossfade_content` asked for a crossfade, not yet begun.
+        pub(super) fade_requested: Cell<bool>,
         /// Selected in its container (see `AnimatedContainer`'s selection).
         pub(super) selected: Cell<bool>,
         /// Filtered out by the container's filter function.
@@ -196,6 +206,9 @@ mod imp {
                 scale_fit_set: Cell::new(false),
                 move_as_picture: Cell::new(false),
                 move_as_picture_set: Cell::new(false),
+                content_fade: Cell::new(crate::content_fade::ContentFade::None),
+                content_fade_set: Cell::new(false),
+                fade_requested: Cell::new(false),
                 selected: Cell::new(false),
                 filtered: Cell::new(false),
                 layout_hidden: Cell::new(false),
@@ -419,6 +432,22 @@ mod imp {
             }
         }
 
+        fn set_content_fade(&self, fade: crate::content_fade::ContentFade) {
+            let changed = self.content_fade.replace(fade) != fade;
+            self.set_content_fade_set(true);
+            if changed {
+                self.motion_changed();
+                self.obj().notify_content_fade();
+            }
+        }
+
+        fn set_content_fade_set(&self, value: bool) {
+            if self.content_fade_set.replace(value) != value {
+                self.motion_changed();
+                self.obj().notify_content_fade_set();
+            }
+        }
+
         fn set_selectable(&self, selectable: bool) {
             if self.selectable.replace(selectable) == selectable {
                 return;
@@ -499,7 +528,9 @@ glib::wrapper! {
     /// container's filter or sort function looks at changed. How it moves can differ from
     /// its siblings: `size-mode`, `scale-fit` and `move-as-picture` override the
     /// container's for this child (a long document among small cards scales instead of
-    /// re-wrapping, see [`SizeMode::Scale`](crate::SizeMode::Scale)). CSS node:
+    /// re-wrapping, see [`SizeMode::Scale`](crate::SizeMode::Scale)), and so does
+    /// `content-fade` (a card that changes its look as it resizes, see
+    /// [`ContentFade`](crate::ContentFade)). CSS node:
     /// `animatedcontaineritem`.
     pub struct AnimatedContainerItem(ObjectSubclass<imp::AnimatedContainerItem>)
         @extends gtk::Widget,
@@ -529,6 +560,18 @@ impl AnimatedContainerItem {
     pub(crate) fn move_as_picture_or(&self, container: bool) -> bool {
         let imp = self.imp();
         if imp.move_as_picture_set.get() { imp.move_as_picture.get() } else { container }
+    }
+
+    /// How its content crossfades: its own `content-fade` if set, otherwise `container`'s.
+    pub(crate) fn content_fade_or(&self, container: crate::content_fade::ContentFade) -> crate::content_fade::ContentFade {
+        let imp = self.imp();
+        if imp.content_fade_set.get() { imp.content_fade.get() } else { container }
+    }
+
+    /// Only the container calls this: ask for a crossfade of its content (`true`), or
+    /// take the request (whether there was one).
+    pub(crate) fn request_content_fade(&self, on: bool) -> bool {
+        self.imp().fade_requested.replace(on)
     }
 
     /// An item holding `child` (spans 1 × 1, not featured). Add it to an

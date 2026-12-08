@@ -62,3 +62,7 @@ harness = false
 [[test]]
 name = "list_moves"
 harness = false
+
+[[test]]
+name = "content_fade"
+harness = false

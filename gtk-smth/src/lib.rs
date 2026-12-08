@@ -176,7 +176,7 @@
 //! `SmthTabGroup`, `SmthFastLabel`, `SmthTransitionLayer`,
 //! `SmthSharedElement`, `SmthSharedTransition`,
 //! `SmthListAnimator`, `SmthListAnimatorModel`, the boxed `SmthContainerTransform`, and the
-//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthSharedResize`, `SmthSharedPicture`,
+//! enums and flags `SmthAnimatedContainerSizeMode`, `SmthScaleFit`, `SmthContentFade`, `SmthSharedResize`, `SmthSharedPicture`,
 //! `SmthSharedMode`, `SmthSharedEffects`, `SmthFadeMode`, `SmthFitMode`, `SmthTileLayoutKind`,
 //! `SmthLayoutFeatures`, `SmthTabStripShortcuts`, `SmthEasingPreset`. Call [`init`] (or each type's `static_type()`) before building
 //! a `.ui` file that names them. Every setting of a shared element is a property (a list
@@ -204,6 +204,7 @@ mod animated_container_item;
 mod bounds_a11y;
 mod channel;
 mod container_transform;
+mod content_fade;
 mod departure;
 mod drag_return;
 mod driver;
@@ -235,6 +236,7 @@ mod window;
 pub use animated_container::{AnimatedContainer, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
 pub use container_transform::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, SharedEffects, SharedMode};
+pub use content_fade::ContentFade;
 pub use departure::Departure;
 pub use drag_return::DragReturn;
 pub use fast_label::FastLabel;
@@ -292,6 +294,7 @@ pub fn init() {
     FitMode::static_type();
     ContainerTransform::static_type();
     SizeMode::static_type();
+    ContentFade::static_type();
     ScaleFit::static_type();
     TileLayoutKind::static_type();
     LayoutFeatures::static_type();
