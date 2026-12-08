@@ -515,6 +515,11 @@ fn groups() {
     assert!(s.tab("1").is_hidden_by_layout() && s.tab("2").is_hidden_by_layout());
     assert_eq!(s.container.selected_children(), [s.tab("0")], "the next shown tab");
     assert!(s.container.n_fading() >= 2, "both narrow away as pictures");
+    // The layout pass that follows sees them hidden: still one picture each.
+    iterate(30);
+    for tab in ["1", "2"] {
+        assert!(s.container.fading_of(&s.tab(tab)).len() <= 1, "one picture of tab {tab}");
+    }
     s.settle();
     assert!(s.container.final_rects()[1].is_none(), "no space");
     // Tab 3 moved left past the collapsed group lands before its header.

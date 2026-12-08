@@ -13,10 +13,12 @@
 //! - is focusable, so keyboard focus can rest on the item as a whole (to move it with the
 //!   container's reorder shortcuts, or to activate it with Enter or Space, which emits
 //!   `AnimatedContainer::child-activated`); Tab then continues into the child's widgets;
-//! - takes the child's visibility: a hidden child takes no space in the layout, and
-//!   neither does an item the container's filter function filters out (like
-//!   `GtkFlowBoxChild`, whose `child-visible` the filter sets; here a separate flag, so
-//!   the app's own `visible` and the filter don't overwrite each other);
+//! - takes the child's visibility: a hidden child takes no space in the layout (where
+//!   `GtkFlowBox` keeps an empty cell for a hidden child, the item hides with it; its
+//!   picture fades out, see `AnimatedContainer:animate-hiding`), and neither does an item
+//!   the container's filter function filters out (like `GtkFlowBoxChild`, whose
+//!   `child-visible` the filter sets; here a separate flag, so the app's own `visible`
+//!   and the filter don't overwrite each other);
 //! - carries the selection: `is_selected()`, the `:selected` CSS state and the accessible
 //!   `selected` state, set by the container (see `AnimatedContainer`'s selection), like
 //!   `GtkFlowBoxChild`;
@@ -174,6 +176,9 @@ mod imp {
         /// The role the container's layout gives it.
         pub(super) role: Cell<gtk::AccessibleRole>,
         pub(super) visible_handler: RefCell<Option<glib::SignalHandlerId>>,
+        /// How often GTK drew it anew (its render node is kept until something in it
+        /// changes): the container keeps its last drawing for a picture when it hides.
+        pub(super) redraws: Cell<u64>,
     }
 
     impl Default for AnimatedContainerItem {
@@ -198,6 +203,7 @@ mod imp {
                 features: Cell::new(crate::layout_manager::LayoutFeatures::all()),
                 role: Cell::new(gtk::AccessibleRole::ListItem),
                 visible_handler: RefCell::default(),
+                redraws: Cell::new(0),
             }
         }
     }
@@ -269,7 +275,12 @@ mod imp {
         }
     }
 
-    impl WidgetImpl for AnimatedContainerItem {}
+    impl WidgetImpl for AnimatedContainerItem {
+        fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            self.redraws.set(self.redraws.get() + 1);
+            self.parent_snapshot(snapshot);
+        }
+    }
 
     impl AccessibleImpl for AnimatedContainerItem {
         fn at_context(&self) -> Option<gtk::ATContext> {
@@ -657,6 +668,11 @@ impl AnimatedContainerItem {
         if self.imp().drop_stand_in.replace(on) != on {
             self.imp().update_child_visible();
         }
+    }
+
+    /// How often GTK drew it anew (not when it reused its drawing).
+    pub(crate) fn redraws(&self) -> u64 {
+        self.imp().redraws.get()
     }
 
     /// Takes space in the layout: visible, and so is its child.

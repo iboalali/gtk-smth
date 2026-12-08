@@ -44,6 +44,16 @@
 //! while the others close the gap. If the same widget is added back before it is gone, it
 //! continues from where the ghost is, with the ghost's speed.
 //!
+//! Hiding (`animate-hiding`, on by default): a child the app hides (its `visible`, or the
+//! item's) leaves the layout, keyboard navigation and the accessibility tree at once, as in
+//! any stock container, and focus in it moves to the next shown child as in `GtkFlowBox`.
+//! GTK unmaps it at once, so there is nothing left to draw; the container keeps each
+//! child's last drawing (recorded again only when GTK drew the child anew, which costs
+//! next to nothing while it doesn't change) and makes the same ghost from it, from where
+//! the child was drawn and with its motion. Shown again while the ghost fades, it carries
+//! on from the ghost; otherwise it grows in like a new child. A child never drawn leaves
+//! nothing. The filter and the layout's `hides_child` animate the same way.
+//!
 //! Reduced motion (`motion::level` is `Reduced`): nothing moves. A child that changes place,
 //! size or transform leaves a ghost where it was (fading out, not shrinking) and fades in at
 //! its new place, already laid out there; new children fade in, removed and filtered-out
@@ -363,6 +373,18 @@ struct Slot {
     /// `TransitionLayer`, if there is one) until it settles, clipped to the box from where
     /// it left to the visible part of this container (container coordinates).
     flying: Option<Rect>,
+    /// Its drawing as last drawn here (`animate-hiding`): GTK unmaps a child the moment
+    /// it hides, so the picture that fades out is made from this.
+    drawing: RefCell<Option<Drawing>>,
+}
+
+/// A child's own drawing (its coordinates) as the container last drew it.
+struct Drawing {
+    node: gsk::RenderNode,
+    /// The item's allocated size then.
+    size: (f64, f64),
+    /// The item's `redraws` then: while it is the same, so is the drawing.
+    redraws: u64,
 }
 
 /// With software rendering, a moving child is drawn from an image of its drawing while
@@ -433,6 +455,7 @@ impl Slot {
             size_steady: true,
             arrival: None,
             flying: None,
+            drawing: RefCell::new(None),
         }
     }
 
@@ -823,6 +846,23 @@ fn own_drawing(drawn: &gsk::RenderNode, t: &gsk::Transform) -> Option<gsk::Rende
     drawn.downcast_ref::<gsk::TransformNode>().map(|n| n.child())
 }
 
+/// A texture of `node` (a widget's own drawing, in its coordinates) over its `w` × `h`
+/// box, rendered with `widget`'s window's renderer at the surface scale times `zoom`.
+fn node_texture(node: &gsk::RenderNode, w: f64, h: f64, zoom: f64, widget: &gtk::Widget) -> Option<gdk::Paintable> {
+    if w < 1.0 || h < 1.0 {
+        return None;
+    }
+    let native = widget.native()?;
+    let renderer = native.renderer()?;
+    let scale = (native.surface().map_or(1.0, |s| s.scale()) * zoom) as f32;
+    let snapshot = gtk::Snapshot::new();
+    snapshot.scale(scale, scale);
+    snapshot.append_node(node);
+    let node = snapshot.to_node()?;
+    let bounds = graphene::Rect::new(0.0, 0.0, (w as f32 * scale).ceil(), (h as f32 * scale).ceil());
+    Some(renderer.render_texture(node, Some(&bounds)).upcast())
+}
+
 fn fade(shown: f64) -> (f64, f64) {
     let p = (shown / SHOWN).clamp(0.0, 1.0);
     (p, EXIT_SCALE + (1.0 - EXIT_SCALE) * p)
@@ -899,6 +939,14 @@ mod imp {
         /// app asked for that move.
         #[property(get, set = Self::set_accept_arrivals, default = true, explicit_notify)]
         pub(super) accept_arrivals: Cell<bool>,
+        /// A child the app hides (its `visible`, or the item's) fades and shrinks away
+        /// where it was, like a removed one, while the others close the gap; shown again,
+        /// it grows in (turning around if its picture is still fading). On by default.
+        /// GTK unmaps a hidden child at once, so the container keeps each child's last
+        /// drawing for the picture; off, it keeps none and a hidden child is gone at once.
+        /// The filter and the layout's own hiding (`hides_child`) always animate.
+        #[property(get, set = Self::set_animate_hiding, default = true, explicit_notify)]
+        pub(super) animate_hiding: Cell<bool>,
         /// Damping ratio of the spring for changes from now on (springs already running
         /// keep theirs), as in `AdwSpringParams`. At least 0.01: a spring without damping
         /// never settles.
@@ -1058,6 +1106,7 @@ mod imp {
                 scale_yalign: Cell::new(0.0),
                 move_as_picture: Cell::new(false),
                 accept_arrivals: Cell::new(true),
+                animate_hiding: Cell::new(true),
                 spring_damping_ratio: Cell::new(0.75),
                 spring_mass: Cell::new(1.0),
                 spring_stiffness: Cell::new(300.0),
@@ -1491,7 +1540,22 @@ mod imp {
         }
 
         /// Focus coming in from outside lands on the selected child, like in `GtkFlowBox`.
+        /// From a focused child that has just hidden (GTK's window moves the focus on with
+        /// Tab), it goes to the next shown child after it (the one before it backwards),
+        /// as `gtk_flow_box_focus` does from its focus child; none there, it leaves.
         fn focus(&self, direction: gtk::DirectionType) -> bool {
+            if let Some(hidden) = self.obj().focus_child().and_downcast::<AnimatedContainerItem>().filter(|i| !i.is_laid_out())
+                && let Some(index) = self.index_of(hidden.upcast_ref())
+            {
+                use gtk::DirectionType::{Left, TabBackward, Up};
+                let back = matches!(direction, TabBackward | Left | Up);
+                let next = {
+                    let slots = self.slots.borrow();
+                    let can = |s: &&Slot| s.item.is_laid_out() && s.item.is_sensitive() && !s.placeholder;
+                    if back { slots[..index].iter().rev().find(can) } else { slots[index + 1..].iter().find(can) }.map(|s| s.item.clone())
+                };
+                return next.is_some_and(|n| n.child_focus(direction) || n.grab_focus());
+            }
             if self.obj().focus_child().is_none() {
                 let anchor = self.anchor.borrow().clone();
                 if let Some(anchor) = anchor.filter(|a| a.is_selected() && a.is_laid_out() && a.is_sensitive()) {
@@ -1869,6 +1933,19 @@ mod imp {
             }
         }
 
+        fn set_animate_hiding(&self, value: bool) {
+            if self.animate_hiding.replace(value) != value {
+                if !value {
+                    for slot in self.slots.borrow().iter() {
+                        slot.drawing.take();
+                    }
+                }
+                // Drawn again, so the drawings are there from the next frame on.
+                self.obj().queue_draw();
+                self.obj().notify_animate_hiding();
+            }
+        }
+
         fn set_spring_damping_ratio(&self, value: f64) {
             self.set_layout_motion(false);
             if self.spring_damping_ratio.replace(value) != value {
@@ -2176,27 +2253,7 @@ mod imp {
                 band.preview.retain(|i| i != &item);
             }
             item.unset_state_flags(gtk::StateFlags::ACTIVE);
-            // The child being dragged to a new place goes: the drag ends with it (no
-            // autoscroll under the pointer for it any more).
-            if self.reorder_drag.borrow().as_ref().is_some_and(|d| d.item == item) {
-                let drag = self.reorder_drag.take();
-                self.stop_autoscroll();
-                item.remove_css_class("dragging");
-                // The rest of its run settles where it is.
-                for other in drag.into_iter().flat_map(|d| d.run) {
-                    if other != item {
-                        other.remove_css_class("dragging");
-                        self.unpin_run_member(&other);
-                    }
-                }
-            } else if let Some(drag) = self.reorder_drag.borrow_mut().as_mut()
-                && drag.run.contains(&item)
-            {
-                // One of a run goes: the others move on without it.
-                drag.run.retain(|i| i != &item);
-                drag.origin.retain(|i| i != &item);
-                item.remove_css_class("dragging");
-            }
+            self.leave_drag(&item);
 
             // Keep drawing a picture of it while it fades away where it is now; if another
             // container takes it (or its model item) in this main loop turn, it flies from
@@ -2210,6 +2267,11 @@ mod imp {
             // transparent and closes), so nothing is left behind.
             if self.dragged_out.borrow().as_ref() != Some(&item) && !self.dragged_out_run.borrow().contains(&item) {
                 self.fade_out(&slot);
+                // Hidden by the app and removed before a layout pass saw it hide: the
+                // picture it would have left.
+                if slot.placed && !item.is_laid_out() && !item.is_filtered_out() && !item.is_hidden_by_layout() {
+                    self.fade_out_hidden(&slot);
+                }
             }
 
             // Focus was in the removed item: keyboard users stay where they were, on
@@ -2250,6 +2312,29 @@ mod imp {
             self.content_changed();
         }
 
+        /// `item` goes (removed or hidden): if it is being dragged to a new place, the drag
+        /// ends with it (no autoscroll under the pointer for it any more) and the rest of
+        /// its run settles where it is; one of a run goes, the others move on without it.
+        fn leave_drag(&self, item: &AnimatedContainerItem) {
+            if self.reorder_drag.borrow().as_ref().is_some_and(|d| &d.item == item) {
+                let drag = self.reorder_drag.take();
+                self.stop_autoscroll();
+                item.remove_css_class("dragging");
+                for other in drag.into_iter().flat_map(|d| d.run) {
+                    if &other != item {
+                        other.remove_css_class("dragging");
+                        self.unpin_run_member(&other);
+                    }
+                }
+            } else if let Some(drag) = self.reorder_drag.borrow_mut().as_mut()
+                && drag.run.contains(item)
+            {
+                drag.run.retain(|i| i != item);
+                drag.origin.retain(|i| i != item);
+                item.remove_css_class("dragging");
+            }
+        }
+
         /// Focus the first shown item from `index` on (or the last before it): where
         /// keyboard users were, after the item there went away.
         fn focus_near(&self, index: usize) {
@@ -2282,6 +2367,32 @@ mod imp {
             let picture = gtk::WidgetPaintable::new(Some(item)).current_image();
             let scale = slot.current_tf.scale_x.abs().max(slot.current_tf.scale_y.abs()).max(1.0);
             let image = crate::list_animator::to_texture(&picture, w, h, scale, item.upcast_ref()).unwrap_or(picture);
+            self.fade_out_picture(slot, image, (w, h));
+        }
+
+        /// A child the app hid (`animate-hiding`): a picture of it, made from its last
+        /// drawing, shrinks and fades out where it was drawn, like a removed child's. GTK
+        /// has unmapped it already (it left focus, keyboard navigation and the
+        /// accessibility tree at once, as in any stock container): only the picture is
+        /// left. Nothing when it was never drawn, is out of sight, or animations are off.
+        fn fade_out_hidden(&self, slot: &Slot) {
+            let obj = self.obj();
+            if !self.animate_hiding.get() || slot.placeholder || !slot.placed || self.level() == MotionLevel::Off || !obj.is_mapped() {
+                return;
+            }
+            if !slot.drawn_bounds().intersects(&self.visible_rect()) {
+                return;
+            }
+            let Some((node, (w, h))) = slot.drawing.borrow().as_ref().map(|d| (d.node.clone(), d.size)) else { return };
+            let scale = slot.current_tf.scale_x.abs().max(slot.current_tf.scale_y.abs()).max(1.0);
+            let Some(image) = node_texture(&node, w, h, scale, obj.upcast_ref()) else { return };
+            self.fade_out_picture(slot, image, (w, h));
+        }
+
+        /// Draw `image` (the child's picture at its allocated size `w` × `h`) where `slot`
+        /// is drawn now, shrinking and fading out (or narrowing to the layout's exit box).
+        fn fade_out_picture(&self, slot: &Slot, image: gdk::Paintable, (w, h): (f64, f64)) {
+            let level = self.level();
             let now = self.now();
             let mut shown = slot.shown.clone();
             // The layout may say where the picture goes (clipped to a box animating there,
@@ -2400,7 +2511,9 @@ mod imp {
         /// Take the fading picture of `widget`, if there is one (it comes back).
         fn take_ghost(&self, widget: &gtk::Widget) -> Option<Ghost> {
             let mut ghosts = self.ghosts.borrow_mut();
-            let found = ghosts.iter().position(|g| g.widget.upgrade().as_ref() == Some(widget));
+            // The latest: at reduced motion a child that changed place may have left an
+            // older one where it was.
+            let found = ghosts.iter().rposition(|g| g.widget.upgrade().as_ref() == Some(widget));
             found.map(|n| ghosts.remove(n))
         }
 
@@ -2613,9 +2726,32 @@ mod imp {
                 && let Some(origin) = self.software.get()
                 && self.draw_cached(slot, origin, snapshot)
             {
+                self.keep_drawing(slot);
                 return;
             }
             obj.snapshot_child(&slot.item, snapshot);
+            self.keep_drawing(slot);
+        }
+
+        /// Keep the child's drawing as it was just drawn (`animate-hiding`), for the
+        /// picture that fades out if it hides: once hidden, GTK has unmapped it and there
+        /// is nothing to draw. GTK reuses a widget's drawing until something in it
+        /// changes, so this only records again when the item was drawn anew (a second
+        /// `snapshot_child` then costs next to nothing: the drawing is fresh).
+        fn keep_drawing(&self, slot: &Slot) {
+            if !self.animate_hiding.get() {
+                return;
+            }
+            let redraws = slot.item.redraws();
+            if slot.drawing.borrow().as_ref().is_some_and(|d| d.redraws == redraws) {
+                return;
+            }
+            let Some(t) = &slot.alloc_transform else { return };
+            let own = gtk::Snapshot::new();
+            self.obj().snapshot_child(&slot.item, &own);
+            let node = own.to_node().and_then(|drawn| own_drawing(&drawn, t));
+            let size = (slot.item.width() as f64, slot.item.height() as f64);
+            slot.drawing.replace(node.map(|node| Drawing { node, size, redraws: slot.item.redraws() }));
         }
 
         /// With software rendering (and the cache on), the container's origin on the surface
@@ -3070,6 +3206,10 @@ mod imp {
             let obj = self.obj();
             let mapped = obj.is_mapped();
             let mut landed = false;
+            // Dragged children that hid: their drag ends (after this pass).
+            let mut hidden_dragged = Vec::new();
+            let dragging: Vec<AnimatedContainerItem> =
+                self.reorder_drag.borrow().as_ref().map(|d| std::iter::once(d.item.clone()).chain(d.run.iter().cloned()).collect()).unwrap_or_default();
             let mut slots = self.slots.borrow_mut();
 
             // A run follows its dragged child: each of the others is drawn at that child's
@@ -3103,7 +3243,16 @@ mod imp {
 
             for (index, (slot, target)) in slots.iter_mut().zip(targets).enumerate() {
                 let Some(mut placement) = target else {
-                    // Hidden: takes no space. Shown again later, it grows in like a new child.
+                    // Hidden: takes no space. Hidden by the app since the last pass, a
+                    // picture of it fades out where it was (the filter and the layout's
+                    // hiding made theirs when they hid it). Shown again later, it grows in
+                    // like a new child, or turns around from its picture.
+                    if slot.placed && !slot.item.is_filtered_out() && !slot.item.is_hidden_by_layout() {
+                        self.fade_out_hidden(slot);
+                    }
+                    if slot.placed && (dragging.contains(&slot.item) || slot.pinned.is_some()) {
+                        hidden_dragged.push(slot.item.clone());
+                    }
                     slot.placed = false;
                     continue;
                 };
@@ -3177,6 +3326,16 @@ mod imp {
                             started = true;
                         }
                     }
+                }
+                // Shown again while the picture it left when it hid still fades out: carry
+                // on from there, with its speed.
+                if !arrived
+                    && !slot.placed
+                    && level != MotionLevel::Off
+                    && let Some(ghost) = self.take_ghost(&slot.widget)
+                {
+                    self.adopt_ghost(slot, ghost);
+                    started = true;
                 }
                 if arrived {
                 } else if !slot.placed {
@@ -3331,6 +3490,24 @@ mod imp {
             }
             let any_sticky = slots.iter().any(|s| s.placed && s.sticky.is_some());
             drop(slots);
+            if !hidden_dragged.is_empty() {
+                // Not during allocation: it lays out again.
+                glib::idle_add_local_full(
+                    glib::Priority::HIGH_IDLE,
+                    glib::clone!(#[weak(rename_to = obj)] self.obj(), #[upgrade_or] glib::ControlFlow::Break, move || {
+                        for item in hidden_dragged.iter().filter(|i| !i.is_laid_out()) {
+                            let imp = obj.imp();
+                            imp.leave_drag(item);
+                            // Still a child: back in its slot when it shows again.
+                            imp.unpin_run_member(item);
+                            if let Some(slot) = imp.slots.borrow_mut().iter_mut().find(|s| &s.item == item) {
+                                slot.lifted = false;
+                            }
+                        }
+                        glib::ControlFlow::Break
+                    }),
+                );
+            }
             // Children partly under a sticky child that covers can't be reached by the
             // pointer there: GTK picks children in child order, not drawing order, so it would
             // find them before the sticky child on top. Clicks on what shows of them reach
@@ -6106,6 +6283,21 @@ impl AnimatedContainer {
     pub fn shown_fraction(&self, widget: &impl IsA<gtk::Widget>) -> Option<f64> {
         let widget = widget.as_ref();
         self.imp().slots.borrow().iter().find(|s| s.matches(widget)).map(|s| fade(s.current_shown).0)
+    }
+
+    /// Each picture of `widget` fading out (removed, filtered out or hidden): where it is
+    /// drawn (before the shrink) and how visible (0 to 1), for scripted checks.
+    #[doc(hidden)]
+    pub fn fading_of(&self, widget: &impl IsA<gtk::Widget>) -> Vec<(Rect, f64)> {
+        let widget = widget.as_ref();
+        let item = self.item_for(widget).map(|i| i.upcast::<gtk::Widget>());
+        self.imp()
+            .ghosts
+            .borrow()
+            .iter()
+            .filter(|g| g.widget.upgrade().is_some_and(|w| &w == widget || Some(&w) == item.as_ref()))
+            .map(|g| (g.current, fade(g.current_shown).0 * g.opacity))
+            .collect()
     }
 
     /// Children being drawn as they fade out after removal.

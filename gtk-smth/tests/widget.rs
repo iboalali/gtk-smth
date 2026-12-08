@@ -680,6 +680,9 @@ fn filter_and_sort() {
     layout.set_filter_func(move |item| !h.borrow().contains(&label_of(item).as_str()));
     assert_eq!(shown(&layout), ["a", "c", "e"]);
     assert_eq!(layout.n_fading(), if animations { 3 } else { 0 });
+    // The layout pass that follows sees them hidden: still one picture each.
+    painted(&layout);
+    assert_eq!(layout.n_fading(), if animations { 3 } else { 0 }, "no second picture");
     assert!(layout.measure(gtk::Orientation::Vertical, 300).0 < h_all, "one row fewer");
     // As in GtkFlowBox, a filtered-out child keeps its selection...
     assert!(label("b").is_selected());
@@ -1984,6 +1987,284 @@ fn damping_ratios_are_positive() {
     }
 }
 
+/// How opaque the container is drawn at a point (container coordinates), from a picture of
+/// it.
+fn alpha_at(container: &AnimatedContainer, x: f64, y: f64) -> f64 {
+    let paintable = gtk::WidgetPaintable::new(Some(container));
+    let (w, h) = (paintable.intrinsic_width(), paintable.intrinsic_height());
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, w as f64, h as f64);
+    let Some(node) = snapshot.to_node() else { return 0.0 };
+    let renderer = container.native().and_then(|n| n.renderer()).expect("a renderer");
+    let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)));
+    let bounds = container.compute_bounds(container).unwrap();
+    let (px, py) = ((x - bounds.x() as f64) as usize, (y - bounds.y() as f64) as usize);
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = downloader.download_bytes();
+    bytes[py * stride + px * 4 + 3] as f64 / 255.0
+}
+
+/// Run until the window has painted another frame (without asking for one more after it,
+/// so the container's drawing is there to read).
+fn painted(widget: &impl IsA<gtk::Widget>) {
+    let clock = widget.frame_clock().expect("realized");
+    let done = Rc::new(Cell::new(false));
+    let d = done.clone();
+    let handler = clock.connect_after_paint(move |_| d.set(true));
+    widget.as_ref().queue_draw();
+    wait_for("a painted frame", || done.get());
+    clock.disconnect(handler);
+}
+
+/// A window with `n` solid 60×40 children (focusable buttons) in 3 columns, settled.
+fn solid_window(n: usize) -> (gtk::Window, AnimatedContainer, Vec<gtk::Widget>) {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string("animatedcontainer.solid > animatedcontaineritem { background: rgb(200, 0, 0); }");
+    gtk::style_context_add_provider_for_display(&gdk::Display::default().unwrap(), &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let layout = AnimatedContainer::new();
+    layout.add_css_class("solid");
+    tiles(&layout).set_columns(3);
+    let children: Vec<gtk::Widget> =
+        (0..n).map(|k| gtk::Button::builder().label(k.to_string()).css_classes(["solid"]).width_request(60).height_request(40).build().upcast()).collect();
+    for c in &children {
+        layout.append(c, span(1, 1));
+    }
+    let window = gtk::Window::builder().child(&layout).default_width(500).build();
+    window.present();
+    wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
+    painted(&layout);
+    painted(&layout);
+    (window, layout, children)
+}
+
+/// The middle of a child's box as laid out now.
+fn middle_of(layout: &AnimatedContainer, child: &gtk::Widget) -> (f64, f64) {
+    let r = layout.drawn_placement(child).expect("placed").rect;
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn hiding_fades_out_and_turns_around() {
+    let animations = gtk::Settings::default().unwrap().is_gtk_enable_animations();
+    let (window, layout, children) = solid_window(7);
+    assert!(layout.animate_hiding(), "on by default");
+    let settle = || wait_for("settling", || !layout.is_animating() && layout.n_fading() == 0);
+
+    // The last child hides: GTK unmaps it at once (out of the layout, focus, keyboard
+    // navigation and the accessibility tree), but its picture fades out where it was.
+    let last = children[6].clone();
+    let (x, y) = middle_of(&layout, &last);
+    let a = alpha_at(&layout, x, y);
+    assert!(a > 0.95, "drawn before: {a} at {x},{y} {:?} {:?}", layout.drawn_placement(&last).map(|p| p.rect), layout.compute_bounds(&layout));
+    let item = layout.item_for(&last).unwrap();
+    last.set_visible(false);
+    assert!(!item.is_child_visible() && !item.is_mapped(), "unmapped at once");
+    painted(&layout);
+    let fading = layout.fading_of(&last);
+    assert_eq!(fading.len(), usize::from(animations), "one picture of it: {fading:?}");
+    if animations {
+        let r = fading[0].0;
+        assert!((r.x + r.w / 2.0 - x).abs() < 1.0 && (r.y + r.h / 2.0 - y).abs() < 1.0, "where it was: {r:?}");
+        assert!(alpha_at(&layout, x, y) > 0.0, "the picture is drawn");
+    }
+    settle();
+    assert_eq!(alpha_at(&layout, x, y), 0.0, "gone after");
+    assert!(layout.fading_of(&last).is_empty());
+
+    // Shown again: grows in like a new child.
+    last.set_visible(true);
+    painted(&layout);
+    assert!(layout.fading_of(&last).is_empty());
+    settle();
+
+    // Shown again while the picture fades: it turns around from there, no jump.
+    if animations {
+        layout.set_time_scale(0.25);
+        last.set_visible(false);
+        wait_for("half way out", || layout.fading_of(&last).first().is_some_and(|f| f.1 < 0.7));
+        let before = layout.fading_of(&last)[0].1;
+        last.set_visible(true);
+        painted(&layout);
+        assert!(layout.fading_of(&last).is_empty(), "the picture became the child again");
+        let now = layout.shown_fraction(&last).unwrap();
+        assert!(now < 0.95 && (now - before).abs() < 0.2, "carries on from the picture: {before} → {now}");
+        layout.set_time_scale(1.0);
+        settle();
+        assert_eq!(layout.shown_fraction(&last), Some(1.0));
+    }
+
+    // Hidden mid-flight: the picture starts where the child is drawn and moves on.
+    if animations {
+        layout.set_time_scale(0.25);
+        let first = children[0].clone();
+        layout.move_to(&first, 5);
+        wait_for("moving", || layout.drawn_placement(&first).is_some_and(|p| p.rect != layout.final_rects()[5].unwrap()));
+        painted(&layout);
+    painted(&layout);
+        let drawn = layout.drawn_placement(&first).unwrap().rect;
+        first.set_visible(false);
+        painted(&layout);
+        let fading = layout.fading_of(&first);
+        assert_eq!(fading.len(), 1);
+        let r = fading[0].0;
+        assert!((r.x - drawn.x).abs() < 40.0 && (r.y - drawn.y).abs() < 40.0, "from where it was drawn: {drawn:?} → {r:?}");
+        layout.set_time_scale(1.0);
+        settle();
+        first.set_visible(true);
+        layout.move_to(&first, 0);
+        settle();
+    }
+
+    // Many at once: a picture of each.
+    for c in &children[1..4] {
+        c.set_visible(false);
+    }
+    painted(&layout);
+    let n: usize = children[1..4].iter().map(|c| layout.fading_of(c).len()).sum();
+    assert_eq!(n, if animations { 3 } else { 0 });
+    settle();
+    for c in &children[1..4] {
+        c.set_visible(true);
+    }
+    settle();
+
+    // Hidden and removed in the same turn: the picture it left fades out.
+    let gone = children[5].clone();
+    gone.set_visible(false);
+    layout.remove(&gone);
+    assert_eq!(layout.fading_of(&gone).len(), usize::from(animations), "hidden, then removed");
+    settle();
+    gone.set_visible(true);
+    layout.append(&gone, span(1, 1));
+    settle();
+
+    // The item itself hidden (an app that adds `AnimatedContainerItem`s): the same.
+    let own = layout.item_for(&children[4]).unwrap();
+    own.set_visible(false);
+    painted(&layout);
+    assert_eq!(layout.fading_of(&children[4]).len(), usize::from(animations), "the item hidden");
+    settle();
+    own.set_visible(true);
+    settle();
+
+    // Never drawn: nothing to fade.
+    let new = gtk::Button::builder().label("new").css_classes(["solid"]).width_request(60).height_request(40).build();
+    layout.append(&new, span(1, 1));
+    new.set_visible(false);
+    painted(&layout);
+    assert!(layout.fading_of(&new).is_empty(), "never drawn, no picture");
+    settle();
+
+    // The opt-out: gone at once.
+    layout.set_animate_hiding(false);
+    painted(&layout);
+    children[2].set_visible(false);
+    painted(&layout);
+    assert!(layout.fading_of(&children[2]).is_empty(), "animate-hiding off");
+    children[2].set_visible(true);
+    layout.set_animate_hiding(true);
+    settle();
+
+    // Hidden while it is dragged to a new place: the drag ends with it, as on removal; its
+    // picture fades where it was held, and shown again it goes back to its slot.
+    layout.set_reorderable(true);
+    let held = children[1].clone();
+    let (x, y) = middle_of(&layout, &held);
+    assert!(layout.script_drag_begin((x, y)));
+    layout.script_drag_to((x + 20.0, y + 20.0));
+    layout.script_drag_to((x + 60.0, y + 30.0));
+    painted(&layout);
+    let item = layout.dragged_child().expect("dragging");
+    held.set_visible(false);
+    painted(&layout);
+    iterate(30);
+    assert!(layout.dragged_child().is_none(), "the drag ended with it");
+    assert!(!item.has_css_class("dragging"));
+    assert_eq!(layout.fading_of(&held).len(), usize::from(animations));
+    layout.script_drag_to((x + 90.0, y + 40.0));
+    layout.script_drag_end(true);
+    settle();
+    held.set_visible(true);
+    painted(&layout);
+    settle();
+    let index = layout.layout_children().iter().position(|c| c == &held).unwrap();
+    assert_eq!(layout.drawn_placement(&held).map(|p| p.rect), layout.final_rects()[index], "back in its slot");
+    window.destroy();
+}
+
+/// Focus in a child that hides moves where it would in a `GtkFlowBox` whose cell hides
+/// (GTK's window moves it; hiding only the content leaves `GtkFlowBox` an empty cell,
+/// while here the item follows its child), and keyboard navigation skips the hidden child
+/// at once.
+fn hidden_focus_like_flowbox() {
+    let (window, layout, children) = solid_window(6);
+    let flow = gtk::FlowBox::builder().min_children_per_line(3).max_children_per_line(3).build();
+    let stock: Vec<gtk::Widget> = (0..6).map(|k| gtk::Button::with_label(&k.to_string()).upcast()).collect();
+    for c in &stock {
+        flow.append(c);
+    }
+    let stock_window = gtk::Window::builder().child(&flow).default_width(500).build();
+    stock_window.present();
+    wait_for("allocation", || flow.width() > 0);
+    let index = |w: Option<gtk::Widget>, of: &[gtk::Widget]| w.and_then(|w| of.iter().position(|c| &w == c || w.is_ancestor(c) || c.is_ancestor(&w)));
+    children[2].grab_focus();
+    stock[2].grab_focus();
+    children[2].set_visible(false);
+    stock[2].parent().unwrap().set_visible(false);
+    iterate(100);
+    let ours = gtk::prelude::GtkWindowExt::focus(&window);
+    let theirs = gtk::prelude::GtkWindowExt::focus(&stock_window);
+    assert_eq!(index(ours.clone(), &children), index(theirs.clone(), &stock), "focus moved as in GtkFlowBox: {ours:?} / {theirs:?}");
+    // The cursor skips it.
+    layout.item_for(&children[1]).unwrap().grab_focus();
+    assert!(move_cursor(&layout, gtk::MovementStep::VisualPositions, 1, false, false));
+    let focus = gtk::prelude::GtkWindowExt::focus(&window);
+    assert_eq!(index(focus, &children), Some(3), "keyboard navigation skips the hidden child");
+    stock_window.destroy();
+    window.destroy();
+}
+
+/// At reduced motion a hidden child's picture only fades (where it was, no shrinking, as a
+/// removed one's); with animations off it is gone at once.
+fn hiding_at_reduced_motion_and_off() {
+    let settings = gtk::Settings::default().unwrap();
+    if !settings.is_gtk_enable_animations() {
+        return;
+    }
+    let (window, layout, children) = solid_window(4);
+    let settle = || wait_for("settling", || !layout.is_animating() && layout.n_fading() == 0);
+    if let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") {
+        let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+        let before = settings.property_value("gtk-interface-reduced-motion");
+        settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+        iterate(100);
+        settle();
+        let last = children[3].clone();
+        let at = layout.drawn_placement(&last).unwrap().rect;
+        last.set_visible(false);
+        painted(&layout);
+        let fading = layout.fading_of(&last);
+        assert_eq!(fading.len(), 1, "a picture at reduced motion");
+        assert_eq!(fading[0].0, at, "where it was");
+        wait_for("fading", || layout.fading_of(&last).first().is_some_and(|f| f.1 < 0.9));
+        assert_eq!(layout.fading_of(&last)[0].0, at, "it doesn't move");
+        settle();
+        last.set_visible(true);
+        settle();
+        settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+        iterate(100);
+        settle();
+    }
+    settings.set_gtk_enable_animations(false);
+    children[3].set_visible(false);
+    painted(&layout);
+    assert!(layout.fading_of(&children[3]).is_empty(), "animations off: gone at once");
+    children[3].set_visible(true);
+    settings.set_gtk_enable_animations(true);
+    settle();
+    window.destroy();
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the widget tests");
@@ -1997,11 +2278,14 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 28] = [
+    let tests: [(&str, fn()); 31] = [
         ("measure_works_without_a_scrolled_window", measure_works_without_a_scrolled_window),
         ("builder_and_properties", builder_and_properties),
         ("keyboard_reorder", keyboard_reorder),
         ("removal_fades_out_and_can_come_back", removal_fades_out_and_can_come_back),
+        ("hiding_fades_out_and_turns_around", hiding_fades_out_and_turns_around),
+        ("hidden_focus_like_flowbox", hidden_focus_like_flowbox),
+        ("hiding_at_reduced_motion_and_off", hiding_at_reduced_motion_and_off),
         ("selection_like_flowbox", selection_like_flowbox),
         ("rubberband", rubberband),
         ("model_binding", model_binding),
@@ -2029,7 +2313,7 @@ fn main() {
     ];
     for (name, test) in tests {
         let mut complaints = gtk_complaints(test);
-        if name == "reduced_motion_crossfades" {
+        if name == "reduced_motion_crossfades" || name == "hiding_at_reduced_motion_and_off" {
             // Changing a GtkSettings property reloads the theme; a theme whose resources
             // aren't installed in a headless session (Yaru's) complains then. Not ours.
             complaints.retain(|c| !c.contains("Theme parser error"));
