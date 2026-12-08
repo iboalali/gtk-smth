@@ -681,7 +681,8 @@ fn timed_curve() {
             assert!((drawn - expected).abs() < 1.5, "at {t:.3}: {drawn:.1}, linear gives {expected:.1}");
             checked += 1;
         }
-        assert!(t <= 0.42, "still moving at {t}");
+        // (A frame after the end, late on a busy machine, is later than 0.42 s: at rest.)
+        assert!(t <= 0.42 || (drawn - base).abs() < 0.5, "still moving at {t}: {drawn:.1}, at rest {base:.1}");
     }
     assert!(checked >= 5, "{checked} frames checked");
     f.animator.set_timed(None);

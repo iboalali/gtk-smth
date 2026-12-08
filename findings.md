@@ -2045,6 +2045,11 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     than 30 % out then, so that libadwaita's jump in is seen; a late frame took the page
     past both in one step. It pushes again then (up to five times); the checks of the
     jump are the same.
+  - `list_animator::timed_curve` failed once in a full run under load: **the test**. It
+    took a sample in every turn of its wait, the last one after the animation's end,
+    and a late last frame put that one past 0.42 s ("still moving at 0.50"), with the
+    row at rest. A sample past 0.42 s now fails only if the row isn't at rest; with a
+    frame held 200 ms near the end the old check fails, the new one doesn't.
   - Left: the other tests' fixed waits (`iterate(ms)` in `widget.rs`,
     `list_animator.rs`, `tab_strip.rs` and `relm4_tabs.rs`) weren't all changed;
     `demos/testing.md` now says how new frame checks and waits are written.
