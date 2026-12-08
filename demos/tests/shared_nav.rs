@@ -35,8 +35,43 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
+/// A frame clock's last frame drawn: (counter, time).
+type LastFrame = Rc<Cell<(i64, i64)>>;
+
+thread_local! {
+    /// Each frame clock watched, with its last frame drawn.
+    static DRAWN: RefCell<Vec<(gtk::gdk::FrameClock, LastFrame)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keep the time of each frame `widget`'s frame clock draws, as its animations saw it
+/// (`frame_time()` in the frame: the clock's smoothed time. The timings' frame time is
+/// when the frame began, and `frame_time()` read after the frame, late on a busy
+/// machine, is an updated time; neither is what the animations were at).
+fn watch_frames(widget: &impl IsA<gtk::Widget>) -> LastFrame {
+    let clock = widget.frame_clock().expect("realized");
+    DRAWN.with_borrow_mut(|drawn| {
+        if let Some((_, last)) = drawn.iter().find(|(c, _)| *c == clock) {
+            return last.clone();
+        }
+        let last = Rc::new(Cell::new((-1, 0)));
+        let l = last.clone();
+        clock.connect_after_paint(move |c| l.set((c.frame_counter(), c.frame_time())));
+        drawn.push((clock, last.clone()));
+        last
+    })
+}
+
+/// The frame clock's time of the last frame drawn (µs; see [`watch_frames`]).
+fn drawn_at(widget: &impl IsA<gtk::Widget>) -> i64 {
+    let clock = widget.frame_clock().expect("realized");
+    let (counter, time) = watch_frames(widget).get();
+    assert_eq!(counter, clock.frame_counter(), "the frame's time was kept");
+    time
+}
+
 /// Run until `widget`'s frame clock has drawn `n` more frames.
 fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    watch_frames(widget);
     let clock = widget.frame_clock().expect("realized");
     let start = clock.frame_counter();
     wait_for("frames", || {
@@ -303,22 +338,31 @@ fn libadwaita_behaves_as_assumed() {
     // jumps in) and slides out from there. The follower's carry is for this jump; a
     // libadwaita that turns around from where the page is would fail here, and the
     // carry would then have nothing to do.
-    s.view.push(&s.detail);
-    let mut offsets = Vec::new();
-    let mut popped = None;
-    loop {
-        frames(&s.layer, 1);
-        if !s.sliding() {
-            break;
+    // (On a busy machine a late frame can take the page past the middle in one step:
+    // then it is pushed again, until the pop comes with the page well out.)
+    let mut tries = 0;
+    let (offsets, at) = loop {
+        tries += 1;
+        s.view.push(&s.detail);
+        let mut offsets = Vec::new();
+        let mut popped = None;
+        loop {
+            frames(&s.layer, 1);
+            if !s.sliding() {
+                break;
+            }
+            offsets.push(slide(&s.detail, &s.view));
+            if popped.is_none() && offsets.last().is_some_and(|o| *o < 0.6 * width) {
+                s.view.pop();
+                popped = Some(offsets.len());
+            }
         }
-        offsets.push(slide(&s.detail, &s.view));
-        if popped.is_none() && offsets.last().is_some_and(|o| *o < 0.6 * width) {
-            s.view.pop();
-            popped = Some(offsets.len());
+        let at = popped.expect("popped mid-push");
+        if offsets[at - 1] > 0.3 * width {
+            break (offsets, at);
         }
-    }
-    let at = popped.expect("popped mid-push");
-    assert!(offsets[at - 1] > 0.3 * width, "popped with the page well out: {offsets:?}");
+        assert!(tries < 5, "popped with the page well out, in five tries: {offsets:?}");
+    };
     assert!(offsets[at] < 0.2 * width, "the page jumps in before it slides out: {offsets:?}");
     assert!(offsets[at..].windows(2).all(|w| w[1] >= w[0]), "then out to the edge: {offsets:?}");
     assert_eq!(mapped_pages(), ["grid"]);
@@ -371,13 +415,27 @@ fn push_and_pop_follow_the_page() {
     s.window.destroy();
 }
 
+/// The headless shell's refresh interval (µs; 60 Hz).
+const REFRESH: f64 = 16_667.0;
+
+/// The largest change of `values` between two frames running, per refresh interval
+/// (`times`: each frame's frame clock time, µs). libadwaita moves its page on plain
+/// frame time and the element follows it, so after a frame that came late both are as
+/// much further on as the time that went by, which is no jump; a change in a frame that
+/// came on time counts in full.
+fn largest_step(values: &[f64], times: &[i64]) -> f64 {
+    values.windows(2).zip(times.windows(2)).map(|(v, t)| (v[1] - v[0]).abs() / ((t[1] - t[0]) as f64 / REFRESH).max(1.0)).fold(0.0, f64::max)
+}
+
 fn turned_around_it_ends_at_the_source() {
     let s = Scene::new();
     s.view.push(&s.detail);
     let popped: Cell<Option<usize>> = Cell::new(None);
     let mut widths = Vec::new();
     let mut pages = Vec::new();
+    let mut times = Vec::new();
     s.each_frame(|f, shown| {
+        times.push(drawn_at(&s.layer));
         // The progress is the page's all the way.
         assert!((f.progress - shown).abs() < 1e-9);
         if popped.get().is_none() {
@@ -396,10 +454,11 @@ fn turned_around_it_ends_at_the_source() {
     // goes on from where it was, at about its speed, and turns around.
     let range = s.hero_rect.w - s.tile_rect.w;
     assert!(pages[at] - pages[at - 1] > 0.25, "the page jumped (libadwaita finishes the push first): {pages:?}");
-    let before = widths[..at].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
-    let after = widths[at - 1..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
-    assert!(after < 1.5 * before + 0.03 * range, "no jump at the turn: steps up to {before:.1} px before, {after:.1} px after: {widths:?}");
-    assert!((widths[at] - widths[at - 1]).abs() < 1.5 * before + 0.03 * range, "the frame of the turn: {widths:?}");
+    let before = largest_step(&widths[..at], &times[..at]);
+    let after = largest_step(&widths[at - 1..], &times[at - 1..]);
+    assert!(after < 1.5 * before + 0.03 * range, "no jump at the turn: steps up to {before:.1} px before, {after:.1} px after: {widths:?} at {times:?}");
+    let turn = largest_step(&widths[at - 1..=at], &times[at - 1..=at]);
+    assert!(turn < 1.5 * before + 0.03 * range, "the frame of the turn: {widths:?} at {times:?}");
     let largest = widths.iter().cloned().fold(0.0, f64::max);
     assert!(largest < s.hero_rect.w - 5.0, "it never got to the target: {widths:?}");
     assert!((widths.last().unwrap() - s.tile_rect.w).abs() < 0.1 * (s.hero_rect.w - s.tile_rect.w), "back near the source at the end: {widths:?}");
@@ -606,7 +665,9 @@ fn a_container_transform_turned_around() {
     let popped: Cell<Option<usize>> = Cell::new(None);
     let mut open = Vec::new();
     let mut pages = Vec::new();
+    let mut times = Vec::new();
     s.each_frame(|f, shown| {
+        times.push(drawn_at(&s.layer));
         assert!(f.bounds && (0.0..=1.0).contains(&f.openness), "{f:?}");
         if popped.get().is_none() {
             assert!((f.openness - shown).abs() < 1e-9, "in step with the page until the turn");
@@ -622,9 +683,9 @@ fn a_container_transform_turned_around() {
     // libadwaita's page jumps in at the turn; the look doesn't jump with it (no flash
     // of the scrim, no content popping in): it goes on from how far open it was.
     assert!(pages[at] - pages[at - 1] > 0.25, "the page jumped: {pages:?}");
-    let before = open[..at].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
-    let after = open[at - 1..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f64::max);
-    assert!(after < 1.5 * before + 0.03, "no jump at the turn: steps up to {before:.3} before, {after:.3} after: {open:?}");
+    let before = largest_step(&open[..at], &times[..at]);
+    let after = largest_step(&open[at - 1..], &times[at - 1..]);
+    assert!(after < 1.5 * before + 0.03, "no jump at the turn: steps up to {before:.3} before, {after:.3} after: {open:?} at {times:?}");
     let widest = open.iter().cloned().fold(0.0, f64::max);
     assert!(widest < 0.97, "it never opened all the way: {open:?}");
     assert!(*open.last().unwrap() < 0.1, "closed again at the end: {open:?}");

@@ -31,8 +31,43 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A frame clock's last frame drawn: (counter, time).
+type LastFrame = Rc<Cell<(i64, i64)>>;
+
+thread_local! {
+    /// Each frame clock watched, with its last frame drawn.
+    static DRAWN: RefCell<Vec<(gtk::gdk::FrameClock, LastFrame)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keep the time of each frame `widget`'s frame clock draws, as its animations saw it
+/// (`frame_time()` in the frame: the clock's smoothed time. The timings' frame time is
+/// when the frame began, and `frame_time()` read after the frame, late on a busy
+/// machine, is an updated time; neither is what the animations were at).
+fn watch_frames(widget: &impl IsA<gtk::Widget>) -> LastFrame {
+    let clock = widget.frame_clock().expect("realized");
+    DRAWN.with_borrow_mut(|drawn| {
+        if let Some((_, last)) = drawn.iter().find(|(c, _)| *c == clock) {
+            return last.clone();
+        }
+        let last = Rc::new(Cell::new((-1, 0)));
+        let l = last.clone();
+        clock.connect_after_paint(move |c| l.set((c.frame_counter(), c.frame_time())));
+        drawn.push((clock, last.clone()));
+        last
+    })
+}
+
+/// The frame clock's time of the last frame drawn (µs; see [`watch_frames`]).
+fn drawn_at(widget: &impl IsA<gtk::Widget>) -> i64 {
+    let clock = widget.frame_clock().expect("realized");
+    let (counter, time) = watch_frames(widget).get();
+    assert_eq!(counter, clock.frame_counter(), "the frame's time was kept");
+    time
+}
+
 /// Run until `widget`'s frame clock has drawn `n` more frames.
 fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    watch_frames(widget);
     let clock = widget.frame_clock().expect("realized");
     let start = clock.frame_counter();
     wait_for("frames", || {
@@ -605,22 +640,41 @@ fn sorted_while_the_page_is_open() {
     }
 }
 
+/// The headless shell's refresh interval (µs; 60 Hz).
+const REFRESH: f64 = 16_667.0;
+
+/// The flight's box and the frame clock's time of the frame it is drawn in (µs).
+#[derive(Clone, Copy, Debug)]
+struct Stamped(Rect, i64);
+
+fn stamped(s: &Scene) -> Stamped {
+    Stamped(s.flight().rect, drawn_at(&s.layer))
+}
+
+/// How far the box went from `a` to `b`, per refresh interval: a frame that came late
+/// (a busy machine, a frame that built rows) is a longer step on the flight's way, as
+/// much longer as the time that went by, which is no jump. A step in a frame that came
+/// on time counts in full.
+fn step(a: Stamped, b: Stamped) -> f64 {
+    apart(a.0, b.0) / ((b.1 - a.1) as f64 / REFRESH).max(1.0)
+}
+
 /// The flight's box in two frames running, for [`no_jump`].
-fn pace(s: &Scene) -> (Rect, Rect) {
-    let a = s.flight().rect;
+fn pace(s: &Scene) -> (Stamped, Stamped) {
+    let a = stamped(s);
     frames(&s.layer, 1);
-    (a, s.flight().rect)
+    (a, stamped(s))
 }
 
 /// The flight goes on from where it was drawn, at about its pace (`pace` before the
 /// change), in the two frames after a change.
-fn no_jump(s: &Scene, pace: (Rect, Rect), what: &str) {
-    let step = apart(pace.0, pace.1);
+fn no_jump(s: &Scene, pace: (Stamped, Stamped), what: &str) {
+    let pace_step = step(pace.0, pace.1);
     let mut last = pace.1;
     for _ in 0..2 {
         frames(&s.layer, 1);
-        let now = s.flight().rect;
-        assert!(apart(last, now) < 3.0 * step + 6.0, "{what}: a jump: {last:?} then {now:?} (a frame before: {:?})", pace.0);
+        let now = stamped(s);
+        assert!(step(last, now) < 3.0 * pace_step + 6.0, "{what}: a jump: {last:?} then {now:?} (a frame before: {:?})", pace.0);
         last = now;
     }
 }
@@ -669,7 +723,7 @@ fn a_row_given_another_item_mid_flight() {
         s.reverse();
         frames(&s.layer, 1);
         assert!(widget.key_item().as_ref() != Some(&item) && !widget.is_hidden_in_place() && !widget.is_in_flight(), "animator {animate}");
-        no_jump(&s, (before.0, s.flight().rect), "over the edge");
+        no_jump(&s, (before.0, stamped(&s)), "over the edge");
         let f = s.flight();
         let view = s.view();
         assert!(f.to_place && !f.lost && (f.target.unwrap().y - (view.y + view.h)).abs() < 0.5, "animator {animate}: {f:?}");
@@ -757,11 +811,11 @@ fn a_row_widget_is_not_its_item() {
         }
         // (It goes on in the frame that takes up the new place: it doesn't stand still
         // there, where the frame before drew it, and then rush on.)
-        let step = apart(before.0, before.1);
+        let step = apart(before.0.0, before.1.0);
         frames(&s.layer, 1);
-        let moved = apart(before.1, s.flight().rect);
+        let moved = apart(before.1.0, s.flight().rect);
         assert!(moved > 0.25 * step, "{kind:?} {mode:?}: it stood still: {moved} after {step}");
-        no_jump(&s, (before.1, s.flight().rect), "scrolled away");
+        no_jump(&s, (before.1, stamped(&s)), "scrolled away");
         assert!(s.binds.get() > binds, "{kind:?}: rows were bound to other items");
         assert!(s.row_of(&item).is_none(), "{kind:?}");
         assert!(widget.key_item().as_ref() != Some(&item), "{kind:?}: the widget is another item's, or nobody's");

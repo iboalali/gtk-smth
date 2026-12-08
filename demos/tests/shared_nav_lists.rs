@@ -36,8 +36,43 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A frame clock's last frame drawn: (counter, time).
+type LastFrame = Rc<Cell<(i64, i64)>>;
+
+thread_local! {
+    /// Each frame clock watched, with its last frame drawn.
+    static DRAWN: RefCell<Vec<(gtk::gdk::FrameClock, LastFrame)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keep the time of each frame `widget`'s frame clock draws, as its animations saw it
+/// (`frame_time()` in the frame: the clock's smoothed time. The timings' frame time is
+/// when the frame began, and `frame_time()` read after the frame, late on a busy
+/// machine, is an updated time; neither is what the animations were at).
+fn watch_frames(widget: &impl IsA<gtk::Widget>) -> LastFrame {
+    let clock = widget.frame_clock().expect("realized");
+    DRAWN.with_borrow_mut(|drawn| {
+        if let Some((_, last)) = drawn.iter().find(|(c, _)| *c == clock) {
+            return last.clone();
+        }
+        let last = Rc::new(Cell::new((-1, 0)));
+        let l = last.clone();
+        clock.connect_after_paint(move |c| l.set((c.frame_counter(), c.frame_time())));
+        drawn.push((clock, last.clone()));
+        last
+    })
+}
+
+/// The frame clock's time of the last frame drawn (µs; see [`watch_frames`]).
+fn drawn_at(widget: &impl IsA<gtk::Widget>) -> i64 {
+    let clock = widget.frame_clock().expect("realized");
+    let (counter, time) = watch_frames(widget).get();
+    assert_eq!(counter, clock.frame_counter(), "the frame's time was kept");
+    time
+}
+
 /// Run until `widget`'s frame clock has drawn `n` more frames.
 fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    watch_frames(widget);
     let clock = widget.frame_clock().expect("realized");
     let start = clock.frame_counter();
     wait_for("frames", || {
@@ -49,6 +84,13 @@ fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
 fn close(a: Rect, b: Rect, by: f64) -> bool {
     apart(a, b) <= by
 }
+
+/// The headless shell's refresh interval (µs; 60 Hz).
+const REFRESH: f64 = 16_667.0;
+
+/// A flight's box and the frame time it was drawn at (µs; [`Scene::stamped`]).
+#[derive(Clone, Copy, Debug)]
+struct Stamped(Rect, i64);
 
 /// The largest side of the difference between two boxes.
 fn apart(a: Rect, b: Rect) -> f64 {
@@ -362,9 +404,18 @@ impl Scene {
         }
     }
 
-    /// The largest step of the flight's box between two frames running.
-    fn largest_step(boxes: &[Rect]) -> f64 {
-        boxes.windows(2).map(|w| apart(w[0], w[1])).fold(0.0, f64::max)
+    /// A flight's box with the frame clock's time of the frame it is drawn in (µs).
+    fn stamped(&self, rect: Rect) -> Stamped {
+        Stamped(rect, drawn_at(&self.view))
+    }
+
+    /// The largest step of the flight's box between two frames running, per refresh
+    /// interval. libadwaita moves its page on plain frame time, and the elements stay in
+    /// step with the page: after a frame that came late (a slow first frame, a busy
+    /// machine) the page and the element are as much further on as the time that went
+    /// by, which is no jump. A step in a frame that came on time counts in full.
+    fn largest_step(boxes: &[Stamped]) -> f64 {
+        boxes.windows(2).map(|w| apart(w[0].0, w[1].0) / ((w[1].1 - w[0].1) as f64 / REFRESH).max(1.0)).fold(0.0, f64::max)
     }
 
     /// The item of the row the keyboard focus is in.
@@ -452,7 +503,7 @@ fn back_to_a_row_that_is_not_built() {
                 let clip = f.clip.expect("cut off by the list's edge at the end");
                 assert!((clip.y - view.y).abs() < 0.5, "{what}: {clip:?} vs {view:?}");
             }
-            boxes.push(f.rect);
+            boxes.push(s.stamped(f.rect));
         });
         let (rect, drawn, shown) = first.expect("it flew");
         assert!(n - boxes.len() <= 1, "{what}: {} frames, {} with the flight", n, boxes.len());
@@ -488,7 +539,7 @@ fn reveal_scrolls_to_the_row() {
             assert_eq!(s.finished.get(), (1, 0), "{what}: not finished before the pages are");
             if let Some(f) = f {
                 assert!(!f.to_place && !f.lost, "{what}: {f:?}");
-                boxes.push(f.rect);
+                boxes.push(s.stamped(f.rect));
                 targets.push(f.target.unwrap());
             }
         });
@@ -569,7 +620,7 @@ fn scrolled_in_the_middle_of_the_way_back() {
         let mut after = 0;
         s.each_frame(|f, shown| {
             let f = f.unwrap_or_else(|| panic!("{kind:?}: it flies all the way"));
-            boxes.push(f.rect);
+            boxes.push(s.stamped(f.rect));
             if scrolled.get() {
                 after += 1;
                 // (One frame for the layer to see it and ask.)
@@ -603,7 +654,7 @@ fn interrupted_once_and_twice() {
         let turned = Cell::new(false);
         let mut boxes = Vec::new();
         s.each_frame(|f, shown| {
-            boxes.push(f.unwrap_or_else(|| panic!("{mode:?}: it flies all the way")).rect);
+            boxes.push(s.stamped(f.unwrap_or_else(|| panic!("{mode:?}: it flies all the way")).rect));
             if !turned.get() && shown > 0.4 {
                 s.view.pop();
                 turned.set(true);
@@ -613,8 +664,8 @@ fn interrupted_once_and_twice() {
         let range = apart(row_rect, s.hero_rect);
         let pace = 0.25 * s.view.height() as f64;
         assert!(Scene::largest_step(&boxes) < pace, "{mode:?}: no jump at the turn: {boxes:?}");
-        assert!(apart(*boxes.last().unwrap(), row_rect) < 0.15 * range, "{mode:?}: back in the row: {boxes:?}");
-        assert!(boxes.iter().all(|b| b.h < s.hero_rect.h - 5.0), "{mode:?}: it never got to the page");
+        assert!(apart(boxes.last().unwrap().0, row_rect) < 0.15 * range, "{mode:?}: back in the row: {boxes:?}");
+        assert!(boxes.iter().all(|b| b.0.h < s.hero_rect.h - 5.0), "{mode:?}: it never got to the page");
         s.settled();
         assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("list"));
         s.window.destroy();
@@ -634,7 +685,7 @@ fn interrupted_once_and_twice() {
             }
             let shown = s.shown();
             if let Some(f) = s.flight() {
-                boxes.push(f.rect);
+                boxes.push(s.stamped(f.rect));
             }
             if turns.get() == 0 && shown > 0.5 {
                 s.view.pop();
@@ -651,7 +702,7 @@ fn interrupted_once_and_twice() {
         assert_eq!(at.len(), 2, "{mode:?}: both turns were in time");
         let range = apart(row_rect, s.hero_rect);
         assert!(Scene::largest_step(&boxes) < pace, "{mode:?}: no jump at either turn ({at:?}): {boxes:?}");
-        assert!(apart(*boxes.last().unwrap(), s.hero_rect) < 0.15 * range, "{mode:?}: it ends on the page: {:?}", boxes.last());
+        assert!(apart(boxes.last().unwrap().0, s.hero_rect) < 0.15 * range, "{mode:?}: it ends on the page: {:?}", boxes.last());
         s.settled();
         assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("row"));
         assert!(s.hero.is_mapped());
@@ -660,6 +711,49 @@ fn interrupted_once_and_twice() {
         s.view.pop();
         let n = s.each_frame(|f, _| assert!(f.is_some_and(|f| close(f.target.unwrap(), row_rect, 0.5)), "{mode:?}: back to the row"));
         assert!(n >= 5);
+        s.settled();
+        s.window.destroy();
+    }
+}
+
+/// A frame that comes late just before a turn (a slow first frame, a busy machine).
+/// libadwaita moves its page on plain frame time, so the page is two frames further on
+/// after it, and so is the element; then the page jumps at the turn (see
+/// `interrupted_once_and_twice`). The element's speed is measured on the view's time
+/// too, so it sees the jump for what it is and goes on at its pace. (Measured on the
+/// layer's paced clock, the late step looked twice as fast, the jump looked like the
+/// element going on, and it jumped with the page: 250 → 442 px high in one frame after
+/// steps of 84 px.)
+fn a_late_frame_before_the_turn() {
+    for (mode, whole) in [(SharedMode::Bounds, true), (SharedMode::Bounds, false), (SharedMode::Element, false)] {
+        let s = Scene::new(Setup { mode, whole, animate: true, ..Setup::list() });
+        let item = s.item(2);
+        s.open(&item);
+        let mut boxes = Vec::new();
+        let (late, turned) = (Cell::new(false), Cell::new(None));
+        s.each_frame(|f, shown| {
+            let Some(f) = f else { return };
+            boxes.push(s.stamped(f.rect));
+            if !late.get() && shown > 0.0 {
+                // (Nothing runs until 25 ms after this frame: the next frame misses its
+                // refresh and comes one later, about half way in.)
+                let until = drawn_at(&s.view) + 25_000;
+                std::thread::sleep(Duration::from_micros((until - glib::monotonic_time()).max(0) as u64));
+                late.set(true);
+            } else if late.get() && turned.get().is_none() && shown > 0.35 {
+                s.view.pop();
+                turned.set(Some(boxes.len()));
+            }
+        });
+        let at = turned.get().expect("turned");
+        let gap = boxes[at - 1].1 - boxes[at - 2].1;
+        assert!(gap as f64 > 1.5 * REFRESH, "{mode:?}: the frame before the turn came late ({gap} µs)");
+        // It goes on at about the pace it had (per refresh interval: the late frame's
+        // step is two of them).
+        let before = Scene::largest_step(&boxes[..at]);
+        let after = Scene::largest_step(&boxes[at - 1..]);
+        let slack = 0.03 * s.view.height() as f64;
+        assert!(after < 1.5 * before + slack, "{mode:?}, whole {whole}: no jump at the turn (frame {at}): steps up to {before:.1} before, {after:.1} after: {boxes:?}");
         s.settled();
         s.window.destroy();
     }
@@ -698,7 +792,7 @@ fn under_the_scrim_after_a_turn() {
         // transitions it isn't shown at all), and nothing tells where the upper page's
         // edge is: two places in one row of the list, on both sides of it.
         let shade = shade();
-        assert!(shade.opacity() == 0.0 || !shade.is_mapped() || !shade.is_child_visible(), "{when}: the view's shade is left out ({})", shade.opacity());
+        assert!(shade.opacity() == 0.0 || !shade.is_mapped() || !shade.is_child_visible(), "{when}: the view's shade is left out ({}; {f:?}; shown {}, flights {:?})", shade.opacity(), s.shown(), s.layer.shared_flights().len());
         let edge = s.detail.compute_point(&s.view, &graphene::Point::zero()).map_or(0.0, |p| p.x() as f64);
         if edge > 150.0 && edge < mark.x - 80.0 {
             let (left, right) = (seen(edge - 50.0, mark.y - 20.0), seen(edge + 50.0, mark.y - 20.0));
@@ -711,6 +805,7 @@ fn under_the_scrim_after_a_turn() {
     let turns = Cell::new(0);
     let mut looked = [0; 3];
     let mut boxes = Vec::new();
+    let mut first_turn = None;
     loop {
         frames(&s.view, 1);
         if !s.sliding() && turns.get() == 2 {
@@ -719,7 +814,13 @@ fn under_the_scrim_after_a_turn() {
         let shown = s.shown();
         let Some(f) = s.flight() else { continue };
         assert!(f.bounds, "{f:?}");
-        boxes.push(f.rect);
+        boxes.push(s.stamped(f.rect));
+        if turns.get() == 0 {
+            // Until the turn it is in step with the page, whatever the page does (on a
+            // busy machine libadwaita's page can come in a third of the way in one frame
+            // at its start, and the element with it: that is the page's jump).
+            assert!((f.progress - shown).abs() < 1e-9, "opening: in step with the page: {} vs {shown}", f.progress);
+        }
         let when = ["opening", "after the turn", "after the second turn"][turns.get()];
         if look(&f, when) {
             looked[turns.get()] += 1;
@@ -727,6 +828,7 @@ fn under_the_scrim_after_a_turn() {
         if turns.get() == 0 && shown > 0.35 {
             s.view.pop();
             turns.set(1);
+            first_turn = Some(boxes.len());
         } else if turns.get() == 1 && s.sliding() && shown < 0.3 {
             s.view.push(&s.detail);
             turns.set(2);
@@ -736,7 +838,9 @@ fn under_the_scrim_after_a_turn() {
     assert_eq!(turns.get(), 2);
     assert!(looked.iter().all(|n| *n >= 1), "frames looked at before, between and after the turns: {looked:?}");
     assert!(edges.get() >= 2, "frames with the upper page's edge in the middle: {}", edges.get());
-    assert!(Scene::largest_step(&boxes) < 0.3 * s.view.height() as f64, "no jump: {boxes:?}");
+    // From the turn on it doesn't follow the page's jumps: it goes on from where it was.
+    let at = first_turn.expect("turned");
+    assert!(Scene::largest_step(&boxes[at - 1..]) < 0.3 * s.view.height() as f64, "no jump from the turn on (frame {at}): {boxes:?}");
     s.settled();
     // At rest on the page: the page is all there is, and the view's parts are its own.
     let seen = pixels(&s.layer);
@@ -920,7 +1024,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 12] = [
         ("a_row_opens_and_closes", a_row_opens_and_closes),
         ("back_to_a_row_that_is_not_built", back_to_a_row_that_is_not_built),
         ("reveal_scrolls_to_the_row", reveal_scrolls_to_the_row),
@@ -929,6 +1033,7 @@ fn main() {
         ("scrolled_in_the_middle_of_the_way_back", scrolled_in_the_middle_of_the_way_back),
         ("interrupted_once_and_twice", interrupted_once_and_twice),
         ("under_the_scrim_after_a_turn", under_the_scrim_after_a_turn),
+        ("a_late_frame_before_the_turn", a_late_frame_before_the_turn),
         ("right_to_left", right_to_left),
         ("focus_after_the_return", focus_after_the_return),
         // Last: it changes the motion settings, which reloads the theme (a theme the
@@ -947,3 +1052,4 @@ fn main() {
         println!("test {name} ... ok");
     }
 }
+

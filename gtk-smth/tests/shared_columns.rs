@@ -29,8 +29,43 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A frame clock's last frame drawn: (counter, time).
+type LastFrame = Rc<Cell<(i64, i64)>>;
+
+thread_local! {
+    /// Each frame clock watched, with its last frame drawn.
+    static DRAWN: RefCell<Vec<(gtk::gdk::FrameClock, LastFrame)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keep the time of each frame `widget`'s frame clock draws, as its animations saw it
+/// (`frame_time()` in the frame: the clock's smoothed time. The timings' frame time is
+/// when the frame began, and `frame_time()` read after the frame, late on a busy
+/// machine, is an updated time; neither is what the animations were at).
+fn watch_frames(widget: &impl IsA<gtk::Widget>) -> LastFrame {
+    let clock = widget.frame_clock().expect("realized");
+    DRAWN.with_borrow_mut(|drawn| {
+        if let Some((_, last)) = drawn.iter().find(|(c, _)| *c == clock) {
+            return last.clone();
+        }
+        let last = Rc::new(Cell::new((-1, 0)));
+        let l = last.clone();
+        clock.connect_after_paint(move |c| l.set((c.frame_counter(), c.frame_time())));
+        drawn.push((clock, last.clone()));
+        last
+    })
+}
+
+/// The frame clock's time of the last frame drawn (µs; see [`watch_frames`]).
+fn drawn_at(widget: &impl IsA<gtk::Widget>) -> i64 {
+    let clock = widget.frame_clock().expect("realized");
+    let (counter, time) = watch_frames(widget).get();
+    assert_eq!(counter, clock.frame_counter(), "the frame's time was kept");
+    time
+}
+
 /// Run until `widget`'s frame clock has drawn `n` more frames.
 fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    watch_frames(widget);
     let clock = widget.frame_clock().expect("realized");
     let start = clock.frame_counter();
     wait_for("frames", || {
@@ -398,14 +433,21 @@ fn removed_and_recycled() {
     s.opened(&item);
     s.close();
     wait_for("on the way", || s.flight().progress > 0.2);
-    let a = s.flight().rect;
+    // (Each box with its frame's frame clock time, µs.)
+    let now = || (s.flight().rect, drawn_at(&s.layer));
+    let a = now();
     frames(&s.layer, 1);
-    let b = s.flight().rect;
+    let b = now();
     s.columns.scroll_to(1500, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::NONE, None);
     frames(&s.layer, 1);
-    let c = s.flight().rect;
-    let apart = |p: Rect, q: Rect| [(p.x - q.x).abs(), (p.y - q.y).abs(), (p.w - q.w).abs(), (p.h - q.h).abs()].into_iter().fold(0.0, f64::max);
-    assert!(apart(b, c) < 3.0 * apart(a, b) + 6.0, "no jump: {a:?} {b:?} {c:?}");
+    let c = now();
+    // How far it went per refresh interval (60 Hz): a frame that came late is a longer
+    // step, as much longer as the time that went by, which is no jump.
+    let step = |p: (Rect, i64), q: (Rect, i64)| {
+        let apart = [(p.0.x - q.0.x).abs(), (p.0.y - q.0.y).abs(), (p.0.w - q.0.w).abs(), (p.0.h - q.0.h).abs()].into_iter().fold(0.0, f64::max);
+        apart / ((q.1 - p.1) as f64 / 16_667.0).max(1.0)
+    };
+    assert!(step(b, c) < 3.0 * step(a, b) + 6.0, "no jump: {a:?} {b:?} {c:?}");
     frames(&s.layer, 1);
     assert!(cell.key_item().as_ref() != Some(&item) && !cell.is_hidden_in_place(), "the cell draws its new item");
     let f = s.flight();
