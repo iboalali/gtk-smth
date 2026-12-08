@@ -93,8 +93,17 @@
 //! `GtkWidgetPaintable`'s, which lags a frame and is empty at opacity 0), only the part that
 //! can be seen on the way, sharp at the largest scale it is drawn at. Scaling a live child
 //! with much text costs rendering every frame (glyphs are drawn again at each new scale);
-//! a texture is one image. The child stays in the tree for input and accessibility, but
-//! what changes inside it while it moves shows only when it settles.
+//! a texture is one image. The child stays in the tree for input and accessibility; what
+//! changes inside it while it moves shows only when it settles, unless `content-fade` is
+//! set: then new content crossfades from the picture to a new one (and to the live child
+//! if it changes again during that crossfade).
+//!
+//! `content-fade` (container or item, `ContentFade`): a child whose content changes while
+//! it moves crossfades from its old look (a texture of its last drawing, fitted into the
+//! moving box like the child) to how its size mode draws it now: on a move that changes
+//! its size (`clip` then lays it out at its final size from the start), on new content as
+//! a picture, and on `crossfade_content`. A change mid-crossfade starts from the mix as
+//! drawn.
 //!
 //! Software rendering (GTK's Cairo renderer): a child that only moves (its size has
 //! stopped animating, no scale or rotation) is drawn from an image of its drawing,
@@ -269,7 +278,8 @@ pub enum SizeMode {
     /// its own animations keep working); `Scale` doesn't imply `move-as-picture`. Turn
     /// that on as well for text-heavy children (scaling much text live costs rendering:
     /// the glyphs are drawn again at every scale) or children whose content may be frozen
-    /// while they move (a texture taken once; what changes inside shows when it settles).
+    /// while they move (a texture taken once; what changes inside shows when it settles,
+    /// or crossfades in with `content-fade`, see [`ContentFade`](crate::ContentFade)).
     Scale,
 }
 
@@ -1006,7 +1016,8 @@ mod imp {
         /// too expensive even to draw every frame (hundreds of labels with software
         /// rendering, much text scaled), whose content may be frozen while they move. The
         /// child stays in place for input and accessibility; what changes inside it while
-        /// it moves shows when it settles. Off by default, also with `scale`.
+        /// it moves shows when it settles, or crossfades into a new picture with
+        /// `content-fade`. Off by default, also with `scale`.
         #[property(get, set = Self::set_move_as_picture, default = false, explicit_notify)]
         pub(super) move_as_picture: Cell<bool>,
         /// A child that left another `AnimatedContainer` (or a `Departure::remember`) in

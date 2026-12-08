@@ -51,8 +51,13 @@ From [moving children](findings.md#findings-from-moving-children):
       from where it left (the container's `Clip`); no `Scale` or re-flowing size mode for
       it (the list view allocates its rows)
 - [ ] Velocities across a scale between the two containers (now carried unscaled)
-- [ ] The picture is static: content that changes while a child moves as a picture shows
-      when it settles; a live child scaled with much text costs rendering
+- [ ] A live child scaled with much text costs rendering (the glyphs are drawn again at
+      every scale); `move-as-picture` avoids it, but with `content-fade` content that
+      keeps changing while it moves is drawn live from its second change on, with that
+      cost (new content as a picture crossfades in since 2026-12-08)
+- [ ] A child hidden, removed or sent to another container in the middle of a content
+      crossfade (`content-fade`) leaves a picture of its new look only: the old look's
+      part of the mix goes at once
 
 For the owner to check by hand, a real session and a real mouse
 ([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)):
@@ -67,8 +72,6 @@ For the owner to check by hand, a real session and a real mouse
       second window of the app (it flies back from there, from outside its window)
 
 ## Animation features
-
-- [ ] A crossfade option for content that changes while a child moves
 
 ### Shared element transitions
 

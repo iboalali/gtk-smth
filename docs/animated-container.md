@@ -21,9 +21,10 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   `spring-damping-ratio`, `spring-mass`, `spring-stiffness`,
   `reorder-spring-damping-ratio`, `reorder-spring-mass`, `reorder-spring-stiffness`,
   `time-scale`, `selection-mode`, `activate-on-single-click`, `scale-fit`,
-  `scale-xalign`, `scale-yalign`, `move-as-picture`, `animate-hiding`; on each item
-  `column-span`, `row-span`, `featured`, and `size-mode`, `scale-fit`, `move-as-picture`
-  (each with a `*-set` flag) to move differently from its siblings. The layout's own
+  `scale-xalign`, `scale-yalign`, `move-as-picture`, `content-fade`, `animate-hiding`;
+  on each item `column-span`, `row-span`, `featured`, and `size-mode`, `scale-fit`,
+  `move-as-picture`, `content-fade` (each with a `*-set` flag) to move differently from
+  its siblings. The layout's own
   settings (`columns`, spacing, ...) are properties of the layout object. In a `.ui` file a plain `<child>` is wrapped;
   a `SmthAnimatedContainerItem` child keeps its span:
 
@@ -150,6 +151,39 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
 - **Expensive children.** `size-mode` `scale` lays a moving child out once at its final size
   and scales it into its box (`scale-fit`, `scale-xalign`, `scale-yalign`), per container or
   per item; `move-as-picture` draws it as a texture while it moves.
+- **Content that changes while a child moves** (`content-fade`, per container or per
+  item; off by default): its old look fades into the new one over the move instead of
+  jumping, like Compose's `sharedBounds` with its enter and exit fades. The modes are the
+  container transform's (`ContentFade`: `in`, the new look above the old one, which stays
+  whole beneath, Material's default; `out`; `cross`, both at once; `through`, one after
+  the other). The old look is a texture of the child as it was last drawn (the drawing
+  the container keeps, as for hiding), fitted into the moving box like the child itself
+  (`scale-fit` and alignment; unscaled in `clip`), the new look the child as its size mode
+  draws it now, so the two line up. What starts one:
+  - a move that changes the child's size, in every size mode: from its look at the start
+    to its look at the end (a card that shows more at a bigger span). `scale` and `clip`
+    lay the child out at its final size from the start, so its new look would otherwise
+    show at once, scaled or cut off; with `content-fade`, `clip` lays out a shrinking
+    child at its final size from the start too (the old look fades out over it) instead
+    of jumping to it when it settles;
+  - with `move-as-picture`, new content while the child moves (GTK draws it anew): its
+    picture fades into a new one. Changed again in the middle of that crossfade, it fades
+    from what is drawn into the live child, which it stays until it settles (content that
+    keeps changing, like a spinner, would need a new picture every frame);
+  - `crossfade_content(child)`, for content that changes at a moment the container can't
+    see: at rest, or a card that switches to another look at a width while it reflows
+    (it may call it from its own `size_allocate`; the frame that first draws the new look
+    already crossfades). Without a mode set it fades in.
+  The crossfade runs on the container's curve for fading (its change curve without
+  overshoot) from the moment the content changed; a child that settles first keeps
+  fading in place. A size change or new content in the middle of a crossfade starts a new
+  one from the two looks as they were drawn, so nothing jumps. At reduced motion a child
+  doesn't move (it crossfades from its old place, its old look with it), and
+  `crossfade_content` still crossfades; with animations off the new look is there at
+  once. A child out of sight, or never drawn, just shows its new look. The cost, in the
+  tile demo's stress run (every card resizing or reflowing all the time): 6.83 against
+  6.57 ms of CPU a frame (+4 %), a texture rendered for each crossfade that starts;
+  nothing when off or at rest.
 
 ## Layouts
 

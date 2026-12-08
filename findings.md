@@ -1943,6 +1943,49 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   `tiles-prototype`'s `SMTH_HIDE_TOUR` (also at reduced motion, right to left, on a
   timed curve and with Cairo).
 
+- A crossfade option for content that changes while a child moves: done
+  (`AnimatedContainer:content-fade` and the item's, `ContentFade`,
+  `crossfade_content`); the static picture of `move-as-picture` narrowed (new content as
+  a picture crossfades in with the option on). Like Compose's `sharedBounds` with its
+  enter and exit fades, the old look fades into the new one over the move, and the modes
+  are the container transform's fade modes (`In`, `Out`, `Cross`, `Through`, with
+  `None`, the default, for today's behaviour), so a change of look reads the same
+  wherever it happens. The old look is a texture of the child's last drawing (the one
+  `animate-hiding` keeps; kept also when only `content-fade` is on), fitted into the
+  moving box with the child's own fit (`scale-fit` and alignment in `scale` and the
+  reflowing modes, unscaled in `clip`), so both looks line up; the new look is the child
+  as its size mode draws it now (live, or its picture). What starts one: a move that
+  changes the child's size (all size modes; `clip` with the option lays a shrinking child
+  out at its final size from the start, so it no longer jumps on settling); new content
+  while it moves as a picture (seen by asking GTK for the child's drawing each frame,
+  which costs nothing while it is unchanged, and comparing the item's draw count: the
+  picture fades into a new picture, and if the content changes again during that
+  crossfade into the live child for the rest of the move, so a child that animates by
+  itself costs one live drawing a frame, not a texture a frame); and
+  `crossfade_content`, which an app calls when it knows (a card that switches looks at a
+  width in the reflowing modes, where every frame is a new drawing and nothing tells a
+  new look from a new width). It works from the child's own `size_allocate`: the
+  request is a flag on the item (the container's children are borrowed during its
+  layout), picked up right after the item is allocated, so the frame that first draws
+  the new look already crossfades. A change in the middle of a crossfade renders the two
+  looks as they were mixed into the next old look (every mode starts at the old look
+  whole), so nothing jumps; checked on the pixels (a live child that changes colour jumps
+  by 40+ per channel; the crossfade's first frame by under a quarter of that). The
+  crossfade runs on the curve for fading (the change curve without overshoot) and keeps
+  the child unsettled until it ends. At reduced motion moves are place crossfades
+  already (the old look goes with the old place), and `crossfade_content` crossfades, as
+  fades do everywhere else at reduced motion; animations off: at once.
+  Cost, `tiles-prototype SMTH_BENCH=8` (every card resizing, reflowing or changing
+  columns all the time, so crossfades start in most frames), headless session on the
+  i7-7700HQ, five interleaved rounds: CPU 6.83 against 6.57 ms a frame (median) with
+  `SMTH_CONTENT_FADE=cross` against none (layout +0.3 ms, where the old looks' textures
+  are rendered; rendering +0.25 ms for the second look); off against the commit before
+  (acfbcd0): 6.58 against 6.54 ms, noise. Checked in `gtk-smth/tests/content_fade.rs`
+  and on every painted frame by `tiles-prototype`'s `SMTH_FADE_TOUR` (also at reduced
+  motion, right to left, on timed curves and with Cairo). Left open: the cost of live
+  scaled text once content keeps changing, and the pictures a child leaves when it hides
+  or flies mid-crossfade (its new look only).
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`

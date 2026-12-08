@@ -317,6 +317,27 @@ Gotchas:
 - A child whose layout is expensive (long text, many labels) can move laid out once and
   scaled: `item.set_size_mode(SizeMode::Scale)`. It can also move as a texture:
   `set_move_as_picture(true)`. Both work per item or for the whole container.
+- A child whose content changes as it moves (a card with a fuller look at a bigger span,
+  new content while it moves as a picture) can crossfade from its old look to the new
+  one instead of jumping: `content-fade`, per item or for the whole container, with the
+  container transform's fade modes. For a change the container can't see, ask for one:
+
+  ```rust
+  use gtk::prelude::*;
+  use gtk_smth::{AnimatedContainer, ContentFade, SizeMode};
+
+  pub fn crossfading_cards(container: &AnimatedContainer) {
+      // Laid out once at the final size; the old look fades out as the new one comes.
+      container.set_size_mode(SizeMode::Scale);
+      container.set_content_fade(ContentFade::Cross);
+  }
+
+  pub fn show_details(container: &AnimatedContainer, card: &gtk::Box, details: &gtk::Label) {
+      // At rest or at any moment: crossfade from how the card was last drawn.
+      details.set_visible(true);
+      container.crossfade_content(card);
+  }
+  ```
 
 More, including the full layout interface and how to write your own layout:
 [animated-container.md](animated-container.md).

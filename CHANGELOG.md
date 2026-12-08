@@ -31,6 +31,20 @@ bumps the patch version.
   place, the drag ends with it, as on removal; reduced motion only fades, animations off
   hide at once. New property `animate-hiding` (default true) to turn it
   off (then no drawings are kept).
+- `AnimatedContainer`: a child whose content changes while it moves can crossfade from its
+  old look to its new one instead of jumping (`content-fade` on the container and on
+  each item, with `content-fade-set`; off by default). New enum `ContentFade` (`None`,
+  `In`, `Out`, `Cross`, `Through`: the container transform's fade modes). A move that
+  changes a child's size crossfades from its last drawing, fitted into the moving box
+  like the child, to how its size mode draws it now (`clip` then lays a shrinking child
+  out at its final size from the start instead of jumping to it on settling); moving as
+  a picture, new content fades into a new picture (changed again mid-crossfade: into the
+  live child); `crossfade_content(child)` asks for one at any moment, also from the
+  child's own `size_allocate`. A change in the middle of a crossfade starts from the two
+  looks as drawn. Reduced motion still crossfades (`crossfade_content`; a move is a place
+  crossfade there), animations off show the new look at once. `tiles-prototype` has it in
+  its ⋮ menu (and Scale and Picture in its size mode drop-down) and a scripted tour,
+  `SMTH_FADE_TOUR`, that checks every frame.
 
 ### Changed
 

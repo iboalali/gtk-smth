@@ -136,6 +136,11 @@ item.set_scale_fit(gtk_smth::ScaleFit::FillWidth);
 item.set_move_as_picture(true);
 ```
 
+When a child's content changes as it moves (a card with a fuller look at a bigger span,
+new content while it moves as a picture), `content-fade` crossfades its old look into the
+new one over the move, with the container transform's fade modes, instead of jumping;
+`crossfade_content` asks for one at any other moment.
+
 A long list stays a stock `GtkListView` (or `GtkGridView`), so GTK keeps creating widgets
 only for the visible rows, scrolling, selecting and reporting it to screen readers;
 `ListAnimator` makes its model changes glide:
