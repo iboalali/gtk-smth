@@ -24,8 +24,8 @@ use gtk_smth::__private as layouts;
 use gtk_smth::prelude::*;
 use gtk_smth::spring::SpringParams;
 use gtk_smth::{
-    AnimatedContainer, AnimatedLayoutManager, ChildLayout, FastLabel, FlowLayout, GridLayout, Rect, SizeMode, TileLayout,
-    TileLayoutKind,
+    AnimatedContainer, AnimatedLayoutManager, ChildLayout, ContentFade, FastLabel, FlowLayout, GridLayout, Rect, SizeMode,
+    TileLayout, TileLayoutKind,
 };
 use crate::stats::FrameStats;
 
@@ -882,7 +882,7 @@ pub fn run_with_layouts(variant: Variant, extra: Vec<(String, AnimatedLayoutMana
     };
     // Scripted runs must not hand off to an already open instance of the same app.
     let scripted =
-        ["SMTH_BENCH", "SMTH_DRAG", "SMTH_SHOWCASE", "SMTH_FEATURES", "SMTH_SELECTION", "SMTH_FLOWBOX", "SMTH_LAYOUTS", "SMTH_HIDE_TOUR"].iter().any(|v| std::env::var_os(v).is_some());
+        ["SMTH_BENCH", "SMTH_DRAG", "SMTH_SHOWCASE", "SMTH_FEATURES", "SMTH_SELECTION", "SMTH_FLOWBOX", "SMTH_LAYOUTS", "SMTH_HIDE_TOUR", "SMTH_FADE_TOUR"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id(id).flags(flags).build();
     app.connect_startup(|_| {
@@ -898,7 +898,7 @@ pub fn run_with_layouts(variant: Variant, extra: Vec<(String, AnimatedLayoutMana
 }
 
 thread_local! {
-    /// A check of `SMTH_HIDE_TOUR` failed: the process exits with 1.
+    /// A check of `SMTH_HIDE_TOUR` or `SMTH_FADE_TOUR` failed: the process exits with 1.
     static TOUR_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -1063,6 +1063,7 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
     let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
     holder.append(&scrolled);
     let mut view_menu = None;
+    let mut fade_controls = None;
     let mut search_bar: Option<gtk::SearchBar> = None;
     if let Host::Prototype(grid) = &demo.host {
         let rtl = gtk::CheckButton::with_label("Right to left");
@@ -1163,6 +1164,24 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         menu.append(&selection);
         menu.append(&single_click);
+
+        // How a tile's content goes from its old look to its new one when it changes as
+        // the tile moves (a tile shows its span and more lines of text when taller): the
+        // container's `content-fade`. SMTH_CONTENT_FADE=in|out|cross|through.
+        let content_fade = gtk::DropDown::from_strings(&CONTENT_FADES.map(|(_, label)| label));
+        content_fade.set_tooltip_text(Some(
+            "What a tile's content does when it changes while the tile moves or resizes:\n\
+             Jump: the new content shows at once (or when it settles, as a picture)\n\
+             Fade in, fade out, crossfade, fade through: the old look fades into the new one",
+        ));
+        content_fade.connect_selected_notify(glib::clone!(#[weak] grid, move |d| {
+            grid.set_content_fade(CONTENT_FADES[(d.selected() as usize).min(CONTENT_FADES.len() - 1)].0);
+        }));
+        if let Some(k) = std::env::var("SMTH_CONTENT_FADE").ok().and_then(|v| CONTENT_FADES.iter().position(|(m, _)| content_fade_name(*m) == v)) {
+            content_fade.set_selected(k as u32);
+        }
+        menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        menu.append(&content_fade);
         let popover = gtk::Popover::builder().child(&menu).build();
         let button = gtk::MenuButton::builder().icon_name("view-more-symbolic").tooltip_text("View").popover(&popover).build();
         header.pack_end(&button);
@@ -1202,23 +1221,32 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         demo.search.replace(Some(search));
         view_menu = Some((rtl, hide, scroll));
 
-        // Size mode: index 0 = exact (default), 1 = reflow text, 2 = clip.
-        const MODES: [SizeMode; 3] = [SizeMode::ReflowAll, SizeMode::ReflowWidth, SizeMode::Clip];
-        let size_mode = gtk::DropDown::from_strings(&["Exact", "Reflow text", "Clip"]);
+        // Size mode: index 0 = exact (default), 1 = reflow text, 2 = clip, 3 = scale, 4 =
+        // scale as a picture (`move-as-picture`).
+        const MODES: [(SizeMode, bool); 5] =
+            [(SizeMode::ReflowAll, false), (SizeMode::ReflowWidth, false), (SizeMode::Clip, false), (SizeMode::Scale, false), (SizeMode::Scale, true)];
+        let size_mode = gtk::DropDown::from_strings(&["Exact", "Reflow text", "Clip", "Scale", "Picture"]);
         size_mode.set_tooltip_text(Some(
             "Exact: width and height laid out every frame; nothing jumps when tiles settle\n\
              Reflow text: width in 12 px steps, height clipped; cheaper, small jump on settle\n\
-             Clip: sizes drawn as a clip; cheapest, content snaps into place on settle",
+             Clip: sizes drawn as a clip; cheapest, content snaps into place on settle\n\
+             Scale: laid out once at the final size and scaled into the moving box\n\
+             Picture: scaled, and drawn as a texture while it moves",
         ));
         size_mode.connect_selected_notify(glib::clone!(#[weak] grid, move |d| {
-            grid.set_size_mode(MODES[(d.selected() as usize).min(2)]);
+            let (mode, picture) = MODES[(d.selected() as usize).min(MODES.len() - 1)];
+            grid.set_size_mode(mode);
+            grid.set_move_as_picture(picture);
         }));
         header.pack_end(&size_mode);
         match std::env::var("SMTH_SIZE_MODE").as_deref() {
             Ok("text") => size_mode.set_selected(1),
             Ok("clip") => size_mode.set_selected(2),
+            Ok("scale") => size_mode.set_selected(3),
+            Ok("picture") => size_mode.set_selected(4),
             _ => {}
         }
+        fade_controls = Some((size_mode.clone(), content_fade.clone()));
         // SMTH_ANIMATE_HIDING=0: hidden tiles go at once and no drawings are kept (to
         // compare the cost).
         if std::env::var("SMTH_ANIMATE_HIDING").as_deref() == Ok("0") {
@@ -1314,6 +1342,8 @@ fn build_ui(app: &adw::Application, variant: Variant, extra: Vec<(String, Animat
         run_layouts(app, &window, &demo, &layout, path.into());
     } else if let (Some(path), Some((_, hide, _))) = (std::env::var_os("SMTH_HIDE_TOUR"), view_menu) {
         run_hide_tour(app, &window, &demo, hide, path.into());
+    } else if let (Some(path), Some((size_mode, content_fade))) = (std::env::var_os("SMTH_FADE_TOUR"), fade_controls) {
+        run_fade_tour(app, &window, &demo, size_mode, content_fade, path.into());
     }
     window.present();
 }
@@ -2312,6 +2342,348 @@ fn run_hide_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: 
 
     let (r, w, app, t) = (recorder, window.clone(), app.clone(), tour.clone());
     tour.at(1700, move || {
+        if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
+            rec.finish(clock.frame_time());
+        }
+        t.summary();
+        TOUR_FAILED.set(t.results().1 > 0);
+        app.quit();
+    });
+    tour.start();
+}
+
+/// The container's `content-fade` modes as the ⋮ menu offers them.
+const CONTENT_FADES: [(ContentFade, &str); 5] = [
+    (ContentFade::None, "Content: jump"),
+    (ContentFade::In, "Content: fade in"),
+    (ContentFade::Out, "Content: fade out"),
+    (ContentFade::Cross, "Content: crossfade"),
+    (ContentFade::Through, "Content: fade through"),
+];
+
+/// A mode's name in `SMTH_CONTENT_FADE`.
+fn content_fade_name(mode: ContentFade) -> &'static str {
+    match mode {
+        ContentFade::In => "in",
+        ContentFade::Out => "out",
+        ContentFade::Cross => "cross",
+        ContentFade::Through => "through",
+        _ => "none",
+    }
+}
+
+/// Whether a tile's content must crossfade in a step of `SMTH_FADE_TOUR`, must not, or
+/// may (if it does, it is checked all the same).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Expect {
+    Must,
+    MustNot,
+    May,
+}
+
+/// One tile's content crossfade, watched frame by frame: in every frame both looks are
+/// drawn with the opacities its mode gives (`Cross` summing to one, `In` the old look
+/// whole, `Out` the new one whole, `Through` one of them at nothing), each crossfade
+/// begins on the old look as it was drawn (also one that begins in the middle of
+/// another, from the mix), goes one way without a jump (no more than 0.6 of the way in a
+/// frame's time: a 300 ms timed curve's steepest frames go 0.4 of it), ends on the new look
+/// whole and then on the live tile (no crossfade, no picture) when it settles. `hook` runs
+/// after each frame's check (to change the content mid-way).
+struct FadeWatch {
+    grid: AnimatedContainer,
+    widget: gtk::Widget,
+    mode: ContentFade,
+    expect: Expect,
+    /// How many crossfades must begin (with `Must`), and how many had begun before.
+    fades: u32,
+    begun: u32,
+    last_begun: u32,
+    last: Option<(f64, f64)>,
+    last_time: f64,
+    drawn: u32,
+    #[allow(clippy::type_complexity)]
+    hook: Box<dyn FnMut(&AnimatedContainer, u32, Option<(f64, f64)>) -> Option<String>>,
+}
+
+impl FadeWatch {
+    fn new(grid: &AnimatedContainer, widget: &gtk::Widget, expect: Expect, fades: u32) -> Self {
+        let begun = grid.content_fades_begun(widget);
+        FadeWatch {
+            grid: grid.clone(),
+            widget: widget.clone(),
+            mode: grid.content_fade(),
+            expect,
+            fades,
+            begun,
+            last_begun: begun,
+            last: None,
+            last_time: grid.animation_time(),
+            drawn: 0,
+            hook: Box::new(|_, _, _| None),
+        }
+    }
+
+    fn with_hook(mut self, hook: impl FnMut(&AnimatedContainer, u32, Option<(f64, f64)>) -> Option<String> + 'static) -> Self {
+        self.hook = Box::new(hook);
+        self
+    }
+
+    fn frame(&mut self, n: u32) -> Frame {
+        let g = &self.grid;
+        let drawn = g.content_fade_drawn(&self.widget);
+        let begun = g.content_fades_begun(&self.widget);
+        let restarted = begun != self.last_begun;
+        self.last_begun = begun;
+        let time = g.animation_time();
+        // How far one frame may go: 0.6, or more for a frame that took longer.
+        let step = 0.6 * ((time - self.last_time) / (1.0 / 60.0)).max(1.0);
+        self.last_time = time;
+        if let Some((old, new)) = drawn {
+            if self.expect == Expect::MustNot {
+                return Frame::Wrong(format!("frame {n}: its content crossfades ({old:.2}, {new:.2})"));
+            }
+            // An explicit request without a mode of its own fades in.
+            let mode = if self.mode == ContentFade::None { ContentFade::In } else { self.mode };
+            let ok = match mode {
+                ContentFade::Cross => (old + new - 1.0).abs() < 1e-9,
+                ContentFade::In => old == 1.0,
+                ContentFade::Out => new == 1.0,
+                _ => old == 0.0 || new == 0.0,
+            };
+            if !ok {
+                return Frame::Wrong(format!("frame {n}: {mode:?} drew the looks at {old:.3} and {new:.3}"));
+            }
+            match self.last.filter(|_| !restarted) {
+                Some((o, w)) => {
+                    if new < w - 1e-9 || old > o + 1e-9 {
+                        return Frame::Wrong(format!("frame {n}: went back ({o:.2}, {w:.2}) → ({old:.2}, {new:.2})"));
+                    }
+                    // How far through the crossfade each frame is (`Through` changes one
+                    // look in a part of the way).
+                    let fraction = |old: f64, new: f64| match mode {
+                        ContentFade::Out => 1.0 - old,
+                        ContentFade::Through if new > 0.0 => 0.35 + 0.65 * new,
+                        ContentFade::Through => 0.35 * (1.0 - old),
+                        _ => new,
+                    };
+                    if fraction(old, new) - fraction(o, w) > step {
+                        return Frame::Wrong(format!("frame {n}: jumped ({o:.2}, {w:.2}) → ({old:.2}, {new:.2})"));
+                    }
+                }
+                None => {
+                    if old < 0.85 || (mode != ContentFade::Out && new > 0.15) {
+                        return Frame::Wrong(format!("frame {n}: a crossfade began at ({old:.2}, {new:.2}), not on the old look"));
+                    }
+                }
+            }
+            self.drawn += 1;
+            self.last = Some((old, new));
+        } else if let Some((old, new)) = self.last.take() {
+            // Ended on the new look whole (`In`: above the old one), then the live tile.
+            let mode = if self.mode == ContentFade::None { ContentFade::In } else { self.mode };
+            if new < 0.95 || (old > 0.05 && mode != ContentFade::In) {
+                return Frame::Wrong(format!("frame {n}: the crossfade ended at ({old:.2}, {new:.2})"));
+            }
+            if g.is_drawn_as_picture(&self.widget) || !g.item_for(&self.widget).is_some_and(|i| i.is_mapped()) {
+                return Frame::Wrong(format!("frame {n}: the crossfade ended, but not on the live tile"));
+            }
+        }
+        if let Some(why) = (self.hook)(g, n, drawn) {
+            return Frame::Wrong(format!("frame {n}: {why}"));
+        }
+        if n > 1 && !g.is_animating() {
+            if drawn.is_some() || g.is_drawn_as_picture(&self.widget) {
+                return Frame::Wrong("settled, but not on the live tile".into());
+            }
+            if self.expect == Expect::Must {
+                if self.drawn < 3 {
+                    return Frame::Wrong(format!("crossfaded in {} frames only", self.drawn));
+                }
+                if begun - self.begun != self.fades {
+                    return Frame::Wrong(format!("{} crossfades began, not {}", begun - self.begun, self.fades));
+                }
+            }
+            return Frame::Done;
+        }
+        Frame::Going
+    }
+}
+
+/// `SMTH_FADE_TOUR=<file.mp4>` (`tiles-prototype`): a tile's content crossfades as it
+/// moves (`AnimatedContainer:content-fade`; a tile's content changes with its span: the
+/// span it shows, more lines when taller). Resizes a tile in each size mode with each
+/// fade mode (exact and crossfade, scale and fade in, clip and fade through, exact and
+/// fade out), moves it as a picture and changes its content twice on the way (a new
+/// picture, then live), resizes it and back mid-crossfade (from the mix), resizes it with
+/// the option off (no crossfade), and changes its content at rest with
+/// `crossfade_content`; every painted frame checked ([`FadeWatch`]). At reduced motion
+/// resizes don't crossfade content (the tile crossfades from its old place) and
+/// `crossfade_content` still does. `-` for no video. Ends with `checks: N ok, M failed`,
+/// exit status 1 if one failed.
+fn run_fade_tour(
+    app: &adw::Application,
+    window: &adw::ApplicationWindow,
+    demo: &Rc<Demo>,
+    size_mode: gtk::DropDown,
+    content_fade: gtk::DropDown,
+    path: std::path::PathBuf,
+) {
+    use crate::record::Recorder;
+    use crate::tour::Tour;
+    use gtk_smth::motion::MotionLevel;
+    let Host::Prototype(grid) = &demo.host else { return };
+    let tour = Tour::new(800);
+    let recorder: Rc<RefCell<Option<Rc<Recorder>>>> = Rc::default();
+    if path.as_os_str() != "-" {
+        let (r, w) = (recorder.clone(), window.clone());
+        tour.at(0, move || match Recorder::start(&w, &path) {
+            Ok(rec) => *r.borrow_mut() = Some(rec),
+            Err(err) => eprintln!("can't start ffmpeg: {err}"),
+        });
+    }
+    let reduced = gtk_smth::motion::level(grid) == MotionLevel::Reduced;
+    let resizes = if reduced { Expect::MustNot } else { Expect::Must };
+    let settled = |g: &AnimatedContainer| {
+        let g = g.clone();
+        move || !g.is_animating() && g.n_fading() == 0
+    };
+    // The tile watched: a single-cell one in view, not the first (it moves to the front).
+    let watched = |d: &Demo, g: &AnimatedContainer| -> Option<Rc<Tile>> {
+        let seen = g.visible_area();
+        let tiles = d.tiles.borrow();
+        tiles
+            .iter()
+            .skip(1)
+            .find(|t| t.columns.get() == 1 && t.rows.get() == 1 && g.drawn_placement(t.widget()).is_some_and(|p| p.rect.intersects(&seen)))
+            .cloned()
+    };
+    tour.check(300, "settled at the start", settled(grid));
+    let tile: Rc<RefCell<Option<Rc<Tile>>>> = Rc::default();
+    let (g, d, tl, t) = (grid.clone(), demo.clone(), tile.clone(), tour.clone());
+    tour.at(350, move || {
+        *tl.borrow_mut() = watched(&d, &g);
+        t.report("a single-cell tile in view to watch", tl.borrow().is_some());
+    });
+
+    // A resize in each size mode, with each fade mode.
+    let steps: [(u32, ContentFade, &str, bool); 4] = [
+        (0, ContentFade::Cross, "exact size, crossfade", true),
+        (3, ContentFade::In, "scale, fade in", false),
+        (2, ContentFade::Through, "clip, fade through", true),
+        (0, ContentFade::Out, "exact size, fade out", false),
+    ];
+    let mut at = 400;
+    for (mode_index, fade, what, wide) in steps {
+        let (g, d, tl, w, t, sm, cf) = (grid.clone(), demo.clone(), tile.clone(), window.clone(), tour.clone(), size_mode.clone(), content_fade.clone());
+        tour.at(at, move || {
+            let Some(tile) = tl.borrow().clone() else { return };
+            sm.set_selected(mode_index);
+            cf.set_selected(CONTENT_FADES.iter().position(|(m, _)| *m == fade).unwrap_or(0) as u32);
+            let mut watch = FadeWatch::new(&g, tile.widget(), resizes, 1);
+            if wide { d.toggle_width(&tile) } else { d.toggle_height(&tile) }
+            let does = if resizes == Expect::Must { "crossfades" } else { "doesn't crossfade at reduced motion" };
+            every_frame(&w, &t, &format!("resized ({what}): the content {does}"), move |n| watch.frame(n));
+        });
+        tour.check(at + 100, "the resize settles", settled(grid));
+        at += 200;
+    }
+
+    // Moved as a picture, its content changes on the way: it crossfades to a new picture;
+    // again in the middle of that: from the mix to the live tile.
+    let (g, d, tl, w, t, sm, cf) = (grid.clone(), demo.clone(), tile.clone(), window.clone(), tour.clone(), size_mode.clone(), content_fade.clone());
+    tour.at(at, move || {
+        let Some(tile) = tl.borrow().clone() else { return };
+        sm.set_selected(4);
+        cf.set_selected(3);
+        g.set_time_scale(0.4);
+        let label = tile.size_label.clone();
+        let widget = tile.widget().clone();
+        let (mut changes, mut first) = (0, 0);
+        let expect = if reduced { Expect::May } else { Expect::Must };
+        let mut watch = FadeWatch::new(&g, &widget, expect, 2).with_hook(move |g, n, drawn| {
+            let as_picture = g.is_drawn_as_picture(&widget);
+            match changes {
+                0 if n >= 3 && as_picture => {
+                    first = g.content_fades_begun(&widget);
+                    label.set_label("new");
+                    changes = 1;
+                }
+                1 if g.content_fades_begun(&widget) > first => {
+                    if !as_picture && n > 0 && drawn.is_some_and(|(_, new)| new > 0.05) {
+                        return Some("the new content isn't a picture".into());
+                    }
+                    if drawn.is_some_and(|(_, new)| new > 0.3) {
+                        label.set_label("newer");
+                        changes = 2;
+                    }
+                }
+                2 if g.content_fades_begun(&widget) > first + 1 && drawn.is_some_and(|(_, new)| new > 0.05) && as_picture => {
+                    return Some("content that keeps changing is still a picture".into());
+                }
+                _ => {}
+            }
+            None
+        });
+        d.move_tile(tile.widget(), 0);
+        let reset = g.clone();
+        every_frame(&w, &t, "moved as a picture, new content twice: a new picture, then live", move |n| {
+            let f = watch.frame(n);
+            if !matches!(f, Frame::Going) {
+                reset.set_time_scale(1.0);
+            }
+            f
+        });
+    });
+    tour.check(at + 100, "the move settles", settled(grid));
+    at += 200;
+
+    // Resized, and back in the middle of the crossfade: from the mix as drawn.
+    let (g, d, tl, w, t, sm) = (grid.clone(), demo.clone(), tile.clone(), window.clone(), tour.clone(), size_mode.clone());
+    tour.at(at, move || {
+        let Some(tile) = tl.borrow().clone() else { return };
+        sm.set_selected(0);
+        let back = tile.clone();
+        let dd = d.clone();
+        let mut turned = false;
+        let mut watch = FadeWatch::new(&g, tile.widget(), resizes, 2).with_hook(move |_, _, drawn| {
+            if !turned && drawn.is_some_and(|(_, new)| new > 0.4) {
+                turned = true;
+                dd.toggle_width(&back);
+            }
+            None
+        });
+        d.toggle_width(&tile);
+        every_frame(&w, &t, "resized and back mid-crossfade: from the mix", move |n| watch.frame(n));
+    });
+    tour.check(at + 100, "the turn settles", settled(grid));
+    at += 200;
+
+    // Off: no crossfade.
+    let (g, d, tl, w, t, cf) = (grid.clone(), demo.clone(), tile.clone(), window.clone(), tour.clone(), content_fade.clone());
+    tour.at(at, move || {
+        let Some(tile) = tl.borrow().clone() else { return };
+        cf.set_selected(0);
+        let mut watch = FadeWatch::new(&g, tile.widget(), Expect::MustNot, 0);
+        d.toggle_height(&tile);
+        every_frame(&w, &t, "resized with content-fade off: no crossfade", move |n| watch.frame(n));
+    });
+    tour.check(at + 100, "the resize settles", settled(grid));
+    at += 200;
+
+    // At rest, asked by the app (no mode set: it fades in).
+    let (g, tl, w, t) = (grid.clone(), tile.clone(), window.clone(), tour.clone());
+    tour.at(at, move || {
+        let Some(tile) = tl.borrow().clone() else { return };
+        let mut watch = FadeWatch::new(&g, tile.widget(), Expect::Must, 1);
+        tile.size_label.set_label("at rest");
+        g.crossfade_content(tile.widget());
+        every_frame(&w, &t, "new content at rest, crossfade_content: it fades in", move |n| watch.frame(n));
+    });
+    tour.check(at + 100, "the crossfade settles", settled(grid));
+    at += 200;
+
+    let (r, w, app, t) = (recorder, window.clone(), app.clone(), tour.clone());
+    tour.at(at, move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }

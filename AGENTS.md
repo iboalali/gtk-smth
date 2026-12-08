@@ -44,7 +44,11 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   (the container's `can-drag-out`, left to right and right to left, kept across layout
   swaps) and drop in with a live placeholder hidden from screen readers, with and without
   a bound model, and a cancelled drag flying back (`DragReturn`, reduced motion and off,
-  over another window, a drop on nothing) (`gtk-smth/tests/moves.rs`), the
+  over another window, a drop on nothing) (`gtk-smth/tests/moves.rs`), a child's
+  content crossfading while it moves (`content-fade` in each size and fade mode, new
+  content twice while it moves as a picture, a resize mid-crossfade, `crossfade_content`
+  at rest and from the child's own allocation, reduced motion and off; read from the
+  opacities, the render nodes and the pixels; `gtk-smth/tests/content_fade.rs`), the
   demo's ring layout (`demos/tests/ring.rs`), `ListAnimator` on relm4's
   `TypedListView` (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
@@ -115,9 +119,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
 - The display is 60 Hz. The frame stats count frames drawn and, separately, frames
   presented (the rate on screen and the refreshes without a new frame); the CPU time per
   frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
-- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`, `declarative`'s `SMTH_TOUR`, `tiles-prototype`'s `SMTH_HIDE_TOUR`) use
+- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`, `declarative`'s `SMTH_TOUR`, `tiles-prototype`'s `SMTH_HIDE_TOUR` and `SMTH_FADE_TOUR`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
-  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR`, `long-list`'s `SMTH_LIST_TOUR` and `tiles-prototype`'s `SMTH_HIDE_TOUR` exit with 1
+  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR`, `long-list`'s `SMTH_LIST_TOUR` and `tiles-prototype`'s `SMTH_HIDE_TOUR` and `SMTH_FADE_TOUR` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
   board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
   `demos/testing.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's
