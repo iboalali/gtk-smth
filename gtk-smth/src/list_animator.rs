@@ -2914,8 +2914,11 @@ glib::wrapper! {
     /// round, flies from where it was drawn to its new place, above both through the
     /// [`TransitionLayer`] above them (see [`departure`](Self::departure),
     /// [`arrive_with`](Self::arrive_with) and `accept-arrivals`). Into the list, its row
-    /// (the list view's own widget, put aside meanwhile) is drawn in flight at its own
-    /// size, cut to the box growing from where it left; a row that isn't laid out (far
+    /// (the list view's own widget, put aside meanwhile) is drawn in flight, by default
+    /// at its own size, cut to the box growing from where it left; laid out at the box's
+    /// size, or scaled, or from a texture, with its old look crossfading in, as
+    /// [`set_size_mode`](Self::set_size_mode), [`set_move_as_picture`](Self::set_move_as_picture)
+    /// and [`set_content_fade`](Self::set_content_fade) say. A row that isn't laid out (far
     /// down) or goes mid-flight (scrolled away, recycled) is flown to over the list's
     /// edge, drawn from a picture.
     ///

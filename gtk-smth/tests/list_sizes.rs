@@ -6,7 +6,7 @@
 //! (new content frozen, or crossfading with `content-fade`), the card's look fading
 //! into the row's, carried on mid-flight both ways, to a row not built, a row recycled
 //! mid-flight (put back at its size), out of the list into a container in its own size
-//! mode, a drop, and reduced motion and off. Checked in every frame from what the
+//! mode, a drop, a grid view's cells, and reduced motion and off. Checked in every frame from what the
 //! animator drew (`arrival_drawn`), the row's allocation and the layer's render nodes;
 //! each flight lands in its row's box. Needs a display (skipped without one) and fails
 //! on any GTK warning or critical. Own `main` (`harness = false`).
@@ -80,9 +80,21 @@ struct Scene {
 }
 
 fn scene() -> Scene {
+    scene_with(false)
+}
+
+/// The scene, with a grid view of two columns instead of the list view (`grid`).
+fn scene_with(grid: bool) -> Scene {
     let items = strings(200, "row ");
-    let lv = gtk::ListView::new(Some(gtk::SingleSelection::new(Some(items.clone()))), Some(factory()));
-    let scrolled = gtk::ScrolledWindow::builder().child(&lv).hscrollbar_policy(gtk::PolicyType::Never).width_request(220).build();
+    let lv: gtk::Widget = if grid {
+        let g = gtk::GridView::new(Some(gtk::SingleSelection::new(Some(items.clone()))), Some(factory()));
+        g.set_max_columns(2);
+        g.set_min_columns(2);
+        g.upcast()
+    } else {
+        gtk::ListView::new(Some(gtk::SingleSelection::new(Some(items.clone()))), Some(factory())).upcast()
+    };
+    let scrolled = gtk::ScrolledWindow::builder().child(&lv).hscrollbar_policy(gtk::PolicyType::Never).width_request(if grid { 260 } else { 220 }).build();
     let list = ListAnimator::new();
     list.set_child(Some(&scrolled));
     list.set_list(Some(&lv));
@@ -633,6 +645,60 @@ fn off_screen_and_dropped(s: &Scene) {
     s.list.set_size_mode(SizeMode::Clip);
 }
 
+fn in_a_grid() {
+    // The same in a grid view's cells: re-flowed at the box's size, and scaled.
+    let s = scene_with(true);
+    s.list.set_size_mode(SizeMode::ReflowAll);
+    let (card, _) = card_into_list(&s, 1);
+    let mut wider = 0;
+    fly(&s, &card, |f| {
+        let row = f.row.as_ref().expect("its cell");
+        let min_h = row.measure(gtk::Orientation::Vertical, f.drawn.rect.w.ceil() as i32).0 as f64;
+        assert_eq!(f.drawn.content, (f.drawn.rect.w.ceil(), f.drawn.rect.h.max(min_h).ceil()), "frame {}: laid out at the box's size", f.n);
+        let m = margins(&s);
+        assert_eq!((row.width() as f64 + m.0, row.height() as f64 + m.1), f.drawn.content, "frame {}: the cell's allocation", f.n);
+        if f.drawn.content.0 > f.base.w + 1.0 {
+            wider += 1;
+        }
+    });
+    assert!(wider > 2, "wider than its cell on the way");
+    settle(&s);
+    put_back(&s);
+    s.list.set_size_mode(SizeMode::Scale);
+    let (card, _) = card_into_list(&s, 3);
+    fly(&s, &card, |f| {
+        assert_eq!(f.drawn.content, (f.base.w, f.base.h), "frame {}: laid out once", f.n);
+        assert!((f.drawn.scale.0 - f.drawn.rect.w / f.base.w).abs() < 1e-6, "frame {}: fill width", f.n);
+    });
+    settle(&s);
+    s.window.destroy();
+}
+
+fn from_a_ui_file() {
+    gtk_smth::init();
+    let builder = gtk::Builder::from_string(
+        r#"<interface><object class="SmthListAnimator" id="a">
+            <property name="size-mode">scale</property>
+            <property name="scale-fit">contain</property>
+            <property name="scale-xalign">0</property>
+            <property name="scale-yalign">1</property>
+            <property name="move-as-picture">true</property>
+            <property name="content-fade">through</property>
+        </object></interface>"#,
+    );
+    let a: ListAnimator = builder.object("a").unwrap();
+    assert_eq!((a.size_mode(), a.scale_fit(), a.scale_xalign(), a.scale_yalign()), (SizeMode::Scale, ScaleFit::Contain, 0.0, 1.0));
+    assert!(a.moves_as_picture());
+    assert_eq!(a.content_fade(), ContentFade::Through);
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n = notified.clone();
+    a.connect_notify_local(None, move |_, _| n.set(n.get() + 1));
+    a.set_size_mode(SizeMode::Scale);
+    assert_eq!(notified.get(), 0, "no notify without a change");
+    a.set_size_mode(SizeMode::ReflowWidth);
+    assert_eq!(notified.get(), 1);
+}
+
 fn reduced_motion_and_off() {
     let settings = gtk::Settings::default().unwrap();
     let s = scene();
@@ -708,6 +774,12 @@ fn main() {
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
     }
+    let complaints = gtk_complaints(from_a_ui_file);
+    assert!(complaints.is_empty(), "from_a_ui_file: GTK complained: {complaints:?}");
+    println!("test from_a_ui_file ... ok");
+    let complaints = gtk_complaints(in_a_grid);
+    assert!(complaints.is_empty(), "in_a_grid: GTK complained: {complaints:?}");
+    println!("test in_a_grid ... ok");
     let mut complaints = gtk_complaints(reduced_motion_and_off);
     complaints.retain(|c| !c.contains("Theme parser error"));
     assert!(complaints.is_empty(), "reduced_motion_and_off: GTK complained: {complaints:?}");
