@@ -2059,6 +2059,13 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     and a late last frame put that one past 0.42 s ("still moving at 0.50"), with the
     row at rest. A sample past 0.42 s now fails only if the row isn't at rest; with a
     frame held 200 ms near the end the old check fails, the new one doesn't.
+  - `tab_strip::attention_mark_from_content` failed once in a full run under load
+    (2026-12-09, "60 % of the content"): **the test**. It waited for the mark under a
+    tab to grow to its full estimated width at a point 46 px from the middle, for a
+    220 px tab; the tab is 289 px, its estimate 137 px, so the wait ended at two thirds
+    of the way, and two frames after the content was set the mark was still growing
+    (48 px against 60). It now waits for the estimate's own width, from the tab's box.
+    Under load, alone: at least 7 runs in 40 failed before, none in 40 after.
   - Left: the other tests' fixed waits (`iterate(ms)` in `widget.rs`,
     `list_animator.rs`, `tab_strip.rs` and `relm4_tabs.rs`) weren't all changed;
     `demos/testing.md` now says how new frame checks and waits are written.
@@ -2570,6 +2577,17 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     reduced motion the box stays on the base path, off nothing flies. The flight's
     first frame is judged as one refresh interval even when it came late (the first
     frame of every animation here counts no longer than that).
+  - **Flaky, the test** (2026-12-09): "the flight goes on at the tile's pace" failed once
+    in a full run on pascal (a 35 ms frame, a step of 121 px against 58). It judged the
+    flight's first frame as one refresh interval always. That holds for a source that
+    went away, which leaves with its speed on the flight's clock, but a source still
+    shown (the stack's crossfade keeps its page) is followed where its container draws
+    it, on frame time: after a late frame it is as much further on as the time that went
+    by, as the tile itself would be. That frame is now judged per refresh interval of its
+    own time. New `a_late_first_frame` holds the main loop so the flight's first frame
+    comes two refreshes late, for a source that goes and one that stays: with the old
+    judging it fails every time (77 px against 40), with the new one never (8 of 8);
+    with the speeds switched off (`motion_in` giving none) every case still fails.
 - **Speeds across a scale between two places.** A child sent on with its speed from an
   `AnimatedContainer` or a `ListAnimator`'s list to another one drawn at another scale
   (under a scale transform, in a `Scale` size-mode card, a zoomed view) carried the

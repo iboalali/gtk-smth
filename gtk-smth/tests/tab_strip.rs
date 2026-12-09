@@ -409,8 +409,8 @@ fn attention_mark_from_content() {
     gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
     let s = strip(3, 1200);
     s.container.add_css_class("solid");
-    // A wide tab (220 px) whose middle needs 100 px: a mark of 60 px. The estimate without
-    // content (the tab's width less twice its height) would give 96 px.
+    // A wide tab whose middle needs 100 px: a mark of 60 px. The estimate without content
+    // (60 % of the tab's width less twice its height) is wider.
     let content = gtk::Label::builder().label("x").width_request(100).build();
     let tab = gtk::Box::builder().height_request(30).build();
     tab.append(&content);
@@ -421,8 +421,9 @@ fn attention_mark_from_content() {
     let (cx, below) = (r.x + r.w / 2.0, r.y + r.h + 3.0);
     item.set_needs_attention(true);
     wait_for("the estimated mark", || alpha_at(&s.container, cx + 40.0, below) > 0.3);
-    // Grown to its full width (96 px).
-    wait_for("the mark grown", || alpha_at(&s.container, cx + 46.0, below) > 0.3);
+    // Grown to its full width (the estimate's), not only past the 60 px it shrinks to.
+    let estimate = ((r.w - 2.0 * r.h) * 0.6).clamp(20.0, 180.0);
+    wait_for("the mark grown", || alpha_at(&s.container, cx + estimate / 2.0 - 1.5, below) > 0.3);
     s.tabs.set_tab_content(&tab, Some(&content));
     assert_eq!(s.tabs.tab_content(&tab).as_ref(), Some(content.upcast_ref()));
     frames(&s.container, 2);

@@ -127,6 +127,9 @@ struct Scene {
     stack: gtk::Stack,
     grid: gtk::Box,
     hero: SharedElement,
+    /// Hold the main loop until this long (µs) after the frame before the flight's first
+    /// one, so that one comes late.
+    late: Cell<Option<i64>>,
 }
 
 impl Scene {
@@ -144,7 +147,7 @@ impl Scene {
         stack.add_named(&detail, Some("detail"));
         layer.set_child(Some(&stack));
         let window = gtk::Window::builder().child(&layer).default_width(640).default_height(520).build();
-        Scene { window, layer, stack, grid, hero }
+        Scene { window, layer, stack, grid, hero, late: Cell::new(None) }
     }
 
     fn show(&self, tile: &SharedElement) {
@@ -196,14 +199,25 @@ impl Scene {
         self.hero.set_shared_key(tile.shared_key());
         let t = self.layer.begin_transition_for([tile.shared_key().unwrap()]);
         self.stack.set_visible_child_name("detail");
+        if let Some(late) = self.late.get() {
+            std::thread::sleep(Duration::from_micros((b.1 + late - glib::monotonic_time()).max(0) as u64));
+        }
         frames(&self.layer, 1);
         let f = self.flight();
         assert_eq!(f.stage, "flying", "{what}");
         assert!(!f.crossfade, "{what}");
         let c = Stamped(f.rect, drawn_at(&self.layer));
-        // (The frame that shows the change counts no longer than a refresh interval on
-        // the flight's clock, as for every animation here: a late one is no further on.)
-        let first = step(b, Stamped(c.0, b.1));
+        if self.late.get().is_some() {
+            assert!((c.1 - b.1) as f64 > 1.5 * REFRESH, "{what}: the flight's first frame came late ({a:?}, {b:?}, {c:?})");
+        }
+        // A source still shown (the stack's crossfade keeps its page) is followed: the
+        // flight is where its container draws it, on frame time, so a frame that came
+        // late is as much further on as the time that went by. One that went away leaves
+        // with its speed on the flight's clock, where the frame that shows the change
+        // counts no longer than a refresh interval, as for every animation here: a late
+        // one is no further on.
+        let followed = tile.is_mapped() && tile.width() > 0;
+        let first = if followed { step(b, c) } else { step(b, Stamped(c.0, b.1)) };
         for side in 0..4 {
             assert!(
                 (first[side] - pace[side]).abs() <= 0.3 * pace[side].abs() + 0.1 * largest(pace) + 1.5,
@@ -265,6 +279,25 @@ fn reorder_and_resize() {
             s.back();
             s.window.destroy();
         }
+    }
+}
+
+/// The flight's first frame held late, for a source that went away and one still shown:
+/// the one goes on as if it came on time, the other with the tile's drawn place.
+fn a_late_first_frame() {
+    for (transition, duration) in [(gtk::StackTransitionType::None, 0), (gtk::StackTransitionType::Crossfade, 400)] {
+        let s = Scene::new(transition, duration);
+        let container = AnimatedContainer::new();
+        s.grid.append(&container);
+        let t = tiles(&container, 8, "late");
+        s.show(&t[0]);
+        s.settle(&container);
+        // (Two refresh intervals and a bit: the frame misses two refreshes.)
+        s.late.set(Some(36_000));
+        s.open_moving(&t[6], || container.move_to(&t[6], 0), &format!("a late first frame, {transition:?}"));
+        s.late.set(None);
+        s.back();
+        s.window.destroy();
     }
 }
 
@@ -630,8 +663,9 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 9] = [
         ("reorder_and_resize", reorder_and_resize),
+        ("a_late_first_frame", a_late_first_frame),
         ("list_rows_gliding", list_rows_gliding),
         ("list_row_flying_in", list_row_flying_in),
         ("scaled_and_nested", scaled_and_nested),
