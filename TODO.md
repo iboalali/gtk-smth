@@ -46,8 +46,6 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       reorders on the middle rule (as for single tabs)
 - [ ] Tab strip, joined tabs: no context menu or "unjoin" gesture of its own (the app
       provides them, as the demo's buttons); a browser has a menu on the tab
-- [ ] `DragReturn::departure_part` has no picture: at reduced motion each of several tabs
-      fades in at its place instead of crossfading from its part of the drag icon
 
 ## Moving children and drag and drop
 

@@ -1062,6 +1062,14 @@ does the same, so the board and the tabs are consistent; libadwaita's tabs diffe
 above). Reduced motion: the child fades in at its place while a picture of the drag icon
 (taken on the cancel) fades out where it was let go; animations off: it is back at once.
 
+Several children in one drag (joined or selected tabs, side by side in the icon) each
+come back from their part of it (`departure_part`). At reduced motion each part's
+picture is cut from the same picture of the whole icon, drawn into the run's box as the
+single child's is, so a part fades out exactly where it was drawn and looks as it did
+under the pointer (the drag icon's style, not the tab's). A picture of each tab taken
+when the drag began was the other way; it would show the tab as it sat in the strip,
+not what was under the pointer, and a single child crossfades from the icon too.
+
 How it knows where the pointer let go: a `GtkDropControllerMotion` in the capture phase on
 the window the drag started in, while the drag is on, records the pointer over the whole
 window (a drop target below may or may not take the drag); a drop target or a scripted
@@ -2449,6 +2457,26 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     long description re-flows, a short one is scaled from a picture); its tour flies one
     of each at once and checks every frame (plain, reduced motion, a model right to
     left).
+- `DragReturn::departure_part` had no picture: at reduced motion each of several tabs
+  of a cancelled drag only faded in at its place, while one tab crossfaded from the
+  drag icon. Now each part of the icon's picture (kept on the cancel, as for one child)
+  is cut out at the part's offset and size (a texture at the window's scale, the whole
+  picture drawn into the run's box first) and fades out where it was drawn while its
+  tab fades in. Offsets are from the run's left edge whatever the direction: in a
+  right-to-left strip the first tab is the part on the right. Pinned and grouped tabs
+  in the selection change nothing here (each part is its own width). A drop into
+  another strip takes no departure (the receiving strip settles its stand-ins), so it
+  is unchanged at reduced motion and with animations off. `DragReturn::icon_ended`
+  (hidden) keeps the picture as `track` does, for tests and scripted drags.
+  - **Test** (`gtk-smth/tests/tab_strip.rs`): `drag_return_parts_crossfade` drags a
+    pinned tab, two joined tabs and a selected one out together, with a stand-in drag
+    icon in four colours, and cancels it where no tab is. Reduced motion, left to right
+    and right to left: every frame, one picture a tab in its part's box, fading out
+    while the tab fades in at its place (both one way only); in the first frame each
+    part in its own colour. Full motion: no picture kept, they fly. Animations off:
+    back at once. It fails without the cut (no picture at the parts). The tabs tour's
+    drags are scripted (no `gdk::Drag`, no icon), so it can't show this; it runs as
+    before, plain and at reduced motion.
 
 ## Findings from flights into and out of a list view
 

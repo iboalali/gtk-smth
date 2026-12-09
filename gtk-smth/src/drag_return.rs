@@ -181,14 +181,20 @@ impl Inner {
     /// following it, and at reduced motion keep a picture of the drag icon for the
     /// crossfade.
     fn ended(&self, drag: &gdk::Drag) {
+        self.keep_picture(gtk::DragIcon::for_drag(drag).child());
+        unwatch(&self.watch);
+    }
+
+    /// At reduced motion, keep a picture of `icon` (the drag icon's child) for the
+    /// crossfade, unless one is kept already.
+    fn keep_picture(&self, icon: Option<gtk::Widget>) {
         let reduced = self.origin.upgrade().is_some_and(|w| motion::level(&w) == MotionLevel::Reduced);
         if reduced
             && self.picture.borrow().is_none()
-            && let Some(child) = gtk::DragIcon::for_drag(drag).child()
+            && let Some(icon) = icon
         {
-            self.picture.replace(crate::departure::texture_of(&child));
+            self.picture.replace(crate::departure::texture_of(&icon));
         }
-        unwatch(&self.watch);
     }
 
     /// Where `window` sits relative to the origin's window, if known.
@@ -359,12 +365,25 @@ impl DragReturn {
     /// selected tabs, side by side in the drag icon; see
     /// [`AnimatedContainer::drag_out_children`](crate::AnimatedContainer::drag_out_children)):
     /// the part of the drag icon's last box at `offset` from its top left corner, `size`
-    /// big. Give the box of the whole run as `size` to [`new`](Self::new). Without a
-    /// picture: at reduced motion the child fades in at its place.
+    /// big. Give the box of the whole run as `size` to [`new`](Self::new). The offset is
+    /// from the left whatever the text direction: in a right-to-left strip the first
+    /// child is the part on the right. At reduced motion the child fades in at its place
+    /// while its part of the drag icon's picture fades out where it was drawn, as one
+    /// child does with [`departure`](Self::departure): the part is cut from the picture
+    /// of the whole drag icon, scaled to the run's box as that one is.
     pub fn departure_part(&self, offset: (f64, f64), size: (f64, f64)) -> Option<Departure> {
         let origin = self.inner.origin.upgrade()?;
         let b = self.bounds();
-        Departure::from_bounds(&origin, Rect::new(b.x + offset.0, b.y + offset.1, size.0, size.1), None)
+        let picture = self.inner.picture.borrow().as_ref().and_then(|p| part_of(p, (b.w, b.h), offset, size, &origin));
+        Departure::from_bounds(&origin, Rect::new(b.x + offset.0, b.y + offset.1, size.0, size.1), picture)
+    }
+
+    /// The drag ended with `icon` as the drag icon's child: at reduced motion a picture
+    /// of it is kept for the crossfade, as [`track`](Self::track) keeps one. For tests and
+    /// scripted drags (they have no `gdk::Drag`).
+    #[doc(hidden)]
+    pub fn icon_ended(&self, icon: &impl IsA<gtk::Widget>) {
+        self.inner.keep_picture(Some(icon.as_ref().clone()));
     }
 
     /// `content` with one more format that tells a drop on no window at all from the
@@ -442,6 +461,21 @@ fn from_window(widget: &gtk::Widget, x: f64, y: f64) -> Option<(f64, f64)> {
     let root = widget.root()?;
     let p = root.compute_point(widget, &graphene::Point::new(x as f32, y as f32))?;
     Some((p.x() as f64, p.y() as f64))
+}
+
+/// The part of `picture` (drawn `whole` big) at `offset` from its top left corner, `size`
+/// big: a texture, drawn at `widget`'s scale.
+fn part_of(picture: &gdk::Paintable, whole: (f64, f64), offset: (f64, f64), size: (f64, f64), widget: &gtk::Widget) -> Option<gdk::Paintable> {
+    if size.0 < 1.0 || size.1 < 1.0 {
+        return None;
+    }
+    let snapshot = gtk::Snapshot::new();
+    snapshot.push_clip(&graphene::Rect::new(0.0, 0.0, size.0 as f32, size.1 as f32));
+    snapshot.translate(&graphene::Point::new(-offset.0 as f32, -offset.1 as f32));
+    picture.snapshot(&snapshot, whole.0, whole.1);
+    snapshot.pop();
+    let image = snapshot.to_paintable(Some(&graphene::Size::new(size.0 as f32, size.1 as f32)))?;
+    Some(crate::list_animator::to_texture(&image, size.0, size.1, 1.0, widget).unwrap_or(image))
 }
 
 /// Follow the pointer over `window` while `drag` is on, and cancel the drag on Escape

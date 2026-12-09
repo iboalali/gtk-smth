@@ -1113,7 +1113,8 @@ In a `drag-out` handler, `AnimatedContainer::drag_out_children` lists every tab 
 for all of them with `TabStripLayout::begin_drop_many` and takes them with
 `finish_drop_many`, or `finish_drop_many_with` (one `splice` into a bound model); join them
 again there with `link_tabs`. A cancelled drag flies each tab back from its part of the
-drag's picture with `DragReturn::departure_part`.
+drag's picture with `DragReturn::departure_part` (at reduced motion each crossfades from
+that part). Parts are measured from the run's left edge, in a right-to-left strip too.
 
 The `tabs` demo is a full browser-like strip with tabs moving between windows. The
 layout's module docs (`gtk_smth::TabStripLayout` in the API docs) list every behaviour.

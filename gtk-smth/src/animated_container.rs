@@ -6779,6 +6779,13 @@ impl AnimatedContainer {
             .collect()
     }
 
+    /// Every picture fading out (of a child, or of where an arriving child came from):
+    /// where it is drawn and how visible (0 to 1), for scripted checks.
+    #[doc(hidden)]
+    pub fn fading_pictures(&self) -> Vec<(Rect, f64)> {
+        self.imp().ghosts.borrow().iter().map(|g| (g.current, fade(g.current_shown).0 * g.opacity)).collect()
+    }
+
     /// Children being drawn as they fade out after removal.
     #[doc(hidden)]
     pub fn n_fading(&self) -> usize {

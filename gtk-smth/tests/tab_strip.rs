@@ -3,9 +3,10 @@
 //! dragged out), groups that collapse, the selection passing on, keyboard moves, smooth
 //! scrolling to the selected tab, accessible roles, right to left, the window-wide shortcuts
 //! one by one (real keys, in the headless session), joined tabs, a browser's multiple
-//! selection and its tabs dragged together, several tabs dropped in. GTK runs on the main
-//! thread, so this test has its own `main` (`harness = false`). Without a display it is
-//! skipped; any GTK warning or critical fails it.
+//! selection and its tabs dragged together, several tabs dropped in, several tabs of a
+//! cancelled drag crossfading back at reduced motion. GTK runs on the main thread, so
+//! this test has its own `main` (`harness = false`). Without a display it is skipped; any
+//! GTK warning or critical fails it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -2298,6 +2299,208 @@ fn selection_across_sections_and_groups() {
     s.window.destroy();
 }
 
+/// The container's drawing at a point (container coordinates): RGBA, 0 to 1.
+fn colour_at(container: &AnimatedContainer, x: f64, y: f64) -> [f64; 4] {
+    let paintable = gtk::WidgetPaintable::new(Some(container));
+    let (w, h) = (paintable.intrinsic_width(), paintable.intrinsic_height());
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, w as f64, h as f64);
+    let node = snapshot.to_node().expect("drawn");
+    let renderer = container.native().and_then(|n| n.renderer()).expect("a renderer");
+    let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)));
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    let (bytes, stride) = downloader.download_bytes();
+    let bounds = container.compute_bounds(container).unwrap();
+    let at = (y - bounds.y() as f64) as usize * stride + (x - bounds.x() as f64) as usize * 4;
+    [0, 1, 2, 3].map(|k| bytes[at + k] as f64 / 255.0)
+}
+
+/// What a dragged-out tab needs to come back: the widget, its index, and its part of the
+/// drag icon (from the run's left edge, whatever the direction).
+struct Part {
+    widget: gtk::Widget,
+    index: usize,
+    offset: f64,
+    width: f64,
+}
+
+/// A drag of several tabs out of the strip: its `DragReturn`, the tabs, the run's box and
+/// where the pointer holds the run.
+type DraggedOut = (gtk_smth::DragReturn, Vec<Part>, gtk_smth::Rect, (f64, f64));
+
+/// The colour each part of the stand-in drag icon is drawn in.
+const PART_COLOURS: [(f64, f64, f64); 4] = [(1.0, 0.0, 0.0), (0.0, 0.8, 0.0), (0.0, 0.0, 1.0), (1.0, 0.0, 1.0)];
+
+/// Several tabs dragged out of the strip (a pinned tab, two joined tabs and a selected
+/// one) and the drag cancelled: each comes back from its part of the drag icon
+/// (`DragReturn::departure_part`). At reduced motion each fades in at its place while its
+/// part of the drag icon's picture fades out where it was drawn, checked every frame: one
+/// picture a tab, in its part's box and colour, fading out as the tab fades in. At full
+/// motion they fly (no picture is kept), with animations off they are just back. Left to
+/// right and right to left (the run's parts counted from its left edge).
+fn drag_return_parts_crossfade() {
+    let settings = gtk::Settings::default().unwrap();
+    let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") else { return };
+    if !settings.is_gtk_enable_animations() {
+        return;
+    }
+    let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+    let before = settings.property_value("gtk-interface-reduced-motion");
+    for (direction, level) in [(gtk::TextDirection::Ltr, "reduced"), (gtk::TextDirection::Rtl, "reduced"), (gtk::TextDirection::Ltr, "full"), (gtk::TextDirection::Rtl, "off")] {
+        let name = format!("{level} {direction:?}");
+        // (Before the strip: the setting reloads the theme, which may move it in its
+        // window.)
+        if level == "reduced" {
+            settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+        }
+        let s = strip(5, 1200);
+        s.tabs.set_expand_tabs(false);
+        s.tabs.set_max_tab_width(150);
+        s.container.set_direction(direction);
+        s.container.set_selection_mode(gtk::SelectionMode::Multiple);
+        s.tabs.set_tab_pinned(&s.tab("4"), true);
+        s.tabs.link_tabs(&[s.tab("0"), s.tab("1")]).unwrap();
+        s.settle();
+        let click = |title: &str, mods: gdk::ModifierType| {
+            let (x, y) = centre(&s, &s.tab(title));
+            s.container.script_click(x, y, 1, mods);
+        };
+        click("4", gdk::ModifierType::empty());
+        click("0", gdk::ModifierType::CONTROL_MASK);
+        click("2", gdk::ModifierType::CONTROL_MASK);
+        s.settle();
+        // Dragged out by tab 2: the run of four, with its box and where the pointer holds it.
+        s.container.set_can_drag_out(true);
+        let out: Rc<RefCell<Option<DraggedOut>>> = Rc::default();
+        let o = out.clone();
+        s.container.connect_drag_out(move |c, item, x, y| {
+            let items = c.drag_out_children();
+            let all = c.layout_children();
+            let rects: Vec<gtk_smth::Rect> = items.iter().map(|i| c.drawn_placement(i).unwrap().rect).collect();
+            let left = rects.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
+            let right = rects.iter().map(|r| r.x + r.w).fold(f64::NEG_INFINITY, f64::max);
+            let held = rects[items.iter().position(|i| i == item).unwrap()];
+            let hotspot = c.drag_out_hotspot().unwrap();
+            let run = gtk_smth::Rect::new(left, held.y, right - left, held.h);
+            let run_hotspot = (hotspot.0 + held.x - left, hotspot.1);
+            let back = gtk_smth::DragReturn::new(c, x, y, run_hotspot, (run.w, run.h));
+            let parts: Vec<Part> = items
+                .iter()
+                .zip(&rects)
+                .map(|(i, r)| {
+                    let widget = i.child().unwrap();
+                    let index = all.iter().position(|w| w == &widget).unwrap();
+                    Part { widget, index, offset: r.x - left, width: r.w }
+                })
+                .collect();
+            for p in &parts {
+                c.remove(&p.widget);
+            }
+            o.replace(Some((back, parts, run, run_hotspot)));
+        });
+        let (x, y) = centre(&s, &s.tab("2"));
+        assert!(s.container.script_drag_begin((x, y)));
+        s.container.script_drag_to((x, y + 15.0));
+        frames(&s.container, 2);
+        s.container.script_drag_to((x, y + 300.0));
+        let (back, parts, run, run_hotspot) = out.take().unwrap_or_else(|| panic!("{name}: dragged out"));
+        let titles: Vec<String> = parts.iter().map(|p| p.widget.downcast_ref::<gtk::Label>().unwrap().label().to_string()).collect();
+        assert_eq!(titles, ["4", "0", "1", "2"], "{name}: the pinned, joined and selected tabs, in order");
+        s.settle();
+        // The drag icon: each part in a colour of its own, side by side as on the strip.
+        let icon = gtk::DrawingArea::builder().width_request(run.w as i32).height_request(run.h as i32).build();
+        let boxes: Vec<(f64, f64)> = parts.iter().map(|p| (p.offset, p.width)).collect();
+        icon.set_draw_func(move |_, cr, _, h| {
+            for (k, (offset, width)) in boxes.iter().enumerate() {
+                let (r, g, b) = PART_COLOURS[k];
+                cr.set_source_rgb(r, g, b);
+                cr.rectangle(*offset, 0.0, *width, h as f64);
+                cr.fill().unwrap();
+            }
+        });
+        let icon_window = gtk::Window::builder().child(&icon).decorated(false).build();
+        icon_window.present();
+        wait_for("the icon drawn", || icon.is_mapped());
+        frames(&icon, 2);
+        // Let go where no tab is: right of them, or left of them right to left.
+        let left = if direction == gtk::TextDirection::Rtl { 50.0 } else { s.container.width() as f64 - run.w - 50.0 };
+        back.moved(&s.container, left + run_hotspot.0, run.y + run_hotspot.1);
+        if level == "off" {
+            settings.set_gtk_enable_animations(false);
+        }
+        back.icon_ended(&icon);
+        icon_window.destroy();
+        let from: Vec<gtk_smth::Rect> = parts.iter().map(|p| gtk_smth::Rect::new(left + p.offset, run.y, p.width, run.h)).collect();
+        // (A departure's box is in its window's coordinates.)
+        let whole = back.departure().expect("a departure").bounds();
+        for p in &parts {
+            let d = back.departure_part((p.offset, 0.0), (p.width, run.h)).expect("a part");
+            let b = d.bounds();
+            assert!((b.x - whole.x - p.offset).abs() < 0.5 && (b.y - whole.y).abs() < 0.5 && (b.w - p.width).abs() < 0.5, "{name}: {b:?} in {whole:?}");
+            s.container.insert_from(&p.widget, p.index as i32, ChildLayout::default(), d);
+        }
+        frames(&s.container, 1);
+        match level {
+            "full" => {
+                assert_eq!(s.container.n_fading(), 0, "{name}: no picture kept");
+                assert!(parts.iter().all(|p| s.container.is_flying(&p.widget)), "{name}: they fly back");
+            }
+            "off" => {
+                assert_eq!(s.container.n_fading(), 0, "{name}: no picture");
+                assert!(!s.container.is_animating(), "{name}: just back");
+                settings.set_gtk_enable_animations(true);
+            }
+            _ => {
+                // Every frame: a picture a tab in its part's box, fading out as the tabs
+                // fade in at their places; in the first, each in its part's colour.
+                let at_place = |p: &Part| {
+                    let r = s.container.drawn_placement(&p.widget).unwrap().rect;
+                    let n = s.container.layout_children().iter().position(|w| w == &p.widget).unwrap();
+                    let home = s.container.final_rects()[n].unwrap();
+                    (r.x - home.x).abs() < 0.5 && (r.y - home.y).abs() < 0.5
+                };
+                let mut last = vec![(f64::INFINITY, 0.0); parts.len()];
+                let mut first = true;
+                // (Tab 3, which moved back as well, crossfades from where it was too.)
+                let at_parts = || {
+                    let pictures = s.container.fading_pictures();
+                    pictures.into_iter().filter(|(r, _)| from.iter().any(|f| (r.x - f.x).abs() < 0.5 && (r.y - f.y).abs() < 0.5)).collect::<Vec<_>>()
+                };
+                while !at_parts().is_empty() {
+                    let pictures = at_parts();
+                    assert_eq!(pictures.len(), parts.len(), "{name}: one picture a tab: {pictures:?} from {from:?}");
+                    for (k, (f, p)) in from.iter().zip(&parts).enumerate() {
+                        let (r, shown) = pictures.iter().find(|(r, _)| (r.x - f.x).abs() < 0.5).copied().unwrap_or_else(|| panic!("{name}: a picture at {f:?}: {pictures:?}"));
+                        assert!((r.y - f.y).abs() < 0.5 && (r.w - f.w).abs() < 0.5, "{name}: in its part's box: {r:?} {f:?}");
+                        assert!(!s.container.is_flying(&p.widget) && at_place(p), "{name}: the tab at its place");
+                        let tab = s.container.shown_fraction(&p.widget).unwrap();
+                        assert!(shown <= last[k].0 + 1e-6 && tab >= last[k].1 - 1e-6, "{name}: one way: picture {shown} after {}, tab {tab} after {}", last[k].0, last[k].1);
+                        last[k] = (shown, tab);
+                        if first {
+                            assert!(shown > 0.5 && tab < 0.5, "{name}: the crossfade begins: picture {shown}, tab {tab}");
+                            let c = colour_at(&s.container, f.x + f.w / 2.0, f.y + f.h / 2.0);
+                            let (er, eg, eb) = PART_COLOURS[k];
+                            let off = (c[0] - er * c[3]).abs().max((c[1] - eg * c[3]).abs()).max((c[2] - eb * c[3]).abs());
+                            assert!(c[3] > 0.5 && off < 0.15, "{name}: part {k} drawn in its colour: {c:?}");
+                        }
+                    }
+                    first = false;
+                    frames(&s.container, 1);
+                }
+                assert!(!first, "{name}: drawn fading");
+                s.settle();
+                assert!(parts.iter().all(|p| s.container.shown_fraction(&p.widget) == Some(1.0) && at_place(p)), "{name}: back, whole");
+                settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+            }
+        }
+        s.settle();
+        let titles: Vec<String> = s.titles();
+        assert_eq!(titles.len(), 5, "{name}: all back");
+        s.window.destroy();
+    }
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -2323,7 +2526,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 26] = [
+    let tests: [(&str, fn()); 27] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -2350,13 +2553,19 @@ fn main() {
         ("joined_tabs_never_shown_apart", joined_tabs_never_shown_apart),
         ("joined_tabs_never_shown_apart_with_a_model", joined_tabs_never_shown_apart_with_a_model),
         ("selection_across_sections_and_groups", selection_across_sections_and_groups),
+        ("drag_return_parts_crossfade", drag_return_parts_crossfade),
     ];
     let only = std::env::args().nth(1);
     for (name, test) in tests {
         if only.as_ref().is_some_and(|o| o != name) {
             continue;
         }
-        let complaints = gtk_complaints(test);
+        let mut complaints = gtk_complaints(test);
+        // Changing the motion settings reloads the theme (a theme the test session can't
+        // find complains then).
+        if name == "drag_return_parts_crossfade" {
+            complaints.retain(|c| !c.contains("Theme parser error"));
+        }
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
     }

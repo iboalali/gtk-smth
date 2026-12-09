@@ -32,6 +32,11 @@ bumps the patch version.
 
 ### Fixed
 
+- `DragReturn::departure_part`: at reduced motion each of several children a cancelled
+  drag carried (joined or selected tabs) crossfades from its part of the drag icon, as
+  one child does from the whole icon: the part is cut from the icon's picture where it
+  was drawn and fades out there while the child fades in at its place. Before, each
+  only faded in, and the icon was gone at once
 - `ListAnimator`: after a change to the list's model (an insert, a removal, a drop),
   screen readers heard the old set size from the rows already shown (`1/60` next to
   the new `3/61`). `ListAnimatorModel` now has a read-only `n-items` property and
