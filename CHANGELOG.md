@@ -4,7 +4,12 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.1 — 2026-12-09
+
+A factory of its own for a drop's stand-in rows and per-item options for rows flying
+into a list, plus fixes: screen readers' set size after a list change, a multi-tab drag
+return at reduced motion, and the tab strip's scrolls right to left. Nothing breaks code
+written for 0.5.0.
 
 ### Added
 
