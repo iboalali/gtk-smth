@@ -363,7 +363,7 @@ What A means in detail:
 | Existing | Role in shared elements |
 |---|---|
 | `TransitionLayer` | Becomes the scope: draws the flights after its content, now with a key registry, the transitions, z-order (by start time; a flight's own `z-index` later) and per-flight clips. Its hand-over (`set_flight`, a render node per owner, drawn through `compute_transform(owner → layer)`) is how a `SharedElement` gives its drawing. |
-| `Departure` | Source capture: window bounds, speed, the layout's transform, a picture; `from_bounds` for canvas sources. A source in an `AnimatedContainer` gives its drawn place mid-animation (`departure_of`). |
+| `Departure` | Source capture: window bounds, speed, the layout's transform, a picture; `from_bounds` for canvas sources. A source in an `AnimatedContainer` gives its drawn place mid-animation and its speed (`SharedElement::motion_in`). |
 | The per-turn key registry | Stays for container-to-container moves. The shared-element registry lives longer (an element is registered while it is mapped), but uses the same keys: a widget, a model item, or a name. |
 | `SizeMode::Scale`, `ScaleFit`, top alignment | `SharedResize::Scale`: the same fit math and alignment, moved into a shared module. |
 | `take_picture` (this frame's drawing, only the visible part, sharp at the largest scale) | Pictures for sources that go away (a popped page's tile, a canvas item), `as-picture` elements, and the outgoing half of `Bounds` mode when the source isn't drawn any more. |
@@ -690,7 +690,7 @@ Where what was built differs from the sketch above, and why.
   frame is without the element (the gallery's tour checks this on every painted frame).
 - **Not yet**: `register_bounds`, `element-hidden` (built in phase 5), and the speed of a source
   that is mid-animation in an `AnimatedContainer` (its drawn place is used, its speed
-  isn't).
+  isn't; carried since 2026-12-09, see the findings).
 - **Budget** (GL, three interleaved rounds, CPU per frame; baseline: the gallery's page
   switch without shared elements, 1.6–1.8 ms): one photo live 1.5–1.6 ms, clipped the
   same (within the 0.3 ms); five elements live 3.2–3.6 ms (**over** the 1 ms: three of

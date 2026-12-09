@@ -968,6 +968,71 @@ impl SharedElement {
         Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))
     }
 
+    /// How fast its box in `layer`'s coordinates moves now (px/s: x, y, width, height) as
+    /// the `AnimatedContainer`s it is in move it (as their child, or deeper inside one,
+    /// through any number of them), and the frame clock's time that is as of (µs).
+    /// `None` when none of them moves it.
+    pub(crate) fn motion_in(&self, layer: &TransitionLayer) -> Option<([f64; 4], i64)> {
+        // (On the containers' clocks: a millisecond on their springs and curves.)
+        const AHEAD: f64 = 1e-3;
+        if !self.is_placed() {
+            return None;
+        }
+        let (widget, r) = match self.imp().stand_in.borrow().as_ref() {
+            Some(stand_in) => (stand_in.widget.upgrade()?, stand_in.rect),
+            None => (self.clone().upcast::<gtk::Widget>(), Rect::new(0.0, 0.0, self.width() as f64, self.height() as f64)),
+        };
+        // The moving items it is in, the innermost first: each with its container and
+        // where that draws it now and a moment later.
+        let mut levels = Vec::new();
+        let mut since = 0;
+        let mut w = widget.clone();
+        while let Some(parent) = w.parent() {
+            if let Some(container) = parent.downcast_ref::<crate::AnimatedContainer>()
+                && let Some((now, later, grows, at)) = container.imp().motion_of(&w, AHEAD)
+            {
+                levels.push((w.clone(), parent.clone(), now.to_matrix(), later.to_matrix(), grows));
+                since = since.max(at);
+            }
+            if parent == *layer.upcast_ref::<gtk::Widget>() {
+                break;
+            }
+            w = parent;
+        }
+        if levels.is_empty() {
+            return None;
+        }
+        // From it up to the layer, through every level, with the containers' part of
+        // each level's step as it is at one time or the other (the rest of the step is
+        // the item's own offsets inside its allocation). An item laid out at the size of
+        // its box (the reflowing size modes) is larger or smaller a moment later: what
+        // is in it is taken to grow with it, as the child that fills it does.
+        let chain = |later: bool| -> Option<graphene::Rect> {
+            let mut m = graphene::Matrix::new_identity();
+            let mut from = widget.clone();
+            for (item, container, now, ahead, grows) in &levels {
+                m = m.multiply(&from.compute_transform(item)?);
+                if later {
+                    m = m.multiply(&graphene::Matrix::new_scale(grows.0 as f32, grows.1 as f32, 1.0));
+                }
+                let step = item.compute_transform(container)?;
+                let swapped = step.multiply(&now.inverse()?).multiply(if later { ahead } else { now });
+                m = m.multiply(&swapped);
+                from = container.clone();
+            }
+            m = m.multiply(&from.compute_transform(layer)?);
+            Some(m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)))
+        };
+        let (a, b) = (chain(false)?, chain(true)?);
+        let v = [
+            (b.x() - a.x()) as f64 / AHEAD,
+            (b.y() - a.y()) as f64 / AHEAD,
+            (b.width() - a.width()) as f64 / AHEAD,
+            (b.height() - a.height()) as f64 / AHEAD,
+        ];
+        Some((v, since))
+    }
+
     /// Its content's drawing as of now (its coordinates) and the size it is laid out at.
     /// GTK keeps a widget's render node until the widget draws again, so this costs
     /// next to nothing while the content doesn't change. (One that stands in for a box:

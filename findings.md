@@ -2523,6 +2523,53 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     at its offset; on a cancel each joined tab flies back from its part, inside the
     run's box. They fail with the old offsets. Plain, reduced motion, right to left and
     both: 25 checks ok. A real drag icon right to left is left for a check by hand.
+- **A shared element source that an `AnimatedContainer` is moving** (a reorder, a
+  resize, a child flying in from another container, the gap of a child hidden or
+  shown) gave its drawn place but not its speed. Two cases, both with a kink:
+  - A source that goes away with the change (a stack page swapped without a
+    transition) was frozen at the box captured in `begin_transition`, a frame old: the
+    flight stood still in its first frame (step 0 after steps of 12–40 px), then left
+    on its own.
+  - A source still shown (a stack's crossfade, the list under an overlay) is measured
+    in every frame and its base follows it, but take-off adopted the captured box at
+    rest, a frame behind: the same stall in the first frame, then a pull back to the
+    base. And when it went away mid-flight while it still moved, the base stopped
+    following it at once (on linear curves the step changed by 2.3 px in that frame
+    against under 0.1 before).
+
+  The fix: `SharedElement::motion_in` walks up from the element to the layer and, for
+  each `AnimatedContainer` that animates the item it is in (`AnimatedContainer`'s
+  `motion_of`, from the slot's channels: its box, the layout's transform, the grow of
+  a fade, the `Scale` size mode's fit), swaps the container's part of that step for
+  where it puts the item a millisecond later on its own clock; the box's change over
+  that time is the speed, nested levels and the items' own offsets included, mirrored
+  and scrolled as drawn. In the reflowing size modes the item is laid out at its box's
+  size, which no transform shows: what is in it is taken to grow with it (exact for the
+  child that fills it, as a `SharedElement` child does). A first version missed that,
+  and a too loose check (the largest side's share for every side) let a resize's width
+  go at 0 against 20 px a frame; each side is now judged against its own pace. The capture keeps it with the frame time it is as of. At
+  take-off a source that is gone leaves from where that speed puts it in this frame
+  (no more than a refresh interval on, as for every first frame) with that speed; one
+  still shown is measured again and leaves from where it is now, carrying the part of
+  its speed the base doesn't (progress × speed, nothing at the start); a source that
+  goes away mid-flight hands its remaining share of the speed to the flight there.
+  These go through the same carry as an interrupted flight. A crossfade (reduced
+  motion) carries nothing; with animations off nothing flies. A child that is dragged
+  (pinned, or following a dragged child) gives no speed: the pointer moves it, not a
+  curve. Not covered: rows a `ListAnimator` moves (they give their drawn place only).
+  - **Test** (`gtk-smth/tests/shared_moving.rs`, new): the flight's first step against
+    the tile's step just before it, side by side (x, y, width, height), per refresh
+    interval at the frame's own time: a reorder and a resize, on the reorder spring and
+    a timed curve, from a page that goes and one that stays for the stack's crossfade;
+    nested in a card in the `Scale` size mode, a container in a moving child, next to
+    a child hidden and shown again, a child moved into another container, right to
+    left, a scrolled container; a source that goes away mid-flight on linear curves (no
+    step changes by more than 1.5 px). Every one of the 16 cases and the mid-flight
+    test fail without the fix (step 0, and 2.3 px at the frame the source went), the
+    resizes' width also without the reflow part alone (57 px a frame, then 0); at
+    reduced motion the box stays on the base path, off nothing flies. The flight's
+    first frame is judged as one refresh interval even when it came late (the first
+    frame of every animation here counts no longer than that).
 
 ## Findings from flights into and out of a list view
 

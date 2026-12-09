@@ -129,8 +129,6 @@ Cost and frames:
 
 Behaviour:
 
-- [ ] A source inside an `AnimatedContainer` that is itself mid-animation gives its drawn
-      place but not its speed
 - [ ] relm4: a `SharedTransition` can't travel in a message (relm4 wants messages that
       cross threads; GObjects of the main thread aren't `Send`); kept in the model, its end
       reported by `connect_finished`. A helper only if apps ask

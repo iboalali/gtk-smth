@@ -48,6 +48,10 @@ name = "shared_lists"
 harness = false
 
 [[test]]
+name = "shared_moving"
+harness = false
+
+[[test]]
 name = "shared_columns"
 harness = false
 

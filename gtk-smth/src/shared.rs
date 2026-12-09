@@ -131,6 +131,9 @@ struct Capture {
     /// The look of its container transform (`Bounds` mode) and its corner radius.
     container: Option<ContainerTransform>,
     radius: f64,
+    /// How fast the `AnimatedContainer`s it is in moved it, and as of when (see
+    /// [`End::motion`]).
+    motion: Option<([f64; 4], i64)>,
 }
 
 /// A key that was in flight when the transition began: where it was drawn, how fast it
@@ -418,6 +421,11 @@ struct End {
     /// It lost its element on the way (a list row that shows another item now, or is
     /// gone): another element with the key is looked for, until (µs, monotonic).
     searching: Option<i64>,
+    /// How fast the `AnimatedContainer`s its element is in moved it when it was last
+    /// measured (layer coordinates, px/s: x, y, width, height), and the frame clock's
+    /// time of that (µs). Kept for a source only: a flight goes on with that speed
+    /// where the source stops being measured (it is gone, or its screen is).
+    motion: Option<([f64; 4], i64)>,
 }
 
 /// The scrolled window `element` is in, if any, and the column view: what cuts it off
@@ -465,6 +473,7 @@ impl End {
             place_only: false,
             anchor: None,
             searching: None,
+            motion: None,
         }
     }
 
@@ -497,6 +506,7 @@ impl End {
             place_only: true,
             anchor: anchor.map(|a| a.downgrade()),
             searching: None,
+            motion: None,
         }
     }
 
@@ -756,6 +766,24 @@ impl Flight {
             None => (progress, speed),
         };
         Adopt { rect, velocity, mix: mix.clamp(0.0, 1.0), mix_velocity }
+    }
+
+    /// Its source stopped being measured in this frame while an `AnimatedContainer`
+    /// was moving it: its base stops following it there, so the flight goes on from
+    /// where it would have been with the source's speed, and with it.
+    fn lost_moving_source(&mut self, now: f64) {
+        let Some((v, _)) = self.source.motion.take() else { return };
+        let Some((_, drawn_at)) = self.drawn else { return };
+        if self.stage != Stage::Flying || self.target.is_none() || self.crossfade || self.adopt.is_some() || now <= drawn_at {
+            return;
+        }
+        let from = self.adoption_at(now);
+        let left = 1.0 - self.transition.progress_at(now).clamp(0.0, 1.0);
+        let dt = now - drawn_at;
+        let r = from.rect;
+        let rect = Rect::new(r.x + left * v[0] * dt, r.y + left * v[1] * dt, r.w + left * v[2] * dt, r.h + left * v[3] * dt);
+        let velocity = [from.velocity[0] + left * v[0], from.velocity[1] + left * v[1], from.velocity[2] + left * v[2], from.velocity[3] + left * v[3]];
+        self.adopt = Some(Adopt { rect, velocity, ..from });
     }
 
     /// How fast its base moves at `progress`, the progress changing by `speed` per
@@ -1508,6 +1536,7 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
                         policy,
                         container: element.container_look(),
                         radius: element.radius(),
+                        motion: element.motion_in(layer),
                     });
                 }
             }
@@ -1590,6 +1619,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                 place_only: false,
                 anchor: None,
                 searching: None,
+                motion: None,
             };
             // (Its new source is what it was flying to: it looks like its new target
             // as much as it didn't look like the old one.)
@@ -1631,6 +1661,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                     place_only: false,
                     anchor: None,
                     searching: None,
+                    motion: c.motion,
                 }
             });
             (source, None, target)
@@ -1740,7 +1771,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
         let ready = flight.target.as_ref().is_some_and(|t| t.place_only) || target.as_ref().is_some_and(|e| e.is_placed() && e.shared_key().as_ref() == Some(&key));
         let postponed = target.as_ref().is_some_and(|e| e.postponed());
         if ready && (!postponed || waited) {
-            take_off(flight, layer);
+            take_off(flight, layer, now);
         } else if waited {
             // It never came: the picture held at the source fades out there.
             flight.stage = Stage::Fading(now);
@@ -1758,6 +1789,11 @@ pub(crate) fn frame(layer: &TransitionLayer) {
             let flight = &mut shared.flights[n];
             let source_was = flight.source.live;
             flight.source.measure(&key, layer);
+            if flight.source.live {
+                flight.source.motion = flight.source.element_with(&key).and_then(|e| e.motion_in(layer));
+            } else if source_was {
+                flight.lost_moving_source(now);
+            }
             if source_was && !flight.source.live && flight.source.page.is_some() && flight.source.side_shown() {
                 flight.source.searching = Some(wall + timeout);
             }
@@ -2390,7 +2426,7 @@ fn dialog_end(shared: &mut Shared, run: DialogRun, open: bool, now: f64) {
 }
 
 /// A waiting flight starts to move: its target is there and laid out.
-fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
+fn take_off(flight: &mut Flight, layer: &TransitionLayer, now: f64) {
     let Some(target) = flight.target.as_mut() else { return };
     let key = flight.key.clone();
     target.measure(&key, layer);
@@ -2410,9 +2446,48 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer) {
     // navigation view and takes off in the first frame: the view's first frame is
     // already a step in, and the element is in step with the page from the start.)
     if flight.adopt.is_none() && (flight.drawn.is_some() || !flight.transition.imp().followed.get()) {
-        flight.adopt = Some(Adopt { rect: flight.drawn_rect(), velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0 });
+        let (rect, velocity) = source_departure(flight, layer, now);
+        flight.adopt = Some(Adopt { rect, velocity, mix: 0.0, mix_velocity: 0.0 });
     }
     flight.hold();
+}
+
+/// Where a flight that takes off now leaves its source from, and how fast: where it was
+/// drawn last, at rest; or, when an `AnimatedContainer` is moving the source (a reorder,
+/// a resize, a child flying in from another container, one coming back), from where the
+/// source is drawn now with its speed. A source still measured is followed on the way
+/// (the flight's base starts from it), so it gives the part of its speed the base
+/// doesn't carry; one that isn't (its screen went away with the change) was captured
+/// with its speed a frame or so ago and goes on from where that speed puts it now. A
+/// crossfade (reduced motion) doesn't move.
+fn source_departure(flight: &mut Flight, layer: &TransitionLayer, now: f64) -> (Rect, [f64; 4]) {
+    let at_rest = (flight.drawn_rect(), [0.0; 4]);
+    if flight.crossfade {
+        return at_rest;
+    }
+    let key = flight.key.clone();
+    if flight.source.live {
+        flight.source.measure(&key, layer);
+        flight.source.motion = flight.source.element_with(&key).and_then(|e| e.motion_in(layer));
+        let Some((v, _)) = flight.source.motion.filter(|_| flight.source.live) else { return at_rest };
+        // (The base moves with the source by 1 − progress of its speed.)
+        let p = flight.transition.progress_at(now).clamp(0.0, 1.0);
+        return (flight.source.rect, v.map(|v| v * p));
+    }
+    // Held at the source until now: that stood still.
+    if flight.drawn.is_some() {
+        return at_rest;
+    }
+    let Some((v, at)) = flight.source.motion else { return at_rest };
+    let Some(clock) = layer.frame_clock() else { return at_rest };
+    let frame_time = clock.frame_time();
+    let interval = clock.refresh_info(frame_time).0;
+    let interval = if interval > 0 { interval } else { 16_667 };
+    // (The frame that shows the change counts no longer than a refresh interval, as
+    // for every animation here: see `AnimationClock`.)
+    let dt = (frame_time - at).clamp(0, interval) as f64 / 1e6;
+    let r = flight.source.rect;
+    (Rect::new(r.x + v[0] * dt, r.y + v[1] * dt, r.w + v[2] * dt, r.h + v[3] * dt), v)
 }
 
 /// Whether content of `size` scaled by `(sx, sy)` is drawn within half a device pixel

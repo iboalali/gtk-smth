@@ -553,6 +553,11 @@ impl AnimationClock {
         self.unpaced
     }
 
+    /// The frame clock's time of the last tick (µs), while ticks come.
+    pub(crate) fn last_frame(&self) -> Option<i64> {
+        self.last_frame
+    }
+
     /// Speed: 1 is real time, 0.2 slow motion, 0 holds time still.
     pub fn set_time_scale(&mut self, scale: f64) {
         self.time_scale = scale.max(0.0);

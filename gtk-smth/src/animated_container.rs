@@ -396,6 +396,12 @@ struct Slot {
     /// fade), without the `Scale` size mode's fit; and that fit (none in other modes).
     box_transform: Option<gsk::Transform>,
     content_fitted: Fitted,
+    /// In the `Scale` size mode while it moves: the fit, the alignment and the size it
+    /// is laid out at, to tell where it is drawn a moment from now (`transform_at`).
+    scaled: Option<Scaled>,
+    /// Whether it is laid out at the width and the height of its box while it moves (the
+    /// reflowing size modes): its content's size changes with the box.
+    follows_size: (bool, bool),
     /// How an old look is fitted into its box: like the child in the `Scale` and reflowing
     /// size modes (its fit and alignment), unscaled in `Clip`.
     look_fit: Option<(ScaleFit, (f64, f64))>,
@@ -425,6 +431,15 @@ struct Crossfade {
 }
 
 /// No fit: content as it is, at the box's origin.
+/// How a child is scaled into its box in the `Scale` size mode while it moves: the fit,
+/// the alignment and the size it is laid out at.
+#[derive(Clone, Copy, Debug)]
+struct Scaled {
+    fit: ScaleFit,
+    align: (f64, f64),
+    size: (f64, f64),
+}
+
 const UNFITTED: Fitted = Fitted { sx: 1.0, sy: 1.0, dx: 0.0, dy: 0.0 };
 
 /// A child's own drawing (its coordinates) as the container last drew it.
@@ -509,6 +524,8 @@ impl Slot {
             crossfade: RefCell::new(None),
             box_transform: None,
             content_fitted: UNFITTED,
+            scaled: None,
+            follows_size: (false, false),
             look_fit: None,
             picture_redraws: Cell::new(0),
             live_until_settled: Cell::new(false),
@@ -523,6 +540,26 @@ impl Slot {
             Some((fit, align)) => fit.place(size, (self.current.w, self.current.h), align),
             None => UNFITTED,
         }
+    }
+
+    /// The transform from its item to the container at `at` on the clock (its box, the
+    /// layout's transform, the grow of a fade and the `Scale` size mode's fit, at the
+    /// size it is laid out at now), and its box then: where it is drawn then, as long as
+    /// nothing changes.
+    /// `None` when its animations don't place it: at rest, dragged, following a dragged
+    /// child, not placed.
+    fn transform_at(&self, at: f64) -> Option<(gsk::Transform, Rect)> {
+        if self.settled || !self.placed || self.placeholder || self.pinned.is_some() || self.follow.is_some() {
+            return None;
+        }
+        let mut cur = self.rect_at(at);
+        cur.x += self.offset.0;
+        cur.y += self.offset.1;
+        let (layout_tf, _) = self.tf.at(at, self.origin);
+        let (_, scale) = fade(self.shown.value(at));
+        let grow = (self.shrink && scale < 1.0).then_some(scale);
+        let fitted = self.scaled.map(|s| s.fit.place(s.size, (cur.w, cur.h), s.align));
+        Some((item_transform(cur, &layout_tf, grow, fitted).0, cur))
     }
 
     fn springs_mut(&mut self) -> impl Iterator<Item = &mut Channel> {
@@ -991,6 +1028,35 @@ fn draw_look(look: &Picture, fitted: Fitted, opacity: f64, snapshot: &gtk::Snaps
     if opacity < 1.0 {
         snapshot.pop();
     }
+}
+
+/// The transform from a child's item to the container: its box `cur`, the layout's
+/// transform, the grow of a fade coming back (`grow`, below 1) and the `Scale` size mode's
+/// fit. Also the transform of the box alone (without the fit), and whether that is a
+/// plain move.
+fn item_transform(cur: Rect, layout_tf: &ChildTransform, grow: Option<f64>, fitted: Option<Fitted>) -> (gsk::Transform, gsk::Transform, bool) {
+    let mut transform = gsk::Transform::new().translate(&graphene::Point::new(cur.x as f32, cur.y as f32));
+    let mut plain = true;
+    if !layout_tf.is_identity() {
+        transform = transform.transform(Some(&layout_tf.to_gsk(cur.w, cur.h)));
+        plain = false;
+    }
+    if let Some(scale) = grow {
+        // Coming back from a fade: grow around the centre.
+        let (cx, cy) = ((cur.w / 2.0) as f32, (cur.h / 2.0) as f32);
+        transform = transform
+            .translate(&graphene::Point::new(cx, cy))
+            .scale(scale as f32, scale as f32)
+            .translate(&graphene::Point::new(-cx, -cy));
+        plain = false;
+    }
+    let box_transform = transform.clone();
+    if let Some(f) = fitted
+        && !f.is_identity()
+    {
+        transform = transform.translate(&graphene::Point::new(f.dx as f32, f.dy as f32)).scale(f.sx as f32, f.sy as f32);
+    }
+    (transform, box_transform, plain)
 }
 
 fn fade(shown: f64) -> (f64, f64) {
@@ -2660,6 +2726,26 @@ mod imp {
             })
         }
 
+        /// Where the container draws `item` (one of its items) now and `ahead` seconds
+        /// later on its animations, as transforms from the item to the container; how
+        /// much the size it is laid out at grows meanwhile (width and height, by
+        /// factor: in the reflowing size modes it follows the box); and the frame
+        /// clock's time of the frame now is (µs). `None` when its animations don't place
+        /// it (see `Slot::transform_at`) or the clock doesn't run.
+        pub(crate) fn motion_of(&self, item: &gtk::Widget, ahead: f64) -> Option<(gsk::Transform, gsk::Transform, (f64, f64), i64)> {
+            let since = self.clock.borrow().last_frame()?;
+            if self.level() == MotionLevel::Off {
+                return None;
+            }
+            let slots = self.slots.borrow();
+            let slot = slots.iter().find(|s| s.item.upcast_ref::<gtk::Widget>() == item)?;
+            let now = self.now();
+            let ((now_tf, a), (later_tf, b)) = (slot.transform_at(now)?, slot.transform_at(now + ahead)?);
+            let grow = |follows: bool, a: f64, b: f64| if follows && a > 0.5 { b / a } else { 1.0 };
+            let grows = (grow(slot.follows_size.0, a.w, b.w), grow(slot.follows_size.1, a.h, b.h));
+            Some((now_tf, later_tf, grows, since))
+        }
+
         /// `departure_of_slot` for the slot of `item`.
         pub(crate) fn departure_of(&self, item: &AnimatedContainerItem) -> Option<Departure> {
             let slots = self.slots.borrow();
@@ -3886,29 +3972,17 @@ mod imp {
                     slot.raster.take();
                 }
                 slot.size_steady = slot.settled || mode == SizeMode::Clip || slot.geo.size_settled(now);
-                let mut transform = gsk::Transform::new().translate(&graphene::Point::new(cur.x as f32, cur.y as f32));
-                let mut plain = true;
-                if !layout_tf.is_identity() {
-                    transform = transform.transform(Some(&layout_tf.to_gsk(cur.w, cur.h)));
-                    plain = false;
-                }
+                slot.follows_size = match mode {
+                    SizeMode::ReflowAll => (true, true),
+                    SizeMode::ReflowWidth => (true, false),
+                    _ => (false, false),
+                };
+                slot.scaled = scaled.map(|_| Scaled { fit: slot.item.scale_fit_or(scale_fit), align: scale_align, size: (aw, ah) });
                 let (_, scale) = fade(slot.current_shown);
-                if slot.shrink && scale < 1.0 {
-                    // Coming back from a fade: grow around the centre.
-                    let (cx, cy) = ((cur.w / 2.0) as f32, (cur.h / 2.0) as f32);
-                    transform = transform
-                        .translate(&graphene::Point::new(cx, cy))
-                        .scale(scale as f32, scale as f32)
-                        .translate(&graphene::Point::new(-cx, -cy));
-                    plain = false;
-                }
-                slot.hit = (!plain).then(|| transform.clone());
-                slot.box_transform = Some(transform.clone());
-                if let Some(f) = scaled
-                    && !f.is_identity()
-                {
-                    transform = transform.translate(&graphene::Point::new(f.dx as f32, f.dy as f32)).scale(f.sx as f32, f.sy as f32);
-                }
+                let grow = (slot.shrink && scale < 1.0).then_some(scale);
+                let (transform, box_transform, plain) = item_transform(cur, &layout_tf, grow, scaled);
+                slot.hit = (!plain).then(|| box_transform.clone());
+                slot.box_transform = Some(box_transform);
                 slot.alloc_transform = Some(transform.clone());
                 slot.item.allocate(aw as i32, ah as i32, -1, Some(transform));
                 // The app asked for a crossfade (`crossfade_content`), maybe from the

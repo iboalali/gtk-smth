@@ -4,6 +4,18 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- Shared element transitions: a source that an `AnimatedContainer` is moving when the
+  transition starts (a reorder, a resize, a child flying in from another container, the
+  gap of a child hidden or shown) left from its drawn place at rest, so the motion had
+  a kink. The flight now leaves with the source's speed (position and size), on springs
+  and timed curves, also for a source deeper inside a moving child or in a container
+  inside one, and goes on with it when the source goes away mid-flight while it moves.
+  Reduced motion still crossfades in place
+
 ## 0.5.1 — 2026-12-09
 
 A factory of its own for a drop's stand-in rows and per-item options for rows flying

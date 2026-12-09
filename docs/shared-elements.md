@@ -267,6 +267,13 @@ draws that item at once and the flight goes on to the key's new place. In a colu
 an element is a cell's content (a `GtkColumnViewRow` has no child), cut off below the
 header and by the columns.
 
+A child of an `AnimatedContainer` that the container is moving when a transition starts
+(a reorder, a resize, a child flying in from another container, the gap of one hidden
+or shown) leaves from where it is drawn with its speed, also deeper inside a moving
+child or in a container inside one. Still shown, it is followed on the way; gone with
+the change, it goes on from where its speed puts it. At reduced motion the two ends
+crossfade in place, with no speed.
+
 ## On a canvas
 
 An item a widget draws itself is an end through `register_bounds`: its box in the

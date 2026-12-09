@@ -78,7 +78,10 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   libadwaita; `demos/tests/shared_nav.rs`), and shared elements in the rows of a
   stock list view and grid view and in an `AnimatedContainer` (back to a row that was
   scrolled, isn't built, was removed or sorted away, or whose widget got another item
-  mid-flight, every answer of `resolve`; `gtk-smth/tests/shared_lists.rs`), in the
+  mid-flight, every answer of `resolve`; `gtk-smth/tests/shared_lists.rs`), out of a
+  source an `AnimatedContainer` is moving (with its speed: a reorder, a resize, a hide
+  or show, a child flying in, nested, right to left, scrolled, gone mid-flight, reduced
+  motion and off; `gtk-smth/tests/shared_moving.rs`), in the
   cells of a stock column view (over the edge below the header, sorted by a header,
   cut off by the header and the columns; `gtk-smth/tests/shared_columns.rs`), the same
   following a navigation view, with the interruptions, a frame that comes late just
