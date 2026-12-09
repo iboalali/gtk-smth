@@ -1768,8 +1768,75 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
         let Some(w2) = o.borrow().clone() else { return false };
         u.borrow().iter().all(|t| find_tab(&w2, t).is_some_and(|i| w2.tabs.tab_link(&i).is_none() && !i.has_css_class("linked")))
     }));
+    // A browser's selection across sections and groups: the pinned tab, a tab of the
+    // group and a tab of its own, dragged by the last. They gather and move as one; let
+    // go, the pinned tab goes back to the pinned tabs, the others land where they were
+    // let go, the grouped one out of its group (as in a browser).
+    let mixed: Rc<RefCell<Vec<String>>> = Rc::default();
+    let left_group: Rc<RefCell<Vec<String>>> = Rc::default();
+    let most: Rc<Cell<usize>> = Rc::default();
+    // (A group with two tabs, so one of them leaves it: with all of a group's tabs
+    // selected the group would go whole, header and all.)
+    let ww = w.clone();
+    at(22100, Box::new(move || {
+        let items = ww.container.layout_children_items();
+        let Some(group) = items.iter().find_map(|i| ww.tabs.group_header_of(i)) else { return };
+        let members = items.iter().filter(|i| ww.tabs.tab_group(*i).as_ref() == Some(&group)).count();
+        let free = items.iter().find(|i| ww.tabs.group_header_of(*i).is_none() && !ww.tabs.is_tab_pinned(*i) && ww.tabs.tab_group(*i).is_none());
+        if members < 2
+            && let Some(free) = free
+        {
+            ww.tabs.set_tab_group(free, Some(&group));
+        }
+    }));
+    let (ww, m, lg, mx) = (w.clone(), mixed.clone(), left_group.clone(), most.clone());
+    at(22300, Box::new(move || {
+        let c = &ww.container;
+        ww.scrolled.hadjustment().set_value(0.0);
+        let items = c.layout_children_items();
+        let shown = |i: &&AnimatedContainerItem| ww.tabs.group_header_of(*i).is_none() && !i.is_hidden_by_layout();
+        let pinned = items.iter().filter(shown).find(|i| ww.tabs.is_tab_pinned(*i)).cloned();
+        let grouped = items.iter().filter(shown).find(|i| ww.tabs.tab_group(*i).is_some()).cloned();
+        let free: Vec<AnimatedContainerItem> = items.iter().filter(shown).filter(|i| !ww.tabs.is_tab_pinned(*i) && ww.tabs.tab_group(*i).is_none()).cloned().collect();
+        let (Some(pinned), Some(free)) = (pinned, free.get(1).cloned()) else { return };
+        let mut picked = vec![pinned];
+        picked.extend(grouped);
+        picked.push(free.clone());
+        *m.borrow_mut() = picked.iter().map(title_of).collect();
+        let lg = lg.clone();
+        ww.tabs.connect_tab_group_changed(move |_, item| lg.borrow_mut().push(title_of(item)));
+        for (k, tab) in picked.iter().enumerate() {
+            let (x, y) = centre_of(&ww, tab).unwrap();
+            let mods = if k == 0 { gdk::ModifierType::empty() } else { gdk::ModifierType::CONTROL_MASK };
+            c.script_click(x, y, 1, mods);
+        }
+        let (x, y) = centre_of(&ww, &free).unwrap();
+        c.script_drag_begin((x, y));
+        for step in 1..=16 {
+            let (c, mx) = (c.clone(), mx.clone());
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || {
+                c.script_drag_to((x + step as f64 * 12.0, y + 4.0));
+                mx.set(mx.get().max(c.dragged_children().len()));
+            });
+        }
+        let c = c.clone();
+        glib::timeout_add_local_once(Duration::from_millis(600), move || c.script_drag_end(true));
+    }));
+    shot(22600, "19-dragging-mixed.png");
+    let (m, lg, mx) = (mixed.clone(), left_group.clone(), most.clone());
+    check(23200, "a selection with a pinned tab and a grouped one dragged as one: the pinned tab back with the pinned tabs, the others out of the group, together", Box::new(move |w| {
+        let m = m.borrow();
+        if m.len() < 2 || w.container.is_animating() {
+            return false;
+        }
+        let items = w.container.layout_children_items();
+        let pinned_prefix = items.iter().take_while(|i| w.tabs.is_tab_pinned(*i)).map(title_of).collect::<Vec<_>>();
+        let rest = &m[1..];
+        let grouped_left = m.len() < 3 || (lg.borrow().as_slice() == [m[1].clone()] && find_tab(w, &m[1]).is_some_and(|i| w.tabs.tab_group(&i).is_none()));
+        mx.get() == m.len() && pinned_prefix.contains(&m[0]) && side_by_side(w, rest) && grouped_left && w.tabs.selected_tabs().len() == m.len()
+    }));
     let (r, window, app, t) = (recorder, w.window.clone(), app.clone(), tour.clone());
-    at(22200, Box::new(move || {
+    at(23400, Box::new(move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), window.frame_clock()) {
             rec.finish(clock.frame_time());
         }
