@@ -14,8 +14,9 @@
 //!   click; when the pointer leaves, the tabs take their new widths.
 //! - **Pinned tabs** sit at the start, narrow (their natural width: show an icon only);
 //!   pinning moves a tab to the end of the pinned tabs, unpinning to the start of the
-//!   others. A drag or a keyboard move stays inside its section. They stay in view while
-//!   the others scroll (sticky placement, covering the tabs that scroll under them).
+//!   others. A drag or a keyboard move stays inside its section (a selection of tabs
+//!   dragged together crosses it, below). They stay in view while the others scroll
+//!   (sticky placement, covering the tabs that scroll under them).
 //! - **Edges.** A scrolled edge fades the tabs out over 36 px, as `AdwTabBox` does.
 //! - **Needs attention** (`AnimatedContainerItem:needs-attention`): a mark under the tab
 //!   (60 % of the tab's middle, 20–180 px, 14 px pinned; name the middle with
@@ -36,7 +37,9 @@
 //! - **Groups** ([`TabGroup`]): a header (any widget: a chip with the group's name) and the
 //!   tabs after it, with a line in the group's colour under them. Collapsing a group hides
 //!   its tabs (they narrow away, leave keyboard navigation and the accessibility tree); a
-//!   tab in a group is dragged within it, a tab outside one passes a group as a whole.
+//!   tab in a group is dragged within it, a tab outside one passes a group as a whole (a
+//!   selection of tabs dragged together joins and leaves groups, below).
+//!   `tab-group-changed` tells the app when a tab's group changed.
 //! - **Joined tabs** ([`TabLink`], [`link_tabs`](TabStripLayout::link_tabs)): two tabs or
 //!   more joined into one unit, each still a tab of its own (close button, selection,
 //!   screen readers). They sit 1 px apart with no separator between them, under a tint
@@ -59,14 +62,28 @@
 //!   only that tab, Ctrl+click adds or takes away one, Shift+click selects the range from
 //!   the anchor, Ctrl+Shift+click adds it. The active tab (`active-tab`, the one the app
 //!   shows) is the one clicked last and stays distinct from the selected set (style
-//!   classes `tab-active` and `tab-selected`). Dragging a selected tab drags all the
-//!   selected tabs of its section and group (joined tabs whole): they gather beside it,
-//!   move and land as one run in their order, Escape puts each back, and a drag out
-//!   carries all of them; keyboard moves move them together.
+//!   classes `tab-active` and `tab-selected`). Dragging a selected tab drags every
+//!   selected tab, as Chrome does: pinned or not, from any group, joined tabs whole, and a
+//!   group whose tabs are all selected whole, with its header. They gather beside it and
+//!   move as one run in their order, past single tabs (into groups too; a collapsed group,
+//!   or any group when whole groups go with it, as a whole), and land as Chrome's
+//!   `TabStripModel::MoveSelectedTabsTo` puts them: the pinned tabs stay pinned, at the
+//!   end of the pinned tabs (or where they were dropped among them), the others where
+//!   they were dropped (at the start of the others if that was among the pinned tabs).
+//!   Those not in a group taken whole join the group they are dropped into, or leave
+//!   theirs: by Chrome's rule, the group on both sides, else the one they lean towards
+//!   by a quarter of a tab (they stay in their own group a little longer), never a
+//!   collapsed one; they are drawn with that group's line while dragged, and land after
+//!   its header (out of a group: before it). Each tab whose group changed gets
+//!   `tab-group-changed`; the moves go through `reorder`, so a bound model follows.
+//!   Escape puts each back where it was, in its group; a drag out (with a tab that isn't
+//!   pinned) carries all of them, as they were. Keyboard moves take the selected tabs of
+//!   the active tab's section and group (Chrome's Ctrl+Shift+Page Up/Down moves only the
+//!   active tab).
 //! - **Drag to reorder** (the container's `reorderable`): the tab stays on the row, inside
 //!   the visible part of the strip, and takes another's place once it covers that one's
 //!   middle; with the container's `can-drag-out` a drag well off the strip (four times
-//!   the drag threshold; never a pinned tab) ends in the container's `drag-out` signal, for the app to start a drag and drop or open a window. As in
+//!   the drag threshold; never a pinned tab alone, nor only pinned tabs) ends in the container's `drag-out` signal, for the app to start a drag and drop or open a window. As in
 //!   `AdwTabBox`, the strip then scrolls back by half the tab and holds the widths, as for
 //!   a close under the pointer, when the app takes the tab away; put back (the drag was
 //!   cancelled), it opens again and is scrolled into view, or, put back with a
@@ -327,6 +344,102 @@ pub(crate) fn drag_target(units: &[Unit], centres: &[Option<f64>], moving: (usiz
         (None, Some(u)) => Some(units[u].first),
         _ => None,
     }
+}
+
+/// One neighbour of a dragged selection's unpinned tabs where they would land: its group
+/// and whether that group is collapsed.
+pub(crate) type Neighbour<G> = Option<(Option<G>, bool)>;
+
+/// Which group the unpinned tabs of a dragged selection join, by Chrome's rule
+/// (`DraggingTabsSession::CalculateGroupForDraggedTabs`): the group on both sides of
+/// where they land, or else the one they lean towards. `left` and `right` are the tabs
+/// next to them there (group headers left out), `left_edge` where the left one ends
+/// (`start` without one), `x` where the first of them is drawn and `buffer` a quarter of
+/// its width; `current` is the group they are in now (they stay in it a little longer,
+/// so a group's edge doesn't flicker). A collapsed group is never joined, and with the
+/// run pushed to the end of the strip (`at_end`) they leave the group on their left.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lean_group<G: PartialEq + Clone>(left: Neighbour<G>, left_edge: f64, right: Neighbour<G>, current: Option<&G>, x: f64, buffer: f64, start: f64, at_end: bool) -> Option<G> {
+    let (left_group, left_collapsed) = left.unwrap_or((None, false));
+    let (right_group, right_collapsed) = right.unwrap_or((None, false));
+    if left_group == right_group {
+        return left_group;
+    }
+    let mut edge = left_edge;
+    if left_group.is_some() && left_group.as_ref() == current {
+        edge += buffer;
+    }
+    if right_group.is_some() && right_group.as_ref() == current && edge > start {
+        edge -= buffer;
+    }
+    if let Some(g) = left_group.filter(|_| !left_collapsed) {
+        if at_end {
+            return None;
+        }
+        if x <= edge - buffer {
+            return Some(g);
+        }
+    }
+    if x >= edge + buffer
+        && let Some(g) = right_group.filter(|_| !right_collapsed)
+    {
+        return Some(g);
+    }
+    None
+}
+
+/// Where the children of a dragged selection land, as Chrome's
+/// `TabStripModel::MoveSelectedTabsTo` puts them: `items` are all children in order with
+/// the run (`run`, in order) together somewhere among them. The pinned ones stay pinned,
+/// at the run's place if that is among the pinned tabs, else at the end of the pinned
+/// tabs; the others (tabs, joined tabs, whole groups with their header) at the run's
+/// place if that is past the pinned tabs, else at their start. Group headers decide the
+/// rest: tabs that join group `into` go after its header, and tabs that join none never
+/// stay between a group's header and its tabs or inside a group (they go before the
+/// header, or after the group, whichever is nearer).
+pub(crate) fn selection_landing<K: PartialEq + Clone, G: PartialEq>(
+    items: &[K],
+    run: &[K],
+    pinned: impl Fn(&K) -> bool,
+    header_of: impl Fn(&K) -> Option<G>,
+    group: impl Fn(&K) -> Option<G>,
+    into: Option<&G>,
+) -> Vec<K> {
+    let Some(first) = items.iter().position(|k| run.contains(k)) else { return items.to_vec() };
+    let others: Vec<K> = items.iter().filter(|k| !run.contains(k)).cloned().collect();
+    let at = items[..first].iter().filter(|k| !run.contains(k)).count();
+    let pinned_count = others.iter().take_while(|k| pinned(k)).count();
+    let moving: Vec<K> = items.iter().filter(|k| run.contains(k)).cloned().collect();
+    let (run_pinned, run_rest): (Vec<K>, Vec<K>) = moving.into_iter().partition(|k| pinned(k));
+    let pinned_at = at.min(pinned_count);
+    let mut rest_at = at.max(pinned_count);
+    // The group a child counts in (a header: its own).
+    let in_group = |k: &K| header_of(k).or_else(|| group(k));
+    match into {
+        Some(g) => {
+            if rest_at < others.len() && header_of(&others[rest_at]).as_ref() == Some(g) {
+                rest_at += 1;
+            }
+        }
+        None if rest_at > pinned_count && rest_at < others.len() => {
+            // Inside a group (or right after its header): out, to the nearer side.
+            if let Some(h) = in_group(&others[rest_at - 1])
+                && header_of(&others[rest_at]).is_none()
+                && group(&others[rest_at]).as_ref() == Some(&h)
+            {
+                let lo = (0..rest_at).rev().take_while(|&n| in_group(&others[n]).as_ref() == Some(&h)).last().unwrap_or(rest_at);
+                let hi = (rest_at..others.len()).take_while(|&n| header_of(&others[n]).is_none() && group(&others[n]).as_ref() == Some(&h)).last().map_or(rest_at, |n| n + 1);
+                rest_at = if rest_at - lo >= hi - rest_at { hi } else { lo };
+            }
+        }
+        None => {}
+    }
+    let mut out = others[..pinned_at].to_vec();
+    out.extend(run_pinned);
+    out.extend_from_slice(&others[pinned_at..rest_at]);
+    out.extend(run_rest);
+    out.extend_from_slice(&others[rest_at..]);
+    out
 }
 
 mod group {
@@ -699,6 +812,12 @@ mod imp {
         pub(super) drop_scroll: Cell<f64>,
         /// Each tab's attention mark under it, growing and shrinking.
         attention: RefCell<Vec<(glib::WeakRef<AnimatedContainerItem>, TimedAnimation<f64>)>>,
+        /// The children of a browser's selection being dragged (multiple selection: the
+        /// selected tabs from anywhere in the strip), as the drag gathered them.
+        pub(super) selection_run: RefCell<Vec<glib::WeakRef<AnimatedContainerItem>>>,
+        /// While such a drag is under way, once it has moved: the group its unpinned
+        /// tabs would join where they are now (`None` inside: none), drawn so.
+        pub(super) drag_group: RefCell<Option<Option<TabGroup>>>,
     }
 
     impl Default for TabStripLayout {
@@ -734,6 +853,8 @@ mod imp {
                 indicators_wanted: Cell::new((false, false)),
                 drop_scroll: Cell::new(0.0),
                 attention: RefCell::default(),
+                selection_run: RefCell::default(),
+                drag_group: RefCell::default(),
             }
         }
     }
@@ -756,6 +877,9 @@ mod imp {
                     // A tab joined a unit or left it (unjoined, or the last one left when
                     // the others closed).
                     glib::subclass::Signal::builder("tab-link-changed").param_types([AnimatedContainerItem::static_type()]).run_last().build(),
+                    // A tab joined a group or left it (`set_tab_group`, pinned, joined
+                    // to tabs of another group, or dragged in or out with a selection).
+                    glib::subclass::Signal::builder("tab-group-changed").param_types([AnimatedContainerItem::static_type()]).run_last().build(),
                 ]
             })
         }
@@ -1313,8 +1437,9 @@ mod imp {
         }
 
         /// The tabs that move with `cx.moving`: its joined tabs, and with multiple
-        /// selection, when it is selected, the other selected tabs (and theirs) in its
-        /// section and group, as a browser drags its selected tabs. Indices, in order;
+        /// selection, when it is selected, the other selected tabs (and theirs). Dragged,
+        /// that is every selected tab, as a browser drags them (see `selection_set`);
+        /// moved with the keyboard, those in its section and group. Indices, in order;
         /// empty when it moves alone.
         pub(super) fn companions(&self, cx: &ReorderContext) -> Vec<usize> {
             let items = cx.items;
@@ -1330,6 +1455,14 @@ mod imp {
                     let mut run: Vec<usize> = dragged.iter().filter_map(|d| items.iter().position(|i| i == d)).collect();
                     run.sort_unstable();
                     return run;
+                }
+            }
+            if matches!(cx.kind, ReorderKind::Drag { .. }) {
+                let set = self.selection_set(items, cx.moving);
+                self.drag_group.replace(None);
+                self.selection_run.replace(set.iter().flatten().map(|&n| items[n].downgrade()).collect());
+                if let Some(set) = set {
+                    return set;
                 }
             }
             let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
@@ -1353,6 +1486,157 @@ mod imp {
             set.sort_unstable();
             set.dedup();
             if set.len() < 2 { Vec::new() } else { set }
+        }
+
+        /// What a drag of the tab at `lead` takes as a browser does (multiple selection,
+        /// `lead` selected, and other tabs selected besides its unit): every selected tab
+        /// shown, pinned or not and in any group, with its joined tabs, and the header of
+        /// every group all of whose tabs are selected (the group goes whole). Indices, in
+        /// order; `None` for a drag of `lead` (and its unit) alone.
+        pub(super) fn selection_set(&self, items: &[AnimatedContainerItem], lead: usize) -> Option<Vec<usize>> {
+            let multiple = self.obj().container().is_some_and(|c| c.selection_mode() == gtk::SelectionMode::Multiple);
+            if !multiple || !items[lead].is_selected() {
+                return None;
+            }
+            let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
+            if infos[lead].header_of.is_some() {
+                return None;
+            }
+            let unit_of = |n: usize| -> Vec<usize> {
+                match infos[n].link.as_ref() {
+                    Some(link) => (0..items.len()).filter(|&m| infos[m].link.as_ref() == Some(link) && infos[m].header_of.is_none()).collect(),
+                    None => vec![n],
+                }
+            };
+            let lead_unit = unit_of(lead);
+            let mut set: Vec<usize> = lead_unit.clone();
+            for n in 0..items.len() {
+                if items[n].is_selected() && infos[n].header_of.is_none() && !items[n].is_hidden_by_layout() {
+                    set.extend(unit_of(n));
+                }
+            }
+            set.sort_unstable();
+            set.dedup();
+            if set.iter().all(|n| lead_unit.contains(n)) {
+                return None;
+            }
+            // Groups all of whose tabs go: with their header.
+            for h in 0..items.len() {
+                let Some(group) = infos[h].header_of.as_ref() else { continue };
+                let tabs: Vec<usize> = (0..items.len()).filter(|&n| infos[n].header_of.is_none() && infos[n].group.as_ref() == Some(group)).collect();
+                if !tabs.is_empty() && tabs.iter().all(|n| set.contains(n)) {
+                    set.push(h);
+                }
+            }
+            set.sort_unstable();
+            Some(set)
+        }
+
+        /// The run of the selection drag `cx` is about (see `selection_set`): the drag
+        /// under way, if it is one, or the one a drag of `cx.moving` would start. `None`
+        /// for a keyboard step or any other drag.
+        fn selection_run_of(&self, cx: &ReorderContext) -> Option<Vec<usize>> {
+            if !matches!(cx.kind, ReorderKind::Drag { .. }) {
+                return None;
+            }
+            let container = self.obj().container()?;
+            let dragged = container.dragged_children();
+            if container.dragged_child().as_ref() == Some(&cx.items[cx.moving]) && !dragged.is_empty() {
+                let stored: Vec<AnimatedContainerItem> = self.selection_run.borrow().iter().filter_map(|w| w.upgrade()).collect();
+                if dragged.len() < 2 || stored.len() != dragged.len() || !dragged.iter().all(|d| stored.contains(d)) {
+                    return None;
+                }
+                let mut run: Vec<usize> = dragged.iter().filter_map(|d| cx.items.iter().position(|i| i == d)).collect();
+                run.sort_unstable();
+                return Some(run);
+            }
+            self.selection_set(cx.items, cx.moving)
+        }
+
+        /// What a selection's run holds: (pinned tabs, other tabs, group headers).
+        fn run_makeup(&self, items: &[AnimatedContainerItem], run: &[usize]) -> (bool, bool, bool) {
+            let kinds: Vec<Kind> = run.iter().map(|&n| self.kind(&items[n])).collect();
+            (kinds.contains(&Kind::Pinned), kinds.contains(&Kind::Tab) || kinds.contains(&Kind::Header), kinds.contains(&Kind::Header))
+        }
+
+        /// The units a dragged selection (`run`: its first and last index; together)
+        /// passes, as a browser's: single tabs (joined tabs whole) anywhere, inside groups
+        /// too, a group's header alone while the group is open, a collapsed group whole;
+        /// when whole groups go with it, other groups whole too (a group isn't put inside
+        /// another). Only in its section when it holds pinned tabs or others only.
+        fn selection_units(&self, items: &[AnimatedContainerItem], run: (usize, usize), makeup: (bool, bool, bool)) -> Vec<Unit> {
+            let (has_pinned, has_other, has_header) = makeup;
+            let kinds: Vec<(Kind, TabInfo)> = items.iter().map(|i| (self.kind(i), self.info(i))).collect();
+            let mut units = Vec::new();
+            let mut k = 0;
+            while k < items.len() {
+                let (kind, ref info) = kinds[k];
+                let mut last = k;
+                match kind {
+                    Kind::Header => {
+                        let group = info.header_of.clone();
+                        if has_header || group.as_ref().is_some_and(|g| g.collapsed()) {
+                            while last + 1 < items.len() && kinds[last + 1].0 == Kind::Tab && kinds[last + 1].1.group == group {
+                                last += 1;
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(link) = info.link.as_ref() {
+                            while last + 1 < items.len() && kinds[last + 1].1.link.as_ref() == Some(link) && kinds[last + 1].0 != Kind::Header {
+                                last += 1;
+                            }
+                        }
+                    }
+                }
+                let unit = Unit { first: k, last };
+                k = last + 1;
+                let in_section = if kind == Kind::Pinned { has_pinned } else { has_other };
+                if in_section && !(unit.first <= run.1 && unit.last >= run.0) {
+                    units.push(unit);
+                }
+            }
+            units
+        }
+
+        /// The group a dragged selection's unpinned tabs would join with the run moved to
+        /// `to` (Chrome's rule, see [`lean_group`]): `run` its children's indices,
+        /// `drawn_x` where the run starts on screen, `area_end` the end of where it can
+        /// be dragged. Not for a run with whole groups (its loose tabs join none).
+        fn selection_group(&self, cx: &ReorderContext, run: &[usize], to: usize, drawn_x: f64, area: (f64, f64)) -> Option<TabGroup> {
+            let items = cx.items;
+            let run_items: Vec<AnimatedContainerItem> = run.iter().map(|&n| items[n].clone()).collect();
+            let loose: Vec<usize> = run.iter().copied().filter(|&n| self.kind(&items[n]) == Kind::Tab).collect();
+            let first_loose = *loose.first()?;
+            let run_lo = run.iter().filter_map(|&n| cx.rects[n]).map(|r| r.x).fold(f64::INFINITY, f64::min);
+            let run_hi = run.iter().filter_map(|&n| cx.rects[n]).map(|r| r.x + r.w).fold(f64::NEG_INFINITY, f64::max);
+            let first_rect = cx.rects[first_loose]?;
+            // Along the order (right to left: mirrored), as the rule reads it.
+            let along = |x: f64, w: f64| if cx.rtl { -(x + w) } else { x };
+            let x = along(drawn_x + first_rect.x - run_lo, first_rect.w);
+            let (start, end) = if cx.rtl { (-area.1, -area.0) } else { area };
+            let at_end = along(drawn_x, run_hi - run_lo) + (run_hi - run_lo) >= end - self.spacing.get() as f64 - 0.5;
+            // The order with the run there, and its unpinned part's neighbours.
+            let moved = crate::runs::run_moved_to(items, &run_items, to);
+            let others: Vec<&AnimatedContainerItem> = moved.iter().filter(|i| !run_items.contains(i)).collect();
+            let first = moved.iter().position(|i| run_items.contains(i)).unwrap_or(0);
+            let at = moved[..first].iter().filter(|i| !run_items.contains(i)).count();
+            let pinned_count = others.iter().take_while(|i| self.info(i).pinned).count();
+            let place = at.max(pinned_count);
+            let neighbour = |i: &AnimatedContainerItem| {
+                let g = self.info(i).group;
+                let collapsed = g.as_ref().is_some_and(|g| g.collapsed());
+                (g, collapsed)
+            };
+            let left = others[..place].iter().rev().find(|i| self.info(i).header_of.is_none());
+            let right = others[place..].iter().find(|i| self.info(i).header_of.is_none());
+            let rect_of = |i: &AnimatedContainerItem| items.iter().position(|j| j == i).and_then(|n| cx.rects[n]);
+            let left_edge = left.and_then(|i| rect_of(i)).map_or(start, |r| along(r.x, r.w) + r.w);
+            let current = match self.drag_group.borrow().as_ref() {
+                Some(g) => g.clone(),
+                None => self.info(&items[first_loose]).group,
+            };
+            lean_group(left.map(|i| neighbour(i)), left_edge, right.map(|i| neighbour(i)), current.as_ref(), x, first_rect.w / 4.0, start, at_end)
         }
 
         /// The middle of each unit's shown part along the row.
@@ -1386,6 +1670,58 @@ mod imp {
             let lo = rects.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
             let hi = rects.iter().map(|r| r.x + r.w).fold(f64::NEG_INFINITY, f64::max);
             (lo <= hi).then_some((lo, hi))
+        }
+
+        /// The extent along the row of the pinned tabs (`pinned`) or of the others.
+        fn pinned_extent(&self, cx: &ReorderContext, pinned: bool) -> Option<(f64, f64)> {
+            let rects: Vec<Rect> = (0..cx.items.len()).filter(|&n| (self.kind(&cx.items[n]) == Kind::Pinned) == pinned).filter_map(|n| cx.rects[n]).collect();
+            let lo = rects.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
+            let hi = rects.iter().map(|r| r.x + r.w).fold(f64::NEG_INFINITY, f64::max);
+            (lo <= hi).then_some((lo, hi))
+        }
+
+        /// Where a dragged selection (`selection`, together at `run`, drawn at `drawn`)
+        /// goes, as in a browser: past single tabs (see `selection_units`), and, for its
+        /// unpinned tabs, into the group it leans towards, after that group's header (or
+        /// out of the group, before it), with the group it would join kept for drawing
+        /// and for the drop.
+        fn selection_target(&self, cx: &ReorderContext, selection: &[usize], run: (usize, usize), drawn: Rect) -> usize {
+            let items = cx.items;
+            let makeup = self.run_makeup(items, selection);
+            let units = self.selection_units(items, run, makeup);
+            let centres = Self::centres(&units, cx.rects);
+            let sp = self.spacing.get() as f64;
+            let to = drag_target(&units, &centres, run, drawn, sp).unwrap_or(cx.moving);
+            let area = if makeup.0 { cx.visible } else { cx.scroll_area };
+            let group = if makeup.2 { None } else { self.selection_group(cx, selection, to, drawn.x, (area.x, area.x + area.w)) };
+            if self.drag_group.borrow().as_ref() != Some(&group) {
+                self.drag_group.replace(Some(group.clone()));
+                if let Some(container) = self.obj().container() {
+                    container.queue_draw();
+                }
+            }
+            // Where its children land with that group: the run goes there now if that is
+            // past a header (into the group, or out of it), as a browser's tabs do.
+            let run_items: Vec<AnimatedContainerItem> = selection.iter().map(|&n| items[n].clone()).collect();
+            let moved = crate::runs::run_moved_to(items, &run_items, to);
+            let landing = selection_landing(&moved, &run_items, |i| self.kind(i) == Kind::Pinned, |i| self.info(i).header_of, |i| self.info(i).group, group.as_ref());
+            let at_of = |order: &[AnimatedContainerItem]| {
+                let first = order.iter().position(|i| run_items.contains(i) && self.kind(i) != Kind::Pinned)?;
+                Some(order[..first].iter().filter(|i| !run_items.contains(i)).count())
+            };
+            let (Some(want), Some(now), Some(then)) = (at_of(&landing), at_of(items), at_of(&moved)) else { return to };
+            // (Among the pinned tabs the unpinned ones land at their end: nothing to do.)
+            let pinned_count = moved.iter().filter(|i| !run_items.contains(i)).take_while(|i| self.kind(i) == Kind::Pinned).count();
+            if want == then || then < pinned_count {
+                return to;
+            }
+            // (`run_moved_to`'s index for the run's place among the others.)
+            let k = selection.len();
+            match want.cmp(&now) {
+                std::cmp::Ordering::Greater => (want + k - 1).min(items.len() - 1),
+                std::cmp::Ordering::Less => want,
+                std::cmp::Ordering::Equal => cx.moving,
+            }
         }
 
         pub(super) fn attach_controllers(&self, container: &AnimatedContainer) {
@@ -1594,6 +1930,14 @@ mod imp {
                 layout.imp().click(&container, item, press, ctrl, shift)
             })));
 
+            // A browser's selection dragged: its tabs land where a browser puts them.
+            let hook_weak = weak.clone();
+            container.set_drag_end_hook(Some(std::rc::Rc::new(move |_: &AnimatedContainerItem, members: &[AnimatedContainerItem], dropped: bool| {
+                if let Some(layout) = hook_weak.upgrade() {
+                    layout.imp().drag_ended(members, dropped);
+                }
+            })));
+
             // The selection: pass it on when the selected tab goes, scroll to it.
             let handler = container.connect_selected_children_changed(glib::clone!(#[strong] weak, move |container| {
                 if let Some(layout) = weak.upgrade() {
@@ -1632,7 +1976,60 @@ mod imp {
                 container.remove_overlay(&node);
             }
             container.set_click_hook(None);
+            container.set_drag_end_hook(None);
+            self.selection_run.take();
+            self.drag_group.take();
             self.attention.take();
+        }
+
+        /// A drag ended (see `DragEndHook`). A browser's selection dropped lands as a
+        /// browser puts it (see [`selection_landing`]): its pinned tabs stay pinned, at
+        /// the end of the pinned tabs unless dropped among them, the others where it was
+        /// dropped, joining the group it leant towards (or none), through `reorder`, and
+        /// `tab-group-changed` for every tab whose group changed. Cancelled, or another
+        /// drag: nothing (the container put them back).
+        pub(super) fn drag_ended(&self, members: &[AnimatedContainerItem], dropped: bool) {
+            let stored: Vec<AnimatedContainerItem> = self.selection_run.take().iter().filter_map(|w| w.upgrade()).collect();
+            let group = self.drag_group.take();
+            let Some(container) = self.obj().container() else { return };
+            container.queue_draw();
+            let ours = members.len() > 1 && stored.len() == members.len() && members.iter().all(|m| stored.contains(m));
+            if !dropped || !ours {
+                return;
+            }
+            let items = container.layout_children_items();
+            let run: Vec<AnimatedContainerItem> = items.iter().filter(|i| members.contains(i)).cloned().collect();
+            let whole: Vec<TabGroup> = run.iter().filter_map(|i| self.info(i).header_of).collect();
+            let loose: Vec<AnimatedContainerItem> = run.iter().filter(|i| self.kind(i) == Kind::Tab && !self.info(i).group.is_some_and(|g| whole.contains(&g))).cloned().collect();
+            // The group they join: the one they leant towards last (a run with whole
+            // groups: none).
+            let into = if !whole.is_empty() {
+                None
+            } else {
+                match group {
+                    Some(g) => g,
+                    None => loose.first().and_then(|i| self.info(i).group),
+                }
+            };
+            let mut changed = Vec::new();
+            for tab in &loose {
+                if self.info(tab).group != into {
+                    self.update_info(tab, |info| info.group = into.clone());
+                    changed.push(tab.clone());
+                }
+            }
+            if let Some(g) = &into {
+                self.watch_group(g);
+            }
+            let target = selection_landing(&items, &run, |i| self.kind(i) == Kind::Pinned, |i| self.info(i).header_of, |i| self.info(i).group, into.as_ref());
+            if target != items {
+                self.move_items(&container, &target, &run);
+            }
+            self.sync_groups();
+            self.obj().layout_changed();
+            for tab in &changed {
+                self.obj().emit_by_name::<()>("tab-group-changed", &[tab]);
+            }
         }
 
         fn dragged_out(&self, container: &AnimatedContainer, item: &AnimatedContainerItem) {
@@ -2145,17 +2542,32 @@ mod imp {
             }
             let Some(slot) = cx.rects[cx.moving] else { return DragPosition::Refuse };
             let sp = self.spacing.get() as f64;
-            // Well off the strip: dragged out (a tab that isn't pinned).
-            if !info.pinned && cx.is_dragged_out() {
+            let selection = self.selection_run_of(cx);
+            // A browser's selection may hold pinned tabs and others: dragged across both.
+            let (has_pinned, has_other) = match &selection {
+                Some(run) => {
+                    let (p, o, _) = self.run_makeup(cx.items, run);
+                    (p, o)
+                }
+                None => (info.pinned, !info.pinned),
+            };
+            // Well off the strip: dragged out (with a tab that isn't pinned).
+            if has_other && cx.is_dragged_out() {
                 return DragPosition::Out;
             }
             // On the row, inside the visible part (out from under the pinned tabs, unless it
-            // is one) and inside its section (or group): the whole run it drags.
+            // holds one) and inside its section (or group; a selection: its sections): the
+            // whole run it drags.
             let (_, offset, width) = self.run_extent(cx);
-            let area = if info.pinned { cx.visible } else { cx.scroll_area };
+            let area = if has_pinned { cx.visible } else { cx.scroll_area };
             let mut lo = area.x + sp;
             let mut hi = area.x + area.w - width - sp;
-            if let Some((s_lo, s_hi)) = self.section_extent(cx) {
+            let extent = match &selection {
+                Some(_) if has_pinned && has_other => None,
+                Some(_) => self.pinned_extent(cx, has_pinned),
+                None => self.section_extent(cx),
+            };
+            if let Some((s_lo, s_hi)) = extent {
                 lo = lo.max(s_lo);
                 hi = hi.min(s_hi - width);
             }
@@ -2169,6 +2581,11 @@ mod imp {
                 return None;
             }
             let (run, offset, width) = self.run_extent(cx);
+            if let ReorderKind::Drag { drawn, .. } = cx.kind
+                && let Some(selection) = self.selection_run_of(cx)
+            {
+                return Some(self.selection_target(cx, &selection, run, Rect { x: drawn.x - offset, w: width, ..drawn }));
+            }
             let units = self.units(cx.items, run);
             match cx.kind {
                 ReorderKind::Drag { drawn, .. } => {
@@ -2318,6 +2735,20 @@ mod imp {
             }
             // Each group's line, under its header and shown tabs (groups scroll: not under
             // the pinned tabs).
+            // A browser's selection being dragged is drawn in the group it would join
+            // (its unpinned tabs; those of a group it takes whole stay in theirs), and
+            // doesn't cut the line of a group it left.
+            let dragged: Vec<AnimatedContainerItem> = match self.drag_group.borrow().as_ref() {
+                Some(_) => self.selection_run.borrow().iter().filter_map(|w| w.upgrade()).collect(),
+                None => Vec::new(),
+            };
+            let whole: Vec<TabGroup> = dragged.iter().filter_map(|i| self.info(i).header_of).collect();
+            let drag_group = self.drag_group.borrow().clone().flatten();
+            let group_of = |item: &AnimatedContainerItem| {
+                let info = self.info(item);
+                let loose = info.header_of.is_none() && !info.pinned && dragged.contains(item) && !info.group.as_ref().is_some_and(|g| whole.contains(g));
+                if loose { drag_group.clone() } else { info.group }
+            };
             snapshot.push_clip(&graphene::Rect::new(lo.max(-1e7) as f32, -1e7, (hi.min(1e7) - lo.max(-1e7)).max(0.0) as f32, 2e7));
             for k in 0..cx.len() {
                 let Some(group) = self.info(cx.item(k)).header_of else { continue };
@@ -2325,8 +2756,12 @@ mod imp {
                 let mut lo = header.x;
                 let mut hi = header.x + header.w;
                 for j in k + 1..cx.len() {
-                    let info = self.info(cx.item(j));
-                    if info.group.as_ref() != Some(&group) || info.header_of.is_some() {
+                    let item = cx.item(j);
+                    let info = self.info(item);
+                    if group_of(item).as_ref() != Some(&group) || info.header_of.is_some() {
+                        if dragged.contains(item) && info.header_of.is_none() {
+                            continue;
+                        }
                         break;
                     }
                     if let Some(r) = cx.drawn(j).map(|p| p.rect).filter(|r| r.w > 0.0) {
@@ -2463,7 +2898,11 @@ impl TabStripLayout {
             return;
         }
         let unit = imp.unit_of(&container, &item);
+        let mut left_group = Vec::new();
         for tab in &unit {
+            if pinned && imp.info(tab).group.is_some() {
+                left_group.push(tab.clone());
+            }
             imp.update_info(tab, |info| {
                 info.pinned = pinned;
                 if pinned {
@@ -2486,6 +2925,9 @@ impl TabStripLayout {
         target.extend_from_slice(&others[at..]);
         imp.move_items(&container, &target, &unit);
         self.layout_changed();
+        for tab in &left_group {
+            self.emit_by_name::<()>("tab-group-changed", &[tab]);
+        }
     }
 
     /// Whether a tab is pinned.
@@ -2530,6 +2972,7 @@ impl TabStripLayout {
             }
         }
         let unit = imp.unit_of(&container, &item);
+        let changed: Vec<AnimatedContainerItem> = unit.iter().filter(|t| imp.info(t).group.as_ref() != group).cloned().collect();
         for tab in &unit {
             imp.update_info(tab, |info| info.group = group.cloned());
         }
@@ -2546,6 +2989,9 @@ impl TabStripLayout {
             }
         }
         self.layout_changed();
+        for tab in &changed {
+            self.emit_by_name::<()>("tab-group-changed", &[tab]);
+        }
     }
 
     /// Join a tab to a unit of joined tabs (`None`: take it out of its unit). It moves
@@ -2567,6 +3013,7 @@ impl TabStripLayout {
             return;
         }
         let mut changed = vec![item.clone()];
+        let mut group_changed = false;
         let items = container.layout_children_items();
         match link {
             Some(link) => {
@@ -2583,6 +3030,9 @@ impl TabStripLayout {
                     }
                     if let Some(g) = &group {
                         imp.watch_group(g);
+                    }
+                    if imp.info(&item).group != group {
+                        group_changed = true;
                     }
                     imp.update_info(&item, |info| info.group = group);
                 }
@@ -2625,6 +3075,9 @@ impl TabStripLayout {
         container.queue_draw();
         for tab in &changed {
             self.emit_by_name::<()>("tab-link-changed", &[tab]);
+        }
+        if group_changed {
+            self.emit_by_name::<()>("tab-group-changed", &[&item]);
         }
     }
 
@@ -2669,6 +3122,7 @@ impl TabStripLayout {
         let (pinned, group) = (imp.info(&first).pinned, imp.info(&first).group);
         let mut changed: Vec<AnimatedContainerItem> = tabs.clone();
         let old_links: Vec<TabLink> = tabs.iter().filter_map(|t| imp.info(t).link).collect();
+        let regrouped: Vec<AnimatedContainerItem> = tabs.iter().filter(|t| imp.info(t).group != group).cloned().collect();
         for tab in &tabs {
             imp.update_info(tab, |info| {
                 info.link = Some(link.clone());
@@ -2699,6 +3153,9 @@ impl TabStripLayout {
         container.queue_draw();
         for tab in &changed {
             self.emit_by_name::<()>("tab-link-changed", &[tab]);
+        }
+        for tab in &regrouped {
+            self.emit_by_name::<()>("tab-group-changed", &[tab]);
         }
         Some(link)
     }
@@ -2930,6 +3387,19 @@ impl TabStripLayout {
         )
     }
 
+    /// `tab-group-changed`: a tab joined a group or left it ([`tab_group`](Self::tab_group)
+    /// says which): through [`set_tab_group`](Self::set_tab_group), pinned (a pinned tab
+    /// leaves its group), joined to tabs of another group, or dragged in or out of one
+    /// with a selection of tabs (see the module docs). Emitted after the move it comes
+    /// with was asked for.
+    pub fn connect_tab_group_changed<F: Fn(&Self, &AnimatedContainerItem) + 'static>(&self, f: F) -> glib::SignalHandlerId {
+        self.connect_closure(
+            "tab-group-changed",
+            false,
+            glib::closure_local!(move |layout: &Self, item: &AnimatedContainerItem| f(layout, item)),
+        )
+    }
+
     /// For tests and tours: check the units of joined tabs now (normally before the
     /// next layout pass after a change).
     #[doc(hidden)]
@@ -3058,5 +3528,64 @@ mod tests {
         let w = widths_gapped(&[tab(20.0, 80.0); 3], 400.0, &WidthParams { expand: true, ..P }, 7.0);
         assert_eq!(w.iter().sum::<f64>() + 7.0, 400.0);
         assert_eq!(w, vec![131.0, 131.0, 131.0]);
+    }
+
+    /// Tabs for `selection_landing`: a name, pinned (upper case `P`), a header of a group
+    /// (`H` and the group's letter), or a tab in a group (the group's letter after a
+    /// dot).
+    fn land(items: &[&'static str], run: &[&'static str], into: Option<char>) -> Vec<&'static str> {
+        let pinned = |k: &&str| k.starts_with('P');
+        let header_of = |k: &&str| k.strip_prefix('H').and_then(|g| g.chars().next());
+        let group = |k: &&str| k.split_once('.').and_then(|(_, g)| g.chars().next());
+        selection_landing(items, run, pinned, header_of, group, into.as_ref())
+    }
+
+    #[test]
+    fn a_selection_lands_as_chrome_moves_selected_tabs() {
+        // `MoveSelectedTabsTo`'s own examples: [A b c D E f], A b c pinned, A D E
+        // selected, to index 2 and 3 (the index among the tabs not selected).
+        assert_eq!(land(&["Pb", "Pc", "PA", "D", "E", "f"], &["PA", "D", "E"], None), ["Pb", "Pc", "PA", "D", "E", "f"]);
+        assert_eq!(land(&["Pb", "Pc", "f", "PA", "D", "E"], &["PA", "D", "E"], None), ["Pb", "Pc", "PA", "f", "D", "E"]);
+        // Among the pinned tabs: the pinned ones stay there, the others go to the start
+        // of the rest.
+        assert_eq!(land(&["Pb", "PA", "D", "E", "Pc", "f"], &["PA", "D", "E"], None), ["Pb", "PA", "Pc", "D", "E", "f"]);
+        // All pinned, past the pinned tabs: at their end.
+        assert_eq!(land(&["Pb", "f", "PA", "PC", "g"], &["PA", "PC"], None), ["Pb", "PA", "PC", "f", "g"]);
+    }
+
+    #[test]
+    fn a_selection_lands_by_the_group_it_joins() {
+        let strip = ["a", "Hx", "b.x", "c.x", "d"];
+        // Right after a header: into the group, after it; out of it, before it.
+        assert_eq!(land(&["a", "Hx", "S", "T", "b.x", "c.x", "d"], &["S", "T"], Some('x')), ["a", "Hx", "S", "T", "b.x", "c.x", "d"]);
+        assert_eq!(land(&["a", "Hx", "S", "T", "b.x", "c.x", "d"], &["S", "T"], None), ["a", "S", "T", "Hx", "b.x", "c.x", "d"]);
+        // Just before a header, joining it: after the header.
+        assert_eq!(land(&["a", "S", "Hx", "b.x", "c.x", "d"], &["S"], Some('x')), ["a", "Hx", "S", "b.x", "c.x", "d"]);
+        // Inside a group, joining none (whole groups go with it): out, to the nearer side.
+        assert_eq!(land(&["a", "Hx", "b.x", "S", "c.x", "e.x", "f.x", "d"], &["S"], None), ["a", "S", "Hx", "b.x", "c.x", "e.x", "f.x", "d"]);
+        assert_eq!(land(&["a", "Hx", "b.x", "c.x", "S", "e.x", "d"], &["S"], None), ["a", "Hx", "b.x", "c.x", "e.x", "S", "d"]);
+        // A group's own tabs moved whole, with their header.
+        assert_eq!(land(&["Pp", "a", "Hy", "e.y", "Hx", "b.x", "c.x", "d"], &["Hy", "e.y"], None), ["Pp", "a", "Hy", "e.y", "Hx", "b.x", "c.x", "d"]);
+        assert_eq!(land(&strip, &[], None), strip);
+    }
+
+    #[test]
+    fn a_selection_leans_into_a_group_as_in_chrome() {
+        let g = |c: char| Some((Some(c), false));
+        let none: Neighbour<char> = Some((None, false));
+        // The same group on both sides: that group.
+        assert_eq!(lean_group(g('x'), 100.0, g('x'), None, 0.0, 25.0, 0.0, false), Some('x'));
+        // A group on the left only: in it while leaning left of its edge by a buffer.
+        assert_eq!(lean_group(g('x'), 100.0, none, None, 70.0, 25.0, 0.0, false), Some('x'));
+        assert_eq!(lean_group(g('x'), 100.0, none, None, 90.0, 25.0, 0.0, false), None);
+        // ... and longer when it is in that group already (sticky).
+        assert_eq!(lean_group(g('x'), 100.0, none, Some(&'x'), 90.0, 25.0, 0.0, false), Some('x'));
+        // A group on the right: past the edge by a buffer.
+        assert_eq!(lean_group(none, 100.0, g('y'), None, 130.0, 25.0, 0.0, false), Some('y'));
+        assert_eq!(lean_group(none, 100.0, g('y'), None, 110.0, 25.0, 0.0, false), None);
+        // Collapsed groups are never joined; at the strip's end it leaves the left one.
+        assert_eq!(lean_group(Some((Some('x'), true)), 100.0, none, None, 10.0, 25.0, 0.0, false), None);
+        assert_eq!(lean_group(none, 100.0, Some((Some('y'), true)), None, 300.0, 25.0, 0.0, false), None);
+        assert_eq!(lean_group(g('x'), 100.0, None, None, 10.0, 25.0, 0.0, true), None);
     }
 }

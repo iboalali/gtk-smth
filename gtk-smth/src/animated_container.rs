@@ -725,6 +725,13 @@ fn sorted_position(sort: &dyn Fn(&AnimatedContainerItem, &AnimatedContainerItem)
 /// container's own rules are skipped; it still gets the keyboard cursor).
 pub(crate) type ClickHook = std::rc::Rc<dyn Fn(&AnimatedContainerItem, bool, bool, bool) -> bool>;
 
+/// A layout's word on a drag to reorder that ended: the dragged child, the children of
+/// the drag (its run, or the child alone) and whether it was dropped there (else
+/// cancelled and put back, or dragged out). Called once the children are let go, so a
+/// change of order it makes glides on from where they are drawn (a tab strip puts a
+/// browser's selection where it lands).
+pub(crate) type DragEndHook = std::rc::Rc<dyn Fn(&AnimatedContainerItem, &[AnimatedContainerItem], bool)>;
+
 struct Binding {
     model: gio::ListModel,
     handler: glib::SignalHandlerId,
@@ -1098,6 +1105,10 @@ mod imp {
         pub(super) pressed: RefCell<Option<AnimatedContainerItem>>,
         /// A layout's own selection rules for clicks (a tab strip's multiple selection).
         pub(super) click_hook: RefCell<Option<ClickHook>>,
+        /// A layout's word on a drag that ended (see `DragEndHook`).
+        pub(super) drag_end_hook: RefCell<Option<DragEndHook>>,
+        /// A drag to reorder is ending because it was dragged out (not dropped).
+        pub(super) ending_out: Cell<bool>,
         pub(super) rubberband: RefCell<Option<RubberBand>>,
         pub(super) reorder_drag: RefCell<Option<ReorderDrag>>,
         /// The next layout pass uses the reorder spring (a drag was let go).
@@ -1274,6 +1285,8 @@ mod imp {
                 dragged_out: RefCell::default(),
                 dragged_out_run: RefCell::default(),
                 click_hook: RefCell::default(),
+                drag_end_hook: RefCell::default(),
+                ending_out: Cell::new(false),
                 dragged_out_hotspot: Cell::new(None),
                 adding_stand_in: Cell::new(false),
             }
@@ -5563,7 +5576,10 @@ mod imp {
                         let hotspot = drag.as_ref().map(|d| (d.pointer_start.0 - d.item_start.0, d.pointer_start.1 - d.item_start.1));
                         (hotspot, drag.as_ref().map(Self::drag_members).unwrap_or_default())
                     };
+                    // (Not a drop: the layout leaves them as they are, for the app.)
+                    self.ending_out.set(true);
                     self.reorder_drag_end(true);
+                    self.ending_out.set(false);
                     let outer = self.dragged_out.replace(Some(item.clone()));
                     let outer_run = self.dragged_out_run.replace(members);
                     let outer_hotspot = self.dragged_out_hotspot.replace(hotspot);
@@ -5642,6 +5658,10 @@ mod imp {
                 self.unpin_run_member(i);
             }
             self.set_pinned(&drag.item, None);
+            let hook = self.drag_end_hook.borrow().clone();
+            if let Some(hook) = hook {
+                hook(&drag.item, &members, drop && !self.ending_out.get());
+            }
         }
 
         /// `begin_drop_many`: add `widgets` as invisible children at the end, then drag
@@ -6450,6 +6470,11 @@ impl AnimatedContainer {
     /// For a layout's own selection rules (see `ClickHook`).
     pub(crate) fn set_click_hook(&self, hook: Option<ClickHook>) {
         self.imp().click_hook.replace(hook);
+    }
+
+    /// For a layout's own rules where a drag's children land (see `DragEndHook`).
+    pub(crate) fn set_drag_end_hook(&self, hook: Option<DragEndHook>) {
+        self.imp().drag_end_hook.replace(hook);
     }
 
     /// Select exactly `items` (the selectable ones), with `anchor` where Shift extends

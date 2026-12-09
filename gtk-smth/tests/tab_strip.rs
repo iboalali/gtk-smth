@@ -1978,6 +1978,326 @@ fn joined_tabs_never_shown_apart_with_a_model() {
     s.window.destroy();
 }
 
+/// One painted frame: each child's title, where it is drawn along the row, and whether
+/// it is being dragged.
+type Frame = Vec<(String, f64, bool)>;
+
+/// Where every child is drawn in every painted frame (by title, along the row), and
+/// which children are being dragged then.
+struct DrawLog {
+    clock: gdk::FrameClock,
+    handler: Option<glib::SignalHandlerId>,
+    frames: Rc<RefCell<Vec<Frame>>>,
+}
+
+impl DrawLog {
+    fn new(s: &Strip) -> Self {
+        let clock = s.container.frame_clock().expect("a frame clock");
+        let container = s.container.clone();
+        let frames: Rc<RefCell<Vec<Frame>>> = Rc::default();
+        let f = frames.clone();
+        let handler = clock.connect_after_paint(move |_| {
+            let dragged = container.dragged_children();
+            let row = container
+                .layout_children_items()
+                .iter()
+                .filter_map(|i| {
+                    let title = i.child().and_downcast::<gtk::Label>()?.label().to_string();
+                    let x = container.drawn_placement(i)?.rect.x;
+                    Some((title, x, dragged.contains(i)))
+                })
+                .collect();
+            f.borrow_mut().push(row);
+        });
+        DrawLog { clock, handler: Some(handler), frames }
+    }
+
+    fn take(&self) -> Vec<Frame> {
+        self.frames.take()
+    }
+}
+
+impl Drop for DrawLog {
+    fn drop(&mut self) {
+        if let Some(h) = self.handler.take() {
+            self.clock.disconnect(h);
+        }
+    }
+}
+
+/// Where `title` is drawn in each of `frames` (`None` where it isn't).
+fn track(frames: &[Frame], title: &str) -> Vec<Option<f64>> {
+    frames.iter().map(|f| f.iter().find(|(t, _, _)| t == title).map(|(_, x, _)| *x)).collect()
+}
+
+/// From the frame a drag was let go on: each of `titles` glides from where it was drawn
+/// to where it lands, in every frame: no step back, none larger than a third of the way,
+/// none before the first, and it ends there.
+fn glides_to(frames: &[Frame], titles: &[&str], s: &Strip) {
+    for title in titles {
+        let xs: Vec<f64> = track(frames, title).into_iter().flatten().collect();
+        let end = s.rect(&s.tab(title)).x;
+        assert!(xs.len() >= 3, "{title}: frames {xs:?}");
+        let start = xs[0];
+        let way = (end - start).abs();
+        for pair in xs.windows(2) {
+            let step = pair[1] - pair[0];
+            assert!(step * (end - start).signum() >= -0.5, "{title}: no step back ({start} → {end}): {xs:?}");
+            assert!(step.abs() <= way / 3.0 + 1.0, "{title}: no jump ({start} → {end}): {xs:?}");
+        }
+        assert!((xs[xs.len() - 1] - end).abs() < 0.5, "{title}: lands at {end}: {xs:?}");
+    }
+}
+
+/// While a drag is held still (settled): its children drawn side by side, in order,
+/// `gap` apart, in every frame.
+fn side_by_side(frames: &[Frame], s: &Strip, gap: f64) {
+    for f in frames {
+        let mut run: Vec<&(String, f64, bool)> = f.iter().filter(|(_, _, d)| *d).collect();
+        run.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for pair in run.windows(2) {
+            let w = s.rect(&s.tab(&pair[0].0)).w;
+            assert!((pair[1].1 - pair[0].1 - w - gap).abs() < 0.5, "drawn together: {run:?}");
+        }
+    }
+}
+
+/// A browser's selection dragged: pinned and other tabs, tabs of several groups and
+/// whole groups gathered in one run; dropped, each lands where Chrome puts it (pinned
+/// ones at the end of the pinned tabs, the others where they were dropped, joining the
+/// group they lean towards or none, a group taken whole staying whole), told through
+/// `tab-group-changed`; every frame checked (drawn together while held, gliding in from
+/// where they were let go); Escape puts everything back; dragged out, all of them go.
+fn selection_across_sections_and_groups() {
+    let s = strip(9, 1500);
+    s.container.set_selection_mode(gtk::SelectionMode::Multiple);
+    let x_group = TabGroup::new("X", &gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+    let header = gtk::Label::builder().label("X").height_request(30).build();
+    s.container.insert(&header, 3, ChildLayout::default());
+    s.tabs.set_group_header(&header, Some(&x_group));
+    s.tabs.set_tab_group(&s.tab("3"), Some(&x_group));
+    s.tabs.set_tab_group(&s.tab("4"), Some(&x_group));
+    s.tabs.set_tab_pinned(&s.tab("0"), true);
+    s.tabs.set_tab_pinned(&s.tab("1"), true);
+    s.settle();
+    assert_eq!(s.titles(), ["0", "1", "2", "X", "3", "4", "5", "6", "7", "8"]);
+    let changed: Rc<RefCell<Vec<String>>> = Rc::default();
+    let c = changed.clone();
+    s.tabs.connect_tab_group_changed(move |_, item| c.borrow_mut().push(item.child().and_downcast::<gtk::Label>().unwrap().label().to_string()));
+    let click = |title: &str, mods: gdk::ModifierType| {
+        let (x, y) = centre(&s, &s.tab(title));
+        s.container.script_click(x, y, 1, mods);
+    };
+    let select = |titles: &[&str]| {
+        click(titles[0], gdk::ModifierType::empty());
+        for t in &titles[1..] {
+            click(t, gdk::ModifierType::CONTROL_MASK);
+        }
+    };
+    let group_of = |t: &str| s.tabs.tab_group(&s.tab(t)).map(|g| g.title());
+    let sp = 6.0;
+    let tab_w = s.rect(&s.tab("5")).w;
+
+    // A pinned tab, a tab of group X and two others, held by tab 6, dropped past tab 7.
+    select(&["1", "3", "6", "8"]);
+    s.tabs.set_active_tab(&s.tab("6"));
+    select(&["1", "3", "8", "6"]);
+    let log = DrawLog::new(&s);
+    let (x, y) = centre(&s, &s.tab("6"));
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 10.0, y));
+    frames(&s.container, 2);
+    assert_eq!(s.titles(), ["0", "2", "X", "4", "5", "1", "3", "6", "8", "7"], "gathered beside the held tab, pinned or not");
+    s.settle_drag();
+    log.take();
+    s.settle_drag();
+    side_by_side(&log.take(), &s, sp);
+    // Over tab 7's middle: the run takes its place; nothing joins a group there.
+    s.container.script_drag_to((x + tab_w * 0.9, y));
+    s.settle_drag();
+    assert_eq!(s.titles(), ["0", "2", "X", "4", "5", "7", "1", "3", "6", "8"]);
+    log.take();
+    s.container.script_drag_end(true);
+    s.settle();
+    assert_eq!(s.titles(), ["0", "1", "2", "X", "4", "5", "7", "3", "6", "8"], "the pinned tab at the end of the pinned tabs, the others where dropped");
+    assert!(s.tabs.is_tab_pinned(&s.tab("1")) && !s.tabs.is_tab_pinned(&s.tab("3")), "pinned stays pinned");
+    assert_eq!((group_of("3"), group_of("4")), (None, Some("X".into())), "tab 3 left group X");
+    assert_eq!(changed.take(), ["3"]);
+    glides_to(&log.take(), &["1", "3", "6", "8"], &s);
+    assert_eq!(s.tabs.selected_tabs().len(), 4, "still selected");
+
+    // Escape: every tab back where it was, in its section and group.
+    select(&["2", "5"]);
+    let (x, y) = centre(&s, &s.tab("5"));
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x - 10.0, y));
+    frames(&s.container, 2);
+    s.container.script_drag_to((x - tab_w * 1.2, y));
+    s.settle_drag();
+    s.container.script_drag_end(false);
+    assert_eq!(s.titles(), ["0", "1", "2", "X", "4", "5", "7", "3", "6", "8"]);
+    s.settle();
+    assert_eq!((group_of("2"), group_of("5")), (None, None));
+    assert!(changed.take().is_empty(), "nothing changed group");
+
+    // Two tabs dropped right after group X's last tab, leaning into it: they join it.
+    select(&["7", "8"]);
+    let four = s.rect(&s.tab("4"));
+    let eight = s.rect(&s.tab("8"));
+    let (x, y) = centre(&s, &s.tab("8"));
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x - 10.0, y));
+    frames(&s.container, 2);
+    // (The run's start a third of a tab over tab 4's end; the held tab is the second.)
+    let lead_x = four.x + four.w - tab_w / 3.0 + tab_w + sp;
+    s.container.script_drag_to((x + lead_x - eight.x, y));
+    s.settle_drag();
+    assert_eq!(s.titles(), ["0", "1", "2", "X", "4", "7", "8", "5", "3", "6"]);
+    log.take();
+    s.container.script_drag_end(true);
+    s.settle();
+    assert_eq!(s.titles(), ["0", "1", "2", "X", "4", "7", "8", "5", "3", "6"]);
+    assert_eq!((group_of("7"), group_of("8")), (Some("X".into()), Some("X".into())), "joined group X");
+    assert_eq!(changed.take(), ["7", "8"]);
+    glides_to(&log.take(), &["7", "8"], &s);
+
+    // All of group X's tabs and another: the group goes whole, header and all, and stays
+    // a group; the other tab joins none.
+    select(&["2", "4", "7", "8"]);
+    let (x, y) = centre(&s, &s.tab("2"));
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 10.0, y));
+    frames(&s.container, 2);
+    let header_item = s.container.item_for(&header).unwrap();
+    assert!(s.container.dragged_children().contains(&header_item), "the header goes with its group");
+    assert_eq!(s.titles(), ["0", "1", "2", "X", "4", "7", "8", "5", "3", "6"]);
+    s.container.script_drag_to((x + tab_w * 2.6, y));
+    s.settle_drag();
+    log.take();
+    s.container.script_drag_end(true);
+    s.settle();
+    assert_eq!(s.titles(), ["0", "1", "5", "3", "6", "2", "X", "4", "7", "8"]);
+    assert_eq!(["2", "4", "7", "8"].map(group_of), [None, Some("X".into()), Some("X".into()), Some("X".into())]);
+    assert!(changed.take().is_empty());
+    glides_to(&log.take(), &["2", "4", "7", "8"], &s);
+
+    // Dragged out with a pinned tab: all of them go to the app, in order.
+    s.container.set_can_drag_out(true);
+    let out: Rc<RefCell<Vec<String>>> = Rc::default();
+    let o = out.clone();
+    let handler = s.container.connect_drag_out(move |c, _, _, _| {
+        o.replace(c.drag_out_children().iter().map(|i| i.child().and_downcast::<gtk::Label>().unwrap().label().to_string()).collect());
+    });
+    select(&["0", "6"]);
+    let (x, y) = centre(&s, &s.tab("6"));
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x, y + 15.0));
+    frames(&s.container, 2);
+    s.container.script_drag_to((x, y + 300.0));
+    assert_eq!(*out.borrow(), ["0", "6"]);
+    s.container.disconnect(handler);
+    s.settle();
+    assert!(s.tabs.is_tab_pinned(&s.tab("0")), "left as it was for the app");
+    assert!(changed.take().is_empty());
+    s.container.set_can_drag_out(false);
+
+    // Joined tabs in the selection stay whole in every frame, gathered, moved and landed.
+    s.tabs.link_tabs(&[s.tab("5"), s.tab("3")]).unwrap();
+    s.settle();
+    select(&["1", "3", "7"]);
+    let watch = UnitWatch::new(&s);
+    let (x, y) = centre(&s, &s.tab("7"));
+    watch.step(&s, "a selection with joined tabs dragged", || {
+        assert!(s.container.script_drag_begin((x, y)));
+        s.container.script_drag_to((x - 10.0, y));
+        frames(&s.container, 2);
+        assert_eq!(s.container.dragged_children().len(), 4, "tab 3 brings tab 5");
+        s.container.script_drag_to((x - tab_w * 3.0, y));
+        s.settle_drag();
+        s.container.script_drag_end(true);
+    });
+    assert!(s.tabs.is_tab_pinned(&s.tab("1")) && s.titles()[1] == "1");
+    assert_eq!(s.tabs.tab_link(&s.tab("5")), s.tabs.tab_link(&s.tab("3")));
+    drop(watch);
+    changed.take();
+    drop(log);
+    s.window.destroy();
+
+    // Right to left: leaning into a group is towards its end on screen, the left.
+    let s = strip(6, 1000);
+    s.container.set_direction(gtk::TextDirection::Rtl);
+    s.container.set_selection_mode(gtk::SelectionMode::Multiple);
+    let header = gtk::Label::builder().label("X").height_request(30).build();
+    s.container.insert(&header, 1, ChildLayout::default());
+    s.tabs.set_group_header(&header, Some(&x_group));
+    s.tabs.set_tab_group(&s.tab("1"), Some(&x_group));
+    s.tabs.set_tab_group(&s.tab("2"), Some(&x_group));
+    s.settle();
+    let click = |title: &str, mods: gdk::ModifierType| {
+        let (x, y) = centre(&s, &s.tab(title));
+        s.container.script_click(x, y, 1, mods);
+    };
+    click("4", gdk::ModifierType::empty());
+    click("5", gdk::ModifierType::CONTROL_MASK);
+    // (`over`: how far the run's right end goes over tab 2's left end; the held tab is
+    // the run's left one.)
+    let drag_by_two = |over: f64| {
+        let (two, five) = (s.rect(&s.tab("2")), s.rect(&s.tab("5")));
+        let (x, y) = centre(&s, &s.tab("5"));
+        assert!(s.container.script_drag_begin((x, y)));
+        s.container.script_drag_to((x + 10.0, y));
+        frames(&s.container, 2);
+        let lead_x = two.x + over - 2.0 * five.w - sp;
+        s.container.script_drag_to((x + lead_x - five.x, y));
+        s.settle_drag();
+        s.container.script_drag_end(true);
+        s.settle();
+    };
+    // Next to the group but leaning away from it: none.
+    drag_by_two(-tab_w / 2.0);
+    assert_eq!(s.titles(), ["0", "X", "1", "2", "4", "5", "3"]);
+    assert_eq!(s.tabs.tab_group(&s.tab("4")), None, "leaning away: no group");
+    // Leaning in: group X.
+    drag_by_two(tab_w / 3.0);
+    assert_eq!(s.titles(), ["0", "X", "1", "2", "4", "5", "3"]);
+    assert_eq!(s.tabs.tab_group(&s.tab("4")), Some(x_group.clone()), "joined group X");
+    s.window.destroy();
+
+    // A strip bound to a model: the model follows every landing.
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for k in 0..7 {
+        store.append(&gtk::StringObject::new(&k.to_string()));
+    }
+    let s = bound_strip(&store, 1300);
+    s.container.set_selection_mode(gtk::SelectionMode::Multiple);
+    s.tabs.set_tab_pinned(&s.tab("0"), true);
+    let y_group = TabGroup::new("Y", &gdk::RGBA::new(0.9, 0.5, 0.2, 1.0));
+    s.tabs.set_tab_group(&s.tab("5"), Some(&y_group));
+    s.tabs.set_tab_group(&s.tab("6"), Some(&y_group));
+    s.settle();
+    let click = |title: &str, mods: gdk::ModifierType| {
+        let (x, y) = centre(&s, &s.tab(title));
+        s.container.script_click(x, y, 1, mods);
+    };
+    click("0", gdk::ModifierType::empty());
+    click("2", gdk::ModifierType::CONTROL_MASK);
+    click("5", gdk::ModifierType::CONTROL_MASK);
+    let (x, y) = centre(&s, &s.tab("2"));
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x + 10.0, y));
+    frames(&s.container, 2);
+    assert_eq!(store_titles(&store), s.titles(), "gathered in the model too");
+    s.container.script_drag_to((x + tab_w * 1.5, y));
+    s.settle_drag();
+    s.container.script_drag_end(true);
+    s.settle();
+    assert_eq!(store_titles(&store), s.titles());
+    assert_eq!(s.titles(), ["0", "1", "3", "2", "5", "4", "6"]);
+    assert!(s.tabs.is_tab_pinned(&s.tab("0")));
+    assert_eq!(s.tabs.tab_group(&s.tab("5")), None, "out of group Y (its tabs no longer together)");
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -2003,7 +2323,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 25] = [
+    let tests: [(&str, fn()); 26] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -2029,6 +2349,7 @@ fn main() {
         ("drop_many_from_outside", drop_many_from_outside),
         ("joined_tabs_never_shown_apart", joined_tabs_never_shown_apart),
         ("joined_tabs_never_shown_apart_with_a_model", joined_tabs_never_shown_apart_with_a_model),
+        ("selection_across_sections_and_groups", selection_across_sections_and_groups),
     ];
     let only = std::env::args().nth(1);
     for (name, test) in tests {
