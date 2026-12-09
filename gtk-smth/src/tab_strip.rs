@@ -2040,7 +2040,7 @@ mod imp {
             }
             let half = (run.iter().map(|i| i.measure(gtk::Orientation::Horizontal, -1).1).sum::<i32>() / 2) as f64;
             if let Some((_, adjustment)) = horizontal_view(container) {
-                container.animate_scroll_by(&adjustment, -half);
+                container.animate_scroll_by(&adjustment, along_strip(container, -half));
             }
         }
 
@@ -2816,6 +2816,12 @@ mod imp {
     }
 }
 
+/// A scroll by `delta` towards the strip's end (negative: towards its start) as a change
+/// of the view's horizontal adjustment: right to left the end is on the left.
+fn along_strip(container: &AnimatedContainer, delta: f64) -> f64 {
+    if container.direction() == gtk::TextDirection::Rtl { -delta } else { delta }
+}
+
 /// The scrolling view around `container` and its horizontal adjustment.
 fn horizontal_view(container: &AnimatedContainer) -> Option<(gtk::Widget, gtk::Adjustment)> {
     let mut ancestor = container.parent();
@@ -3245,7 +3251,7 @@ impl TabStripLayout {
         {
             let half = (item.measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
             self.imp().drop_scroll.set(half);
-            container.animate_scroll_by(&adjustment, half);
+            container.animate_scroll_by(&adjustment, along_strip(&container, half));
         }
         Some(item)
     }
@@ -3267,7 +3273,7 @@ impl TabStripLayout {
         {
             let half = (items.iter().map(|i| i.measure(gtk::Orientation::Horizontal, -1).1).sum::<i32>() / 2) as f64;
             self.imp().drop_scroll.set(half);
-            container.animate_scroll_by(&adjustment, half);
+            container.animate_scroll_by(&adjustment, along_strip(&container, half));
         }
         items
     }
@@ -3338,7 +3344,7 @@ impl TabStripLayout {
                 if let Some(c) = weak.upgrade()
                     && let Some((_, adjustment)) = horizontal_view(&c)
                 {
-                    c.animate_scroll_by(&adjustment, -half);
+                    c.animate_scroll_by(&adjustment, along_strip(&c, -half));
                 }
             });
         }

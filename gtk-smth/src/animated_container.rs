@@ -802,13 +802,34 @@ struct Autoscroll {
 }
 
 /// A smooth scroll: the adjustment, its value on the container's curve (on its own
-/// frame-paced clock), the value last set, and the tick.
+/// frame-paced clock), the value last set, and the tick. `value` and `set` count from the
+/// end (`upper - page - value`) for a right-to-left viewport's horizontal adjustment: when
+/// the content's width changes such a viewport keeps the distance from the right edge (the
+/// content's start), so the animation does too, instead of taking the change for the user
+/// scrolling.
 pub(super) struct ScrollAnimation {
     adjustment: gtk::Adjustment,
     value: Channel,
     clock: AnimationClock,
     set: f64,
     tick: gtk::TickCallbackId,
+    from_end: bool,
+}
+
+impl ScrollAnimation {
+    /// A value of the adjustment as the animation counts it, or back (the same either way).
+    fn counted(&self, value: f64) -> f64 {
+        counted(&self.adjustment, self.from_end, value)
+    }
+
+    /// Where it is heading, as a value of the adjustment.
+    pub(super) fn heading(&self) -> f64 {
+        self.counted(self.value.target())
+    }
+}
+
+fn counted(adjustment: &gtk::Adjustment, from_end: bool, value: f64) -> f64 {
+    if from_end { adjustment.upper() - adjustment.page_size() - value } else { value }
 }
 
 /// An adjustment the container follows, with its signal handlers.
@@ -4552,7 +4573,7 @@ mod imp {
         pub(super) fn scroll_smoothly(&self, adjustment: &gtk::Adjustment, start: f64, end: f64) {
             let (value, page) = (adjustment.value(), adjustment.page_size());
             // Where a running animation is heading counts as where the view is.
-            let heading = self.scroll_anim.borrow().as_ref().filter(|a| &a.adjustment == adjustment).map(|a| a.value.target());
+            let heading = self.scroll_anim.borrow().as_ref().filter(|a| &a.adjustment == adjustment).map(ScrollAnimation::heading);
             let base = heading.unwrap_or(value);
             let target = if start < base {
                 start
@@ -4578,12 +4599,15 @@ mod imp {
             let mut anim = self.scroll_anim.borrow_mut();
             match anim.as_mut().filter(|a| &a.adjustment == adjustment) {
                 Some(a) => {
+                    let target = a.counted(target);
                     a.value.retarget(curve, a.clock.now(), target);
                     a.clock.started();
                 }
                 None => {
-                    let mut value = Channel::at_rest(adjustment.value());
-                    value.retarget(curve, 0.0, target);
+                    let from_end = self.counts_from_end(adjustment);
+                    let start = counted(adjustment, from_end, adjustment.value());
+                    let mut value = Channel::at_rest(start);
+                    value.retarget(curve, 0.0, counted(adjustment, from_end, target));
                     if let Some(old) = anim.take() {
                         old.tick.remove();
                     }
@@ -4592,7 +4616,7 @@ mod imp {
                     clock.set_time_scale(self.time_scale.get());
                     clock.started();
                     let tick = self.obj().add_tick_callback(|obj, frame_clock| obj.imp().scroll_tick(frame_clock));
-                    *anim = Some(ScrollAnimation { adjustment: adjustment.clone(), value, clock, set: adjustment.value(), tick });
+                    *anim = Some(ScrollAnimation { adjustment: adjustment.clone(), value, clock, set: start, tick, from_end });
                 }
             }
         }
@@ -4601,7 +4625,7 @@ mod imp {
             let mut guard = self.scroll_anim.borrow_mut();
             let Some(anim) = guard.as_mut() else { return glib::ControlFlow::Break };
             // Someone else scrolled (the user): let them.
-            if (anim.adjustment.value() - anim.set).abs() > 0.5 {
+            if (anim.counted(anim.adjustment.value()) - anim.set).abs() > 0.5 {
                 guard.take();
                 return glib::ControlFlow::Break;
             }
@@ -4609,18 +4633,36 @@ mod imp {
             let done = anim.value.is_settled(now);
             let value = if done { anim.value.target() } else { anim.value.value(now) };
             let adjustment = anim.adjustment.clone();
+            // (Right to left `value` counts from the end: the adjustment's value is that.)
+            let to = anim.counted(value);
             if done {
                 guard.take();
             } else {
                 anim.set = value;
             }
             drop(guard);
-            adjustment.set_value(value);
+            adjustment.set_value(to);
             if let Some(anim) = self.scroll_anim.borrow_mut().as_mut() {
                 // The adjustment clamps: remember what it took.
-                anim.set = adjustment.value();
+                anim.set = anim.counted(adjustment.value());
             }
             if done { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        }
+
+        /// Whether `adjustment` is the horizontal one of a right-to-left `GtkViewport` the
+        /// container is in, which keeps the distance from the right edge when the content's
+        /// width changes (see [`ScrollAnimation`]).
+        fn counts_from_end(&self, adjustment: &gtk::Adjustment) -> bool {
+            let mut ancestor = self.obj().parent();
+            while let Some(widget) = ancestor {
+                if let Some(viewport) = widget.downcast_ref::<gtk::Viewport>()
+                    && viewport.hadjustment().as_ref() == Some(adjustment)
+                {
+                    return viewport.direction() == gtk::TextDirection::Rtl;
+                }
+                ancestor = widget.parent();
+            }
+            false
         }
 
         fn stop_scroll_animation(&self) {
@@ -6346,7 +6388,7 @@ impl AnimatedContainer {
     /// (a tab strip's mouse wheel).
     pub(crate) fn animate_scroll_by(&self, adjustment: &gtk::Adjustment, delta: f64) {
         let imp = self.imp();
-        let heading = imp.scroll_anim.borrow().as_ref().filter(|a| &a.adjustment == adjustment).map(|a| a.value.target());
+        let heading = imp.scroll_anim.borrow().as_ref().filter(|a| &a.adjustment == adjustment).map(ScrollAnimation::heading);
         let base = heading.unwrap_or(adjustment.value());
         let target = (base + delta).clamp(adjustment.lower(), (adjustment.upper() - adjustment.page_size()).max(adjustment.lower()));
         imp.animate_scroll(adjustment, target);

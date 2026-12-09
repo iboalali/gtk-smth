@@ -2477,6 +2477,29 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     back at once. It fails without the cut (no picture at the parts). The tabs tour's
     drags are scripted (no `gdk::Drag`, no icon), so it can't show this; it runs as
     before, plain and at reduced motion.
+- The `tabs` demo right to left (`SMTH_RTL=1`, new). A multi-tab drag measured each
+  tab from the first one, so right to left the offsets went negative, and its drag
+  picture placed them as if they grew to the right. Now offsets are from the run's left
+  edge (the smallest x) and the picture is built left to right by offset, its panes left
+  to right too (a right-to-left pane's `margin-start` is its right margin), the tabs
+  inside them right to left. Two library bugs showed up:
+  - `TabStripLayout` scrolled by half a tab the wrong way right to left: back towards
+    the end for a tab dragged out, towards the start for tabs dragged in (and back).
+    The deltas are along the strip now.
+  - `AnimatedContainer`'s smooth scroll stopped right to left when the content's width
+    changed: a right-to-left `GtkViewport` keeps the distance from the right edge then
+    (moving the adjustment), which the scroll took for the user scrolling. For that
+    viewport's horizontal adjustment it now counts from the end (`upper - page -
+    value`), so it goes on.
+  - **Test** (`gtk-smth/tests/tab_strip.rs`): `right_to_left_scrolling` (a tab dragged
+    in, its room opening around the pointer, then leaving; a tab dragged out), in the
+    scroll position from the strip's start. It fails with either fix undone.
+  - **Tour**: the tabs tour runs right to left, with the drags, the drops and the
+    scrolls mirrored; new checks (any direction): the tabs of a drag out are measured
+    from the run's left edge, in the strip's order, and the drag's picture shows each
+    at its offset; on a cancel each joined tab flies back from its part, inside the
+    run's box. They fail with the old offsets. Plain, reduced motion, right to left and
+    both: 25 checks ok. A real drag icon right to left is left for a check by hand.
 
 ## Findings from flights into and out of a list view
 

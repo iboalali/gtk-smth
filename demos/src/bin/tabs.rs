@@ -36,7 +36,7 @@
 //! `SMTH_TABS=<file.mp4>` (or `-` for no video) runs a scripted tour and prints what it
 //! checks (each check waits for its condition, see `gtk_smth_demos::tour`), then
 //! `checks: N ok, M failed`; the exit status is 1 if any failed. `SMTH_CAPTURE=<dir>`
-//! saves PNGs of each step. `SMTH_TIMED`,
+//! saves PNGs of each step. `SMTH_RTL=1` starts right to left. `SMTH_TIMED`,
 //! `SMTH_REDUCED_MOTION` and `SMTH_SLOW_FIRST_FRAME` work as in the other demos.
 
 use std::cell::{Cell, RefCell};
@@ -142,9 +142,15 @@ struct DraggedTab {
     unit: Option<usize>,
     selected: bool,
     active: bool,
-    /// Where it is in the dragged run, from the run's start, and how wide.
+    /// Where it is in the dragged run, from the run's left edge (right to left the first
+    /// tab is the one on the right), and how wide.
     offset: f64,
     width: f64,
+}
+
+/// The width of a run of dragged tabs.
+fn run_width(tabs: &[DraggedTab]) -> f64 {
+    tabs.iter().map(|t| t.offset + t.width).fold(0.0, f64::max)
 }
 
 impl DraggedTab {
@@ -420,12 +426,13 @@ impl Window {
         }
     }
 
-    /// What a drag carries of `items` (a run of tabs): titles, units, selection, and where
-    /// each is drawn in the run.
+    /// What a drag carries of `items` (a run of tabs, in order): titles, units, selection,
+    /// and where each is drawn in the run, from its left edge in either direction (as
+    /// `DragReturn::departure_part` takes it).
     fn describe(&self, items: &[AnimatedContainerItem]) -> Vec<DraggedTab> {
         let mut links: Vec<TabLink> = Vec::new();
         let rect = |i: &AnimatedContainerItem| self.container.drawn_placement(i).map(|p| p.rect).unwrap_or_default();
-        let start = items.first().map_or(0.0, |i| rect(i).x);
+        let start = items.iter().map(|i| rect(i).x).fold(f64::INFINITY, f64::min);
         let active = self.tabs.active_tab();
         items
             .iter()
@@ -511,8 +518,7 @@ impl Window {
         // pointer minus that), and where that is on the whole run.
         let hotspot = self.container.drag_out_hotspot().unwrap_or((x - rect.x, y - rect.y));
         let run_hotspot = (hotspot.0 + tabs[lead].offset, hotspot.1);
-        let last = &tabs[tabs.len() - 1];
-        let size = (last.offset + last.width, rect.h);
+        let size = (run_width(&tabs), rect.h);
         // Follows the pointer over the app's windows; on a cancel GTK's icon doesn't slide
         // back, the tabs themselves fly back.
         let back = DragReturn::new(&self.container, x, y, run_hotspot, size);
@@ -664,10 +670,14 @@ impl Window {
         let all = self.container.layout_children_items();
         let rects = self.container.final_rects();
         let rect = |i: &AnimatedContainerItem| all.iter().position(|a| a == i).and_then(|n| rects[n]);
-        if let (Some(first), Some(last)) = (rect(&items[0]), rect(&items[items.len() - 1])) {
+        let placed: Vec<gtk_smth::Rect> = items.iter().filter_map(rect).collect();
+        if placed.len() == items.len() {
+            // From the left edge to the right one (right to left the first is on the right).
+            let left = placed.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
+            let right = placed.iter().map(|r| r.x + r.w).fold(f64::NEG_INFINITY, f64::max);
             DRAG.with_borrow(|d| {
                 if let Some(d) = d.as_ref() {
-                    d.width.animate_to(last.x + last.w - first.x);
+                    d.width.animate_to(right - left);
                 }
             });
         }
@@ -1048,6 +1058,9 @@ fn main() -> glib::ExitCode {
     let app = adw::Application::builder().application_id("org.example.Tabs").flags(flags).build();
     app.connect_activate(|app| {
         gtk_smth_demos::toggles::reduced_motion_from_env();
+        if std::env::var_os("SMTH_RTL").is_some() {
+            gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
+        }
         if let Some(display) = gdk::Display::default() {
             let provider = gtk::CssProvider::new();
             provider.load_from_string(CSS);
@@ -1145,6 +1158,31 @@ fn on_screen(w: &Window, n: usize) -> f64 {
     w.container.compute_point(&w.scrolled, &gtk::graphene::Point::new(r.x as f32, 0.0)).map_or(f64::NAN, |p| p.x() as f64)
 }
 
+/// Along the strip's order: 1.0 left to right, -1.0 right to left.
+fn forward(w: &Window) -> f64 {
+    if w.container.direction() == gtk::TextDirection::Rtl { -1.0 } else { 1.0 }
+}
+
+/// The scroll position that shows the start of the strip (its first tabs), or its end.
+fn scroll_start(w: &Window) -> f64 {
+    let h = w.scrolled.hadjustment();
+    if forward(w) > 0.0 { 0.0 } else { h.upper() - h.page_size() }
+}
+
+fn scroll_end(w: &Window) -> f64 {
+    let h = w.scrolled.hadjustment();
+    if forward(w) > 0.0 { h.upper() - h.page_size() } else { 0.0 }
+}
+
+/// A point just inside a tab's start edge (its left, right to left its right), in the
+/// scrolled window's coordinates.
+fn near_start(w: &Window, n: usize) -> (f64, f64) {
+    let r = w.container.final_rects()[n].unwrap();
+    let x = if forward(w) > 0.0 { r.x + 10.0 } else { r.x + r.w - 10.0 };
+    let p = w.container.compute_point(&w.scrolled, &gtk::graphene::Point::new(x as f32, (r.y + 10.0) as f32)).unwrap();
+    (p.x() as f64, p.y() as f64)
+}
+
 /// A tab's title (its tooltip).
 fn title_of(item: &AnimatedContainerItem) -> String {
     item.child().and_then(|t| t.tooltip_text()).map(|t| t.to_string()).unwrap_or_default()
@@ -1174,6 +1212,30 @@ fn joined(w: &Window, titles: &[String]) -> bool {
     w.tabs.linked_tabs(&link).iter().map(title_of).collect::<Vec<_>>() == titles
 }
 
+/// The tabs a drag carries are measured from the run's left edge, in the strip's order
+/// along it (right to left: the first on the right), and the drag's picture shows each
+/// at its place: what a cancelled drag's tabs fly back from (`DragReturn::departure_part`).
+fn run_laid_out(w: &Window, tabs: &[DraggedTab]) -> bool {
+    let offsets: Vec<f64> = tabs.iter().map(|t| t.offset).collect();
+    let in_order = offsets.windows(2).all(|p| (p[1] - p[0]) * forward(w) > 0.0);
+    let from_left = offsets.iter().copied().fold(f64::INFINITY, f64::min).abs() < 0.5;
+    let (picture, _) = drag_picture(tabs, 34.0);
+    let (_, width, _, _) = picture.measure(gtk::Orientation::Horizontal, -1);
+    let (_, height, _, _) = picture.measure(gtk::Orientation::Vertical, width);
+    picture.allocate(width, height, -1, None);
+    let mut pane = picture.first_child();
+    let mut placed = 0;
+    while let Some(p) = pane {
+        let title = p.first_child().and_then(|t| t.tooltip_text()).map(|t| t.to_string()).unwrap_or_default();
+        let x = p.compute_bounds(&picture).map_or(f64::NAN, |b| b.x() as f64);
+        if tabs.iter().any(|t| t.title == title && (t.offset - x).abs() < 1.5) {
+            placed += 1;
+        }
+        pane = p.next_sibling();
+    }
+    in_order && from_left && placed == tabs.len()
+}
+
 fn next_drag_id() -> u64 {
     let id = DRAG_ID.get() + 1;
     DRAG_ID.set(id);
@@ -1188,21 +1250,27 @@ fn take_drag(id: u64) -> Option<CurrentDrag> {
 
 /// The drag state a real drag out of a strip sets up, for the scripted tour.
 fn pretend_drag(tabs: Vec<DraggedTab>, lead: usize, window: &adw::ApplicationWindow) {
-    let source_width = tabs.last().map_or(160.0, |t| t.offset + t.width);
+    let source_width = run_width(&tabs);
     let width = TimedAnimation::new(window, source_width);
     DRAG.with_borrow_mut(|d| *d = Some(CurrentDrag { id: next_drag_id(), tabs, lead, hotspot: (60.0, 15.0), width, source_width, back: None }));
 }
 
 /// The picture under the pointer while tabs are dragged: each like its tab, side by side
 /// as on the strip (joined ones underlined), and the animation of its whole width, which
-/// scales them all.
+/// scales them all. The tabs are placed from the left by their offsets (a left margin
+/// each), so the picture and its panes are left to right whatever the text direction; the
+/// tab in each pane is not.
 fn drag_picture(tabs: &[DraggedTab], height: f64) -> (gtk::Box, TimedAnimation<f64>) {
     let picture = gtk::Box::builder().css_classes(["drag-run"]).build();
-    let total = tabs.last().map_or(0.0, |t| t.offset + t.width);
+    picture.set_direction(gtk::TextDirection::Ltr);
+    let total = run_width(tabs);
     let mut panes = Vec::new();
     let mut end = 0.0;
-    for t in tabs {
+    let mut by_place: Vec<&DraggedTab> = tabs.iter().collect();
+    by_place.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    for t in by_place {
         let pane = gtk::Box::builder().css_classes(["drag-tab"]).build();
+        pane.set_direction(gtk::TextDirection::Ltr);
         if t.unit.is_some() {
             pane.add_css_class("linked");
         }
@@ -1333,7 +1401,7 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     shot(1980, "03-scrolling-to-selected.png");
     check(2600, "scrolled to the end", Box::new(|w| {
         let h = w.scrolled.hadjustment();
-        h.value() >= h.upper() - h.page_size() - 1.0
+        (h.value() - scroll_end(w)).abs() <= 1.0
     }));
     // Close two with the pointer over the strip: widths held.
     let ww = w.clone();
@@ -1405,16 +1473,17 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     // Drag the first unpinned tab right past the group (a live drag, the others glide),
     // scrolled to the start so it is in view.
     let ww = w.clone();
-    at(8000, Box::new(move || ww.scrolled.hadjustment().set_value(0.0)));
+    at(8000, Box::new(move || ww.scrolled.hadjustment().set_value(scroll_start(&ww))));
     let ww = w.clone();
     at(8200, Box::new(move || {
         let c = &ww.container;
         let r = c.final_rects()[1].unwrap();
         let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let f = forward(&ww);
         c.script_drag_begin((x, y));
         for step in 1..=24 {
             let c = c.clone();
-            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || c.script_drag_to((x + step as f64 * 12.0, y + 6.0)));
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || c.script_drag_to((x + f * step as f64 * 12.0, y + 6.0)));
         }
         let c = c.clone();
         glib::timeout_add_local_once(Duration::from_millis(700), move || c.script_drag_end(true));
@@ -1443,18 +1512,17 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     let pinned_x: Rc<Cell<f64>> = Rc::default();
     let (ww, px) = (w.clone(), pinned_x.clone());
     at(11100, Box::new(move || {
-        ww.scrolled.hadjustment().set_value(0.0);
+        ww.scrolled.hadjustment().set_value(scroll_start(&ww));
         let (ww, px) = (ww.clone(), px.clone());
         glib::timeout_add_local_once(Duration::from_millis(100), move || px.set(on_screen(&ww, 0)));
     }));
     let ww = w.clone();
     at(11400, Box::new(move || {
-        let h = ww.scrolled.hadjustment();
-        h.set_value(h.upper() - h.page_size());
+        ww.scrolled.hadjustment().set_value(scroll_end(&ww));
     }));
     shot(11500, "11-pinned-stays.png");
     let px = pinned_x.clone();
-    check(11600, "the pinned tab stays put while the others scroll", Box::new(move |w| (on_screen(w, 0) - px.get()).abs() < 0.5 && w.scrolled.hadjustment().value() > 50.0));
+    check(11600, "the pinned tab stays put while the others scroll", Box::new(move |w| (on_screen(w, 0) - px.get()).abs() < 0.5 && (w.scrolled.hadjustment().value() - scroll_start(w)).abs() > 50.0));
     // A tab out of sight asks for attention: a mark at the view's edge.
     let ww = w.clone();
     at(11800, Box::new(move || ww.ping()));
@@ -1486,13 +1554,12 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     at(13100, Box::new(move || {
         let Some(w2) = o.borrow().clone() else { return };
         pretend_drag(DraggedTab::alone("Dragged in", "mail-unread-symbolic"), 0, &w2.window);
-        let r = w2.container.final_rects()[1].unwrap();
-        let p = w2.container.compute_point(&w2.scrolled, &gtk::graphene::Point::new((r.x + 10.0) as f32, (r.y + 10.0) as f32)).unwrap();
-        let (x, y) = (p.x() as f64, p.y() as f64);
+        let (x, y) = near_start(&w2, 1);
+        let f = forward(&w2);
         w2.drop_enter(x, y);
         for step in 1..=16 {
             let w2 = w2.clone();
-            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || w2.drop_motion(x + step as f64 * 15.0, y));
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || w2.drop_motion(x + f * step as f64 * 15.0, y));
         }
         let w2c = w2.clone();
         glib::timeout_add_local_once(Duration::from_millis(250), move || capture(&w2c.window, "13-drop-placeholder.png"));
@@ -1509,9 +1576,8 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     at(14200, Box::new(move || {
         let Some(w2) = o.borrow().clone() else { return };
         pretend_drag(DraggedTab::alone("Passing by", "folder-music-symbolic"), 0, &w2.window);
-        let r = w2.container.final_rects()[2].unwrap();
-        let p = w2.container.compute_point(&w2.scrolled, &gtk::graphene::Point::new((r.x + 10.0) as f32, (r.y + 10.0) as f32)).unwrap();
-        w2.drop_enter(p.x() as f64, p.y() as f64);
+        let (x, y) = near_start(&w2, 2);
+        w2.drop_enter(x, y);
         glib::timeout_add_local_once(Duration::from_millis(300), move || {
             w2.drop_leave();
             DRAG.with_borrow_mut(|d| d.take());
@@ -1567,9 +1633,11 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     report(15900, "dragged out");
     let sb = scroll_before.clone();
     check(15950, "the source strip scrolled back by half the tab", Box::new(move |w| {
+        // Towards the start: right to left, to the right.
         let (before, half) = sb.get();
         let h = w.scrolled.hadjustment();
-        half > 0.0 && (h.value() - (before - half).max(0.0)).abs() < 1.0
+        let to = (before - forward(w) * half).clamp(0.0, h.upper() - h.page_size());
+        half > 0.0 && (h.value() - to).abs() < 1.0
     }));
     check(15960, "the widths held while it is out", Box::new(|w| w.tabs.resize_frozen()));
     // Escape: it flies back from where the pointer let it go (not grown in at its place).
@@ -1616,7 +1684,7 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     let ww2 = w.clone();
     at(16900, Box::new(move || {
         ww2.set_multiple(true);
-        ww2.scrolled.hadjustment().set_value(0.0);
+        ww2.scrolled.hadjustment().set_value(scroll_start(&ww2));
     }));
     at(17100, Box::new(move || {
         let c = &ww.container;
@@ -1666,11 +1734,12 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
         let (ox, oy) = centre_of(&ww, &other).unwrap();
         c.script_click(ox, oy, 1, gdk::ModifierType::CONTROL_MASK);
         let (x, y) = centre_of(&ww, &first).unwrap();
+        let f = forward(&ww);
         c.script_drag_begin((x, y));
         for step in 1..=16 {
             let (c, mx) = (c.clone(), mx.clone());
             glib::timeout_add_local_once(Duration::from_millis(step * 25), move || {
-                c.script_drag_to((x + step as f64 * 4.0, y + 4.0));
+                c.script_drag_to((x + f * step as f64 * 4.0, y + 4.0));
                 mx.set(mx.get().max(c.dragged_children().len()));
             });
         }
@@ -1700,17 +1769,17 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
         }
     }));
     check(19700, "the selected tabs left the strip together", Box::new(|_| DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.tabs.len() == 3))));
+    check(19750, "measured from the run's left edge, the picture in their places", Box::new(|w| DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| run_laid_out(w, &d.tabs)))));
     let o = other.clone();
     at(19800, Box::new(move || {
         let Some(w2) = o.borrow().clone() else { return };
         // The drag's picture is wider than the strip's tabs: the other strip is short.
-        let r = w2.container.final_rects()[1].unwrap();
-        let p = w2.container.compute_point(&w2.scrolled, &gtk::graphene::Point::new((r.x + 10.0) as f32, (r.y + 10.0) as f32)).unwrap();
-        let (x, y) = (p.x() as f64, p.y() as f64);
+        let (x, y) = near_start(&w2, 1);
+        let f = forward(&w2);
         w2.drop_enter(x, y);
         for step in 1..=8 {
             let w2 = w2.clone();
-            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || w2.drop_motion(x + step as f64 * 10.0, y));
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || w2.drop_motion(x + f * step as f64 * 10.0, y));
         }
         glib::timeout_add_local_once(Duration::from_millis(400), move || {
             w2.drop_done();
@@ -1733,18 +1802,62 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
         let c = &w2.container;
         let Some(first) = find_tab(&w2, &u.borrow()[0]) else { return };
         let (x, y) = centre_of(&w2, &first).unwrap();
+        let f = forward(&w2);
         c.script_click(x, y, 1, gdk::ModifierType::empty());
         c.script_drag_begin((x, y));
         for step in 1..=12 {
             let c = c.clone();
-            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || c.script_drag_to((x + step as f64 * 2.0, y + step as f64 * 12.0)));
+            glib::timeout_add_local_once(Duration::from_millis(step * 25), move || {
+                let p = (x + f * step as f64 * 2.0, y + step as f64 * 12.0);
+                c.script_drag_to(p);
+                // Once out, where the window's pointer watch would see it.
+                DRAG.with_borrow(|d| {
+                    if let Some(back) = d.as_ref().and_then(|d| d.back.as_ref()) {
+                        back.moved(&c, p.0, p.1);
+                    }
+                });
+            });
         }
     }));
     check(21300, "the joined tabs left the strip together", Box::new(|_| DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| d.tabs.len() == 2))));
-    at(21400, Box::new(|| {
+    check(21350, "the joined tabs measured from the run's left edge, the picture in their places", Box::new(|w| DRAG.with_borrow(|d| d.as_ref().is_some_and(|d| run_laid_out(w, &d.tabs)))));
+    // Cancelled: each flies back from its part of the drag's picture (in the first frame
+    // drawn at the part's place, the run's box plus the tab's offset, inside that box).
+    let (o, t) = (other.clone(), tour.clone());
+    at(21400, Box::new(move || {
+        let held = DRAG.with_borrow(|d| d.as_ref().and_then(|d| d.back.as_ref().map(|b| (b.bounds(), d.tabs.clone()))));
         if let Some(cancel) = CANCEL_DRAG.with_borrow_mut(|c| c.take()) {
             cancel();
         }
+        let (Some(w2), Some((held, tabs))) = (o.borrow().clone(), held) else {
+            t.report("cancelled: each joined tab flies back from its part of the picture", false);
+            return;
+        };
+        let Some(clock) = w2.window.frame_clock() else { return };
+        let full = gtk_smth::motion::level(&w2.window) == gtk_smth::motion::MotionLevel::Full;
+        let id: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+        let (i, t) = (id.clone(), t.clone());
+        *id.borrow_mut() = Some(clock.connect_after_paint(move |clock| {
+            let c = &w2.container;
+            let drawn: Vec<Option<(AnimatedContainerItem, gtk_smth::Rect)>> = tabs
+                .iter()
+                .map(|tab| find_tab(&w2, &tab.title).and_then(|item| c.drawn_placement(&item).map(|p| (item, p.rect))).filter(|(_, r)| r.w > 0.0))
+                .collect();
+            if drawn.iter().any(Option::is_none) {
+                return;
+            }
+            if let Some(id) = i.borrow_mut().take() {
+                clock.disconnect(id);
+            }
+            let mut at = Vec::new();
+            let ok = drawn.iter().flatten().zip(&tabs).all(|((item, r), tab)| {
+                at.push(format!("{:.0} from {:.0}", r.x, held.x + tab.offset));
+                // Inside the run's box, where the picture showed it.
+                let inside = r.x >= held.x - 2.0 && r.x + r.w <= held.x + held.w + 2.0;
+                if full { c.is_flying(item) && inside && (r.x - (held.x + tab.offset)).abs() < 30.0 && (r.y - held.y).abs() < 30.0 } else { !c.is_flying(item) }
+            });
+            t.report(&format!("cancelled: each joined tab flies back from its part of the picture ({})", at.join(", ")), ok);
+        }));
     }));
     shot(21500, "18-joined-back.png");
     let (o, u, e) = (other.clone(), unit.clone(), extra.clone());
@@ -1792,7 +1905,7 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
     let (ww, m, lg, mx) = (w.clone(), mixed.clone(), left_group.clone(), most.clone());
     at(22300, Box::new(move || {
         let c = &ww.container;
-        ww.scrolled.hadjustment().set_value(0.0);
+        ww.scrolled.hadjustment().set_value(scroll_start(&ww));
         let items = c.layout_children_items();
         let shown = |i: &&AnimatedContainerItem| ww.tabs.group_header_of(*i).is_none() && !i.is_hidden_by_layout();
         let pinned = items.iter().filter(shown).find(|i| ww.tabs.is_tab_pinned(*i)).cloned();
@@ -1811,11 +1924,12 @@ fn script(app: &adw::Application, w: &Rc<Window>, path: std::path::PathBuf) {
             c.script_click(x, y, 1, mods);
         }
         let (x, y) = centre_of(&ww, &free).unwrap();
+        let f = forward(&ww);
         c.script_drag_begin((x, y));
         for step in 1..=16 {
             let (c, mx) = (c.clone(), mx.clone());
             glib::timeout_add_local_once(Duration::from_millis(step * 25), move || {
-                c.script_drag_to((x + step as f64 * 12.0, y + 4.0));
+                c.script_drag_to((x + f * step as f64 * 12.0, y + 4.0));
                 mx.set(mx.get().max(c.dragged_children().len()));
             });
         }

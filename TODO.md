@@ -79,6 +79,10 @@ For the owner to check by hand, a real session and a real mouse
 - [ ] GNOME Wayland, tabs: drop a tab on the desktop or the top bar (a new window), on
       another app's window and with Escape (it flies back each time); cancel one over a
       second window of the app (it flies back from there, from outside its window)
+- [ ] Tabs with `SMTH_RTL=1`: drag joined or selected tabs out and press Escape, at full
+      and reduced motion: the drag icon shows them in the strip's order, each flies back
+      (or crossfades) from its part of it. The tour checks the picture's layout and the
+      parts' offsets, not a real drag icon
 
 ## Animation features
 

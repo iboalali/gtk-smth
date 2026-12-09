@@ -741,6 +741,57 @@ fn right_to_left() {
     s.window.destroy();
 }
 
+/// Right to left the view scrolls the other way: by half a tab dropped in towards the
+/// strip's end (the left), back when it leaves, and back by half a tab dragged out
+/// towards the start, as left to right. Scroll positions here are from the strip's start
+/// (the right): the adjustment's `upper - page - value`.
+fn right_to_left_scrolling() {
+    let rtl = |s: &Strip| {
+        for w in [s.scrolled.upcast_ref::<gtk::Widget>(), &s.scrolled.child().unwrap(), s.container.upcast_ref()] {
+            w.set_direction(gtk::TextDirection::Rtl);
+        }
+        s.settle();
+    };
+    let from_start = |a: &gtk::Adjustment| a.upper() - a.page_size() - a.value();
+    let s = strip(14, 500);
+    rtl(&s);
+    let adjustment = s.scrolled.hadjustment();
+    adjustment.set_value(adjustment.upper() - adjustment.page_size() - 300.0);
+    frames(&s.container, 2);
+    let r = s.rect(&s.tab("5"));
+    let label = gtk::Label::builder().label("in").height_request(30).build();
+    s.tabs.begin_drop(&label, r.x + r.w - 10.0, r.y + 10.0, (60.0, 15.0)).unwrap();
+    assert_eq!(s.titles()[5], "in");
+    let half = (label.parent().unwrap().measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
+    wait_for("the scroll", || (from_start(&adjustment) - (300.0 + half)).abs() < 1.0 && !s.container.is_animating());
+    s.tabs.cancel_drop();
+    wait_for("the scroll back", || (from_start(&adjustment) - 300.0).abs() < 1.0 && !s.container.is_animating());
+    s.settle();
+    s.window.destroy();
+
+    let s = strip(14, 500);
+    rtl(&s);
+    s.container.set_can_drag_out(true);
+    let adjustment = s.scrolled.hadjustment();
+    adjustment.set_value(adjustment.upper() - adjustment.page_size() - 300.0);
+    frames(&s.container, 2);
+    let area = s.container.visible_area();
+    let tab = s.items().into_iter().find(|i| {
+        let r = s.rect(i);
+        r.x > area.x + 10.0 && r.x + r.w < area.x + area.w - 10.0
+    });
+    let tab = tab.expect("a tab in view");
+    let half = (tab.measure(gtk::Orientation::Horizontal, -1).1 / 2) as f64;
+    s.container.connect_drag_out(move |c, item, _, _| c.remove(&item.child().unwrap()));
+    let (x, y) = centre(&s, &tab);
+    assert!(s.container.script_drag_begin((x, y)));
+    s.container.script_drag_to((x - 10.0, y));
+    frames(&s.container, 2);
+    s.container.script_drag_to((x - 10.0, y + 300.0));
+    wait_for("the view scrolls back by half the tab", || (from_start(&adjustment) - (300.0 - half)).abs() < 1.0 && !s.container.is_animating());
+    s.window.destroy();
+}
+
 /// The attention marks shown, by where they are on screen: (at the left edge, at the
 /// right edge).
 fn edge_marks_on_screen(s: &Strip) -> (bool, bool) {
@@ -2526,7 +2577,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 27] = [
+    let tests: [(&str, fn()); 28] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -2540,6 +2591,7 @@ fn main() {
         ("selection_passes_on_and_scrolls", selection_passes_on_and_scrolls),
         ("right_to_left", right_to_left),
         ("right_to_left_attention", right_to_left_attention),
+        ("right_to_left_scrolling", right_to_left_scrolling),
         ("swapping_layouts_and_selectable", swapping_layouts_and_selectable),
         ("timing_like_libadwaita", timing_like_libadwaita),
         ("drop_from_outside", drop_from_outside),

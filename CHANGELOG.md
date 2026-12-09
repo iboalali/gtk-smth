@@ -32,6 +32,14 @@ bumps the patch version.
 
 ### Fixed
 
+- `TabStripLayout`, right to left: a tab dragged out scrolled the view by half the tab
+  towards the strip's end instead of back towards its start, and the scroll by half of
+  the tabs dragged in (so their room opens around the pointer) went the wrong way and
+  stopped at once (see the next fix). Both now go as left to right, mirrored
+- `AnimatedContainer`: a smooth scroll (a tab strip scrolling to a tab, or around a tab
+  dragged in or out) in a right-to-left scrolled window stopped as soon as the content's
+  width changed. Such a view keeps its distance from the right edge then, and the
+  scroll took that for the user scrolling; it now counts from that edge too
 - `DragReturn::departure_part`: at reduced motion each of several children a cancelled
   drag carried (joined or selected tabs) crossfades from its part of the drag icon, as
   one child does from the whole icon: the part is cut from the icon's picture where it
