@@ -78,7 +78,7 @@ impl Gap {
 
     /// The list's position for the end of a section of the wrapped model at `e`.
     fn section_end(&self, e: u32) -> u32 {
-        if e < self.at || (e == self.at && self.join != Join::Prev) { e } else { e + self.k() }
+        if e < self.at || (e == self.at && self.join != Join::Prev) { e } else { e.saturating_add(self.k()) }
     }
 }
 
@@ -502,6 +502,7 @@ impl ListAnimatorModel {
         if let Some((at, items, _)) = old {
             imp.gap.take();
             imp.apply(at, items.len() as u32, Vec::new());
+            self.headers_changed(at);
         }
         if let Some((at, items, join)) = gap {
             let at = at.min(self.n_inner());
@@ -510,7 +511,23 @@ impl ListAnimatorModel {
             }
             imp.gap.replace(Some(Gap { at, items: items.clone(), join }));
             imp.apply(at, 0, items);
+            self.headers_changed(at);
         }
+    }
+
+    /// The stand-ins went in or out before the wrapped model's item `at`. GTK 4.22 binds
+    /// a section's header again only when an item is added at its start, and moves the
+    /// start and end of only the first header it shows: the header of the section the
+    /// stand-ins started would keep a stand-in when they leave, and the others their old
+    /// start and end. The sections from theirs on changed for it, which binds those
+    /// headers again (and nothing else).
+    fn headers_changed(&self, at: u32) {
+        let n = self.n_items();
+        if n == 0 || !self.imp().model.borrow().as_ref().is_some_and(|m| m.is::<gtk::SectionModel>()) {
+            return;
+        }
+        let (start, _) = self.section(at.saturating_sub(1).min(n - 1));
+        self.sections_changed(start, n - start);
     }
 }
 

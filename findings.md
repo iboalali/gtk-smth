@@ -2382,9 +2382,10 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     nothing was recycled there: the test uses 3000.)
   - **Headers.** A header whose section starts with the stand-in keeps the stand-in as
     its `item` after the stand-in leaves: the header isn't bound again while its section
-    still exists. With a header stand-in factory it would keep that factory's look, so
-    after a drop the animator has the list view bind its headers again (on idle, the
-    header factory set again) when one still shows a stand-in.
+    still exists. With a header stand-in factory it would keep that factory's look.
+    Since 2026-12-09 the animator's model emits `sections-changed` when the stand-ins go
+    in or out (see the last point below); before, the animator set the header factory
+    again on idle after a drop when a header still showed a stand-in.
     - **Stock GTK does it too** (checked 2026-12-09 with 4.22.4, no gtk-smth: a
       `GListStore` in a `GtkSortListModel` with a section sorter by first letter, a
       `GtkListView` with a header factory, in the headless shell). Removing the first item
@@ -2405,10 +2406,27 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       `sections_changed(0, 1)` after removing apple binds the header to avocado; the
       docs say `items-changed` implies `sections-changed` for the items it covers, and a
       removal covers none that stay).
-    - So the animator's model is not at fault and the idle rebind stays. Emitting
-      `sections-changed` over the stand-ins' old section after they leave would be a
-      lighter way than setting the header factory again (it binds only that header);
-      not changed. In the "Let GTK know" to-do item as a fact.
+    - So the animator's model is not at fault. In the "Let GTK know" to-do item as a
+      fact.
+    - **The lighter way (2026-12-09).** The model emits `sections-changed` from the
+      section of the stand-ins (the one before them included) to the end of the list
+      when they go in and when they leave. GTK binds those headers again, and nothing
+      else: the header of a section a stand-in started gets its new first item at once
+      (not one idle later), with the app's factory, also without a header stand-in
+      factory, where the app's header kept the stand-in as its `item` before. It also
+      covers the second quirk, which the gap triggers both ways: hovering in the middle
+      of the "b" section left its header at 2–4 for a section at 2–5, and the headers
+      after a stand-in that left kept their old `start` / `end`. The idle reset of the
+      header factory is gone. Found on the way: the model's `section()` overflowed for
+      a wrapped model without sections (GTK gives its one section the end `G_MAXUINT`)
+      when asked with the gap open; nothing asked before.
+    - **Test.** `stand_in_header_factory` and `sections` check every header the app's
+      factory has bound against the list's model (the section's first item, `start`,
+      `end`) while hovering, at once when the stand-in leaves (cancel, and a drop where
+      the app puts its item in another section) and after. Without the new
+      `sections-changed` both fail, and with the old idle reset alone too (the header of
+      a section the stand-in started still shows it when it leaves; "b" at 2–4 while
+      hovering).
   - **Not needed.** A row kept for the stand-in when the app puts the stand-in itself in
     on the drop: the stand-ins leave the model in one `items-changed` and the app's
     insert is another, so GTK never hands the stand-in's row to the new item (checked).
@@ -2427,8 +2445,9 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     the app's widget out fails it; `stand_in_factory_grid_and_later` (a grid view, a
     factory the app sets after, `set_list(None)`), `stand_in_header_factory` (sections:
     a section of its own and the start of the first; without the header release it
-    fails), `stand_in_factory_from_ui` (a `GtkBuilderListItemFactory` template with a
-    closure from the builder's scope, setting the list item's settings).
+    fails; since 2026-12-09 every header's item, start and end, see Headers),
+    `stand_in_factory_from_ui` (a `GtkBuilderListItemFactory` template with a closure
+    from the builder's scope, setting the list item's settings).
     `demos/tests/relm4_list.rs` `stand_in_factory_on_typed_views`: a plain object over a
     `TypedListView` and a `TypedGridView`. The `board` backlog uses one (its rows' →
     button never points at a stand-in); its tour checks that the backlog's factory never

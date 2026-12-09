@@ -34,6 +34,13 @@ bumps the patch version.
   and the open end changed meanwhile. A way back held near its start (a gesture) showed
   it in the open box. It now carries what was drawn of that end, or its content as it
   is when the way back begins
+- `ListAnimator` with sections: the header of a section that a drop's stand-in started
+  kept the stand-in as its item after it left (the app's header without a stand-in
+  header factory; with one, until the header factory was set again on idle), and the
+  headers after the gap kept an old start and end while it was open and after. The
+  animator's model now tells the list view that the sections from the gap's on changed
+  when the stand-ins go in or out, which binds only those headers again, at once; the
+  idle reset of the header factory is gone
 
 ## 0.5.1 — 2026-12-09
 

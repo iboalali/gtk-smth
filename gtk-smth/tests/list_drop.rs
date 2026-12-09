@@ -518,6 +518,31 @@ fn sorted_and_filtered() {
     s.window.destroy();
 }
 
+/// The headers `factory` has bound, kept up to date.
+type Headers = std::rc::Rc<std::cell::RefCell<Vec<gtk::ListHeader>>>;
+
+fn track_headers(factory: &gtk::SignalListItemFactory) -> Headers {
+    let bound = Headers::default();
+    let b = bound.clone();
+    factory.connect_bind(move |_, h| b.borrow_mut().push(h.clone().downcast().unwrap()));
+    let b = bound.clone();
+    factory.connect_unbind(move |_, h| b.borrow_mut().retain(|x| x.upcast_ref::<glib::Object>() != h));
+    bound
+}
+
+/// Every header in `bound` shows the first item of its section, with the section's start
+/// and end, as the list's model has them now.
+fn assert_headers(list: &gtk::ListView, bound: &Headers, what: &str) {
+    let model = list.model().unwrap();
+    let sections = model.dynamic_cast_ref::<gtk::SectionModel>().unwrap();
+    for h in bound.borrow().iter() {
+        let (start, end) = sections.section(h.start());
+        let item = h.item().unwrap();
+        assert_eq!((h.start(), h.end(), Some(&item)), (start, end, model.item(start).as_ref()), "{what}: the header of {} ({}–{})", text(&item), h.start(), h.end());
+    }
+    assert!(bound.borrow().len() >= 3, "{what}: headers shown");
+}
+
 fn sections() {
     // Sections by the first letter, with headers.
     let store = gio::ListStore::new::<gtk::StringObject>();
@@ -537,8 +562,9 @@ fn sections() {
         let h = h.downcast_ref::<gtk::ListHeader>().unwrap();
         h.child().and_downcast::<gtk::Label>().unwrap().set_label(&text(&h.item().unwrap())[..1]);
     });
+    let bound = track_headers(&headers);
     list.set_header_factory(Some(&headers));
-    let s = scene_with(list.upcast(), store);
+    let s = scene_with(list.clone().upcast(), store);
     let model = shown(&s);
     let sections = model.dynamic_cast_ref::<gtk::SectionModel>().unwrap().clone();
     let (x, y) = over(&s, &s.store.item(0).unwrap(), 0.5, 0.5);
@@ -550,7 +576,9 @@ fn sections() {
     assert_eq!(sections.section(0), (0, 2));
     assert_eq!(sections.section(5), (5, 6), "c after it");
     frames(&s.window, 2);
+    assert_headers(&list, &bound, "blackberry");
     s.animator.cancel_drop();
+    assert_headers(&list, &bound, "blackberry, cancelled");
     assert_eq!(sections.section(3), (2, 4));
     // "coconut" after cherry, in c; "elderberry" at the end, its own section with its own
     // header.
@@ -560,14 +588,19 @@ fn sections() {
     assert_eq!(sections.section(7), (7, 8), "a section of its own");
     assert_eq!(sections.section(6), (5, 7), "d ends before it");
     frames(&s.window, 2);
+    assert_headers(&list, &bound, "elderberry");
     s.animator.cancel_drop();
+    assert_headers(&list, &bound, "elderberry, cancelled");
     let stand_in = string("aardvark");
     assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
     assert_eq!(s.animator.drop_position(), Some(0));
     assert_eq!(sections.section(0), (0, 3), "first in the a section");
     assert_eq!(sections.section(3), (3, 5));
     frames(&s.window, 2);
+    assert_headers(&list, &bound, "aardvark");
     s.animator.cancel_drop();
+    // (No header keeps the stand-in that headed its section.)
+    assert_headers(&list, &bound, "aardvark, cancelled");
     // "cranberry": its own section between b and c? No: c ("cherry" < "cranberry").
     let stand_in = string("cranberry");
     assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
@@ -581,6 +614,7 @@ fn sections() {
         s.animator.n_arrivals() == 0 && !s.animator.is_animating()
     });
     assert_eq!(sections.section(5), (4, 6));
+    assert_headers(&list, &bound, "cranberry, dropped");
     s.window.destroy();
 }
 
@@ -1111,6 +1145,7 @@ fn stand_in_header_factory() {
     headers.connect_setup(|_, h| {
         h.downcast_ref::<gtk::ListHeader>().unwrap().set_child(Some(&gtk::Label::new(None)));
     });
+    let bound = track_headers(&headers);
     headers.connect_bind(|_, h| {
         let h = h.downcast_ref::<gtk::ListHeader>().unwrap();
         let item = h.item().unwrap();
@@ -1147,7 +1182,10 @@ fn stand_in_header_factory() {
         false
     };
     let (x, y) = over(&s, &s.store.item(0).unwrap(), 0.5, 0.5);
-    for (word, at) in [("elderberry", 6), ("aardvark", 0)] {
+    // Cancelled, and dropped with the app putting another item in, in another section
+    // (nothing is added to the stand-in's section then).
+    for (word, at, drop) in [("elderberry", 6, false), ("aardvark", 0, false), ("aardvark", 0, true)] {
+        let what = format!("{word}, dropped {drop}");
         let stand_in = string(word);
         FORBIDDEN.with_borrow_mut(|f| f.push(stand_in.clone()));
         assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
@@ -1156,13 +1194,23 @@ fn stand_in_header_factory() {
             frames(&s.window, 1);
             !s.animator.is_animating()
         });
-        assert!(header_label(&format!("{} (new)", &word[..1])), "{word}: the stand-in header factory's header");
-        assert_stand_in_row(&s, &stand_in, word);
-        s.animator.cancel_drop();
+        assert!(header_label(&format!("{} (new)", &word[..1])), "{what}: the stand-in header factory's header");
+        assert_stand_in_row(&s, &stand_in, &what);
+        assert_headers(&list, &bound, &format!("{what}, hovering"));
+        if drop {
+            s.animator.finish_drop_with(|_| s.store.append(&string("fig")));
+        } else {
+            s.animator.cancel_drop();
+        }
+        // (At once: the app's header back in place of the stand-in header factory's.)
+        assert_headers(&list, &bound, &format!("{what}, as it leaves"));
+        frames(&s.window, 1);
+        assert!(!header_label("a (new)") && !header_label("e (new)"), "{what}: the app's headers are back");
         wait_for("closed", || {
             frames(&s.window, 1);
             !s.animator.is_animating()
         });
+        assert_headers(&list, &bound, &what);
     }
     let wrongs: Vec<String> = WRONG.with_borrow_mut(std::mem::take);
     assert!(wrongs.is_empty(), "{wrongs:?}");
@@ -1308,7 +1356,12 @@ fn main() {
         ("stand_in_header_factory", stand_in_header_factory),
         ("stand_in_factory_from_ui", stand_in_factory_from_ui),
     ];
+    // (One test by its name: `cargo test --test list_drop -- sections`.)
+    let only = std::env::args().nth(1);
     for (name, test) in tests {
+        if only.as_ref().is_some_and(|o| o != name) {
+            continue;
+        }
         LOGGED.lock().unwrap().clear();
         test();
         // (The refused stand-in's critical is checked where it is asked for. Changing the

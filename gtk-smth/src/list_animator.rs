@@ -1776,28 +1776,6 @@ mod imp {
             }
         }
 
-        /// After a drop: a header that showed a stand-in keeps it as its item when the
-        /// stand-in leaves (GTK 4.22 binds a section's header again only when the
-        /// section's first item is a new one, not when the first one goes), so it would
-        /// keep the stand-in header factory's look. Have the list view bind its headers
-        /// again (on idle: never from inside one of the list view's setters).
-        fn release_stand_in_headers(&self) {
-            if !self.swapped.borrow().values().any(|s| s.object.is::<gtk::ListHeader>()) {
-                return;
-            }
-            let weak = self.obj().downgrade();
-            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
-                let Some(obj) = weak.upgrade() else { return glib::ControlFlow::Break };
-                let imp = obj.imp();
-                let stale = imp.swapped.borrow().values().any(|s| s.object.is::<gtk::ListHeader>() && s.object.property::<Option<glib::Object>>("item").is_none_or(|i| !imp.is_stand_in(&i)));
-                let list = imp.list.borrow().clone();
-                if stale && let Some(list) = list {
-                    imp.rebind(&list, &["header-factory"]);
-                }
-                glib::ControlFlow::Break
-            });
-        }
-
         /// Set the list view's factories `names` again, so it binds its rows (and
         /// headers) again; our own notify handlers stay out of it.
         fn rebind(&self, list: &gtk::Widget, names: &[&'static str]) {
@@ -3075,7 +3053,6 @@ mod imp {
             }
             self.end_drop_gap();
             self.forget_drop();
-            self.release_stand_in_headers();
         }
 
         /// `finish_drop_many_with`: the stand-ins leave and `insert` puts the app's items
@@ -3098,7 +3075,6 @@ mod imp {
             self.arriving.replace(departures);
             self.arrived.take();
             insert(position);
-            self.release_stand_in_headers();
             self.arriving.take();
             self.arrived.take()
         }

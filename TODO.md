@@ -196,7 +196,8 @@ Behaviour:
       item and shifts `start` / `end` only for the first header of each shown range (a
       later `GTK_LIST_TILE_HEADER` is skipped); `remove_items` drops a header only when
       its whole section goes. `sections-changed` over the section binds it again
-      (`ListAnimator` sets the header factory again on idle after a drop, cb29582)
+      (`ListAnimator` emits it from the section of a drop's stand-ins on when they go in
+      or out)
 - [ ] Let libadwaita know (a note, no merge request, written by hand like the Pango
       note): a request for a public transition progress on `AdwNavigationView` (push, pop
       and the swipe; today a follower has to read the moving page's allocation offset) and
