@@ -324,6 +324,29 @@ pub mod __private {
     pub use crate::layouts::{Config, SizeRange, compute, PADDING, ROW_HEIGHT, SPACING};
     pub use crate::shared::{FlightInfo, set_nav_blind};
 
+    /// What a `ListAnimator` drew of a row flying in, in the last frame
+    /// (`ListAnimator::arrival_drawn`), for the tests and the demos' checks.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct ArrivalDrawn {
+        /// The box in flight (list coordinates).
+        pub rect: crate::Rect,
+        /// The size of what was drawn as the row's look before it was fitted into the
+        /// box: the row's allocation (re-flowed in a `reflow` mode), or its picture's.
+        pub content: (f64, f64),
+        /// The scale the row's look was drawn at, across and down (1 unless `scale`).
+        pub scale: (f64, f64),
+        /// Where its top left corner went in the box.
+        pub offset: (f64, f64),
+        /// Drawn from the row (`true`), or from a picture with no row laid out.
+        pub row: bool,
+        /// Drawn from a texture taken once (`move-as-picture`).
+        pub picture: bool,
+        /// The opacities of the old look and the new one (`(0, 1)`: no crossfade).
+        pub opacities: (f64, f64),
+        /// The size of the old look, and its scale in the box, in a crossfade.
+        pub old: Option<((f64, f64), (f64, f64))>,
+    }
+
     /// Turns the frame-pacing guard of [`AnimationClock`](crate::motion::AnimationClock)
     /// off (or on again) for every animation, to show what it prevents.
     pub fn set_frame_pacing_guard(on: bool) {

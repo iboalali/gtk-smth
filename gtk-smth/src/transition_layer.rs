@@ -647,6 +647,13 @@ impl TransitionLayer {
         }
     }
 
+    /// What is drawn in flight (each flight's render node, in its widget's coordinates),
+    /// for tests.
+    #[doc(hidden)]
+    pub fn flight_nodes(&self) -> Vec<gsk::RenderNode> {
+        self.imp().flights.borrow().iter().map(|(_, node)| node.clone()).collect()
+    }
+
     /// The bounds (layer coordinates) of what is drawn in flight, for tests.
     #[doc(hidden)]
     pub fn flight_bounds(&self) -> Vec<graphene::Rect> {

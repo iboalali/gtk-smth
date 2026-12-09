@@ -38,6 +38,9 @@ use std::rc::Rc;
 use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use crate::channel::Channel;
+use crate::animated_container::SizeMode;
+use crate::content_fade::ContentFade;
+use crate::fit::{Fitted, ScaleFit};
 use crate::departure::{Departure, Source};
 use crate::flight::BoxChannels;
 use crate::layout_manager::Rect;
@@ -57,6 +60,8 @@ const MIN_MOVE: f64 = 0.5;
 /// flight: out of every clip, so the list view draws nothing at its place. A power of
 /// two, so moving it back is exact.
 const PARK: f64 = 65536.0;
+/// Width step for a row flying in with `SizeMode::ReflowWidth`, as in a container.
+const REFLOW_STEP: f64 = 12.0;
 
 /// Opacity for a `shown` value. Rows only fade in and out, like Android's
 /// `DefaultItemAnimator`: scaling a row draws its text anew every frame, which measured as
@@ -217,15 +222,39 @@ struct Arrival {
     /// What it looks like without a row: the picture of where it left, then the last
     /// drawing of its row.
     picture: Option<gdk::Paintable>,
+    /// That picture's size (where it left, or its row's allocation).
+    picture_size: (f64, f64),
     /// The item's position in the model, for where its row is when it has none.
     position: Option<u32>,
     /// Heading for its row (it has one, laid out), not for the edge of the list.
     to_row: bool,
     /// Only a picture fading out where it left (reduced motion).
     leaving: bool,
-    /// It left an `AnimatedContainer` in the middle of a content crossfade
-    /// (`content-fade`): its old look goes on fading into the row here.
+    /// Its old look fading into the row: it left an `AnimatedContainer` in the middle of
+    /// a content crossfade, it was dropped with a drag icon, or (`content-fade`) the look
+    /// it had where it left.
     look: Option<ArrivalLook>,
+    /// `move-as-picture`: the texture its row is drawn from while it flies, and the
+    /// drawing of the row it was taken from (to see new content).
+    frozen: Option<Frozen>,
+    /// `move-as-picture` given up: its row's content changed again in the middle of a
+    /// crossfade to new content; drawn live until it lands.
+    live: bool,
+    /// What was drawn in the last frame (for tests and the demos' checks).
+    seen: Option<crate::__private::ArrivalDrawn>,
+    /// Where its row is laid out while it flies (put aside; list coordinates): its whole
+    /// allocation, margins included, which is what lands in the row's box.
+    placed: Option<Rect>,
+}
+
+/// The texture a row flying in is drawn from (`move-as-picture`).
+struct Frozen {
+    texture: gdk::Paintable,
+    /// Its size (the row's allocation when it was taken).
+    size: (f64, f64),
+    /// The row's own drawing it was taken from: GTK keeps it while nothing in the row
+    /// changes.
+    drawing: Option<gsk::RenderNode>,
 }
 
 /// The old look of an item that left in the middle of a content crossfade, and the
@@ -236,6 +265,9 @@ struct ArrivalLook {
     mode: crate::ContentFade,
     /// From 0 to `SHOWN`, on the curve for fading.
     progress: Channel,
+    /// Fitted into the box as the size mode fits the row (`content-fade` set);
+    /// otherwise stretched to the box (a look carried from a container, a drop icon).
+    fitted: bool,
 }
 
 impl Arrival {
@@ -367,6 +399,140 @@ fn added_position(steps: &[Step], item: Ptr) -> Option<u32> {
 
 fn shift(r: Rect, by: (f64, f64)) -> Rect {
     Rect::new(r.x + by.0, r.y + by.1, r.w, r.h)
+}
+
+/// Content drawn as it is, in the box's top left corner.
+const AS_IT_IS: Fitted = Fitted { sx: 1.0, sy: 1.0, dx: 0.0, dy: 0.0 };
+
+/// How rows flying in are drawn: the animator's options, read once a frame.
+#[derive(Clone, Copy)]
+pub(crate) struct FlightLook {
+    mode: SizeMode,
+    fit: ScaleFit,
+    /// `scale-xalign` (mirrored right to left) and `scale-yalign`.
+    align: (f64, f64),
+    /// `move-as-picture`, in a mode that draws a picture (`scale`, `clip`).
+    picture: bool,
+    fade: ContentFade,
+}
+
+impl FlightLook {
+    /// Where the row's look (or its picture, `row` false) of `size` goes in a box of
+    /// `bounds`: scaled by the fit in `scale`, as it is otherwise (laid out at the box's
+    /// size in the `reflow` modes); a picture with no row stretched to the box.
+    fn place_new(&self, size: (f64, f64), bounds: (f64, f64), row: bool) -> Fitted {
+        match (self.mode, row) {
+            (SizeMode::Scale, _) => self.fit.place(size, bounds, self.align),
+            (_, true) => AS_IT_IS,
+            (_, false) => ScaleFit::Fill.place(size, bounds, (0.0, 0.0)),
+        }
+    }
+
+    /// Where an old look of `size` goes in a box of `bounds`: as the row is fitted
+    /// (`content-fade`: unscaled in `clip`, by the fit otherwise, as a container fits a
+    /// child's old look), or stretched to the box (a look carried from elsewhere without
+    /// `content-fade`).
+    fn place_old(&self, size: (f64, f64), bounds: (f64, f64), fitted: bool) -> Fitted {
+        match (fitted, self.mode) {
+            (false, _) => ScaleFit::Fill.place(size, bounds, (0.0, 0.0)),
+            (true, SizeMode::Clip) => AS_IT_IS,
+            (true, _) => self.fit.place(size, bounds, self.align),
+        }
+    }
+}
+
+/// A row's own drawing in a recording of it: under the transforms (and single-child
+/// containers) put around it, the node GTK keeps for the row while nothing in it changes.
+fn innermost(node: &gsk::RenderNode) -> gsk::RenderNode {
+    let mut node = node.clone();
+    loop {
+        let next = if let Some(t) = node.downcast_ref::<gsk::TransformNode>() {
+            t.child()
+        } else if let Some(c) = node.downcast_ref::<gsk::ContainerNode>()
+            && c.n_children() == 1
+        {
+            c.child(0)
+        } else {
+            return node;
+        };
+        node = next;
+    }
+}
+
+/// A picture (not rendered) of `paintable` drawn at `size`, for an old look.
+fn picture_of(paintable: &gdk::Paintable, size: (f64, f64)) -> Option<crate::picture::Picture> {
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, size.0, size.1);
+    snapshot.to_node().map(|node| crate::picture::Picture::of_drawing(&node, size))
+}
+
+/// Draw `content` of `size`, placed by `fitted` in a box of `bounds` (clipped to it
+/// where it sticks out), at `opacity`.
+fn draw_fitted(target: &gtk::Snapshot, bounds: (f64, f64), size: (f64, f64), fitted: Fitted, opacity: f64, content: impl FnOnce(&gtk::Snapshot)) {
+    if opacity <= 0.0 {
+        return;
+    }
+    if opacity < 1.0 {
+        target.push_opacity(opacity);
+    }
+    let clipped = fitted.overflows(size, bounds);
+    if clipped {
+        target.push_clip(&graphene::Rect::new(0.0, 0.0, bounds.0 as f32, bounds.1 as f32));
+    }
+    target.save();
+    if !fitted.is_identity() {
+        target.translate(&graphene::Point::new(fitted.dx as f32, fitted.dy as f32));
+        target.scale(fitted.sx as f32, fitted.sy as f32);
+    }
+    content(target);
+    target.restore();
+    if clipped {
+        target.pop();
+    }
+    if opacity < 1.0 {
+        target.pop();
+    }
+}
+
+/// Draw a row flying in, in its box of `bounds` (the snapshot's origin is the box's
+/// corner): its old look, if it has one, and the row (or its texture, or a picture with
+/// no row), each with its opacity. `rect` is the box for the record of what was drawn.
+fn draw_arrival(target: &gtk::Snapshot, a: &Arrival, bounds: (f64, f64), row_drawn: bool, look: &FlightLook, now: f64, rect: Rect) -> crate::__private::ArrivalDrawn {
+    let (old_opacity, new_opacity) = a.look.as_ref().map_or((0.0, 1.0), |l| l.mode.opacities((l.progress.value(now) / SHOWN).clamp(0.0, 1.0)));
+    let frozen = a.frozen.as_ref().filter(|_| row_drawn && look.picture && !a.live);
+    let new = match frozen {
+        Some(f) => Some((f.texture.clone(), f.size)),
+        None => a.picture.clone().map(|p| (p, a.picture_size)),
+    };
+    let new_fitted = new.as_ref().map_or(AS_IT_IS, |(_, size)| look.place_new(*size, bounds, row_drawn));
+    let old_fitted = a.look.as_ref().map(|l| look.place_old(l.old.size, bounds, l.fitted));
+    let draw_new = |target: &gtk::Snapshot| {
+        if let Some((paintable, size)) = &new {
+            draw_fitted(target, bounds, *size, new_fitted, new_opacity, |t| paintable.snapshot(t, size.0, size.1));
+        }
+    };
+    let draw_old = |target: &gtk::Snapshot| {
+        if let (Some(l), Some(fitted)) = (&a.look, old_fitted) {
+            draw_fitted(target, bounds, l.old.size, fitted, old_opacity, |t| l.old.snapshot(t));
+        }
+    };
+    if a.look.as_ref().is_none_or(|l| l.mode.new_on_top()) {
+        draw_old(target);
+        draw_new(target);
+    } else {
+        draw_new(target);
+        draw_old(target);
+    }
+    crate::__private::ArrivalDrawn {
+        rect,
+        content: new.as_ref().map_or((0.0, 0.0), |(_, size)| *size),
+        scale: (new_fitted.sx, new_fitted.sy),
+        offset: (new_fitted.dx, new_fitted.dy),
+        row: row_drawn,
+        picture: frozen.is_some(),
+        opacities: (old_opacity, if new.is_some() { new_opacity } else { 0.0 }),
+        old: a.look.as_ref().zip(old_fitted).map(|(l, f)| (l.old.size, (f.sx, f.sy))),
+    }
 }
 
 /// Where rows were drawn just before a change (or a resize).
@@ -627,6 +793,14 @@ mod imp {
         pub(super) flown: RefCell<Vec<glib::WeakRef<glib::Object>>>,
         /// The layer the flights are drawn in.
         pub(super) flight_layer: RefCell<Option<glib::WeakRef<TransitionLayer>>>,
+        /// How a row flying in is sized and drawn (`size-mode`, `scale-fit`,
+        /// `scale-xalign`, `scale-yalign`, `move-as-picture`, `content-fade`).
+        pub(super) size_mode: Cell<SizeMode>,
+        pub(super) scale_fit: Cell<ScaleFit>,
+        pub(super) scale_xalign: Cell<f64>,
+        pub(super) scale_yalign: Cell<f64>,
+        pub(super) move_as_picture: Cell<bool>,
+        pub(super) content_fade: Cell<ContentFade>,
     }
 
     impl Default for ListAnimator {
@@ -664,6 +838,12 @@ mod imp {
                 arrivals: RefCell::default(),
                 flown: RefCell::default(),
                 flight_layer: RefCell::default(),
+                size_mode: Cell::new(SizeMode::Clip),
+                scale_fit: Cell::new(ScaleFit::FillWidth),
+                scale_xalign: Cell::new(0.5),
+                scale_yalign: Cell::new(0.0),
+                move_as_picture: Cell::new(false),
+                content_fade: Cell::new(ContentFade::None),
             }
         }
     }
@@ -693,6 +873,12 @@ mod imp {
                     glib::ParamSpecUInt::builder("timed-duration").maximum(60_000).default_value(0).explicit_notify().build(),
                     glib::ParamSpecEnum::builder_with_default("timed-easing", EasingPreset::Emphasized).explicit_notify().build(),
                     glib::ParamSpecBoolean::builder("accept-arrivals").default_value(true).explicit_notify().build(),
+                    glib::ParamSpecEnum::builder_with_default("size-mode", SizeMode::Clip).explicit_notify().build(),
+                    glib::ParamSpecEnum::builder_with_default("scale-fit", ScaleFit::FillWidth).explicit_notify().build(),
+                    glib::ParamSpecDouble::builder("scale-xalign").minimum(0.0).maximum(1.0).default_value(0.5).explicit_notify().build(),
+                    glib::ParamSpecDouble::builder("scale-yalign").minimum(0.0).maximum(1.0).default_value(0.0).explicit_notify().build(),
+                    glib::ParamSpecBoolean::builder("move-as-picture").default_value(false).explicit_notify().build(),
+                    glib::ParamSpecEnum::builder_with_default("content-fade", ContentFade::None).explicit_notify().build(),
                 ]
             })
         }
@@ -714,6 +900,12 @@ mod imp {
                         self.obj().notify("accept-arrivals");
                     }
                 }
+                "size-mode" => self.set_flight_option(&self.size_mode, value.get().unwrap(), "size-mode"),
+                "scale-fit" => self.set_flight_option(&self.scale_fit, value.get().unwrap(), "scale-fit"),
+                "scale-xalign" => self.set_flight_option(&self.scale_xalign, value.get().unwrap(), "scale-xalign"),
+                "scale-yalign" => self.set_flight_option(&self.scale_yalign, value.get().unwrap(), "scale-yalign"),
+                "move-as-picture" => self.set_flight_option(&self.move_as_picture, value.get().unwrap(), "move-as-picture"),
+                "content-fade" => self.set_flight_option(&self.content_fade, value.get().unwrap(), "content-fade"),
                 _ => unreachable!(),
             }
         }
@@ -726,6 +918,12 @@ mod imp {
                 "timed-duration" => self.timed_duration.get().to_value(),
                 "timed-easing" => EasingPreset::for_easing(self.timed_easing.get()).to_value(),
                 "accept-arrivals" => self.accept_arrivals.get().to_value(),
+                "size-mode" => self.size_mode.get().to_value(),
+                "scale-fit" => self.scale_fit.get().to_value(),
+                "scale-xalign" => self.scale_xalign.get().to_value(),
+                "scale-yalign" => self.scale_yalign.get().to_value(),
+                "move-as-picture" => self.move_as_picture.get().to_value(),
+                "content-fade" => self.content_fade.get().to_value(),
                 _ => unreachable!(),
             }
         }
@@ -836,8 +1034,11 @@ mod imp {
         /// Items flying in: above everything, through the layer above us if there is one
         /// (outside the clips of scrolled windows and pages on the way), otherwise here,
         /// on top. A row is drawn as itself (the list view's row widget, put aside so the
-        /// list draws nothing at its place), at its own size and cut to the box in
-        /// flight; without a row, the picture of it.
+        /// list draws nothing at its place) as the size mode says: at its own size and cut
+        /// to the box in flight (`clip`), laid out at the box's size (`reflow-*`, see
+        /// `apply`), or scaled into the box (`scale`); live, or from a texture taken once
+        /// (`move-as-picture`). Without a row, the picture of it. An old look
+        /// (`content-fade`, a look carried from elsewhere) fades into it.
         fn snapshot_arrivals(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
             let list = self.list.borrow().clone();
@@ -860,65 +1061,47 @@ mod imp {
             let (ox, oy) = (origin.x() as f64, origin.y() as f64);
             let seen = Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64);
             let rows = self.arrival_rows(&list, &arrivals.iter().map(|a| a.key).collect());
+            let look = self.flight_look(&list);
             for a in arrivals.iter_mut() {
                 let opacity = fade(a.shown.value(now));
+                let r = shift(a.drawn(now, scroll), (ox, oy));
+                // The row as the list view would draw it, from its own drawing.
+                let mut own_drawing = None;
                 if a.to_row
                     && let Some(row) = rows.get(&a.key)
-                    && let Some(p) = row.compute_point(&list, &graphene::Point::new(0.0, 0.0))
+                    && let Some(placed) = a.placed
                 {
-                    // The row as the list view would draw it, from its own drawing.
+                    // Its whole allocation (the outer box, margins included, which is
+                    // what lands in the row's box), from where it was put aside.
                     let own = gtk::Snapshot::new();
-                    own.translate(&graphene::Point::new(-p.x(), -p.y()));
+                    own.translate(&graphene::Point::new(-placed.x as f32, -placed.y as f32));
                     list.snapshot_child(row, &own);
-                    a.picture = own.to_paintable(Some(&graphene::Size::new(row.width() as f32, row.height() as f32)));
+                    let size = graphene::Size::new(placed.w as f32, placed.h as f32);
+                    if let Some(node) = own.to_node() {
+                        let again = gtk::Snapshot::new();
+                        again.append_node(&node);
+                        a.picture = again.to_paintable(Some(&size));
+                        a.picture_size = (placed.w, placed.h);
+                        own_drawing = Some(innermost(&node));
+                    }
                 }
-                let row_drawn = a.to_row && !a.leaving && rows.contains_key(&a.key);
+                let row_drawn = a.to_row && !a.leaving && own_drawing.is_some();
+                if row_drawn && look.picture && !a.live {
+                    self.update_frozen(a, own_drawing.as_ref(), &look, &list, (r.w, r.h), now);
+                } else if !row_drawn || a.live {
+                    a.frozen = None;
+                }
                 if (a.picture.is_none() && a.look.is_none()) || opacity <= 0.0 {
+                    a.seen = None;
                     continue;
                 }
-                let r = shift(a.drawn(now, scroll), (ox, oy));
                 let from = shift(Rect::new(a.from.x - scroll.0, a.from.y - scroll.1, a.from.w, a.from.h), (ox, oy));
                 let clip = from.union(&seen);
                 target.push_clip(&graphene::Rect::new(clip.x as f32, clip.y as f32, clip.w as f32, clip.h as f32));
                 target.save();
                 target.translate(&graphene::Point::new(r.x as f32, r.y as f32));
                 target.push_opacity(opacity);
-                // In the middle of a content crossfade when it left: its old look goes on
-                // fading into the row, scaled to the box as it moves.
-                let (old, new) = a.look.as_ref().map_or((0.0, 1.0), |l| l.mode.opacities((l.progress.value(now) / SHOWN).clamp(0.0, 1.0)));
-                let draw_new = |target: &gtk::Snapshot| {
-                    let Some(picture) = a.picture.as_ref().filter(|_| new > 0.0) else { return };
-                    if new < 1.0 {
-                        target.push_opacity(new);
-                    }
-                    if row_drawn {
-                        // At its own size, cut to the box.
-                        target.push_clip(&graphene::Rect::new(0.0, 0.0, r.w as f32, r.h as f32));
-                        picture.snapshot(target, picture.intrinsic_width() as f64, picture.intrinsic_height() as f64);
-                        target.pop();
-                    } else {
-                        picture.snapshot(target, r.w, r.h);
-                    }
-                    if new < 1.0 {
-                        target.pop();
-                    }
-                };
-                let draw_old = |target: &gtk::Snapshot| {
-                    let Some(look) = a.look.as_ref().filter(|_| old > 0.0) else { return };
-                    target.push_opacity(old);
-                    target.save();
-                    target.scale((r.w / look.old.size.0.max(1.0)) as f32, (r.h / look.old.size.1.max(1.0)) as f32);
-                    look.old.snapshot(target);
-                    target.restore();
-                    target.pop();
-                };
-                if a.look.as_ref().is_none_or(|l| l.mode.new_on_top()) {
-                    draw_old(&target);
-                    draw_new(&target);
-                } else {
-                    draw_new(&target);
-                    draw_old(&target);
-                }
+                a.seen = Some(draw_arrival(&target, a, (r.w, r.h), row_drawn, &look, now, Rect::new(r.x - ox, r.y - oy, r.w, r.h)));
                 target.pop();
                 target.restore();
                 target.pop();
@@ -926,6 +1109,73 @@ mod imp {
             if let Some(layer) = layer {
                 layer.set_flight(obj.upcast_ref(), target.to_node());
                 self.flight_layer.replace(Some(layer.downgrade()));
+            }
+        }
+
+        /// The options rows flying in are drawn with, now (`size-mode`, `scale-fit` and its
+        /// alignment mirrored right to left, `move-as-picture`, `content-fade`).
+        pub(super) fn flight_look(&self, list: &gtk::Widget) -> FlightLook {
+            let mode = self.size_mode.get();
+            let x = self.scale_xalign.get();
+            let x = if list.direction() == gtk::TextDirection::Rtl { 1.0 - x } else { x };
+            FlightLook {
+                mode,
+                fit: self.scale_fit.get(),
+                align: (x, self.scale_yalign.get()),
+                picture: self.move_as_picture.get() && matches!(mode, SizeMode::Scale | SizeMode::Clip),
+                fade: self.content_fade.get(),
+            }
+        }
+
+        /// `move-as-picture`: the texture a row flying in is drawn from, taken from its
+        /// drawing the first time it is drawn in flight. When GTK draws the row anew (new
+        /// content) with `content-fade` set, the texture crossfades into a new one; anew in
+        /// the middle of that crossfade, what is drawn fades into the live row, which it
+        /// stays until it lands. Without `content-fade` the new content shows when it lands.
+        fn update_frozen(&self, a: &mut Arrival, drawing: Option<&gsk::RenderNode>, look: &FlightLook, list: &gtk::Widget, bounds: (f64, f64), now: f64) {
+            let Some(picture) = a.picture.clone() else { return };
+            let size = (picture.intrinsic_width() as f64, picture.intrinsic_height() as f64);
+            // Sharp at the largest scale it is drawn at (where it left, in `scale`).
+            let zoom = match look.mode {
+                SizeMode::Scale => {
+                    let f = look.fit.place(size, (a.from.w, a.from.h), look.align);
+                    f.sx.max(f.sy).clamp(1.0, 4.0)
+                }
+                _ => 1.0,
+            };
+            let take = |picture: &gdk::Paintable| Frozen {
+                texture: to_texture(picture, size.0, size.1, zoom, list).unwrap_or_else(|| picture.clone()),
+                size,
+                drawing: drawing.cloned(),
+            };
+            let same = |f: &Frozen| match (&f.drawing, drawing) {
+                (Some(a), Some(b)) => a.as_ptr() == b.as_ptr(),
+                _ => true,
+            };
+            match &a.frozen {
+                None => a.frozen = Some(take(&picture)),
+                Some(f) if same(f) => {}
+                // New content, but no crossfade: frozen until it lands.
+                Some(_) if look.fade == ContentFade::None => {}
+                Some(f) => {
+                    let again = a.look.as_ref().is_some_and(|l| !l.progress.is_settled(now));
+                    let old = if again {
+                        // The mix as it is drawn: it fades into the live row.
+                        let mix = gtk::Snapshot::new();
+                        draw_arrival(&mix, a, bounds, true, look, now, Rect::new(0.0, 0.0, bounds.0, bounds.1));
+                        mix.to_node().map(|node| crate::picture::Picture::of_drawing(&node, bounds))
+                    } else {
+                        picture_of(&f.texture, f.size)
+                    };
+                    let Some(old) = old else { return };
+                    if again {
+                        a.live = true;
+                        a.frozen = None;
+                    } else {
+                        a.frozen = Some(take(&picture));
+                    }
+                    a.look = Some(ArrivalLook { old, mode: look.fade, progress: Channel::moving(self.fade_curve(), now, SHOWN, 0.0, 0.0), fitted: true });
+                }
             }
         }
 
@@ -953,6 +1203,15 @@ mod imp {
             }
             self.child.replace(child);
             self.obj().notify("child");
+        }
+
+        /// Set one of the options for rows flying in, notifying a change. Flights under
+        /// way take it from their next frame on.
+        fn set_flight_option<T: Copy + PartialEq>(&self, cell: &Cell<T>, value: T, name: &str) {
+            if cell.replace(value) != value {
+                self.obj().notify(name);
+                self.obj().queue_allocate();
+            }
         }
 
         pub(super) fn set_time_scale(&self, value: f64) {
@@ -1493,7 +1752,25 @@ mod imp {
             let scroll = scroll_of(&list);
             // Where it is drawn: still flying in, as noted before this turn's change, or
             // its row now.
-            let arrival = self.arrivals.borrow().iter().find(|a| a.key == key && !a.leaving).map(|a| (a.drawn(now, scroll), a.geo.velocity(now), (a.shown.value(now), a.shown.velocity(now))));
+            let flight_look = self.flight_look(&list);
+            let mut carried = None;
+            let arrival = self.arrivals.borrow().iter().find(|a| a.key == key && !a.leaving).map(|a| {
+                let r = a.drawn(now, scroll);
+                // In the middle of a crossfade into its row: the receiver goes on with it,
+                // from the old look as it is drawn in the box now.
+                carried = a.look.as_ref().filter(|l| !l.progress.is_settled(now)).and_then(|l| {
+                    let bounds = (r.w, r.h);
+                    let fitted = flight_look.place_old(l.old.size, bounds, l.fitted);
+                    let snapshot = gtk::Snapshot::new();
+                    draw_fitted(&snapshot, bounds, l.old.size, fitted, 1.0, |t| l.old.snapshot(t));
+                    Some(crate::departure::CarriedLook {
+                        old: crate::picture::Picture::of_drawing(&snapshot.to_node()?, bounds),
+                        mode: l.mode,
+                        progress: ((l.progress.value(now) / SHOWN).clamp(0.0, 1.0), l.progress.velocity(now) / SHOWN),
+                    })
+                });
+                (r, a.geo.velocity(now), (a.shown.value(now), a.shown.velocity(now)))
+            });
             let in_flight = arrival.is_some();
             let (rect, velocity, shown) = match arrival {
                 Some(found) => found,
@@ -1532,7 +1809,7 @@ mod imp {
                 picture: None,
                 time: glib::monotonic_time(),
                 source: Some(Source::List(obj.downgrade(), item.downgrade())),
-                look: None,
+                look: carried,
             })
         }
 
@@ -1921,10 +2198,15 @@ mod imp {
                             shown: Channel::moving(fade, now, 0.0, SHOWN, 0.0),
                             from,
                             picture: Some(picture),
+                            picture_size: (from.w, from.h),
                             position: None,
                             to_row: false,
                             leaving: true,
                             look: None,
+                            frozen: None,
+                            live: false,
+                            seen: None,
+                            placed: None,
                         });
                         self.clock.borrow_mut().started();
                     }
@@ -1935,6 +2217,25 @@ mod imp {
                 let to_row = base.is_some();
                 let target = base.or_else(|| edge_place(view, rows, position?, vertical, rtl)).map(|t| shift(t, scroll));
                 let (shown, speed) = inc.departure.shown;
+                // Its old look: carried from where it left (in the middle of a crossfade
+                // there, or a drop's icon), or with `content-fade` the look it had there,
+                // fading into the row's.
+                let content_fade = self.content_fade.get();
+                let look = match (&inc.departure.look, &inc.picture) {
+                    (Some(l), _) => Some(ArrivalLook {
+                        old: l.old.clone(),
+                        mode: l.mode,
+                        progress: Channel::moving(fade, now, SHOWN, l.progress.0 * SHOWN, l.progress.1 * SHOWN),
+                        fitted: content_fade != ContentFade::None,
+                    }),
+                    (None, Some(picture)) if content_fade != ContentFade::None => picture_of(picture, (from.w, from.h)).map(|old| ArrivalLook {
+                        old,
+                        mode: content_fade,
+                        progress: Channel::moving(fade, now, SHOWN, 0.0, 0.0),
+                        fitted: true,
+                    }),
+                    _ => None,
+                };
                 let mut arrival = Arrival {
                     key,
                     item: inc.item.downgrade(),
@@ -1942,14 +2243,15 @@ mod imp {
                     shown: if shown < SHOWN { Channel::moving(fade, now, SHOWN, shown, speed) } else { Channel::at_rest(SHOWN) },
                     from,
                     picture: inc.picture,
+                    picture_size: (from.w, from.h),
                     position,
                     to_row,
                     leaving: false,
-                    look: inc.departure.look.as_ref().map(|l| ArrivalLook {
-                        old: l.old.clone(),
-                        mode: l.mode,
-                        progress: Channel::moving(fade, now, SHOWN, l.progress.0 * SHOWN, l.progress.1 * SHOWN),
-                    }),
+                    look,
+                    frozen: None,
+                    live: false,
+                    seen: None,
+                    placed: None,
                 };
                 if target.is_none() {
                     // Nowhere to go: it fades out where it is.
@@ -1993,6 +2295,7 @@ mod imp {
                     }
                     None => {
                         a.to_row = false;
+                        a.placed = None;
                         let rows = edge_rows.get_or_insert_with(|| rows_now.iter().filter(|(k, _)| matches!(k, Key::Row(_))).map(|(_, (r, p))| (*p, *r)).collect());
                         a.position.and_then(|p| edge_place(view, rows, p, vertical, rtl))
                     }
@@ -2086,6 +2389,7 @@ mod imp {
         /// Move every animating row to where it is drawn now; put finished ones back.
         fn apply(&self, list: &gtk::Widget) {
             let now = self.now();
+            let scroll = scroll_of(list);
             let anims = self.anims.borrow();
             for b in self.bound.borrow_mut().values_mut() {
                 let Some(widget) = b.widget() else { continue };
@@ -2113,11 +2417,16 @@ mod imp {
                     }
                     continue;
                 };
-                if let Some(key) = b.key()
-                    && self.arrivals.borrow().iter().any(|a| a.key == key && a.to_row && !a.leaving)
-                {
+                let key = b.key();
+                let flying = key.and_then(|key| self.arrivals.borrow().iter().find(|a| a.key == key && a.to_row && !a.leaving).map(|a| a.drawn(now, scroll)));
+                if let Some(drawn) = flying {
                     // Flying in: drawn in flight by us; the list view draws nothing here.
-                    place(&widget, base, -PARK, 0.0);
+                    // In a `reflow` mode laid out at the size of its box in flight.
+                    let (w, h) = self.flight_size(&widget, base, drawn);
+                    place_sized(&widget, base, -PARK, 0.0, w, h);
+                    if let Some(a) = self.arrivals.borrow_mut().iter_mut().find(|a| Some(a.key) == key && !a.leaving) {
+                        a.placed = Some(Rect::new(base.x - PARK, base.y, w, h));
+                    }
                     widget.set_opacity(1.0);
                     b.applied = points(&widget, list);
                     b.touched = true;
@@ -2141,6 +2450,21 @@ mod imp {
                     None => {}
                 }
             }
+        }
+
+        /// The size a row flying in is laid out at while its box in flight is `drawn`:
+        /// the list view's (`base`) in `clip` and `scale`; the box's in `reflow-all`; the
+        /// box's width in steps and the row's height in `reflow-width` (as a container's
+        /// child); never less than the row can take.
+        fn flight_size(&self, widget: &gtk::Widget, base: Rect, drawn: Rect) -> (f64, f64) {
+            let (w, h) = match self.size_mode.get() {
+                SizeMode::Clip | SizeMode::Scale => return (base.w, base.h),
+                SizeMode::ReflowAll => (drawn.w, drawn.h),
+                SizeMode::ReflowWidth => (((drawn.w / REFLOW_STEP).ceil() * REFLOW_STEP).max(drawn.w), base.h),
+            };
+            let w = w.max(widget.measure(gtk::Orientation::Horizontal, -1).0 as f64).ceil();
+            let h = h.max(widget.measure(gtk::Orientation::Vertical, w as i32).0 as f64).ceil();
+            (w, h)
         }
 
         // A drag and drop over the list. The gap is made of stand-in items the list's
@@ -2382,7 +2706,10 @@ mod imp {
                         picture.snapshot(&snapshot, size.0, size.1);
                         d.look = snapshot.to_node().map(|node| crate::departure::CarriedLook {
                             old: crate::picture::Picture::of_drawing(&node, *size),
-                            mode: crate::ContentFade::Cross,
+                            mode: match self.content_fade.get() {
+                                ContentFade::None => ContentFade::Cross,
+                                mode => mode,
+                            },
                             progress: (0.0, 0.0),
                         });
                         return Some(d);
@@ -2527,8 +2854,13 @@ fn row_picture(list: &gtk::Widget, widget: &gtk::Widget) -> Option<gdk::Paintabl
 /// does the same with no offset whenever it lays out its rows; we do it right after it,
 /// from our own allocation.
 fn place(widget: &gtk::Widget, base: Rect, dx: f64, dy: f64) {
+    place_sized(widget, base, dx, dy, base.w, base.h);
+}
+
+/// [`place`] at another size (a row flying in, re-flowed).
+fn place_sized(widget: &gtk::Widget, base: Rect, dx: f64, dy: f64, w: f64, h: f64) {
     let t = gsk::Transform::new().translate(&graphene::Point::new((base.x + dx) as f32, (base.y + dy) as f32));
-    widget.allocate(base.w as i32, base.h as i32, -1, Some(t));
+    widget.allocate(w as i32, h as i32, -1, Some(t));
 }
 
 glib::wrapper! {
@@ -2704,6 +3036,100 @@ impl ListAnimator {
     /// Whether items from elsewhere fly in.
     pub fn accepts_arrivals(&self) -> bool {
         self.imp().accept_arrivals.get()
+    }
+
+    /// How a row flying in (from a container, another list, a drop) is sized while it
+    /// flies from the box it left to its row's, as a child moving between
+    /// [`AnimatedContainer`](crate::AnimatedContainer)s is (the `size-mode` property):
+    ///
+    /// - [`SizeMode::Clip`] (the default): at the size the list view gives its row, cut
+    ///   to the box growing or shrinking from where it left. Nothing is laid out again.
+    /// - [`SizeMode::ReflowAll`]: laid out at the box's size in every frame (text
+    ///   re-wraps as a card's width turns into the row's), as in a container. The row
+    ///   widget is the list view's, put aside while it flies, so the animator can lay it
+    ///   out at any size; never below the row's minimum size (cut to the box then).
+    /// - [`SizeMode::ReflowWidth`]: the box's width in 12 px steps, the row's height.
+    /// - [`SizeMode::Scale`]: laid out once at its row's size and scaled into the box
+    ///   ([`set_scale_fit`](Self::set_scale_fit), `scale-xalign`, `scale-yalign`); what
+    ///   sticks out is cut to it.
+    ///
+    /// A row with no row laid out (far down the list, scrolled away mid-flight) is drawn
+    /// from a picture: scaled by the fit in `scale`, stretched to the box otherwise.
+    pub fn set_size_mode(&self, mode: SizeMode) {
+        self.set_property("size-mode", mode);
+    }
+
+    /// How a row flying in is sized ([`set_size_mode`](Self::set_size_mode)).
+    pub fn size_mode(&self) -> SizeMode {
+        self.imp().size_mode.get()
+    }
+
+    /// How a row flying in with [`SizeMode::Scale`] is fitted into its box (the
+    /// `scale-fit` property; [`ScaleFit::FillWidth`] by default), placed by `scale-xalign`
+    /// (0.5; 0 is the start edge, mirrored right to left) and `scale-yalign` (0, the top),
+    /// as in a container. It fits the old look with `content-fade` in the `reflow`
+    /// modes as well.
+    pub fn set_scale_fit(&self, fit: ScaleFit) {
+        self.set_property("scale-fit", fit);
+    }
+
+    /// The fit of a scaled row flying in.
+    pub fn scale_fit(&self) -> ScaleFit {
+        self.imp().scale_fit.get()
+    }
+
+    /// Where a scaled row sits in its box across (`scale-xalign`, 0 to 1).
+    pub fn set_scale_xalign(&self, align: f64) {
+        self.set_property("scale-xalign", align.clamp(0.0, 1.0));
+    }
+
+    /// Where a scaled row sits in its box across.
+    pub fn scale_xalign(&self) -> f64 {
+        self.imp().scale_xalign.get()
+    }
+
+    /// Where a scaled row sits in its box down (`scale-yalign`, 0 to 1).
+    pub fn set_scale_yalign(&self, align: f64) {
+        self.set_property("scale-yalign", align.clamp(0.0, 1.0));
+    }
+
+    /// Where a scaled row sits in its box down.
+    pub fn scale_yalign(&self) -> f64 {
+        self.imp().scale_yalign.get()
+    }
+
+    /// A row flying in with [`SizeMode::Scale`] or [`SizeMode::Clip`] is drawn from a
+    /// texture of it, taken once from its drawing the first time it is drawn in flight,
+    /// instead of its live drawing (the `move-as-picture` property, off by default), as
+    /// in a container: for rows expensive to draw, much text scaled. What changes in the
+    /// row on the way shows when it lands, or with `content-fade` crossfades into a new
+    /// texture (and, changed again in the middle of that, into the live row). Ignored in
+    /// the `reflow` modes, which lay the row out anew in every frame.
+    pub fn set_move_as_picture(&self, picture: bool) {
+        self.set_property("move-as-picture", picture);
+    }
+
+    /// Whether a row flying in is drawn from a texture.
+    pub fn moves_as_picture(&self) -> bool {
+        self.imp().move_as_picture.get()
+    }
+
+    /// How the look an item had where it left fades into its row's look while it flies
+    /// in (the `content-fade` property; [`ContentFade::None`] by default: the row is
+    /// drawn from the first frame on). A card in a column and its row in the list look
+    /// different: with a mode set, the card's look (the picture of where it left, fitted
+    /// into the box as the row is: unscaled in `clip`, by the fit otherwise) fades into
+    /// the row on the fade curve, as a container's `content-fade` does on a resize, and
+    /// the drop icon of a drop fades with this mode. A row sent on in the middle of it
+    /// carries the crossfade on. With `move-as-picture`, new content in the row on the
+    /// way crossfades too.
+    pub fn set_content_fade(&self, fade: ContentFade) {
+        self.set_property("content-fade", fade);
+    }
+
+    /// How an item's old look fades into its row's while it flies in.
+    pub fn content_fade(&self) -> ContentFade {
+        self.imp().content_fade.get()
     }
 
     /// Where the row of `item` is drawn now, in its window, with its speed: for an item
@@ -2898,6 +3324,13 @@ impl ListAnimator {
     /// and the stand-ins leave the list's model.
     pub fn cancel_drop(&self) {
         self.imp().cancel_drop();
+    }
+
+    /// For tests: what was drawn of `item` flying in, in the last frame.
+    #[doc(hidden)]
+    pub fn arrival_drawn(&self, item: &impl IsA<glib::Object>) -> Option<crate::__private::ArrivalDrawn> {
+        let key = Key::Row(ptr(item.upcast_ref()));
+        self.imp().arrivals.borrow().iter().find(|a| a.key == key && !a.leaving).and_then(|a| a.seen)
     }
 
     #[doc(hidden)]

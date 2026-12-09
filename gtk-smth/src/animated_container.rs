@@ -380,6 +380,9 @@ struct Slot {
     /// Came from another container: where it left, until the first layout pass that can
     /// resolve it (mapped).
     arrival: Option<Departure>,
+    /// The picture of its row a list it left gave (`content-fade` crossfades from it: the
+    /// row is another widget, which looks different).
+    arrival_picture: Option<gdk::Paintable>,
     /// Flying in from another container: drawn above everything (through the
     /// `TransitionLayer`, if there is one) until it settles, clipped to the box from where
     /// it left to the visible part of this container (container coordinates).
@@ -500,6 +503,7 @@ impl Slot {
             raster: RefCell::new(Raster::None),
             size_steady: true,
             arrival: None,
+            arrival_picture: None,
             flying: None,
             drawing: RefCell::new(None),
             crossfade: RefCell::new(None),
@@ -2321,7 +2325,8 @@ mod imp {
             if let Some(departure) = explicit.or(by_key) {
                 let from_here = departure.left(obj.upcast_ref());
                 if !adopted && !from_here {
-                    self.take_source_picture(&departure);
+                    let picture = self.take_source_picture(&departure);
+                    slot.arrival_picture = picture.filter(|_| matches!(departure.source, Some(crate::departure::Source::List(..))));
                     slot.arrival = Some(departure);
                 }
             }
@@ -2642,12 +2647,12 @@ mod imp {
         /// A child arrives from another container that left a fading picture of it: when it
         /// will fly from there (full motion, this container can see where it was), the
         /// picture goes; otherwise it stays, for the crossfade.
-        fn take_source_picture(&self, departure: &Departure) {
+        fn take_source_picture(&self, departure: &Departure) -> Option<gdk::Paintable> {
             let obj = self.obj();
             if self.level() != MotionLevel::Full || !departure.usable_for(obj.upcast_ref()) {
-                return;
+                return None;
             }
-            departure.take_source_picture();
+            departure.take_source_picture()
         }
 
         /// Take the fading picture of `widget` away, for a receiver that flies it
@@ -3677,12 +3682,30 @@ mod imp {
                     }
                     // It left in the middle of a content crossfade: that goes on here, from
                     // its old look and how far it was, into the child as it draws here.
+                    let picture = slot.arrival_picture.take();
                     if arrived && let Some(look) = &departure.look {
                         let (value, speed) = look.progress;
                         let progress = Channel::moving(fade_curve, now, SHOWN, value * SHOWN, speed * SHOWN);
                         let fitted = slot.fit_look(look.old.size);
                         slot.crossfade.replace(Some(Crossfade { old: look.old.clone(), mode: look.mode, progress, fraction: value, fitted }));
                         slot.fades_begun.set(slot.fades_begun.get() + 1);
+                    } else if arrived
+                        && level == MotionLevel::Full
+                        && let (Some(picture), Some(from)) = (picture, from)
+                        && let mode = slot.item.content_fade_or(content_fade)
+                        && mode != ContentFade::None
+                    {
+                        // From a list's row (another widget, which looks different): with
+                        // `content-fade`, its look fades into the child's on the way.
+                        let snapshot = gtk::Snapshot::new();
+                        picture.snapshot(&snapshot, from.w, from.h);
+                        if let Some(node) = snapshot.to_node() {
+                            let old = Picture::of_drawing(&node, (from.w, from.h));
+                            let progress = Channel::moving(fade_curve, now, SHOWN, 0.0, 0.0);
+                            let fitted = slot.fit_look(old.size);
+                            slot.crossfade.replace(Some(Crossfade { old, mode, progress, fraction: 0.0, fitted }));
+                            slot.fades_begun.set(slot.fades_begun.get() + 1);
+                        }
                     }
                 }
                 // Shown again while the picture it left when it hid still fades out: carry

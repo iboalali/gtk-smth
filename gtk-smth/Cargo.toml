@@ -70,3 +70,7 @@ harness = false
 [[test]]
 name = "content_fade"
 harness = false
+
+[[test]]
+name = "list_sizes"
+harness = false
