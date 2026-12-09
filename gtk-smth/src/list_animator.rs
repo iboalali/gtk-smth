@@ -213,11 +213,24 @@ struct Arrival {
     to_row: bool,
     /// Only a picture fading out where it left (reduced motion).
     leaving: bool,
+    /// It left an `AnimatedContainer` in the middle of a content crossfade
+    /// (`content-fade`): its old look goes on fading into the row here.
+    look: Option<ArrivalLook>,
+}
+
+/// The old look of an item that left in the middle of a content crossfade, and the
+/// crossfade going on into its row.
+struct ArrivalLook {
+    /// As it was drawn in its box when it left (its size is that box's).
+    old: crate::picture::Picture,
+    mode: crate::ContentFade,
+    /// From 0 to `SHOWN`, on the curve for fading.
+    progress: Channel,
 }
 
 impl Arrival {
     fn settled(&self, now: f64) -> bool {
-        self.geo.is_settled(now) && self.shown.is_settled(now)
+        self.geo.is_settled(now) && self.shown.is_settled(now) && self.look.as_ref().is_none_or(|l| l.progress.is_settled(now))
     }
 
     /// Where it is drawn now, in list coordinates.
@@ -745,8 +758,7 @@ mod imp {
                     a.picture = own.to_paintable(Some(&graphene::Size::new(row.width() as f32, row.height() as f32)));
                 }
                 let row_drawn = a.to_row && !a.leaving && rows.contains_key(&a.key);
-                let Some(picture) = a.picture.as_ref() else { continue };
-                if opacity <= 0.0 {
+                if (a.picture.is_none() && a.look.is_none()) || opacity <= 0.0 {
                     continue;
                 }
                 let r = shift(a.drawn(now, scroll), (ox, oy));
@@ -756,13 +768,41 @@ mod imp {
                 target.save();
                 target.translate(&graphene::Point::new(r.x as f32, r.y as f32));
                 target.push_opacity(opacity);
-                if row_drawn {
-                    // At its own size, cut to the box.
-                    target.push_clip(&graphene::Rect::new(0.0, 0.0, r.w as f32, r.h as f32));
-                    picture.snapshot(&target, picture.intrinsic_width() as f64, picture.intrinsic_height() as f64);
+                // In the middle of a content crossfade when it left: its old look goes on
+                // fading into the row, scaled to the box as it moves.
+                let (old, new) = a.look.as_ref().map_or((0.0, 1.0), |l| l.mode.opacities((l.progress.value(now) / SHOWN).clamp(0.0, 1.0)));
+                let draw_new = |target: &gtk::Snapshot| {
+                    let Some(picture) = a.picture.as_ref().filter(|_| new > 0.0) else { return };
+                    if new < 1.0 {
+                        target.push_opacity(new);
+                    }
+                    if row_drawn {
+                        // At its own size, cut to the box.
+                        target.push_clip(&graphene::Rect::new(0.0, 0.0, r.w as f32, r.h as f32));
+                        picture.snapshot(target, picture.intrinsic_width() as f64, picture.intrinsic_height() as f64);
+                        target.pop();
+                    } else {
+                        picture.snapshot(target, r.w, r.h);
+                    }
+                    if new < 1.0 {
+                        target.pop();
+                    }
+                };
+                let draw_old = |target: &gtk::Snapshot| {
+                    let Some(look) = a.look.as_ref().filter(|_| old > 0.0) else { return };
+                    target.push_opacity(old);
+                    target.save();
+                    target.scale((r.w / look.old.size.0.max(1.0)) as f32, (r.h / look.old.size.1.max(1.0)) as f32);
+                    look.old.snapshot(target);
+                    target.restore();
                     target.pop();
+                };
+                if a.look.as_ref().is_none_or(|l| l.mode.new_on_top()) {
+                    draw_old(&target);
+                    draw_new(&target);
                 } else {
-                    picture.snapshot(&target, r.w, r.h);
+                    draw_new(&target);
+                    draw_old(&target);
                 }
                 target.pop();
                 target.restore();
@@ -1285,6 +1325,7 @@ mod imp {
                 picture: None,
                 time: glib::monotonic_time(),
                 source: Some(Source::List(obj.downgrade(), item.downgrade())),
+                look: None,
             })
         }
 
@@ -1669,6 +1710,7 @@ mod imp {
                             position: None,
                             to_row: false,
                             leaving: true,
+                            look: None,
                         });
                         self.clock.borrow_mut().started();
                     }
@@ -1689,6 +1731,11 @@ mod imp {
                     position,
                     to_row,
                     leaving: false,
+                    look: inc.departure.look.as_ref().map(|l| ArrivalLook {
+                        old: l.old.clone(),
+                        mode: l.mode,
+                        progress: Channel::moving(fade, now, SHOWN, l.progress.0 * SHOWN, l.progress.1 * SHOWN),
+                    }),
                 };
                 if target.is_none() {
                     // Nowhere to go: it fades out where it is.

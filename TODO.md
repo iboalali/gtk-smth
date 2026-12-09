@@ -55,9 +55,6 @@ From [moving children](findings.md#findings-from-moving-children):
       every scale); `move-as-picture` avoids it, but with `content-fade` content that
       keeps changing while it moves is drawn live from its second change on, with that
       cost (new content as a picture crossfades in since 2026-12-08)
-- [ ] A child hidden, removed or sent to another container in the middle of a content
-      crossfade (`content-fade`) leaves a picture of its new look only: the old look's
-      part of the mix goes at once
 
 For the owner to check by hand, a real session and a real mouse
 ([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)):

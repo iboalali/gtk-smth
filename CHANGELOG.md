@@ -54,6 +54,12 @@ bumps the patch version.
 
 ### Fixed
 
+- `content-fade`: a child hidden, removed or sent to another container or into a list
+  view in the middle of a content crossfade no longer drops the old look's part of the
+  mix in one frame. The picture that fades out of the container, and the flight to the
+  other container or list, carry both looks and the crossfade goes on from where it
+  was drawn with its speed (as Compose and Android go on running a leaving item's
+  content animation); a hidden child shown again mid-fade picks it back up.
 - Joined tabs are never drawn apart, not even for one frame: a change that would split a
   unit (the app's moves and inserts, a bound model's `items-changed`, the keyboard, a drag,
   joining, pinning, groups) is put right before the strip is laid out, in the model too,

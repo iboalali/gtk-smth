@@ -2,8 +2,9 @@
 //! look to its new one. A resize in the `scale` and `clip` size modes, new content while a
 //! child moves as a picture (and again, mid-crossfade: live from then on), a size change
 //! in the middle of a crossfade, `crossfade_content` (at rest, from the child's own
-//! allocation while it reflows), the item's own mode, reduced motion and animations off;
-//! read from what is drawn (the opacities, the render nodes and the pixels: no jump). GTK
+//! allocation while it reflows), the item's own mode, reduced motion and animations off,
+//! a child hidden, removed, shown again, sent to another container or into a list view in
+//! the middle of a crossfade (the mix goes on as drawn); read from what is drawn (the opacities, the render nodes and the pixels: no jump). GTK
 //! runs on the main thread, so this test has its own `main` (`harness = false`). Without
 //! a display it is skipped.
 
@@ -12,8 +13,8 @@ use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
-use gtk_smth::{AnimatedContainer, ChildLayout, ContentFade, Rect, SizeMode, TileLayout};
+use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use gtk_smth::{AnimatedContainer, ChildLayout, ContentFade, Departure, ListAnimator, Rect, SizeMode, TileLayout, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -375,6 +376,209 @@ fn retarget_mid_crossfade() {
     g.window.destroy();
 }
 
+/// The red share of what is drawn over `r` (in `widget`'s coordinates), weighted by how
+/// opaque each pixel is: the mix of a blue old look and a red new look, whatever the
+/// opacity or the size of the whole (a picture fading and shrinking out). `None` when
+/// less than a quarter of it is drawn there.
+fn red_share(widget: &gtk::Widget, r: Rect) -> Option<f64> {
+    let snapshot = gtk::Snapshot::new();
+    widget.parent().expect("in a window").snapshot_child(widget, &snapshot);
+    let node = snapshot.to_node()?;
+    let origin = widget.compute_point(&widget.parent().unwrap(), &graphene::Point::zero()).unwrap();
+    let renderer = widget.native().unwrap().renderer().unwrap();
+    let bounds = graphene::Rect::new(r.x as f32 + origin.x(), r.y as f32 + origin.y(), r.w as f32, r.h as f32);
+    let texture = renderer.render_texture(node, Some(&bounds));
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+    let (bytes, _) = downloader.download_bytes();
+    let (mut red, mut blue, mut alpha) = (0.0, 0.0, 0.0);
+    for p in bytes.chunks(4) {
+        red += p[0] as f64;
+        blue += p[2] as f64;
+        alpha += p[3] as f64;
+    }
+    // (Below a quarter of the box's opacity the colours' 8 bits, premultiplied, say too
+    // little: blue's share rounds away.)
+    (alpha > 0.25 * 255.0 * (bytes.len() / 4) as f64).then(|| red / (red + blue).max(1.0))
+}
+
+/// What a card's content crossfade (blue to red, `Cross`) looks like when the card goes in
+/// the middle of it: hidden, removed, moved to another container, or to a list view run
+/// by a `ListAnimator` (whose row for it is red), or hidden and shown again while its
+/// picture fades. Every frame from before it goes until
+/// nothing of it is left fading (or it has landed and its crossfade ended): the red
+/// share of what is drawn in its box (all of it under a `TransitionLayer`, which draws
+/// the flights), and how many frames were before it went.
+fn goes_mid_crossfade(how: &str) -> (Vec<f64>, usize) {
+    let c = AnimatedContainer::new();
+    tiles(&c).set_columns(2);
+    let other = AnimatedContainer::new();
+    tiles(&other).set_columns(1);
+    let colours: Vec<_> = (0..4).map(|_| Rc::new(Cell::new(BLUE))).collect();
+    let areas: Vec<gtk::DrawingArea> = colours.iter().map(swatch).collect();
+    for area in &areas {
+        c.append(area, ChildLayout::default());
+    }
+    other.append(&swatch(&Rc::new(Cell::new(GREEN))), ChildLayout::default());
+    // A list whose row for the card is red; the others draw nothing.
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    store.extend_from_slice(&(0..6).map(|k| gtk::StringObject::new(&format!("row {k}"))).collect::<Vec<_>>());
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        item.set_child(Some(&gtk::DrawingArea::builder().content_width(120).content_height(90).build()));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let area = item.child().and_downcast::<gtk::DrawingArea>().unwrap();
+        let card = item.item().and_downcast::<gtk::StringObject>().unwrap().string() == "card";
+        area.set_draw_func(move |_, cr, w, h| {
+            if card {
+                cr.set_source_rgb(RED.0, RED.1, RED.2);
+                cr.rectangle(0.0, 0.0, w as f64, h as f64);
+                let _ = cr.fill();
+            }
+        });
+    });
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(store.clone()))), Some(factory));
+    let scrolled = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let animator = ListAnimator::new();
+    animator.set_child(Some(&scrolled));
+    animator.set_list(Some(&list));
+    animator.set_size_request(160, -1);
+    // (The list draws nothing but the card's row: no background, no padding, which would
+    // show through the mix where it is less than opaque.)
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string("listview, listview > row { background: none; padding: 0; margin: 0; min-height: 0; }");
+    let display = gdk::Display::default().unwrap();
+    gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 20);
+    c.set_hexpand(true);
+    other.set_size_request(200, -1);
+    row.append(&c);
+    row.append(&animator);
+    row.append(&other);
+    let layer = TransitionLayer::new();
+    layer.set_child(Some(&row));
+    let window = gtk::Window::builder().child(&layer).default_width(900).default_height(500).build();
+    window.present();
+    wait_for("settled", || c.width() > 0 && other.width() > 0 && list.height() > 0 && !c.is_animating() && !other.is_animating() && !animator.is_animating());
+    frames(&c, 2);
+    // (The last card: nothing moves into its place when it goes.)
+    let card = &areas[3];
+    c.set_content_fade(ContentFade::Cross);
+    other.set_content_fade(ContentFade::Cross);
+    c.set_time_scale(0.3);
+    other.set_time_scale(0.3);
+    animator.set_time_scale(0.3);
+    colours[3].set(RED);
+    card.queue_draw();
+    c.crossfade_content(card);
+    let in_layer = |w: &gtk::Widget, r: Rect| {
+        let p = w.compute_point(&layer, &graphene::Point::new(r.x as f32, r.y as f32)).unwrap();
+        Rect::new(p.x() as f64, p.y() as f64, r.w, r.h)
+    };
+    let mut shares = Vec::new();
+    let mut before = 0;
+    let start = Instant::now();
+    // Until half way: red and blue mixed.
+    loop {
+        frames(&c, 1);
+        let r = in_layer(c.upcast_ref(), c.drawn_placement(card).unwrap().rect);
+        shares.push(red_share(layer.upcast_ref(), r).expect("drawn"));
+        before += 1;
+        if c.content_fade_drawn(card).is_some_and(|(_, new)| new > 0.45) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "never half way");
+    }
+    let box_before = in_layer(c.upcast_ref(), c.drawn_placement(card).unwrap().rect);
+    let item = gtk::StringObject::new("card");
+    match how {
+        "hidden" | "shown again" => card.set_visible(false),
+        "removed" => c.remove(card),
+        "moved" => {
+            c.remove(card);
+            other.insert(card, 0, ChildLayout::default());
+        }
+        "to a list" => {
+            let departure = Departure::capture(card).expect("drawn");
+            c.remove(card);
+            // (Into the third row: in view, nothing scrolls.)
+            animator.arrive_with(departure, || store.insert(2, &item));
+        }
+        _ => unreachable!(),
+    }
+    let mut after = 0;
+    loop {
+        if how == "shown again" && after == 5 {
+            // Shown again while its picture fades: it turns around, and the crossfade
+            // goes on in the child.
+            card.set_visible(true);
+        }
+        frames(&c, 1);
+        after += 1;
+        let r = match how {
+            "moved" => in_layer(other.upcast_ref(), other.drawn_placement(card).expect("flying in").rect),
+            // (A row flies at its own size, cut to the box: where both looks are drawn.)
+            "to a list" => match animator.arrival_rect(&item).zip(animator.row_rects(&item)) {
+                Some(((r, _), (_, row))) => in_layer(list.upcast_ref(), Rect::new(r.x, r.y, r.w.min(row.w), r.h.min(row.h))),
+                // Landed: its row draws it (it landed once its crossfade ended too).
+                None => break,
+            },
+            _ => box_before,
+        };
+        match red_share(layer.upcast_ref(), r) {
+            Some(share) => shares.push(share),
+            None => break,
+        }
+        let done = match how {
+            "moved" => !other.is_animating() && other.content_fade_drawn(card).is_none(),
+            "shown again" => after > 6 && !c.is_animating() && c.content_fade_drawn(card).is_none(),
+            "to a list" => false,
+            _ => c.n_fading() == 0,
+        };
+        if done {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "never done");
+    }
+    if how == "to a list" {
+        // Its row, in its place (drawn there from the next frame on): all red.
+        frames(&list, 2);
+        let (drawn, _) = animator.row_rects(&item).expect("its row");
+        shares.push(red_share(layer.upcast_ref(), in_layer(list.upcast_ref(), drawn)).expect("drawn"));
+    }
+    window.destroy();
+    gtk::style_context_remove_provider_for_display(&display, &provider);
+    (shares, before)
+}
+
+/// A child hidden, removed, moved to another container or to a list in the middle of a
+/// content crossfade carries the mix as drawn on, both looks, and the crossfade goes on:
+/// no frame shows its new look alone at once (it did: the picture of a child that goes
+/// was of its new look only, and a child flying in was drawn live, a row as the row).
+fn going_mid_crossfade_carries_the_mix() {
+    if !animations() {
+        return;
+    }
+    for how in ["hidden", "removed", "moved", "to a list", "shown again"] {
+        let (shares, before) = goes_mid_crossfade(how);
+        assert!(shares.len() >= before + 5, "{how}: frames after it went: {shares:?}");
+        let last = shares[before - 1];
+        assert!(last > 0.2 && last < 0.8, "{how}: mixed when it went: {last}");
+        for k in before..shares.len() {
+            let step = shares[k] - shares[k - 1];
+            assert!(step.abs() < 0.12, "{how}: no jump (frame {} after it went: {:.3} → {:.3}): {shares:?}", k - before + 1, shares[k - 1], shares[k]);
+            assert!(step > -0.02, "{how}: the crossfade goes on, not back (frame {}): {shares:?}", k - before + 1);
+        }
+        if how != "hidden" && how != "removed" {
+            // (The red is 0.9, 0.1, 0.1: 0.9 is all red.)
+            assert!(*shares.last().unwrap() > 0.89, "{how}: it lands on its new look: {shares:?}");
+        }
+    }
+}
+
 /// The item's own `content-fade` (and unsetting it).
 fn per_item_mode() {
     if !animations() {
@@ -562,18 +766,27 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         ("resize_crossfades", resize_crossfades),
         ("clip_lays_out_the_end", clip_lays_out_the_end),
         ("picture_crossfades_to_new_content", picture_crossfades_to_new_content),
         ("retarget_mid_crossfade", retarget_mid_crossfade),
         ("per_item_mode", per_item_mode),
         ("crossfade_from_allocation", crossfade_from_allocation),
+        ("going_mid_crossfade_carries_the_mix", going_mid_crossfade_carries_the_mix),
     ];
+    // (A test's name runs only that one.)
+    let only = std::env::args().nth(1);
     for (name, test) in tests {
+        if only.as_ref().is_some_and(|o| o != name) {
+            continue;
+        }
         let complaints = gtk_complaints(test);
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
+    }
+    if only.as_ref().is_some_and(|o| o != "at_rest_reduced_and_off") {
+        return;
     }
     // This one changes the motion settings, which reloads the theme (a theme the test
     // session can't find complains then).

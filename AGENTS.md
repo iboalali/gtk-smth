@@ -47,8 +47,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   over another window, a drop on nothing) (`gtk-smth/tests/moves.rs`), a child's
   content crossfading while it moves (`content-fade` in each size and fade mode, new
   content twice while it moves as a picture, a resize mid-crossfade, `crossfade_content`
-  at rest and from the child's own allocation, reduced motion and off; read from the
-  opacities, the render nodes and the pixels; `gtk-smth/tests/content_fade.rs`), the
+  at rest and from the child's own allocation, reduced motion and off, a child hidden,
+  removed, shown again, sent to another container or into a list mid-crossfade; read from
+  the opacities, the render nodes and the pixels; `gtk-smth/tests/content_fade.rs`), the
   demo's ring layout (`demos/tests/ring.rs`), `ListAnimator` on relm4's
   `TypedListView` (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories

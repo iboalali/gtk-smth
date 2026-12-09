@@ -634,6 +634,20 @@ struct Ghost {
     /// The picture a child arriving from elsewhere left where it was (reduced motion):
     /// drawn with the flying children.
     flying: bool,
+    /// It went in the middle of a content crossfade (`content-fade`): both looks, which
+    /// go on crossfading while the picture goes (`image` is the new one then).
+    looks: Option<GhostLooks>,
+}
+
+/// The two looks of a child that went in the middle of its content crossfade, in its box's
+/// coordinates (their size is the box's, as the picture's), and the crossfade going on.
+struct GhostLooks {
+    old: Picture,
+    new: Picture,
+    mode: ContentFade,
+    /// From 0 to `SHOWN`, on the curve for fading, as it was in the child.
+    progress: Channel,
+    fraction: f64,
 }
 
 impl Ghost {
@@ -663,6 +677,7 @@ impl Ghost {
             sticky: false,
             offset: (0.0, 0.0),
             flying: true,
+            looks: None,
         }
     }
 
@@ -2464,11 +2479,30 @@ mod imp {
             if !slot.drawn_bounds().intersects(&self.visible_rect()) {
                 return;
             }
+            if self.fade_out_crossfading(slot) {
+                return;
+            }
             let (w, h) = (item.width() as f64, item.height() as f64);
             let picture = gtk::WidgetPaintable::new(Some(item)).current_image();
             let scale = slot.current_tf.scale_x.abs().max(slot.current_tf.scale_y.abs()).max(1.0);
             let image = crate::list_animator::to_texture(&picture, w, h, scale, item.upcast_ref()).unwrap_or(picture);
-            self.fade_out_picture(slot, image, (w, h));
+            self.fade_out_picture(slot, image, (w, h), None);
+        }
+
+        /// A child that goes in the middle of its content crossfade: its picture is both
+        /// looks as they are drawn, and they go on crossfading while it shrinks and fades
+        /// out (as a child going away in Compose or Android goes on with its animations
+        /// while it disappears). False when it isn't crossfading or can't be pictured.
+        fn fade_out_crossfading(&self, slot: &Slot) -> bool {
+            let Some((old, new)) = self.crossfade_look(slot, true).zip(self.crossfade_look(slot, false)) else { return false };
+            let Some((mode, progress)) = slot.crossfade.borrow().as_ref().map(|cf| (cf.mode, cf.progress.clone())) else { return false };
+            let size = new.size;
+            let snapshot = gtk::Snapshot::new();
+            new.snapshot(&snapshot);
+            let Some(image) = snapshot.to_paintable(Some(&graphene::Size::new(size.0 as f32, size.1 as f32))) else { return false };
+            let fraction = (progress.value(self.now()) / SHOWN).clamp(0.0, 1.0);
+            self.fade_out_picture(slot, image, size, Some(GhostLooks { old, new, mode, progress, fraction }));
+            true
         }
 
         /// A child the app hid (`animate-hiding`): a picture of it, made from its last
@@ -2484,15 +2518,18 @@ mod imp {
             if !slot.drawn_bounds().intersects(&self.visible_rect()) {
                 return;
             }
+            if self.fade_out_crossfading(slot) {
+                return;
+            }
             let Some((node, (w, h))) = slot.drawing.borrow().as_ref().map(|d| (d.node.clone(), d.size)) else { return };
             let scale = slot.current_tf.scale_x.abs().max(slot.current_tf.scale_y.abs()).max(1.0);
             let Some(image) = node_texture(&node, w, h, scale, obj.upcast_ref()) else { return };
-            self.fade_out_picture(slot, image, (w, h));
+            self.fade_out_picture(slot, image, (w, h), None);
         }
 
         /// Draw `image` (the child's picture at its allocated size `w` × `h`) where `slot`
         /// is drawn now, shrinking and fading out (or narrowing to the layout's exit box).
-        fn fade_out_picture(&self, slot: &Slot, image: gdk::Paintable, (w, h): (f64, f64)) {
+        fn fade_out_picture(&self, slot: &Slot, image: gdk::Paintable, (w, h): (f64, f64), looks: Option<GhostLooks>) {
             let level = self.level();
             let now = self.now();
             let mut shown = slot.shown.clone();
@@ -2532,6 +2569,7 @@ mod imp {
                 sticky: slot.sticky.is_some(),
                 offset: slot.offset,
                 flying: false,
+                looks,
             });
             self.clock.borrow_mut().started();
             self.moving.set(true);
@@ -2560,6 +2598,14 @@ mod imp {
             let r = slot.current;
             let b = m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
             let now = self.now();
+            // In the middle of a content crossfade: the receiver goes on with it.
+            let look = slot.crossfade.borrow().as_ref().and_then(|cf| {
+                Some(crate::departure::CarriedLook {
+                    old: self.crossfade_look(slot, true)?,
+                    mode: cf.mode,
+                    progress: ((cf.progress.value(now) / SHOWN).clamp(0.0, 1.0), cf.progress.velocity(now) / SHOWN),
+                })
+            });
             Some(Departure {
                 native: native.downgrade(),
                 rect: Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64),
@@ -2569,6 +2615,7 @@ mod imp {
                 picture: None,
                 time: glib::monotonic_time(),
                 source: Some(crate::departure::Source::Container(obj.upcast_ref::<gtk::Widget>().downgrade(), slot.widget.downgrade())),
+                look,
             })
         }
 
@@ -2647,6 +2694,11 @@ mod imp {
             slot.current_opacity = ghost.opacity;
             slot.placed = true;
             slot.settled = false;
+            // It went in the middle of a content crossfade: that goes on.
+            if let Some(looks) = ghost.looks {
+                let fitted = slot.fit_look(looks.old.size);
+                slot.crossfade.replace(Some(Crossfade { old: looks.old, mode: looks.mode, progress: looks.progress, fraction: looks.fraction, fitted }));
+            }
         }
 
         fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
@@ -2796,7 +2848,15 @@ mod imp {
                 snapshot.scale(scale as f32, scale as f32);
                 snapshot.translate(&graphene::Point::new((-ghost.w / 2.0) as f32, (-ghost.h / 2.0) as f32));
                 snapshot.push_opacity(opacity);
-                ghost.image.snapshot(snapshot, ghost.w, ghost.h);
+                match &ghost.looks {
+                    Some(looks) => {
+                        let (old, new) = looks.mode.opacities(looks.fraction);
+                        let (first, second) = if looks.mode.new_on_top() { ((&looks.old, old), (&looks.new, new)) } else { ((&looks.new, new), (&looks.old, old)) };
+                        draw_look(first.0, UNFITTED, first.1, snapshot);
+                        draw_look(second.0, UNFITTED, second.1, snapshot);
+                    }
+                    None => ghost.image.snapshot(snapshot, ghost.w, ghost.h),
+                }
                 snapshot.pop();
                 snapshot.restore();
                 if ghost.current_clip.is_some() {
@@ -2904,6 +2964,29 @@ mod imp {
             cf.fraction = (cf.progress.value(now) / SHOWN).clamp(0.0, 1.0);
             cf.fitted = slot.fit_look(cf.old.size);
             cf.fitted.overflows(cf.old.size, (slot.current.w, slot.current.h))
+        }
+
+        /// One look of a crossfading child (`old`, or the new one) as it was drawn in the
+        /// last frame, at full opacity, in its box's coordinates (its size is the box's):
+        /// what goes on crossfading when the child goes. Rendered once. `None` when it
+        /// isn't crossfading or there is no drawing.
+        fn crossfade_look(&self, slot: &Slot, old: bool) -> Option<Picture> {
+            let obj = self.obj();
+            let crossfade = slot.crossfade.borrow();
+            let cf = crossfade.as_ref()?;
+            let size = (slot.current.w, slot.current.h);
+            let t = slot.target();
+            let zoom = (t.w / size.0.max(1.0)).max(t.h / size.1.max(1.0)).clamp(1.0, 4.0);
+            let snapshot = gtk::Snapshot::new();
+            if old {
+                draw_look(&cf.old, cf.fitted, 1.0, &snapshot);
+            } else {
+                let picture = slot.picture.borrow();
+                let drawing = slot.drawing.borrow();
+                let look = picture.clone().or_else(|| drawing.as_ref().map(|d| Picture::of_drawing(&d.node, d.size)))?;
+                draw_look(&look, slot.content_fitted, 1.0, &snapshot);
+            }
+            picture::of_node_at(obj.upcast_ref(), &snapshot.to_node()?, size, zoom, None)
         }
 
         /// A picture of `slot` as it was drawn in the last frame, in its box's coordinates
@@ -3578,6 +3661,15 @@ mod imp {
                             arrived = true;
                             started = true;
                         }
+                    }
+                    // It left in the middle of a content crossfade: that goes on here, from
+                    // its old look and how far it was, into the child as it draws here.
+                    if arrived && let Some(look) = &departure.look {
+                        let (value, speed) = look.progress;
+                        let progress = Channel::moving(fade_curve, now, SHOWN, value * SHOWN, speed * SHOWN);
+                        let fitted = slot.fit_look(look.old.size);
+                        slot.crossfade.replace(Some(Crossfade { old: look.old.clone(), mode: look.mode, progress, fraction: value, fitted }));
+                        slot.fades_begun.set(slot.fades_begun.get() + 1);
                     }
                 }
                 // Shown again while the picture it left when it hid still fades out: carry
@@ -4254,6 +4346,9 @@ mod imp {
                 ghost.current = Rect { x: ghost.x.value(now) + ghost.offset.0, y: ghost.y.value(now) + ghost.offset.1, w: ghost.w, h: ghost.h };
                 ghost.current_shown = ghost.shown.value(now);
                 ghost.current_clip = ghost.clip_at(now);
+                if let Some(looks) = ghost.looks.as_mut() {
+                    looks.fraction = (looks.progress.value(now) / SHOWN).clamp(0.0, 1.0);
+                }
             }
             !ghosts.is_empty()
         }

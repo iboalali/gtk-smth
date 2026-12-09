@@ -70,6 +70,28 @@ pub struct Departure {
     /// The container or list it left, so the receiver can take away the fading picture
     /// left there (it flies instead).
     pub(crate) source: Option<Source>,
+    /// Its content was crossfading (`content-fade`) when it left: the old look and how far
+    /// the crossfade was, for the receiver to go on with it.
+    pub(crate) look: Option<CarriedLook>,
+}
+
+/// A content crossfade (`content-fade`) a child was in the middle of when it left: its
+/// old look and how far the crossfade was, for the receiver to go on with (the new look
+/// is the child, or the row, it draws).
+#[derive(Clone)]
+pub(crate) struct CarriedLook {
+    /// The old look as it was drawn in the child's box (its coordinates; its size is the
+    /// box's then), at full opacity.
+    pub(crate) old: crate::picture::Picture,
+    pub(crate) mode: crate::ContentFade,
+    /// How far the crossfade was (0 to 1) and how fast that went (per second).
+    pub(crate) progress: (f64, f64),
+}
+
+impl std::fmt::Debug for CarriedLook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CarriedLook").field("size", &self.old.size).field("mode", &self.mode).field("progress", &self.progress).finish()
+    }
 }
 
 /// Where a departure left from, when that place leaves a fading picture of it behind.
@@ -112,6 +134,7 @@ impl Departure {
             picture,
             time: glib::monotonic_time(),
             source: None,
+            look: None,
         })
     }
 
@@ -133,6 +156,7 @@ impl Departure {
             picture,
             time: glib::monotonic_time(),
             source: None,
+            look: None,
         })
     }
 
@@ -337,6 +361,7 @@ mod tests {
             picture: None,
             time: 0,
             source: None,
+            look: None,
         };
         register(&a, d.clone());
         assert!(claim(&b).is_none());
