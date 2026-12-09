@@ -4,11 +4,12 @@
 # Run it inside the headless session (see demos/testing.md):
 #   drive-board.py target/release/board <capture dir> [a11y]
 # It drags a card into another column, cancels one with Escape, drops one on the header
-# bar and one outside the window, printing the board's `probe:` events and a check per
+# bar and one outside the window, holds one over the backlog (its rows part, the gap
+# follows the pointer and closes when it leaves) and drops it there, printing the board's `probe:` events and a check per
 # drag (it started, and ended as it should), then `checks: N ok, M failed` (exit status 1
 # if one failed); with `a11y` it holds a drag over a column and prints that column's
 # AT-SPI children (names and positions) before, while the drop's stand-in holds the gap,
-# and after the drop. It runs on Wayland and on X11 (Xwayland, `GDK_BACKEND=x11`).
+# and after the drop, then the same over the backlog's list view. It runs on Wayland and on X11 (Xwayland, `GDK_BACKEND=x11`).
 #
 # It moves like a hand: keys are held for a moment, and the pointer keeps moving a little
 # before it lets go. On X11 GDK's drag looks for the window under the pointer only when
@@ -32,7 +33,7 @@ if not session or os.environ.get('WAYLAND_DISPLAY') != session:
 board_bin, capture = sys.argv[1], sys.argv[2]
 env = dict(os.environ, SMTH_BOARD_PROBE='1', SMTH_CAPTURE=capture)
 proc = subprocess.Popen([board_bin], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
-lines, cards, state = [], {}, {'pointer': None, 'calm': False}
+lines, cards, state = [], {}, {'pointer': None, 'calm': False, 'backlog': None, 'gap': None}
 lock = threading.Lock()
 def reader():
     pending = {}
@@ -48,6 +49,10 @@ def reader():
             elif msg.startswith('window '):
                 pending = {}
                 state['calm'] = msg.endswith('true')
+            elif msg.startswith('backlog '):
+                p = msg.split()
+                state['backlog'] = tuple(float(v) for v in p[1:5])
+                state['gap'] = None if p[6] == '-' else int(p[6])
             elif msg == 'geometry end':
                 cards.clear(); cards.update(pending)
             elif msg.startswith('pointer ') or msg.startswith('drag-pointer '):
@@ -186,6 +191,21 @@ if len(sys.argv) > 3 and sys.argv[3] == 'a11y':
     button(False)
     time.sleep(2.0)
     atspi_snapshot('after the drop')
+    # Over the backlog: its stand-in row holds the gap (hidden from screen readers).
+    wait(lambda: state['calm'], 'calm', 15); time.sleep(0.4)
+    with lock:
+        (p, title) = centre(1, 0)
+        bx, by, bw, bh = state['backlog']
+    glide(to_screen(p)); time.sleep(0.2)
+    button(True); time.sleep(0.1)
+    glide(to_screen((p[0], p[1] - 30)), 10)
+    glide(to_screen((bx + bw / 2, by + 100)), 40); linger()
+    wait(lambda: state['gap'] is not None and state['calm'], 'the gap opens')
+    time.sleep(1.0)
+    atspi_snapshot(f'hovering the backlog with {title!r} (gap at {state["gap"]})')
+    button(False)
+    time.sleep(2.0)
+    atspi_snapshot('after the backlog drop')
     proc.terminate(); sys.exit(0)
 ev = scenario('drop into To do', lambda: button(False), onto_todo)
 check('drop into To do', started(ev) and 'drop column 0 taken true' in ev)
@@ -201,7 +221,35 @@ check('dropped nowhere (header bar)', started(ev) and put_back(ev))
 # D: released outside the window (the shell's top bar, if any, or the screen edge).
 ev = scenario('dropped outside the window', lambda: button(False), lambda p: (p[0], -off[1] + 2 if off[1] > 2 else -100))
 check('dropped outside the window', started(ev) and put_back(ev))
-wait(lambda: state['calm'], 'calm', 15)
+# E: over the backlog: its rows part where the card's middle is, the gap follows the
+# pointer down and closes when the pointer leaves; back over it and let go, it is taken.
+print('== over the backlog', flush=True)
+wait(lambda: state['calm'], 'calm', 15); time.sleep(0.4)
+start = len(lines)
+with lock:
+    (p, title) = centre(1, 0)
+    bx, by, bw, bh = state['backlog']
+glide(to_screen(p)); time.sleep(0.2)
+button(True); time.sleep(0.1)
+glide(to_screen((p[0], p[1] - 30)), 10)
+glide(to_screen((bx + bw / 2, by + 100)), 40); linger()
+opened = wait(lambda: state['gap'] is not None and state['calm'], 'the gap opens')
+first = state['gap']
+glide(to_screen((bx + bw / 2, by + 250)), 20); linger()
+followed = wait(lambda: state['gap'] is not None and first is not None and state['gap'] > first and state['calm'], 'the gap follows')
+# Out over the header bar (no drop target there).
+glide(to_screen((bx + bw / 2, 22)), 20); linger()
+closed = wait(lambda: state['gap'] is None and state['calm'], 'the gap closes')
+glide(to_screen((bx + bw / 2, by + 100)), 20); linger()
+reopened = wait(lambda: state['gap'] is not None and state['calm'], 'the gap opens again')
+button(False)
+time.sleep(2.0)
+with lock:
+    ev = lines[start:]
+print(f'   over the backlog: dragged {title!r}; gap at {first}; events {ev}', flush=True)
+check('over the backlog: the gap opens, follows, closes, opens again', opened and followed and closed and reopened)
+check('dropped on the backlog', started(ev) and 'drop backlog taken true' in ev and not put_back(ev))
+wait(lambda: state['calm'] and state['gap'] is None, 'calm', 15)
 with lock:
     print('final columns:', sorted(set((k for (k, n) in cards))), {k: sum(1 for (c, n) in cards if c == k) for k in range(3)}, flush=True)
 print(f'checks: {checks[0]} ok, {checks[1]} failed', flush=True)

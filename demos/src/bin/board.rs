@@ -18,7 +18,10 @@
 //! and over a column, in this window or another one (**New window**), the cards there
 //! glide apart where it would land (`begin_drop`); dropped there it settles from where it
 //! is let go; dropped anywhere else, or with Escape, it flies back into its place from
-//! where the pointer let it go (`DragReturn`).
+//! where the pointer let it go (`DragReturn`). Over the backlog, the list's rows part
+//! where it would land (`ListAnimator::begin_drop`, the card's picture as the drop icon:
+//! `set_drop_icon`); the gap follows the pointer and closes when it leaves; dropped there,
+//! it flies from the pointer into the gap, the card's picture turning into the row.
 //! Alt+Shift+↑/↓ moves it within its column. **Done** is narrower: with **Scale** on, a
 //! card moving there keeps its line breaks and is scaled (`SizeMode::Scale`, laid out
 //! once) instead of re-wrapping every frame. **+** adds a card.
@@ -37,8 +40,8 @@
 //!
 //! `SMTH_BOARD_PROBE=1` is for driving the board with real (simulated) input from outside,
 //! a headless GNOME Shell's remote desktop pointer, say: the window is maximized and it
-//! prints `probe:` lines with where the cards are (window coordinates), where the pointer
-//! is, and what the drag and drop does; with `SMTH_CAPTURE` it saves a few frames after a
+//! prints `probe:` lines with where the cards are (window coordinates), where the backlog
+//! is and where its drop gap is, where the pointer is, and what the drag and drop does; with `SMTH_CAPTURE` it saves a few frames after a
 //! cancelled drag.
 
 use std::cell::{Cell, RefCell};
@@ -152,9 +155,16 @@ struct CurrentDrag {
     index: usize,
     /// The card itself (without a model), to put back.
     widget: Option<gtk::Widget>,
-    /// The board and column making room for it now.
+    /// The board and column making room for it now ([`BACKLOG`]: the backlog).
     over: Option<(Weak<Board>, usize)>,
+    /// The card's picture (the drag icon) and its size: over the backlog, what the list's
+    /// gap opens for, and what flies into its row on a drop.
+    icon: gdk::Paintable,
+    size: (f64, f64),
 }
+
+/// "Column" `BACKLOG` in a drag and drop is the backlog.
+const BACKLOG: usize = usize::MAX;
 
 thread_local! {
     static DRAG: RefCell<Option<CurrentDrag>> = const { RefCell::new(None) };
@@ -237,6 +247,10 @@ fn probe_board(board: &Rc<Board>) {
                 lines.push(format!("card {k} {n} {:.0} {:.0} {:.0} {:.0} {title}", p.0, p.1, r.w, r.h));
             }
         }
+        // The backlog's box and where its drop gap is (`-`: none).
+        let a = &b.backlog.animator;
+        let p = point_in(a, &b.window, (0.0, 0.0));
+        lines.push(format!("backlog {:.0} {:.0} {} {} gap {}", p.0, p.1, a.width(), a.height(), a.drop_position().map_or("-".to_string(), |p| p.to_string())));
         let text = lines.join("\n");
         if *last.borrow() != text {
             for l in &lines {
@@ -272,7 +286,7 @@ fn cancel_drag_of(id: u64) {
 fn cancel_drag() {
     let Some(d) = DRAG.take() else { return };
     if let Some((board, k)) = d.over.as_ref().and_then(|(b, k)| Some((b.upgrade()?, *k))) {
-        board.columns[k].container.cancel_drop();
+        board.cancel_drop_on(k);
     }
     if let Some(board) = d.from.upgrade() {
         board.put_back(d.column, d.index, &d.object, d.widget, d.back.departure());
@@ -447,7 +461,9 @@ impl Board {
     // gap closes, no picture is left: the drag icon carries it) and a real drag and drop
     // starts. A column under the pointer makes room for a stand-in (`begin_drop`); on the
     // drop the stand-in (or, with a model, the item inserted there) stays and settles from
-    // where it was let go. Cancelled, the card goes back where it was.
+    // where it was let go. Over the backlog, the list's rows part around a stand-in row
+    // (`ListAnimator::begin_drop`); dropped there, the card goes into the backlog's store
+    // and flies into its row. Cancelled, the card goes back where it was.
 
     /// Card `item` of column `k` was dragged out at (x, y) (container coordinates).
     fn drag_out(self: &Rc<Self>, k: usize, item: &AnimatedContainerItem, x: f64, y: f64) {
@@ -476,7 +492,19 @@ impl Board {
         let back = DragReturn::new(&c.container, x, y, hotspot, (rect.w, rect.h));
         let id = DRAG_ID.get() + 1;
         DRAG_ID.set(id);
-        DRAG.set(Some(CurrentDrag { id, object: object.clone(), hotspot, back: back.clone(), from: Rc::downgrade(self), column: k, index, widget, over: None }));
+        DRAG.set(Some(CurrentDrag {
+            id,
+            object: object.clone(),
+            hotspot,
+            back: back.clone(),
+            from: Rc::downgrade(self),
+            column: k,
+            index,
+            widget,
+            over: None,
+            icon: image.clone(),
+            size: (rect.w, rect.h),
+        }));
         self.update_headings();
         if SCRIPTED.get() {
             // The tour plays the drop target itself.
@@ -558,29 +586,60 @@ impl Board {
         self.update_headings();
     }
 
-    /// The dragged card enters column `k` at (x, y) (container coordinates): a stand-in
-    /// makes room where it would land.
-    fn drop_enter(self: &Rc<Self>, k: usize, x: f64, y: f64) -> bool {
-        let Some((object, hotspot)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.object.clone(), d.hotspot))) else { return false };
-        let stand_in = self.build_card(&object);
-        if self.columns[k].container.begin_drop(&stand_in, x, y, hotspot).is_none() {
-            return false;
+    /// What a drop on column `k` (or the backlog) is in: the container, or the animator.
+    fn drop_widget(&self, k: usize) -> gtk::Widget {
+        if k == BACKLOG { self.backlog.animator.clone().upcast() } else { self.columns[k].container.clone().upcast() }
+    }
+
+    fn cancel_drop_on(&self, k: usize) {
+        if k == BACKLOG {
+            self.backlog.animator.cancel_drop();
+        } else {
+            self.columns[k].container.cancel_drop();
         }
+    }
+
+    /// The dragged card enters column `k` (or the backlog) at (x, y) (the container's or
+    /// the animator's coordinates): a stand-in makes room where it would land.
+    fn drop_enter(self: &Rc<Self>, k: usize, x: f64, y: f64) -> bool {
+        let Some((object, hotspot, icon, size)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.object.clone(), d.hotspot, d.icon.clone(), d.size))) else { return false };
+        if k == BACKLOG {
+            // A row for the stand-in (kept empty while it holds the gap): one the backlog's
+            // factory binds, as tall as the card's would be.
+            let a = &self.backlog.animator;
+            let stand_in = gtk::StringObject::new(&card_text(&object).0);
+            if !a.begin_drop(&stand_in, x, y, hotspot) {
+                return false;
+            }
+            // The pointer holds the card's picture, not a row: the gap opens where its
+            // middle is, and a drop flies from it.
+            a.set_drop_icon(&icon, size.0, size.1);
+        } else {
+            let stand_in = self.build_card(&object);
+            if self.columns[k].container.begin_drop(&stand_in, x, y, hotspot).is_none() {
+                return false;
+            }
+        }
+        let widget = self.drop_widget(k);
         DRAG.with_borrow_mut(|d| {
             if let Some(d) = d.as_mut() {
                 d.over = Some((Rc::downgrade(self), k));
-                d.back.moved(&self.columns[k].container, x, y);
+                d.back.moved(&widget, x, y);
             }
         });
         true
     }
 
     fn drop_motion(&self, k: usize, x: f64, y: f64) {
-        let c = &self.columns[k].container;
-        c.drop_motion(x, y);
+        if k == BACKLOG {
+            self.backlog.animator.drop_motion(x, y);
+        } else {
+            self.columns[k].container.drop_motion(x, y);
+        }
+        let widget = self.drop_widget(k);
         DRAG.with_borrow(|d| {
             if let Some(d) = d.as_ref() {
-                d.back.moved(c, x, y);
+                d.back.moved(&widget, x, y);
             }
         });
     }
@@ -596,8 +655,26 @@ impl Board {
                     d.over = None;
                 }
             });
-            self.columns[k].container.cancel_drop();
+            self.cancel_drop_on(k);
         }
+    }
+
+    /// Dropped on the backlog: the card goes into the backlog's store where the gap is,
+    /// and flies from where it was let go into its row. Whether it was taken.
+    fn drop_on_backlog(self: &Rc<Self>) -> bool {
+        let a = &self.backlog.animator;
+        if !self.is_over(BACKLOG) {
+            a.cancel_drop();
+            return false;
+        }
+        let Some(d) = DRAG.take() else { return false };
+        let taken = a.finish_drop_with(|position| self.backlog.store.insert(position, &d.object)).is_some();
+        probe(|| format!("drop backlog taken {taken}"));
+        self.update_headings();
+        if !taken && let Some(board) = d.from.upgrade() {
+            board.put_back(d.column, d.index, &d.object, d.widget, d.back.departure());
+        }
+        taken
     }
 
     /// Dropped on column `k`: the stand-in stays (with a model, the item goes into the
@@ -745,6 +822,39 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
         });
         c.scrolled.add_controller(drop);
     }
+    // Drops on the backlog: its rows part where the card would land.
+    let drop = gtk::DropTarget::new(CardDrag::static_type(), gdk::DragAction::MOVE);
+    let me = Rc::downgrade(&board);
+    drop.connect_enter(move |_, x, y| match me.upgrade() {
+        Some(me) => {
+            probe(|| "drop-enter backlog".into());
+            if me.drop_enter(BACKLOG, x, y) { gdk::DragAction::MOVE } else { gdk::DragAction::empty() }
+        }
+        None => gdk::DragAction::empty(),
+    });
+    let me = Rc::downgrade(&board);
+    drop.connect_motion(move |_, x, y| {
+        let Some(me) = me.upgrade().filter(|me| me.is_over(BACKLOG)) else { return gdk::DragAction::empty() };
+        me.drop_motion(BACKLOG, x, y);
+        gdk::DragAction::MOVE
+    });
+    let me = Rc::downgrade(&board);
+    drop.connect_leave(move |_| {
+        probe(|| "drop-leave backlog".into());
+        if let Some(me) = me.upgrade() {
+            me.drop_leave(BACKLOG);
+        }
+    });
+    let me = Rc::downgrade(&board);
+    drop.connect_drop(move |_, value, _, _| {
+        let Ok(CardDrag(object)) = value.get::<CardDrag>() else { return false };
+        probe(|| format!("drop-target drop backlog card {:?}", card_text(&object).0));
+        if DRAG.with_borrow(|d| d.as_ref().is_none_or(|d| d.object != object)) {
+            return false;
+        }
+        me.upgrade().is_some_and(|me| me.drop_on_backlog())
+    });
+    board.backlog.animator.add_controller(drop);
     for _ in 0..cards {
         board.add_card(0);
     }
@@ -922,6 +1032,59 @@ fn far(a: Rect, b: Rect) -> f64 {
 /// the animator draws it in flight). True if it has no row.
 fn backlog_row_in_place(board: &Board, item: &glib::Object) -> bool {
     board.backlog.animator.row_widget(item).and_then(|w| w.compute_point(&board.backlog.list, &graphene::Point::new(0.0, 0.0))).is_none_or(|p| p.x() > -1000.0)
+}
+
+/// Where the pointer goes (the backlog animator's coordinates) for the card it drags to
+/// have its middle at `fy` down backlog item `n`'s row (as its row is laid out now).
+fn over_backlog_row(board: &Board, n: u32, fy: f64) -> Option<(f64, f64)> {
+    let (hotspot, size) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.hotspot, d.size)))?;
+    let item = board.backlog.store.item(n)?;
+    let (_, r) = board.backlog.animator.row_rects(&item)?;
+    let middle = point_in(&board.backlog.list, &board.backlog.animator, (r.x + r.w / 2.0, r.y + r.h * fy));
+    Some((middle.0 + hotspot.0 - size.0 / 2.0, middle.1 + hotspot.1 - size.1 / 2.0))
+}
+
+/// Watch every frame of the backlog's gap moving (opening, following, closing) until
+/// `done` holds and the list is still: the stand-in's row stays empty, the rows glide
+/// (none moves further than a glide does in a frame), and nothing flies (unless
+/// `flights` are fine: a cancelled card flying back to its column).
+fn watch_gap(board: &Rc<Board>, tour: &Tour, what: &str, flights: bool, done: impl Fn(&Board) -> bool + 'static) {
+    let full = gtk_smth::motion::level(&gtk::Label::new(None)) == gtk_smth::motion::MotionLevel::Full;
+    let last: RefCell<Vec<Option<Rect>>> = RefCell::default();
+    let (moved, largest) = (Cell::new(false), Cell::new(0.0f64));
+    every_frame(board, tour, what, move |b, n| {
+        let a = &b.backlog.animator;
+        for s in a.drop_stand_ins() {
+            if a.row_widget(&s).is_some_and(|w| w.opacity() > 0.01 || w.can_target()) {
+                return Frame::Wrong(format!("frame {n}: the stand-in's row shows"));
+            }
+        }
+        if !flights && b.layer.n_flights() > 0 {
+            return Frame::Wrong(format!("frame {n}: something flies"));
+        }
+        // The rows at the top of the backlog (it is scrolled to the top): drawn where?
+        let now: Vec<Option<Rect>> = (0..12).map(|k| b.backlog.store.item(k).and_then(|i| a.row_rects(&i)).map(|(r, _)| r)).collect();
+        for (k, (l, r)) in last.borrow().iter().zip(&now).enumerate() {
+            if let (Some(l), Some(r)) = (l, r) {
+                let step = (l.y - r.y).abs().max((l.x - r.x).abs());
+                largest.set(largest.get().max(step));
+                if step > 0.5 {
+                    moved.set(true);
+                }
+                if full && step > r.h * 0.6 {
+                    return Frame::Wrong(format!("frame {n}: backlog row {k} jumped {step:.0} px"));
+                }
+            }
+        }
+        last.replace(now);
+        if done(b) && !a.is_animating() {
+            if full && !moved.get() {
+                return Frame::Wrong("no row moved".into());
+            }
+            return Frame::Done;
+        }
+        Frame::Going
+    });
 }
 
 /// A check on a board.
@@ -1559,9 +1722,175 @@ fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBu
     shot(15800, "13-far-down.png");
     check(15800, "far down the backlog: gone, the board calm", Box::new(|b| calm(b) && b.backlog.store.n_items() > 39));
 
-    report(16800, "end");
-    let (a, r, w, t) = (app.clone(), recorder.clone(), board.window.clone(), tour.clone());
+    // A card dragged from Doing over the backlog: the list's rows part where it would
+    // land (a stand-in row, kept empty), the gap glides with the pointer and closes when
+    // it leaves or the drag is cancelled; dropped, the card flies from the pointer into
+    // the gap, drawn once in every frame, while the rows around stay put.
+    let drag_to_backlog = |ms: u64| {
+        let (b, d) = (board.clone(), dragged.clone());
+        tour.at(ms, move || {
+            if let Some(a) = b.backlog.list.vadjustment() {
+                a.set_value(0.0);
+            }
+            let c = &b.columns[1].container;
+            let Some(card) = c.layout_children().first().cloned() else { return };
+            c.script_drag_begin(middle(c, &card).unwrap_or_default());
+            *d.borrow_mut() = Some(card);
+        });
+        let (b, d) = (board.clone(), dragged.clone());
+        path(
+            &tour,
+            ms,
+            14,
+            move || {
+                let from = &b.columns[1].container;
+                let start = middle(from, &d.borrow().clone()?)?;
+                // Over the backlog's third row.
+                let item = b.backlog.store.item(2)?;
+                let (_, r) = b.backlog.animator.row_rects(&item)?;
+                Some((start, point_in(&b.backlog.list, from, (r.x + r.w / 2.0, r.y + r.h / 2.0))))
+            },
+            {
+                let b = board.clone();
+                move |p| b.columns[1].container.script_drag_to(p)
+            },
+        );
+        check(ms + 400, "dragged out of Doing towards the backlog", Box::new(|_| DRAG.with_borrow(|d| d.is_some())));
+    };
+    // Where the pointer entered the backlog (the animator's coordinates).
+    let entered: Rc<Cell<(f64, f64)>> = Rc::default();
+    let enter_backlog = |ms: u64, what: &'static str| {
+        let (b, t, e) = (board.clone(), tour.clone(), entered.clone());
+        tour.at(ms, move || {
+            let Some(p) = over_backlog_row(&b, 2, 0.25) else { return t.report("a backlog row to hover", false) };
+            e.set(p);
+            if !b.drop_enter(BACKLOG, p.0, p.1) {
+                return t.report("over the backlog: the drop is taken", false);
+            }
+            watch_gap(&b, &t, what, false, |b| b.backlog.animator.drop_position() == Some(2));
+        });
+        check(ms + 10, "the gap is open where the card's middle is", Box::new(|b| b.backlog.animator.drop_position() == Some(2) && calm(b)));
+    };
+    drag_to_backlog(16000);
+    let before: Rc<RefCell<Vec<u32>>> = Rc::default();
+    let n = before.clone();
+    let b = board.clone();
+    tour.at(16000, move || *n.borrow_mut() = vec![b.backlog.store.n_items(), counts(&b)[1] as u32]);
+    enter_backlog(16500, "over the backlog: its rows part for the card, in every frame");
+    shot(16520, "14-backlog-gap.png");
+    // The pointer moves three rows down: the gap follows.
+    let b = board.clone();
+    let t = tour.clone();
+    path(
+        &tour,
+        16600,
+        8,
+        move || {
+            let start = over_backlog_row(&b, 2, 0.25)?;
+            // Item 5's row, as the list lays it out now (below the gap).
+            let end = over_backlog_row(&b, 5, 0.25)?;
+            Some((start, end))
+        },
+        {
+            let b = board.clone();
+            move |p| b.drop_motion(BACKLOG, p.0, p.1)
+        },
+    );
+    let b = board.clone();
+    tour.at(16610, move || watch_gap(&b, &t, "the gap follows the pointer, in every frame", false, |b| b.backlog.animator.drop_position() == Some(5)));
+    check(16900, "the gap is at the pointer", Box::new(|b| b.backlog.animator.drop_position() == Some(5) && calm(b)));
+    // The pointer leaves the backlog: the gap closes; the drag goes on.
+    let (b, t) = (board.clone(), tour.clone());
     tour.at(17000, move || {
+        b.drop_leave(BACKLOG);
+        watch_gap(&b, &t, "left the backlog: the gap closes, in every frame", false, |b| b.backlog.animator.drop_position().is_none());
+    });
+    check(17010, "closed, the drag goes on", Box::new(|b| b.backlog.animator.drop_position().is_none() && calm(b) && DRAG.with_borrow(|d| d.is_some())));
+    // Back over it, and cancelled (Escape): the gap closes while the card flies back.
+    enter_backlog(17200, "back over the backlog: the gap opens again");
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(17400, move || {
+        cancel_drag();
+        watch_gap(&b, &t, "cancelled: the gap closes, in every frame", true, |b| b.backlog.animator.drop_position().is_none());
+    });
+    let n = before.clone();
+    check(17410, "cancelled: the backlog as it was, the card back in Doing", Box::new(move |b| {
+        let n = n.borrow();
+        n.len() == 2 && b.backlog.store.n_items() == n[0] && counts(b)[1] as u32 == n[1] && calm(b) && DRAG.with_borrow(|d| d.is_none())
+    }));
+    // Dropped: it flies from the pointer (the card's picture under it, at the card's
+    // size) into the gap, drawn once in every frame, while the rows around stay put.
+    drag_to_backlog(18000);
+    enter_backlog(18500, "over the backlog again: the rows part");
+    let (b, t, e) = (board.clone(), tour.clone(), entered.clone());
+    tour.at(18600, move || {
+        let a = &b.backlog.animator;
+        let Some((object, hotspot, size)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.object.clone(), d.hotspot, d.size))) else { return t.report("a drag to drop", false) };
+        let Some(gap) = a.drop_stand_ins().first().and_then(|s| a.row_rects(s)).map(|(_, r)| rect_in_window(&b, &b.backlog.list, r)) else { return t.report("a gap", false) };
+        // Where the pointer is: where the tour entered the backlog.
+        let pointer = point_in(&b.backlog.animator, &b.window, e.get());
+        let held = Rect::new(pointer.0 - hotspot.0, pointer.1 - hotspot.1, size.0, size.1);
+        let after = b.backlog.store.item(2);
+        if !b.drop_on_backlog() {
+            return t.report("dropped on the backlog: taken", false);
+        }
+        t.report("dropped on the backlog: taken, where the gap was", b.backlog.store.find(&object) == Some(2));
+        let full = full();
+        let item = object;
+        let (last, step, after_at) = (Cell::new(None::<Rect>), Cell::new(0.0), Cell::new(None::<Rect>));
+        every_frame(&b, &t, "dropped: it flies from the pointer into the gap, drawn once in every frame", move |b, n| {
+            let a = &b.backlog.animator;
+            if !full {
+                let ok = a.n_arrivals() == 0 && backlog_row_in_place(b, &item);
+                return if ok { Frame::Done } else { Frame::Going };
+            }
+            // The row after it stays where it is (the gap was there already).
+            let now = after.as_ref().and_then(|i| a.row_rects(i)).map(|(r, _)| r);
+            match (after_at.get(), now) {
+                (None, now) => after_at.set(now),
+                (Some(was), Some(now)) if far(was, now) > 1.0 => return Frame::Wrong(format!("frame {n}: the row after it moved {was:?} → {now:?}")),
+                _ => {}
+            }
+            match a.arrival_rect(&item) {
+                Some((r, to_row)) => {
+                    let r = rect_in_window(b, &b.backlog.list, r);
+                    if b.layer.n_flights() != 1 {
+                        return Frame::Wrong(format!("frame {n}: {} flights", b.layer.n_flights()));
+                    }
+                    if to_row && backlog_row_in_place(b, &item) {
+                        return Frame::Wrong(format!("frame {n}: the row is drawn at its place too"));
+                    }
+                    if n == 1 && (far(r, held) > 3.0 || (r.w - held.w).abs() > 3.0 || (r.h - held.h).abs() > 3.0) {
+                        return Frame::Wrong(format!("starts at {r:?}, the card was held at {held:?}"));
+                    }
+                    if let Some(l) = last.get() {
+                        step.set(far(l, r) + (l.w - r.w).abs() + (l.h - r.h).abs());
+                    }
+                    last.set(Some(r));
+                    Frame::Going
+                }
+                None if n == 1 => Frame::Wrong("not flying in the first frame".into()),
+                None => {
+                    let row = a.row_rects(&item).map(|(r, _)| rect_in_window(b, &b.backlog.list, r));
+                    let lands = |l: Rect, row: Rect| far(l, row) + (l.w - row.w).abs() + (l.h - row.h).abs() <= step.get() * 1.2 + 2.0;
+                    match (last.get(), row) {
+                        (Some(l), Some(row)) if lands(l, row) && far(row, gap) < 1.0 && b.layer.n_flights() == 0 && backlog_row_in_place(b, &item) => Frame::Done,
+                        (l, row) => Frame::Wrong(format!("landed at {l:?}, the row is at {row:?}, the gap was at {gap:?}, {} flights", b.layer.n_flights())),
+                    }
+                }
+            }
+        });
+    });
+    shot(18680, "15-dropped-on-the-backlog.png");
+    let n = before.clone();
+    check(18700, "dropped on the backlog: one more row, Doing one less, all calm", Box::new(move |b| {
+        let n = n.borrow();
+        n.len() == 2 && b.backlog.store.n_items() == n[0] + 1 && counts(b)[1] as u32 + 1 == n[1] && calm(b) && DRAG.with_borrow(|d| d.is_none()) && b.backlog.animator.drop_position().is_none()
+    }));
+
+    report(19800, "end");
+    let (a, r, w, t) = (app.clone(), recorder.clone(), board.window.clone(), tour.clone());
+    tour.at(20000, move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }
