@@ -1078,11 +1078,13 @@ fn flown(end: &mut End, frozen: &mut Option<Content>, pictures: &mut Pictures, l
 ///
 /// When the view turns a transition around (a pop in the middle of a push), libadwaita
 /// finishes the running animation at once and starts the new one from its end: the page
-/// jumps. The elements don't: when the view's visible page changes and the progress
-/// isn't where the element was heading, the element goes on from where it was drawn,
-/// with its speed (the flight's carry), and meets the page's progress again within the
-/// transition. A swipe that is let go changes the visible page too, but the page carries
-/// on from under the fingers, and so does the element.
+/// jumps (about one and a half steps on, then back). The elements don't: when the view's
+/// visible page changes, every element goes on from where it was drawn, with its speed
+/// (the flight's carry), and meets the page's progress again within the transition. A
+/// swipe let go past its point changes the visible page too (to the one it heads for,
+/// for the first time), but the page carries on from under the fingers, standing still
+/// or speeding up as libadwaita's spring takes over, and the elements stay with it. (By
+/// how far it moves, that frame can't be told from a turn: which page it shows can.)
 ///
 /// **A container transform that is the whole upper page** takes the place of the slide:
 /// where the view draws the upper page (nothing but its background while its content
@@ -1122,6 +1124,9 @@ struct NavRun {
     generation: Option<u64>,
     /// The view's visible page as last seen.
     visible: Option<gtk::Widget>,
+    /// The page it is heading for has been the visible page. (A push or a pop shows it
+    /// from the start; a swipe shows it when it is let go far enough or fast enough.)
+    reached: bool,
     /// Frames it has been followed for.
     frames: u32,
     /// Keys on the page it leaves only, that the layer has asked about.
@@ -1918,7 +1923,8 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
         shared.transitions.push(transition.clone());
         shared.events.push(Event::Started(transition.clone()));
         shared.clock.started();
-        run = Some(NavRun { view: view.clone(), lower, upper, to_upper, transition, since: now, seen_offset: false, own: false, generation: None, visible: visible.clone(), frames: 0, asked: Default::default() });
+        let reached = visible.as_ref() == Some(if to_upper { &upper } else { &lower });
+        run = Some(NavRun { view: view.clone(), lower, upper, to_upper, transition, since: now, seen_offset: false, own: false, generation: None, visible: visible.clone(), reached, frames: 0, asked: Default::default() });
     }
     let mut run = run.expect("a run");
     // (A page that hasn't been seen anywhere but in its place says nothing yet: a push
@@ -1932,23 +1938,23 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
         1.0 - shown
     };
     if run.visible != visible {
+        // A swipe let go past its point shows the page it was heading for, for the first
+        // time: the page carries on from under the fingers, and the elements with it.
+        // Any other change of the visible page is the view turning around (a pop in the
+        // middle of a push, or a push again): its page jumps (see `Nav`), and every
+        // element goes on from where it was, with its speed, instead.
+        let target = if run.to_upper { &run.upper } else { &run.lower };
+        let let_go = visible.as_ref() == Some(target) && !run.reached;
+        run.reached |= visible.as_ref() == Some(target);
         run.visible = visible;
-        // The view turned around: its page may have jumped (see `Nav`). An element
-        // that isn't where the page's progress would put it now goes on from where it
-        // was, with its speed.
-        for flight in shared.flights.iter_mut().filter(|f| f.transition == run.transition && f.stage == Stage::Flying) {
+        for flight in shared.flights.iter_mut().filter(|f| !let_go && f.transition == run.transition && f.stage == Stage::Flying) {
             let (Some((drawn, _)), Some(_), Some(at)) = (flight.drawn, flight.target.as_ref(), flight.unpaced[0]) else { continue };
             // (On the view's time, as the page moves: see `Flight::frame_gap`.)
             let velocity = flight.velocity();
             let dt = (shared.clock.unpaced_now() - at).max(0.0);
-            let step = Rect::new(velocity[0] * dt, velocity[1] * dt, velocity[2] * dt, velocity[3] * dt);
-            let expected = plus(drawn, step);
-            let jump = minus(flight.base(progress), expected);
-            let largest = |r: Rect| r.x.abs().max(r.y.abs()).max(r.w.abs()).max(r.h.abs());
-            if largest(jump) > 6.0 + 0.5 * largest(step) {
-                let mix_velocity = flight.mix_velocity();
-                flight.adopt = Some(Adopt { rect: expected, velocity, mix: flight.mix_now() + mix_velocity * dt, mix_velocity });
-            }
+            let expected = plus(drawn, Rect::new(velocity[0] * dt, velocity[1] * dt, velocity[2] * dt, velocity[3] * dt));
+            let mix_velocity = flight.mix_velocity();
+            flight.adopt = Some(Adopt { rect: expected, velocity, mix: flight.mix_now() + mix_velocity * dt, mix_velocity });
         }
     }
     if offset != 0.0 {

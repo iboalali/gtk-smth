@@ -10,9 +10,11 @@
 #
 # It starts the gallery with SMTH_GALLERY_PROBE=1 (maximized; it opens a photo and says
 # when it is ready), swipes half way and back and lets go (the page and the photo run
-# back: a cancel), then swipes all the way (the photo lands in its tile). The gallery
-# checks every frame of both and prints `check swipe: ...` lines; this script checks how
-# each ended. Exit status 1 if anything failed. With SMTH_RTL=1 in the environment the
+# back: a cancel), then swipes all the way (the photo lands in its tile); then, in a
+# second gallery, swipes a little past half way and lets go (the page goes on by itself
+# and pops: the frame it is let go in the page stands still, which is no turn). The
+# gallery checks every frame of each and prints `check swipe: ...` lines; this script
+# checks how each ended. Exit status 1 if anything failed. With SMTH_RTL=1 in the environment the
 # swipe goes the other way.
 import os, subprocess, sys, threading, time
 import gi
@@ -30,15 +32,19 @@ if not session or os.environ.get('WAYLAND_DISPLAY') != session:
 binary = sys.argv[1]
 rtl = bool(os.environ.get('SMTH_RTL'))
 env = dict(os.environ, SMTH_GALLERY_PROBE='1')
-proc = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
 lines, cond = [], threading.Condition()
-def reader():
-    for line in proc.stdout:
-        print(line, end='', flush=True)
-        with cond:
-            lines.append(line.strip())
-            cond.notify_all()
-threading.Thread(target=reader, daemon=True).start()
+def start():
+    """Start a gallery; its lines go on after the last one's."""
+    proc = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+    def reader():
+        for line in proc.stdout:
+            print(line, end='', flush=True)
+            with cond:
+                lines.append(line.strip())
+                cond.notify_all()
+    threading.Thread(target=reader, daemon=True).start()
+    return proc
+proc = start()
 
 def wait_for(prefix, start, timeout=20):
     """The first line from `start` on that begins with `prefix` (None on a timeout)."""
@@ -75,12 +81,15 @@ def expect(what, ok):
     if not ok:
         failed.append(what)
 
-expect('the gallery opened a photo', wait_for('probe: ready', 0, 30) is not None)
-# Into the window: to the corner first (the pointer starts anywhere), then in.
-rel(-5000, -5000); time.sleep(0.2)
-for _ in range(10):
-    rel(64, 40); time.sleep(0.02)
-time.sleep(0.3)
+def into_the_window(mark):
+    expect('the gallery opened a photo', wait_for('probe: ready', mark, 30) is not None)
+    # Into the window: to the corner first (the pointer starts anywhere), then in.
+    rel(-5000, -5000); time.sleep(0.2)
+    for _ in range(10):
+        rel(64, 40); time.sleep(0.02)
+    time.sleep(0.3)
+
+into_the_window(0)
 
 # Half way, back again, and let go: a cancel.
 mark = len(lines)
@@ -110,9 +119,27 @@ expect('swiped all the way: on the grid, the transition at its targets',
        done is not None and 'committed=true' in done and 'on_detail=false' in done)
 time.sleep(0.5)
 proc.kill()
+proc.wait()
+
+# A little past half way and let go: the page goes on by itself and pops, and the photo
+# stays with it (the page stands still in the frame it is let go in, and the visible
+# page changes: that is no turn, and the photo doesn't go its own way).
+mark = len(lines)
+proc = start()
+into_the_window(mark)
+mark = len(lines)
+print('driver: swipe past half way and let go', flush=True)
+for _ in range(20):
+    axis(back, FINGER); time.sleep(0.016)
+axis(0.0, FINGER | FINISH)
+done = wait_for('probe: finished', mark)
+expect('let go past half way: on the grid, the transition at its targets',
+       done is not None and 'committed=true' in done and 'on_detail=false' in done)
+time.sleep(0.5)
+proc.kill()
 with cond:
     checks = [l for l in lines if l.startswith('check ')]
 bad = [l for l in checks if not l.endswith(': ok')]
-expect(f'the gallery\'s own checks ({len(checks)})', len(checks) >= 8 and not bad)
+expect(f'the gallery\'s own checks ({len(checks)})', len(checks) >= 12 and not bad)
 print(f'driver: {"FAILED: " + "; ".join(failed) if failed else "all ok"}', flush=True)
 sys.exit(1 if failed else 0)

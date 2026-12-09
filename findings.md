@@ -2054,6 +2054,40 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     `list_animator.rs`, `tab_strip.rs` and `relm4_tabs.rs`) weren't all changed;
     `demos/testing.md` now says how new frame checks and waits are written.
 
+## Done: closed from the to-do list on 2026-12-09
+
+- `interrupted_once_and_twice` (`demos/tests/shared_nav_lists.rs`) didn't see the turn
+  guard switched off: its limit was a quarter of the view's height a step (121 px),
+  and the jump at a turn is 50–80 px. It now compares the steps at each turn (the two
+  frames after it) with the three steps just before, per refresh interval at the
+  frame's own time (`Scene::steps_at_turn`): no more than 1.2 times as large. With
+  the guard on the step after a turn is the step before it (the element goes on at
+  its speed: 0.73–1.00 of it in 60 runs, half with every core busy); with it off,
+  1.45–2.3 times: it fails 10 in 10 idle and 10 in 10 under load. It also checks the
+  element is no faster from the turn on than before it.
+- That check found **a library bug** in the guard: with it on the test failed 3–5 in
+  15 runs (Bounds mode, first of two turns, 1.3–1.4 times the step before). The guard
+  told a turn from a swipe let go by how far the page moved in that frame (more than
+  6 px and half a step past where its speed would take it). libadwaita's page goes
+  about 1.7 steps on at a turn, and the same value at every run (a pop at 0.75 of a
+  push: the page at 0.898 in the next frame): 20–25 px past the element's speed
+  against a limit of 19–20, caught by a hair, missed now and then. The other way
+  round, after a swipe let go the page stands still for a frame (one step behind the
+  speed: 9 px against a limit of 10.5) or speeds up as the spring takes over (1.5
+  steps on), and let go at 0.53 the guard took it for a turn: the photo went its own
+  way, off the straight path by up to 5 px (the gallery's own check, 1 in 3 runs). No
+  limit on the distance separates the two. Which page is visible does: the view shows
+  the page a run heads for from its start for a push or pop, and a swipe shows it only
+  when let go past its point. The first time it becomes visible in a swipe is a let go
+  (the elements stay with the page); any other change of the visible page is a turn,
+  and every flying element goes on from where it was drawn with its speed
+  (`NavRun::reached`). `interrupted_once_and_twice` now 30 in 30 idle and 30 in 30
+  under load; `demos/scripts/drive-gallery.py` lets go a swipe a little past half way
+  in a second gallery (the page goes on and pops), all ok in 8 runs and right to left
+  (with the old guard it failed 1 in 3 at that point). The other navigation tests,
+  the tours with turns (gallery, mail, springs, long-list, columns, the dialog,
+  declarative) and every `drive-*.py` script pass.
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`

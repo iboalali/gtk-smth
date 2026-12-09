@@ -70,6 +70,15 @@ bumps the patch version.
   still all out at the edge (the first frame of a push, here after a turn), the layer
   stopped taking the place of the slide, and the view's shade came back for that frame
   at the opacity it had when it was left out.
+- Following a navigation view: a turn (a pop in the middle of a push, or a push again)
+  was told from a swipe let go by how far libadwaita's page moved in that frame, and
+  the two overlap: at a turn the page goes about one and a half steps on, and after a
+  swipe let go it stands still or speeds up as much. So the element now and then jumped
+  with the page at a turn (one run in five of a test), or left the page for its own way
+  after a swipe let go just past half way (the photo off the straight path by up to
+  5 px). Which page the view shows tells them apart: a swipe let go shows the page it
+  heads for for the first time, any other change is a turn, and every element then
+  goes on from where it was drawn with its speed.
 
 ## 0.4.0 — 2026-12-08
 

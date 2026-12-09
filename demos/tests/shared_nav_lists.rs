@@ -88,6 +88,10 @@ fn close(a: Rect, b: Rect, by: f64) -> bool {
 /// The headless shell's refresh interval (µs; 60 Hz).
 const REFRESH: f64 = 16_667.0;
 
+/// How much larger than the steps just before it a step at a turn may be (see
+/// [`Scene::steps_at_turn`]).
+const TURN: f64 = 1.2;
+
 /// A flight's box and the frame time it was drawn at (µs; [`Scene::stamped`]).
 #[derive(Clone, Copy, Debug)]
 struct Stamped(Rect, i64);
@@ -418,6 +422,18 @@ impl Scene {
         boxes.windows(2).map(|w| apart(w[0].0, w[1].0) / ((w[1].1 - w[0].1) as f64 / REFRESH).max(1.0)).fold(0.0, f64::max)
     }
 
+    /// The steps at a turn against the steps before it: the largest step of the two
+    /// frames after the turn and of the three before (per refresh interval, as
+    /// [`Scene::largest_step`]). `at` is how many frames were drawn before the turn.
+    /// An element that goes on from where it was at its speed steps no further at the
+    /// turn than it did just before; one that follows the page jumps with it (the
+    /// view finishes its running animation at once: about one and a half times the
+    /// step before, often more).
+    fn steps_at_turn(boxes: &[Stamped], at: usize) -> (f64, f64) {
+        assert!(at >= 2 && at < boxes.len(), "frames before and after the turn ({at} of {})", boxes.len());
+        (Scene::largest_step(&boxes[at - 1..(at + 2).min(boxes.len())]), Scene::largest_step(&boxes[at.saturating_sub(4)..at]))
+    }
+
     /// The item of the row the keyboard focus is in.
     fn focused(&self) -> Option<String> {
         let focus = gtk::prelude::GtkWindowExt::focus(&self.window)?;
@@ -651,19 +667,20 @@ fn interrupted_once_and_twice() {
         let item = s.item(5);
         let row_rect = s.row_rect(&item);
         s.open(&item);
-        let turned = Cell::new(false);
+        let turned = Cell::new(None);
         let mut boxes = Vec::new();
         s.each_frame(|f, shown| {
             boxes.push(s.stamped(f.unwrap_or_else(|| panic!("{mode:?}: it flies all the way")).rect));
-            if !turned.get() && shown > 0.4 {
+            if turned.get().is_none() && shown > 0.4 {
                 s.view.pop();
-                turned.set(true);
+                turned.set(Some(boxes.len()));
             }
         });
-        assert!(turned.get());
+        let at = turned.get().expect("turned");
         let range = apart(row_rect, s.hero_rect);
-        let pace = 0.25 * s.view.height() as f64;
-        assert!(Scene::largest_step(&boxes) < pace, "{mode:?}: no jump at the turn: {boxes:?}");
+        let (turn, before) = Scene::steps_at_turn(&boxes, at);
+        assert!(turn <= TURN * before + 1.0, "{mode:?}: no jump at the turn (frame {at}): steps up to {before:.1} before, {turn:.1} at it: {boxes:?}");
+        assert!(Scene::largest_step(&boxes[at - 1..]) <= Scene::largest_step(&boxes[..at]) + 1.0, "{mode:?}: no faster from the turn on: {boxes:?}");
         assert!(apart(boxes.last().unwrap().0, row_rect) < 0.15 * range, "{mode:?}: back in the row: {boxes:?}");
         assert!(boxes.iter().all(|b| b.0.h < s.hero_rect.h - 5.0), "{mode:?}: it never got to the page");
         s.settled();
@@ -701,7 +718,11 @@ fn interrupted_once_and_twice() {
         }
         assert_eq!(at.len(), 2, "{mode:?}: both turns were in time");
         let range = apart(row_rect, s.hero_rect);
-        assert!(Scene::largest_step(&boxes) < pace, "{mode:?}: no jump at either turn ({at:?}): {boxes:?}");
+        for (n, &at) in at.iter().enumerate() {
+            let (turn, before) = Scene::steps_at_turn(&boxes, at);
+            assert!(turn <= TURN * before + 1.0, "{mode:?}: no jump at turn {} (frame {at}): steps up to {before:.1} before, {turn:.1} at it: {boxes:?}", n + 1);
+        }
+        assert!(Scene::largest_step(&boxes[at[0] - 1..]) <= Scene::largest_step(&boxes[..at[0]]) + 1.0, "{mode:?}: no faster from the first turn on: {boxes:?}");
         assert!(apart(boxes.last().unwrap().0, s.hero_rect) < 0.15 * range, "{mode:?}: it ends on the page: {:?}", boxes.last());
         s.settled();
         assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("row"));

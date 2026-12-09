@@ -124,10 +124,12 @@ demos/scripts/headless.sh env SMTH_DIALOG=sheet demos/scripts/drive-dialog.py ta
 [scripts/drive-gallery.py](scripts/drive-gallery.py) swipes the gallery's detail page
 back the same way (a touchpad scroll with a finger source, which libadwaita's navigation
 view takes for its swipe gesture): half way and back and let go (the page and the shared
-elements run back), then all the way (the photo lands in its tile). The gallery checks
-every frame of both (the photo's progress is the page's, it is on the straight line
-between its two places, it is drawn exactly once); the script checks how each ended and
-exits with 1 if anything failed. `SMTH_RTL=1` swipes the other way:
+elements run back), then all the way (the photo lands in its tile), then, in a second
+gallery, a little past half way and lets go (the page goes on by itself and pops; the
+visible page changes then, which is no turn). The gallery checks every frame of each
+(the photo's progress is the page's, it is on the straight line between its two places,
+it is drawn exactly once); the script checks how each ended and exits with 1 if anything
+failed. `SMTH_RTL=1` swipes the other way:
 
 ```bash
 demos/scripts/headless.sh demos/scripts/drive-gallery.py target/release/gallery
@@ -191,7 +193,11 @@ frame clock's time (`frame_time`), not per frame: after a frame that came late (
 machine, a slow first frame) an animation on frame time is as much further on as the
 time that went by, which is no jump, while a step in a frame that came on time counts in
 full. Waits for a change to be laid out or drawn count frames (`frames(widget, n)`),
-not a fixed time, which can go by without a frame on a busy machine.
+not a fixed time, which can go by without a frame on a busy machine. A check against a
+jump compares a step with the steps just before it (as at a turn in
+`shared_nav_lists`' `Scene::steps_at_turn`) rather than with a fixed share of the
+widget's size, which a jump can stay under: make sure it fails with the code that
+prevents the jump switched off.
 
 - **Unit tests**: the layouts, springs, motion, keyboard targets and rubber band; the
   default navigation, transforms (matrix round trip, pivots, mirroring), the `GtkFlowBox`
