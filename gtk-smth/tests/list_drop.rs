@@ -8,7 +8,8 @@
 //! grid view (the near half of a cell), a sorted model (the gap where the sorter puts the
 //! item), a filter that refuses it, sections (the section it joins, its own header), the
 //! selection and positions of the app's model (the stand-in isn't in them), several items
-//! at once, a stand-in that is in the model (refused), reduced motion and animations off.
+//! at once, a stand-in that is in the model (refused), reduced motion and animations off,
+//! and the rows' position in the set and set size for screen readers (as a stock list's).
 //! Needs a display (skipped without one) and fails on any GTK warning or critical. Own
 //! `main` (`harness = false`).
 
@@ -710,6 +711,88 @@ fn reduced_motion_and_off() {
     s.window.destroy();
 }
 
+/// The `posinset` / `setsize` relation `relation` GTK holds for `row` (probed: GTK's test
+/// API only compares), if it is one of `0..=max`.
+fn relation(row: &gtk::Widget, relation: gtk::AccessibleRelation, max: i32) -> Option<i32> {
+    use glib::translate::{IntoGlib, ToGlibPtr};
+    let accessible = row.upcast_ref::<gtk::Accessible>();
+    (0..=max).find(|&v| unsafe {
+        let message = gtk::ffi::gtk_test_accessible_check_relation(accessible.to_glib_none().0, relation.into_glib(), v as std::ffi::c_int);
+        let same = message.is_null();
+        glib::ffi::g_free(message as glib::ffi::gpointer);
+        same
+    })
+}
+
+/// Each row's label and what screen readers are told of its place: position in the set
+/// and set size, in the order the list view has them.
+fn positions(list: &gtk::Widget) -> Vec<(String, Option<i32>, Option<i32>)> {
+    let mut out = Vec::new();
+    let mut row = list.first_child();
+    while let Some(r) = row {
+        if let Some(label) = r.first_child().and_downcast::<gtk::Label>()
+            && r.is_child_visible()
+            && r.opacity() > 0.0
+        {
+            out.push((label.label().to_string(), relation(&r, gtk::AccessibleRelation::PosInSet, 300), relation(&r, gtk::AccessibleRelation::SetSize, 300)));
+        }
+        row = r.next_sibling();
+    }
+    out.sort();
+    out
+}
+
+/// What screen readers are told of the rows' places (`posinset`, `setsize`) matches a
+/// stock list view without the animator after the same changes: an insert, a removal and
+/// a drop. Every row gets the new set size; the rows after a change keep their position
+/// in the set (GTK sets it only when it binds a row, stock and here alike). While a drop
+/// hovers, the rows keep the set size of the app's model.
+fn accessible_positions_as_stock() {
+    let s = list_scene();
+    let stock_store = strings(200, "row ");
+    let stock = gtk::ListView::new(Some(gtk::SingleSelection::new(Some(stock_store.clone()))), Some(factory()));
+    let scrolled = gtk::ScrolledWindow::builder().child(&stock).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let stock_window = gtk::Window::builder().child(&scrolled).default_width(360).default_height(480).build();
+    stock_window.present();
+    wait_for("shown", || stock.first_child().is_some() && stock.height() > 0);
+    let settle = |what: &str| {
+        wait_for(what, || {
+            frames(&s.window, 1);
+            frames(&stock_window, 1);
+            !s.animator.is_animating()
+        });
+    };
+    let compare = |what: &str| {
+        settle(what);
+        let (ours, theirs) = (positions(&s.list), positions(stock.upcast_ref()));
+        assert!(!ours.is_empty(), "{what}: rows");
+        assert!(ours.iter().all(|r| r.2 == Some(s.store.n_items() as i32)), "{what}: every row has the set size {}: {ours:?}", s.store.n_items());
+        assert_eq!(ours, theirs, "{what}: as a stock list view");
+    };
+    compare("at the start");
+    s.store.insert(2, &string("new"));
+    stock_store.insert(2, &string("new"));
+    compare("an insert");
+    s.store.remove(4);
+    stock_store.remove(4);
+    compare("a removal");
+
+    let stand_in = string("dropped");
+    open(&s, &stand_in, 3, (10.0, 10.0));
+    let n = s.store.n_items() as i32;
+    let hovering = positions(&s.list);
+    assert!(hovering.iter().all(|r| r.2 == Some(n)), "hovering: the set size of the app's model ({n}): {hovering:?}");
+    s.animator.cancel_drop();
+    compare("a cancelled drop");
+    let stand_in = string("dropped");
+    open(&s, &stand_in, 3, (10.0, 10.0));
+    s.animator.finish_drop_with(|p| s.store.insert(p, &stand_in));
+    stock_store.insert(3, &string("dropped"));
+    compare("a drop");
+    stock_window.destroy();
+    s.window.destroy();
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
@@ -734,7 +817,7 @@ fn main() {
         return;
     }
     type Test = (&'static str, fn());
-    let tests: [Test; 10] = [
+    let tests: [Test; 11] = [
         ("gap_opens_follows_and_closes", gap_opens_follows_and_closes),
         ("drop_lands_in_the_gap", drop_lands_in_the_gap),
         ("drop_starts_at_the_pointer", drop_starts_at_the_pointer),
@@ -745,6 +828,7 @@ fn main() {
         ("model_changes_and_scrolling", model_changes_and_scrolling),
         ("several_items", several_items),
         ("reduced_motion_and_off", reduced_motion_and_off),
+        ("accessible_positions_as_stock", accessible_positions_as_stock),
     ];
     for (name, test) in tests {
         LOGGED.lock().unwrap().clear();

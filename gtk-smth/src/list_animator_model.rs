@@ -102,6 +102,11 @@ mod imp {
         pub(super) in_hook: Cell<bool>,
         /// The stand-ins of a drop, if one hovers over the list.
         pub(super) gap: RefCell<Option<Gap>>,
+        /// `n-items`: the wrapped model's count (without the stand-ins).
+        pub(super) n_real: Cell<u32>,
+        /// The count (stand-ins and all) when `n-items` was last notified: what the list
+        /// view read then.
+        pub(super) n_told: Cell<u32>,
     }
 
     #[glib::object_subclass]
@@ -111,8 +116,28 @@ mod imp {
         type Interfaces = (gio::ListModel, gtk::SelectionModel, gtk::SectionModel);
     }
 
-    #[glib::derived_properties]
     impl ObjectImpl for ListAnimatorModel {
+        // (By hand for `n-items`: a derived getter would hide `ListModelExt::n_items`.)
+        fn properties() -> &'static [glib::ParamSpec] {
+            static PROPERTIES: std::sync::OnceLock<Vec<glib::ParamSpec>> = std::sync::OnceLock::new();
+            PROPERTIES.get_or_init(|| {
+                let mut v = Self::derived_properties().to_vec();
+                v.push(glib::ParamSpecUInt::builder("n-items").read_only().explicit_notify().build());
+                v
+            })
+        }
+
+        fn property(&self, id: usize, pspec: &glib::ParamSpec) -> glib::Value {
+            match pspec.name() {
+                "n-items" => self.n_real.get().to_value(),
+                _ => self.derived_property(id, pspec),
+            }
+        }
+
+        fn set_property(&self, id: usize, value: &glib::Value, pspec: &glib::ParamSpec) {
+            self.derived_set_property(id, value, pspec)
+        }
+
         fn dispose(&self) {
             self.disconnect_model();
         }
@@ -371,7 +396,26 @@ mod imp {
                 let end = (start + removed as usize).min(items.len());
                 items.splice(start..end, added);
             }
-            self.obj().items_changed(position, removed, n_added);
+            let obj = self.obj();
+            obj.items_changed(position, removed, n_added);
+            self.notify_n_items();
+        }
+
+        /// `n-items`, as GTK's list models notify it: a list view hears of it and gives
+        /// every row it has the new set size for screen readers (without it they kept the
+        /// old one). It counts the wrapped model's items, so a drop's stand-ins coming and
+        /// going don't change it: the rows keep the set size without the gap. (The list view
+        /// reads the count with the stand-ins; told while they were in, it is told again
+        /// once they leave.)
+        fn notify_n_items(&self) {
+            let obj = self.obj();
+            let real = obj.n_inner();
+            let all = self.items.borrow().len() as u32;
+            let changed = real != self.n_real.replace(real);
+            if changed || (self.gap.borrow().is_none() && all != self.n_told.get()) {
+                self.n_told.set(all);
+                obj.notify("n-items");
+            }
         }
     }
 }
@@ -385,7 +429,9 @@ glib::wrapper! {
     /// selects nothing, like `GtkNoSelection`) and sections (a `GtkSectionModel` that
     /// forwards; one section for everything otherwise, as GTK's selection models do). It
     /// hears of every change before the list view, so the animator can note where each row
-    /// was drawn. The original model is [`model`](Self::model).
+    /// was drawn. The original model is [`model`](Self::model). Its read-only `n-items`
+    /// property is the wrapped model's count, notified when it changes (the list view
+    /// then gives every row the new set size for screen readers).
     ///
     /// While a drag and drop hovers over the list
     /// ([`ListAnimator::begin_drop`](crate::ListAnimator::begin_drop)) it also holds the

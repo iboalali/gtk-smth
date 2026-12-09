@@ -62,9 +62,6 @@ From [moving children](findings.md#findings-from-moving-children):
 - [ ] A list view's drop stand-in shares the list's factory: an app whose `bind` can't
       handle a stand-in item has no other way in (a factory of the animator's own for the
       stand-in row)
-- [ ] After a drop into the board's backlog, AT-SPI showed the rows after the new one
-      with their old position in the set (`n/60` next to the new `3/61`); compare with
-      an insert into a stock `GtkListView` without the animator
 - [ ] A list view's drop under a real pointer is checked on Wayland only
       (`drive-board.py`); X11 needs a headless shell with Xwayland, which `headless.sh`
       doesn't start
@@ -197,7 +194,10 @@ Behaviour:
       `gtk_list_view_set_header_factory` loops forever when the list's `factory` is set to
       `None` and back from inside its `notify::header-factory` handler while a section
       model is shown (reproduces in plain GTK 4.22; `ListAnimator` now does that rebind on
-      idle, 31cb20e)
+      idle, 31cb20e); and after an insert or a removal in a 4.22 `GtkListView` the rows
+      after it keep their old position in the set over AT-SPI (`Row 2 3/21` next to the
+      new `3/21`) until they are bound again: `gtklistitemmanager.c` sets `POS_IN_SET`
+      only when it binds a row, and on `notify::n-items` updates only `SET_SIZE`
 - [ ] Let libadwaita know (a note, no merge request, written by hand like the Pango
       note): a request for a public transition progress on `AdwNavigationView` (push, pop
       and the swipe; today a follower has to read the moving page's allocation offset) and

@@ -354,9 +354,10 @@ selection with clicks, keys and the rubber band; sections; the accessibility tre
 Android's `ItemAnimator` does for a `RecyclerView`:
 
 - `set_child(scrolled_window)`, `set_list(list_view)`: the list view's model is wrapped
-  in a pass-through `ListAnimatorModel` (list, selection and section model), so the
-  animator hears of a change before the list view and notes where each item's row is
-  drawn (and takes pictures of the rows). The factories must be
+  in a pass-through `ListAnimatorModel` (list, selection and section model, with
+  `n-items`, which the list view needs for each row's set size), so the animator hears
+  of a change before the list view and notes where each item's row is drawn (and takes
+  pictures of the rows). The factories must be
   `GtkSignalListItemFactory`s: their `bind`/`unbind` say which row shows which item.
 - After the list view lays out again, each row whose item was drawn elsewhere glides
   there (a translation on GTK's own row widget, so its background, focus ring and click

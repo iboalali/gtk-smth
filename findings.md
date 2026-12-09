@@ -2293,6 +2293,33 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     crossfade and out of it, every frame checked, with a model, right to left, reduced
     motion, timed curves and Cairo.
 - **The patched Pango, benchmarked with the frame rate** (details and method in [shaping-cache.md](shaping-cache.md#idle-machine-benchmark-2026-12-09), also in the "Numbers" section of the fork's README): the fork (`shape-cache-1`), upstream `main` (9902da6) and Ubuntu's 1.57 side by side on the reference laptop, five interleaved rounds each in the headless shell, load 0.58-1.98 on 16 threads (another session's emulator kept running, about half a core). Re-layout at a new width: 5.9 µs with the fork against 18.0 (`main`) and 35.2 (1.57) wrapped, 6.8 against 27.5 and 29.3 ellipsized. `tiles-prototype` (Exact, `GtkLabel`), CPU per frame, medians: GPU 1.82 ms against 2.12 and 2.19, all at 60 fps; Cairo on half a core 5.75 against 6.02 and 6.07, all at 59 fps (the frame fits the quota there now, so fps can't tell the builds apart); Cairo on a quarter core 40.5 fps against 37.2 and 37.6. `pango_cache_check`: 6840 of 6840 layouts match. The 2026-12-01 numbers are about three times slower in every column with the same ratios, most likely from the 2017 development machine.
+- **Rows' set size after a change in a list view run by `ListAnimator`** (the to-do
+  item on stale AT-SPI positions after a drop into the board's backlog). Measured over
+  AT-SPI in the headless session (`posinset`/`setsize` of the list's children):
+  - A stock 4.22 `GtkListView` over a `GtkStringList` of 20, no animator, `New`
+    inserted at 2: every row says `/21`, the new row `3/21`, the rows after it keep
+    their old position (`Row 2 3/21`, `Row 3 4/21`, ...); after removing it all are
+    right again. In `gtklistitemmanager.c` `POS_IN_SET` is set only when a row is bound
+    (a new widget or one taken over from the change); `notify::n-items` of the model
+    sets `SET_SIZE` on every row, nothing else. A GTK fact (in the "Let GTK know" note
+    in [TODO.md](TODO.md)).
+  - With the animator the set size went stale too: after the board's drop `Water the
+    plants 3/61` next to `Visit the coast (3) 3/60`, `Learn to sail (1) 1/60`; the same
+    after a plain insert without a drop (`row 000 1/200` next to `new 3/201`).
+    `ListAnimatorModel` had no `n-items` property, so the list view's
+    `notify::n-items` handler never ran.
+  - **Fix**: `ListAnimatorModel` has a read-only `n-items` (the wrapped model's count)
+    and notifies it when that changes, as GTK's list models do. A drop's stand-ins
+    don't change it, so while a drop hovers the rows keep the set size of the app's
+    model (60, not 61); a change of the wrapped model while they are in is told again
+    once they leave (the list view reads the count with them). After the fix the
+    board's drop gives every row `/61`, the positions as stock (`Visit the coast (3)
+    3/61`).
+  - Test: `accessible_positions_as_stock` (`gtk-smth/tests/list_drop.rs`): a stock list
+    view and an animated one get the same insert, removal and drop (and a cancelled
+    one); every row's `posinset`/`setsize` (read with GTK's test API) must be the stock
+    list's, every set size the model's count, and while a drop hovers the app's count.
+    Fails before the fix at the insert (`/200` next to `new 3/201`).
 
 ## Findings from flights into and out of a list view
 

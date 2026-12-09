@@ -4,6 +4,18 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- `ListAnimator`: after a change to the list's model (an insert, a removal, a drop),
+  screen readers heard the old set size from the rows already shown (`1/60` next to
+  the new `3/61`). `ListAnimatorModel` now has a read-only `n-items` property and
+  notifies it, as GTK's list models do, so the list view gives every row the new set
+  size. A drop's stand-ins don't count: while a drop hovers, the rows keep the app's
+  count. The rows after a change keep their old position in the set, as in a stock
+  `GtkListView` (GTK sets it only when it binds a row)
+
 ## 0.5.0 — 2026-12-09
 
 Items fly into and out of stock list and grid views, with a live drop gap and the size
