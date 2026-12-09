@@ -659,8 +659,8 @@ pub fn list_moves(backlog: &ListAnimator, items: &gio::ListStore, cards: &gio::L
   turns flying in off (the row grows in).
 - A card that is wide in a column and narrow in the list (or the other way round): by
   default the row flies at its own size, cut to the box shrinking from the card's
-  (`SizeMode::Clip`). The animator has the container's choices for it, one for all its
-  rows:
+  (`SizeMode::Clip`). The animator has the container's choices for it, the default for
+  all its rows:
 
   ```rust
   use gtk_smth::{ContentFade, ListAnimator, ScaleFit, SizeMode};
@@ -682,6 +682,37 @@ pub fn list_moves(backlog: &ListAnimator, items: &gio::ListStore, cards: &gio::L
   `scale-yalign`, `move-as-picture`, `content-fade`). Out of the list, the receiving
   container's own size mode applies, and its `content-fade` fades the row's look into
   the card.
+
+  One item can fly its own way, as a container's item can (`ArrivalOptions`: each
+  option it sets overrides the animator's). Ask for it per item, however the item
+  comes in (a container, another list, a drop):
+
+  ```rust
+  use gtk::prelude::*;
+  use gtk_smth::{ArrivalOptions, ContentFade, ListAnimator, SizeMode};
+
+  pub fn photos_scale_in(backlog: &ListAnimator) {
+      backlog.set_arrival_options_func(|_, item| {
+          match item.downcast_ref::<gtk::StringObject>() {
+              Some(s) if s.string().starts_with("photo:") => ArrivalOptions::new()
+                  .with_size_mode(SizeMode::Scale)
+                  .with_move_as_picture(true),
+              _ => ArrivalOptions::new(), // the animator's options
+          }
+      });
+  }
+  ```
+
+  Or for one move, on its departure, before `arrive_with` or `expect`:
+
+  ```rust
+  let options = ArrivalOptions::new().with_content_fade(ContentFade::Cross);
+  backlog.arrive_with(departure.with_arrival_options(options), || items.insert(0, &item));
+  ```
+
+  The function's options come first, then the departure's, then the animator's. An item
+  keeps its options until it lands; sent on mid-flight (or mid-crossfade) into this or
+  another list, it takes them along.
 
 ### Drag out, drop in and DragReturn
 

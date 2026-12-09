@@ -33,9 +33,12 @@
 //! default: the row at its own size, cut to the box shrinking from the card's), **Reflow**
 //! (the row laid out at the box's size in every frame), **Scale** (laid out once and
 //! scaled from the card's width) or **Picture** (scaled, from a texture of the row taken
-//! once, `move-as-picture`). **Fade** crossfades the card's look into the row's on the way
-//! (`content-fade`, and the columns' for the row's look into the card's on the way out).
-//! `SMTH_BACKLOG_MODE=clip|reflow|reflow-width|scale|picture` and
+//! once, `move-as-picture`) or **Per card** (each card its own way,
+//! `set_arrival_options_func`: a card with a long description re-flows, its text
+//! re-wrapping, and a short one is scaled from a picture). **Fade** crossfades the card's
+//! look into the row's on the way (`content-fade`, and the columns' for the row's look
+//! into the card's on the way out).
+//! `SMTH_BACKLOG_MODE=clip|reflow|reflow-width|scale|picture|per-card` and
 //! `SMTH_BACKLOG_FADE=none|in|out|cross|through` set them from the start.
 //!
 //! `SMTH_BACKLOG_BENCH=<seconds>` moves To do's first card into the backlog's top and back
@@ -65,7 +68,7 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene, pango};
-use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, ContentFade, Departure, DragReturn, ListAnimator, ListLayout, Rect, SizeMode, TransitionLayer};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ArrivalOptions, ChildLayout, ContentFade, Departure, DragReturn, ListAnimator, ListLayout, Rect, SizeMode, TransitionLayer};
 use gtk_smth_demos::tour::Tour;
 
 /// What a dragged card carries: a type of this app's own, so only this app can take it.
@@ -243,6 +246,12 @@ fn card_text(object: &glib::Object) -> (String, String) {
     let text = object.downcast_ref::<gtk::StringObject>().map(|s| s.string().to_string()).unwrap_or_default();
     let (t, d) = text.split_once('\n').unwrap_or((&text, ""));
     (t.to_string(), d.to_string())
+}
+
+/// A card whose description wraps onto more lines in a card (the backlog's `per-card`
+/// mode re-flows it).
+fn long_card(object: &glib::Object) -> bool {
+    card_text(object).1.chars().count() > 40
 }
 
 fn card_content(title: &str, description: &str) -> gtk::Box {
@@ -500,9 +509,18 @@ impl Board {
     }
 
     /// How a card flying into the backlog is sized: `clip`, `reflow`, `reflow-width`,
-    /// `scale` or `picture` (scaled, from a texture).
+    /// `scale`, `picture` (scaled, from a texture) or `per-card` (`long_card`s re-flow,
+    /// the others are scaled from a texture).
     fn set_backlog_mode(&self, mode: &str) {
         let a = &self.backlog.animator;
+        if mode == "per-card" {
+            a.set_arrival_options_func(|_, item| match long_card(item) {
+                true => ArrivalOptions::new().with_size_mode(SizeMode::ReflowAll),
+                false => ArrivalOptions::new().with_size_mode(SizeMode::Scale).with_move_as_picture(true),
+            });
+        } else {
+            a.unset_arrival_options_func();
+        }
         let (size, picture) = match mode {
             "reflow" => (SizeMode::ReflowAll, false),
             "reflow-width" => (SizeMode::ReflowWidth, false),
@@ -966,9 +984,9 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
         }
     });
     // How a card flying into the backlog is sized, and whether its look crossfades.
-    const MODES: [(&str, &str); 4] = [("clip", "Clip"), ("reflow", "Reflow"), ("scale", "Scale"), ("picture", "Picture")];
+    const MODES: [(&str, &str); 5] = [("clip", "Clip"), ("reflow", "Reflow"), ("scale", "Scale"), ("picture", "Picture"), ("per-card", "Per card")];
     let mode = gtk::DropDown::from_strings(&MODES.map(|m| m.1));
-    mode.set_tooltip_text(Some("How a card flying into the backlog is sized: its row cut to the box, laid out at the box's size, scaled, or scaled from a picture"));
+    mode.set_tooltip_text(Some("How a card flying into the backlog is sized: its row cut to the box, laid out at the box's size, scaled, scaled from a picture, or per card (a long one laid out at the box's size, a short one scaled from a picture)"));
     let me = Rc::downgrade(&board);
     mode.connect_selected_notify(move |d| {
         if let (Some(me), Some(m)) = (me.upgrade(), MODES.get(d.selected() as usize)) {
@@ -1323,6 +1341,69 @@ fn into_backlog_as(board: &Rc<Board>, tour: &Tour, ms: u64, mode: &'static str) 
             }
             last.set(Some(w));
             Frame::Going
+        });
+    });
+}
+
+/// `per-card`: a long card and a short one from To do into the backlog's top at once,
+/// every frame checked: each drawn as its own options say (the long one laid out at the
+/// box's size, the short one scaled to the box's width from a texture), whatever the
+/// animator's own mode (`clip`), both landing.
+fn into_backlog_per_card(board: &Rc<Board>, tour: &Tour, ms: u64) {
+    use gtk_smth::motion::{MotionLevel, level};
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(ms, move || {
+        b.set_backlog_mode("clip");
+        b.set_backlog_mode("per-card");
+        let c = &b.columns[0].container;
+        let cards = c.layout_children();
+        let pick = |long: bool| cards.iter().find(|w| b.object_of(w).is_some_and(|o| long_card(&o) == long)).cloned();
+        let (Some(long), Some(short)) = (pick(true), pick(false)) else { return t.report("a long and a short card in To do", false) };
+        let items = [b.object_of(&long).unwrap(), b.object_of(&short).unwrap()];
+        b.to_backlog(&long, 0);
+        b.to_backlog(&short, 0);
+        let full = level(&b.window) == MotionLevel::Full;
+        let seen = Cell::new((0, 0));
+        every_frame(&b, &t, "into the backlog, per card: the long card re-flowed, the short one scaled from a picture, in every frame", move |b, n| {
+            let a = &b.backlog.animator;
+            if !full {
+                let ok = a.n_arrivals() == 0 && items.iter().all(|i| backlog_row_in_place(b, i));
+                return if ok { Frame::Done } else { Frame::Wrong("reduced: they should fade in at their rows".into()) };
+            }
+            let mut flying = false;
+            for (k, item) in items.iter().enumerate() {
+                let Some((r, to_row)) = a.arrival_rect(item) else {
+                    if n == 1 {
+                        return Frame::Wrong(format!("card {k} not flying in the first frame"));
+                    }
+                    continue;
+                };
+                flying = true;
+                let Some(d) = a.arrival_drawn(item) else { return Frame::Wrong(format!("frame {n}: card {k} not drawn")) };
+                if !(to_row && d.row) {
+                    continue;
+                }
+                let Some((_, base)) = a.row_rects(item) else { return Frame::Wrong(format!("frame {n}: no row")) };
+                let ok = match k {
+                    0 => (d.content.0 - r.w.ceil()).abs() < 0.5 && d.scale == (1.0, 1.0) && !d.picture,
+                    _ => d.content == (base.w, base.h) && (d.scale.0 - r.w / base.w).abs() < 1e-6 && d.picture,
+                };
+                if !ok {
+                    return Frame::Wrong(format!("frame {n}: card {k} drawn {d:?} in {r:?}, the row's box {base:?}"));
+                }
+                let (l, s) = seen.get();
+                seen.set(if k == 0 { (l + 1, s) } else { (l, s + 1) });
+            }
+            if flying {
+                if b.layer.n_flights() != 1 {
+                    return Frame::Wrong(format!("frame {n}: {} flights", b.layer.n_flights()));
+                }
+                return Frame::Going;
+            }
+            match seen.get() {
+                (l, s) if l > 2 && s > 2 && items.iter().all(|i| backlog_row_in_place(b, i)) => Frame::Done,
+                other => Frame::Wrong(format!("landed after {other:?} frames checked")),
+            }
         });
     });
 }
@@ -2202,15 +2283,19 @@ fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBu
         });
     });
     check(25100, "out of the backlog with a crossfade: landed", Box::new(|b| calm(b)));
+    // Each card its own way (`per-card`): a long card and a short one at once.
+    into_backlog_per_card(board, &tour, 26000);
+    check(26100, "into the backlog, per card: landed", Box::new(|b| calm(b)));
+    shot(26900, "17-backlog-per-card.png");
     let b = board.clone();
-    tour.at(26000, move || {
+    tour.at(27000, move || {
         b.set_fade(ContentFade::None);
         b.set_backlog_mode("clip");
     });
 
-    report(26200, "end");
+    report(27200, "end");
     let (a, r, w, t) = (app.clone(), recorder.clone(), board.window.clone(), tour.clone());
-    tour.at(26400, move || {
+    tour.at(27400, move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }

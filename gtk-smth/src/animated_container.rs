@@ -2622,6 +2622,7 @@ mod imp {
                     old: self.crossfade_look(slot, true)?,
                     mode: cf.mode,
                     progress: ((cf.progress.value(now) / SHOWN).clamp(0.0, 1.0), cf.progress.velocity(now) / SHOWN),
+                    receivers_mode: false,
                 })
             });
             Some(Departure {
@@ -2634,6 +2635,7 @@ mod imp {
                 time: glib::monotonic_time(),
                 source: Some(crate::departure::Source::Container(obj.upcast_ref::<gtk::Widget>().downgrade(), slot.widget.downgrade())),
                 look,
+                arrival: crate::ArrivalOptions::default(),
             })
         }
 

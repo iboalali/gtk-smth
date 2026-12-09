@@ -201,6 +201,7 @@ mod a11y;
 mod adw_runtime;
 mod animated_container;
 mod animated_container_item;
+mod arrival_options;
 mod bounds_a11y;
 mod channel;
 mod container_transform;
@@ -235,6 +236,7 @@ mod window;
 
 pub use animated_container::{AnimatedContainer, SizeMode};
 pub use animated_container_item::AnimatedContainerItem;
+pub use arrival_options::ArrivalOptions;
 pub use container_transform::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, SharedEffects, SharedMode};
 pub use content_fade::ContentFade;
 pub use departure::Departure;

@@ -40,7 +40,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   and off, drawn once in every frame; `gtk-smth/tests/list_moves.rs`), drops with a live
   gap over them, and the gap's row from a stand-in factory of the animator's own
   (`gtk-smth/tests/list_drop.rs`), how a row flying in is sized and drawn
-  (each size mode, a picture, `content-fade`, every frame; `gtk-smth/tests/list_sizes.rs`),
+  (each size mode, a picture, `content-fade`, each item's own options, every frame;
+  `gtk-smth/tests/list_sizes.rs`),
   `TabStripLayout` in a real container (joined tabs, never drawn apart in any frame, with and without a bound model, multiple selection, a selection dragged across pinned tabs and groups as in Chrome, every frame, several tabs dropped in), its window-wide shortcuts one by one with real keys from the headless shell (`gtk-smth/tests/tab_strip.rs`), the scale size
   mode, pictures while moving, children flying between containers and the receiver's
   opt-out (`accept-arrivals`, `Departure::forget`), drag out of every built-in layout

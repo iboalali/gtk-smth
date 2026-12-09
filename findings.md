@@ -2397,6 +2397,59 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     binds a stand-in and the gap is a row's height (63 checks: plain,
     `SMTH_REDUCED_MOTION`, `SMTH_BOARD_MODEL`, `SMTH_RTL`); `drive-board.py`: 6 of 6.
 
+- **Each item flying into a list its own options** (`ArrivalOptions`; the to-do item
+  "a list's size mode, fit, `move-as-picture` and `content-fade` for rows flying in are
+  the animator's, one for all its rows"). A container's item has its own `size-mode`,
+  `scale-fit` and the rest, each with a `*-set` flag, and the container's are the
+  default. A list has no such item: its rows are the list view's widgets, recycled, and
+  the items are the app's own objects, so there is nowhere to put a property.
+  - **The choice.** A plain value, `ArrivalOptions` (six `Option`s, `None` meaning the
+    animator's, as the `*-set` flags do), given two ways: a function on the animator,
+    `set_arrival_options_func(|animator, item| …)`, asked once per item when its flight
+    in starts, and the departure, `Departure::with_arrival_options`. The function covers
+    every way an item comes in with one piece of code, including the ones where the
+    app never holds a departure: an item the list claims by itself (a bound model's item
+    moved, a list's item moved to another list), a drop (`finish_drop_with`, several
+    with `begin_drop_many`, where the departures are the animator's own). It is
+    `GtkFlowBox`'s pattern (`set_filter_func`, `set_sort_func`; the container has the
+    same), and it sees the item, which is what an app decides by (a photo scales, text
+    re-flows). The departure is for one move, where the app holds it (`arrive_with`,
+    `expect`). The function's options come first, then the departure's, then the
+    animator's: the function is the list's own rule and the departure may carry options
+    from another list. A per-item map on the animator (keyed by item) was the other
+    option: it must be filled before the item comes and cleaned after, and says nothing
+    for items the app doesn't know will come. A signal can't return a Rust struct
+    without a boxed type and gains nothing over the function for one answer. The
+    animator's properties stay the default; nothing changes for apps that set none.
+  - **Kept until it lands.** The options are resolved once, when the flight starts, and
+    stored with it; each frame takes them over the animator's current properties (so a
+    property the item doesn't set still changes flights under way, as before). Every
+    place that read the animator's options for a flight reads the flight's: the drawing
+    (fit, alignment mirrored right to left, the texture), the re-flow in the layout pass
+    (`flight_size` takes the item's size mode), and the old look a departure carries
+    from mid-crossfade (fitted as the row was). A departure taken from a row still
+    flying in carries its options, so a row sent on (out and back in, or on to another
+    list) keeps its choice even if the function no longer says it; a receiver's own
+    function still comes first. A drop's icon used to fade in the animator's
+    `content-fade`, read when the drop ended, before the item was known; it now fades
+    in the dropped item's own (`Cross` when that is `None`), resolved when the item
+    starts flying. An `AnimatedContainer` ignores a departure's list options: its item
+    has its own.
+  - **Tests** (`gtk-smth/tests/list_sizes.rs`): `per_item_from_a_container` (three cards
+    at once into an animator left at its defaults: one scaled with contain, aligned to
+    the end and the middle, from a texture, crossfading; one re-flowed; one the
+    animator's; every frame of each; then the departure's options under the function's
+    with `arrive_with`), `per_item_sent_on` (mid-crossfade into a second list at its
+    defaults: still scaled, the crossfade going on from where it was; mid-flight out
+    and back into the same list), `per_item_drop` (`begin_drop_many` with an icon: the
+    lead scaled, its icon fading in its own `In`; the other clip). Each fails with its
+    piece undone (checked by mutating the code: the function not asked, the departure's
+    options ignored, not carried on, the drop icon in `Cross`, the re-flow at the
+    animator's size mode). The `board` backlog has a **Per card** mode (a card with a
+    long description re-flows, a short one is scaled from a picture); its tour flies one
+    of each at once and checks every frame (plain, reduced motion, a model right to
+    left).
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`

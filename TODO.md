@@ -62,9 +62,6 @@ From [moving children](findings.md#findings-from-moving-children):
 - [ ] A list view's drop under a real pointer is checked on Wayland only
       (`drive-board.py`); X11 needs a headless shell with Xwayland, which `headless.sh`
       doesn't start
-- [ ] A list's size mode, fit, `move-as-picture` and `content-fade` for rows flying in
-      are the animator's, one for all its rows (a container's item can have its own);
-      no per-item choice (a callback or the departure)
 - [ ] Velocities across a scale between the two containers (now carried unscaled)
 - [ ] A live child scaled with much text costs rendering (the glyphs are drawn again at
       every scale); `move-as-picture` avoids it, but with `content-fade` content that

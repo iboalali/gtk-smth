@@ -6,7 +6,10 @@
 //! (new content frozen, or crossfading with `content-fade`), the card's look fading
 //! into the row's, carried on mid-flight both ways, to a row not built, a row recycled
 //! mid-flight (put back at its size), out of the list into a container in its own size
-//! mode, a drop, a grid view's cells, and reduced motion and off. Checked in every frame from what the
+//! mode, a drop, a grid view's cells, reduced motion and off, and each item's own
+//! options (`ArrivalOptions`: from the animator's function and the departure, several
+//! items at once each in its own way, kept when sent on mid-flight, a drop of several).
+//! Checked in every frame from what the
 //! animator drew (`arrival_drawn`), the row's allocation and the layer's render nodes;
 //! each flight lands in its row's box. Needs a display (skipped without one) and fails
 //! on any GTK warning or critical. Own `main` (`harness = false`).
@@ -16,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use gtk::{gio, glib, graphene, gsk, prelude::*};
 use gtk_smth::__private::ArrivalDrawn;
-use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ContentFade, Departure, ListAnimator, ListLayout, Rect, ScaleFit, SizeMode, TransitionLayer};
+use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ArrivalOptions, ContentFade, Departure, ListAnimator, ListLayout, Rect, ScaleFit, SizeMode, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -645,6 +648,261 @@ fn off_screen_and_dropped(s: &Scene) {
     s.list.set_size_mode(SizeMode::Clip);
 }
 
+/// Follow every item of `items` flying into `list` frame by frame until all have landed,
+/// giving each frame of each to `check` (with its index in `items`, what was drawn and
+/// its row's box). Every item flies in the first frame.
+fn fly_all(s: &Scene, list: &ListAnimator, items: &[glib::Object], mut check: impl FnMut(usize, &ArrivalDrawn, Rect, Option<gtk::Widget>)) -> Vec<usize> {
+    let mut seen = vec![0; items.len()];
+    for n in 0.. {
+        frames(&s.window, 1);
+        assert!(n < 300, "landed");
+        let mut any = false;
+        for (k, item) in items.iter().enumerate() {
+            let Some(drawn) = list.arrival_drawn(item) else {
+                assert!(n > 0, "item {k} flies in the first frame");
+                continue;
+            };
+            any = true;
+            seen[k] += 1;
+            let base = list.row_rects(item).map(|(_, b)| b).unwrap_or(drawn.rect);
+            check(k, &drawn, base, list.row_widget(item));
+        }
+        if !any {
+            break;
+        }
+    }
+    seen
+}
+
+fn is_card(item: &glib::Object, n: usize) -> bool {
+    text(item) == format!("card {n}")
+}
+
+fn per_item_from_a_container(s: &Scene) {
+    // The animator stays at its defaults (clip, no crossfade, live); three cards fly in
+    // at once, each as the function says: card 0 scaled with contain at the end and in
+    // the middle down, from a texture, crossfading; card 1 re-flowed; card 2 the
+    // animator's.
+    assert_eq!(s.list.size_mode(), SizeMode::Clip);
+    s.list.set_arrival_options_func(|_, item| {
+        if is_card(item, 0) {
+            ArrivalOptions::new()
+                .with_size_mode(SizeMode::Scale)
+                .with_scale_fit(ScaleFit::Contain)
+                .with_scale_xalign(1.0)
+                .with_scale_yalign(0.5)
+                .with_move_as_picture(true)
+                .with_content_fade(ContentFade::Cross)
+        } else if is_card(item, 1) {
+            ArrivalOptions::new().with_size_mode(SizeMode::ReflowAll)
+        } else {
+            ArrivalOptions::new()
+        }
+    });
+    let cards: Vec<glib::Object> = (0..3).map(|n| s.cards.item(n).unwrap()).collect();
+    s.cards.splice(0, 3, &[] as &[glib::Object]);
+    s.items.splice(1, 0, &cards);
+    let (mut scaled, mut wider, mut textures) = (0, 0, 0);
+    let seen = fly_all(s, &s.list, &cards, |k, d, base, row| match k {
+        0 => {
+            let r = d.rect;
+            let fit = (r.w / base.w).min(r.h / base.h);
+            assert!((d.scale.0 - fit).abs() < 1e-6 && (d.scale.1 - fit).abs() < 1e-6, "card 0: contain: {:?} vs {fit}", d.scale);
+            assert!((d.offset.0 - (r.w - base.w * fit)).abs() < 1e-6, "card 0: at the end across: {:?}", d.offset);
+            assert!((d.offset.1 - (r.h - base.h * fit) * 0.5).abs() < 1e-6, "card 0: in the middle down: {:?}", d.offset);
+            assert!(d.old.is_some(), "card 0: its card's look fades into the row");
+            assert!((d.opacities.0 + d.opacities.1 - 1.0).abs() < 1e-6, "card 0: cross");
+            if (fit - 1.0).abs() > 0.05 {
+                scaled += 1;
+            }
+            if d.picture {
+                textures += 1;
+            }
+        }
+        1 => {
+            let row = row.expect("card 1's row");
+            let min_h = row.measure(gtk::Orientation::Vertical, d.rect.w.ceil() as i32).0 as f64;
+            assert_eq!(d.content, (d.rect.w.ceil(), d.rect.h.max(min_h).ceil()), "card 1: laid out at the box's size");
+            assert_eq!(d.scale, (1.0, 1.0));
+            assert_eq!(d.opacities, (0.0, 1.0), "card 1: no crossfade");
+            if d.content.0 > base.w + 1.0 {
+                wider += 1;
+            }
+        }
+        _ => {
+            assert_eq!(d.content, (base.w, base.h), "card 2: clip, at its row's size");
+            assert_eq!(d.scale, (1.0, 1.0));
+            assert_eq!(d.opacities, (0.0, 1.0), "card 2: no crossfade");
+            assert!(!d.picture);
+        }
+    });
+    assert!(seen.iter().all(|&n| n > 3), "each flew: {seen:?}");
+    assert!(scaled > 2 && textures > 2 && wider > 2, "each in its own way: scaled {scaled}, textures {textures}, wider {wider}");
+    s.list.unset_arrival_options_func();
+    settle(s);
+    put_back(s);
+
+    // From the departure (`arrive_with`): its options apply where the function sets
+    // none; the function's come first.
+    s.list.set_arrival_options_func(|_, _| ArrivalOptions::new().with_size_mode(SizeMode::ReflowAll));
+    let card = s.cards.item(0).unwrap();
+    let d = Departure::capture(&card_widget(s, &card)).expect("shown").with_arrival_options(ArrivalOptions::new().with_size_mode(SizeMode::Scale).with_content_fade(ContentFade::In));
+    assert_eq!(d.arrival_options().size_mode, Some(SizeMode::Scale));
+    s.cards.remove(0);
+    let copy = gtk::StringObject::new("card copy");
+    let took = s.list.arrive_with(d, || s.items.insert(1, &copy));
+    assert_eq!(took.as_ref(), Some(copy.upcast_ref::<glib::Object>()));
+    fly_all(s, &s.list, &[copy.clone().upcast()], |_, d, _, row| {
+        let row = row.expect("its row");
+        let min_h = row.measure(gtk::Orientation::Vertical, d.rect.w.ceil() as i32).0 as f64;
+        assert_eq!(d.content, (d.rect.w.ceil(), d.rect.h.max(min_h).ceil()), "the function's size mode");
+        assert_eq!(d.opacities.0, 1.0, "the departure's content fade (in: the old look whole beneath)");
+    });
+    s.list.unset_arrival_options_func();
+    settle(s);
+    let n = s.items.find(&copy).unwrap();
+    s.items.remove(n);
+    s.cards.insert(0, &gtk::StringObject::new("card 0"));
+    settle(s);
+}
+
+/// A second list next to the first, with its own animator at its defaults.
+fn second_list(s: &Scene) -> (ListAnimator, gio::ListStore) {
+    let items = strings(20, "other ");
+    let lv = gtk::ListView::new(Some(gtk::SingleSelection::new(Some(items.clone()))), Some(factory()));
+    let scrolled = gtk::ScrolledWindow::builder().child(&lv).hscrollbar_policy(gtk::PolicyType::Never).width_request(180).build();
+    let animator = ListAnimator::new();
+    animator.set_child(Some(&scrolled));
+    animator.set_list(Some(&lv));
+    s.layer.child().and_downcast::<gtk::Box>().unwrap().append(&animator);
+    wait_for("shown", || lv.is_mapped() && lv.first_child().is_some() && lv.height() > 0);
+    frames(&s.window, 3);
+    (animator, items)
+}
+
+fn per_item_sent_on(s: &Scene) {
+    // Card 0 flies into the list scaled and crossfading (its own options), and is sent
+    // on mid-crossfade into a second list at its defaults (clip, no crossfade): it keeps
+    // its choice there (scaled by the fill width, the crossfade going on).
+    s.list.set_arrival_options_func(|_, item| {
+        if is_card(item, 0) {
+            ArrivalOptions::new().with_size_mode(SizeMode::Scale).with_content_fade(ContentFade::Cross)
+        } else {
+            ArrivalOptions::new()
+        }
+    });
+    let (other, other_items) = second_list(s);
+    let (card, _) = card_into_list(s, 1);
+    frames(&s.window, 6);
+    let mid = s.list.arrival_drawn(&card).expect("flying");
+    assert!(mid.opacities.0 > 0.05 && mid.opacities.0 < 0.95, "in the middle of its crossfade: {:?}", mid.opacities);
+    assert!(s.list.departure(&card).is_some_and(|d| d.arrival_options().size_mode == Some(SizeMode::Scale)), "its departure carries its options");
+    // (The function no longer says anything: what follows is the carried choice.)
+    s.list.unset_arrival_options_func();
+    let n = s.items.find(&card).unwrap();
+    s.items.remove(n);
+    other_items.insert(2, &card);
+    let mut first = true;
+    let seen = fly_all(s, &other, std::slice::from_ref(&card), |_, d, base, _| {
+        let sx = d.rect.w / base.w;
+        assert!((d.scale.0 - sx).abs() < 1e-6 && (d.scale.1 - sx).abs() < 1e-6, "scaled, fill width, in the other list: {:?} vs {sx}", d.scale);
+        assert!(d.old.is_some() && (d.opacities.0 + d.opacities.1 - 1.0).abs() < 1e-6, "the crossfade goes on");
+        if first {
+            assert!(d.opacities.0 < mid.opacities.0 + 0.1, "from where it was: {:?} after {:?}", d.opacities, mid.opacities);
+            first = false;
+        }
+    });
+    assert!(seen[0] > 2);
+    settle(s);
+
+    // Sent on mid-flight within the list (out and in again in one turn): the same.
+    s.list.set_arrival_options_func(|_, item| {
+        if is_card(item, 1) {
+            ArrivalOptions::new().with_size_mode(SizeMode::Scale)
+        } else {
+            ArrivalOptions::new()
+        }
+    });
+    let (card, _) = card_into_list(s, 1);
+    frames(&s.window, 4);
+    s.list.unset_arrival_options_func();
+    let n = s.items.find(&card).unwrap();
+    s.items.remove(n);
+    s.items.insert(3, &card);
+    let seen = fly_all(s, &s.list, std::slice::from_ref(&card), |_, d, base, _| {
+        let sx = d.rect.w / base.w;
+        assert!((d.scale.0 - sx).abs() < 1e-6, "still scaled after it was sent on: {:?} vs {sx}", d.scale);
+    });
+    assert!(seen[0] > 2);
+    settle(s);
+    let n = other_items.find(&card_named(&other_items, "card 0")).unwrap();
+    let back = other_items.item(n).unwrap();
+    other_items.remove(n);
+    s.cards.insert(0, &back);
+    settle(s);
+    put_back(s);
+}
+
+fn card_named(store: &gio::ListStore, name: &str) -> glib::Object {
+    (0..store.n_items()).filter_map(|n| store.item(n)).find(|i| text(i) == name).expect("the item")
+}
+
+fn per_item_drop(s: &Scene) {
+    // Two items dropped at once (`begin_drop_many`) with a drop icon for the lead: the
+    // lead scaled, its icon fading in its own content fade (in: the icon whole beneath);
+    // the other the animator's (clip, no crossfade).
+    s.list.set_arrival_options_func(|_, item| {
+        if text(item) == "drop a" {
+            ArrivalOptions::new().with_size_mode(SizeMode::Scale).with_content_fade(ContentFade::In)
+        } else {
+            ArrivalOptions::new()
+        }
+    });
+    let list = s.list.list().unwrap();
+    let row2 = s.items.item(2).unwrap();
+    let (_, r) = s.list.row_rects(&row2).expect("row 2");
+    let hotspot = (10.0, 10.0);
+    let p = list.compute_point(&s.list, &graphene::Point::new((r.x + hotspot.0) as f32, (r.y - r.h * 0.25 + hotspot.1) as f32)).unwrap();
+    let snapshot = gtk::Snapshot::new();
+    snapshot.append_color(&gtk::gdk::RGBA::RED, &graphene::Rect::new(0.0, 0.0, 300.0, 90.0));
+    let icon = snapshot.to_paintable(Some(&graphene::Size::new(300.0, 90.0))).unwrap();
+    s.list.set_drop_icon(&icon, 300.0, 90.0);
+    let stand_ins: Vec<glib::Object> = vec![gtk::StringObject::new("a").upcast(), gtk::StringObject::new("b").upcast()];
+    assert!(s.list.begin_drop_many(&stand_ins, 0, p.x() as f64, p.y() as f64, hotspot));
+    wait_for("open", || {
+        frames(&s.window, 1);
+        !s.list.is_animating()
+    });
+    let dropped: Vec<glib::Object> = vec![gtk::StringObject::new("drop a").upcast(), gtk::StringObject::new("drop b").upcast()];
+    let took = s.list.finish_drop_many_with(|at| s.items.splice(at, 0, &dropped));
+    assert_eq!(took, dropped);
+    let (mut scaled, mut b_frames) = (0, 0);
+    let seen = fly_all(s, &s.list, &dropped, |k, d, base, _| {
+        if k == 0 {
+            let sx = d.rect.w / base.w;
+            assert!((d.scale.0 - sx).abs() < 1e-6, "drop a: scaled: {:?} vs {sx}", d.scale);
+            if (sx - 1.0).abs() > 0.05 {
+                scaled += 1;
+            }
+            let (size, _) = d.old.expect("drop a: the icon fades into the row");
+            assert_eq!(size, (300.0, 90.0));
+            assert_eq!(d.opacities.0, 1.0, "drop a: its own content fade (in)");
+        } else {
+            b_frames += 1;
+            assert_eq!(d.scale, (1.0, 1.0), "drop b: clip");
+            assert!(d.old.is_none() && d.opacities == (0.0, 1.0), "drop b: no crossfade");
+        }
+    });
+    assert!(seen.iter().all(|&n| n > 2) && scaled > 1 && b_frames > 2, "{seen:?} {scaled}");
+    s.list.unset_arrival_options_func();
+    settle(s);
+    for item in &dropped {
+        let n = s.items.find(item).unwrap();
+        s.items.remove(n);
+    }
+    settle(s);
+}
+
 fn in_a_grid() {
     // The same in a grid view's cells: re-flowed at the box's size, and scaled.
     let s = scene_with(true);
@@ -754,7 +1012,7 @@ fn main() {
         return;
     }
     type Test = (&'static str, fn(&Scene));
-    let tests: [Test; 9] = [
+    let tests: [Test; 12] = [
         ("clip_is_the_default", clip_is_the_default),
         ("reflow_all", reflow_all),
         ("reflow_width", reflow_width),
@@ -764,6 +1022,9 @@ fn main() {
         ("sent_on_mid_crossfade", sent_on_mid_crossfade),
         ("out_into_a_container", out_into_a_container),
         ("off_screen_and_dropped", off_screen_and_dropped),
+        ("per_item_from_a_container", per_item_from_a_container),
+        ("per_item_sent_on", per_item_sent_on),
+        ("per_item_drop", per_item_drop),
     ];
     for (name, test) in tests {
         let complaints = gtk_complaints(|| {

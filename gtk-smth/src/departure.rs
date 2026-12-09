@@ -73,6 +73,9 @@ pub struct Departure {
     /// Its content was crossfading (`content-fade`) when it left: the old look and how far
     /// the crossfade was, for the receiver to go on with it.
     pub(crate) look: Option<CarriedLook>,
+    /// How a list it flies into draws it, where that differs from the list's animator
+    /// (set by the app, or carried from a list it was flying into).
+    pub(crate) arrival: crate::ArrivalOptions,
 }
 
 /// A content crossfade (`content-fade`) a child was in the middle of when it left: its
@@ -86,6 +89,9 @@ pub(crate) struct CarriedLook {
     pub(crate) mode: crate::ContentFade,
     /// How far the crossfade was (0 to 1) and how fast that went (per second).
     pub(crate) progress: (f64, f64),
+    /// A drop's icon: a list it flies into fades it with the row's `content-fade`
+    /// (`Cross` when that is `None`) instead of `mode`.
+    pub(crate) receivers_mode: bool,
 }
 
 impl std::fmt::Debug for CarriedLook {
@@ -135,6 +141,7 @@ impl Departure {
             time: glib::monotonic_time(),
             source: None,
             look: None,
+            arrival: crate::ArrivalOptions::default(),
         })
     }
 
@@ -157,6 +164,7 @@ impl Departure {
             time: glib::monotonic_time(),
             source: None,
             look: None,
+            arrival: crate::ArrivalOptions::default(),
         })
     }
 
@@ -231,6 +239,38 @@ impl Departure {
     pub fn with_picture(mut self, picture: Option<gdk::Paintable>) -> Departure {
         self.picture = picture;
         self
+    }
+
+    /// The same departure with `options` for a list run by a
+    /// [`ListAnimator`](crate::ListAnimator) it flies into: how its row is sized and
+    /// drawn on the way, where that differs from the animator (each option not set is
+    /// the animator's; what the animator's
+    /// [`set_arrival_options_func`](crate::ListAnimator::set_arrival_options_func)
+    /// sets comes first). For one move, given to
+    /// [`ListAnimator::arrive_with`](crate::ListAnimator::arrive_with) or
+    /// [`expect`](Self::expect)ed. An `AnimatedContainer` ignores them (its item has
+    /// options of its own).
+    ///
+    /// ```no_run
+    /// # use gtk::{gio, prelude::*};
+    /// # fn f(board: &gtk_smth::AnimatedContainer, card: &gtk::Widget, to: &gtk_smth::ListAnimator, store: &gio::ListStore, item: &gtk::glib::Object) {
+    /// use gtk_smth::{ArrivalOptions, Departure, SizeMode};
+    /// if let Some(d) = Departure::capture(card) {
+    ///     let d = d.with_arrival_options(ArrivalOptions::new().with_size_mode(SizeMode::Scale));
+    ///     board.remove(card);
+    ///     to.arrive_with(d, || store.insert(0, item));
+    /// }
+    /// # }
+    /// ```
+    pub fn with_arrival_options(mut self, options: crate::ArrivalOptions) -> Departure {
+        self.arrival = options;
+        self
+    }
+
+    /// The options for a list it flies into ([`with_arrival_options`](Self::with_arrival_options));
+    /// a departure taken from a row still flying into a list has that row's.
+    pub fn arrival_options(&self) -> crate::ArrivalOptions {
+        self.arrival
     }
 
     /// Whether it left `place` (an `AnimatedContainer` or a `ListAnimator`).
@@ -362,6 +402,7 @@ mod tests {
             time: 0,
             source: None,
             look: None,
+            arrival: crate::ArrivalOptions::default(),
         };
         register(&a, d.clone());
         assert!(claim(&b).is_none());

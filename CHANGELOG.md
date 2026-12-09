@@ -19,6 +19,16 @@ bumps the patch version.
   item gets the app's widget and list item settings back; a factory the app sets later
   is wrapped too; `None` gives the list view the app's factory back. Nothing changes for
   apps that don't set one
+- `ListAnimator`: each item flying in can have options of its own, as a container's
+  item can: `ArrivalOptions` (size mode, scale fit and alignment, `move-as-picture`,
+  `content-fade`; each one not set is the animator's), from
+  `set_arrival_options_func` / `unset_arrival_options_func` (asked once per item that
+  flies in, from a container, another list or a drop, `begin_drop_many` included) and
+  from the departure (`Departure::with_arrival_options`, `arrival_options`), the
+  function's first. An item keeps them until it lands, sent on mid-flight or
+  mid-crossfade included (the departure taken from it carries them); a drop's icon
+  fades in the dropped item's own `content-fade`. The animator's properties stay the
+  default; nothing changes for apps that don't set any
 
 ### Fixed
 

@@ -39,6 +39,7 @@ use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use crate::channel::Channel;
 use crate::animated_container::SizeMode;
+use crate::arrival_options::ArrivalOptions;
 use crate::content_fade::ContentFade;
 use crate::fit::{Fitted, ScaleFit};
 use crate::departure::{Departure, Source};
@@ -60,6 +61,9 @@ const MIN_MOVE: f64 = 0.5;
 /// flight: out of every clip, so the list view draws nothing at its place. A power of
 /// two, so moving it back is exact.
 const PARK: f64 = 65536.0;
+
+/// `set_arrival_options_func`'s function.
+type ArrivalOptionsFunc = Rc<dyn Fn(&ListAnimator, &glib::Object) -> ArrivalOptions>;
 /// Width step for a row flying in with `SizeMode::ReflowWidth`, as in a container.
 const REFLOW_STEP: f64 = 12.0;
 
@@ -363,6 +367,9 @@ struct Arrival {
     /// Where its row is laid out while it flies (put aside; list coordinates): its whole
     /// allocation, margins included, which is what lands in the row's box.
     placed: Option<Rect>,
+    /// Its own options, where they differ from the animator's (from
+    /// `set_arrival_options_func` and its departure), kept until it lands.
+    options: ArrivalOptions,
 }
 
 /// The texture a row flying in is drawn from (`move-as-picture`).
@@ -919,6 +926,8 @@ mod imp {
         pub(super) scale_yalign: Cell<f64>,
         pub(super) move_as_picture: Cell<bool>,
         pub(super) content_fade: Cell<ContentFade>,
+        /// Asked for each item's own options when its flight in starts.
+        pub(super) arrival_options_func: RefCell<Option<ArrivalOptionsFunc>>,
         /// The factories of the animator's own for the rows (`stand-in-factory`) and
         /// headers (`stand-in-header-factory`) of a drop's stand-ins.
         pub(super) stand_in_factory: RefCell<Option<gtk::ListItemFactory>>,
@@ -971,6 +980,7 @@ mod imp {
                 scale_yalign: Cell::new(0.0),
                 move_as_picture: Cell::new(false),
                 content_fade: Cell::new(ContentFade::None),
+                arrival_options_func: RefCell::default(),
                 stand_in_factory: RefCell::default(),
                 stand_in_header_factory: RefCell::default(),
                 wrapped: RefCell::default(),
@@ -1198,8 +1208,8 @@ mod imp {
             let (ox, oy) = (origin.x() as f64, origin.y() as f64);
             let seen = Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64);
             let rows = self.arrival_rows(&list, &arrivals.iter().map(|a| a.key).collect());
-            let look = self.flight_look(&list);
             for a in arrivals.iter_mut() {
+                let look = self.flight_look(&list, &a.options);
                 let opacity = fade(a.shown.value(now));
                 let r = shift(a.drawn(now, scroll), (ox, oy));
                 // The row as the list view would draw it, from its own drawing.
@@ -1249,19 +1259,25 @@ mod imp {
             }
         }
 
-        /// The options rows flying in are drawn with, now (`size-mode`, `scale-fit` and its
-        /// alignment mirrored right to left, `move-as-picture`, `content-fade`).
-        pub(super) fn flight_look(&self, list: &gtk::Widget) -> FlightLook {
-            let mode = self.size_mode.get();
-            let x = self.scale_xalign.get();
+        /// The options a row flying in with its own `options` is drawn with, now (each
+        /// one not set is the animator's: `size-mode`, `scale-fit` and its alignment
+        /// mirrored right to left, `move-as-picture`, `content-fade`).
+        pub(super) fn flight_look(&self, list: &gtk::Widget, options: &ArrivalOptions) -> FlightLook {
+            let mode = options.size_mode.unwrap_or(self.size_mode.get());
+            let x = options.scale_xalign.unwrap_or(self.scale_xalign.get());
             let x = if list.direction() == gtk::TextDirection::Rtl { 1.0 - x } else { x };
             FlightLook {
                 mode,
-                fit: self.scale_fit.get(),
-                align: (x, self.scale_yalign.get()),
-                picture: self.move_as_picture.get() && matches!(mode, SizeMode::Scale | SizeMode::Clip),
-                fade: self.content_fade.get(),
+                fit: options.scale_fit.unwrap_or(self.scale_fit.get()),
+                align: (x, options.scale_yalign.unwrap_or(self.scale_yalign.get())),
+                picture: options.move_as_picture.unwrap_or(self.move_as_picture.get()) && matches!(mode, SizeMode::Scale | SizeMode::Clip),
+                fade: self.content_fade_for(options),
             }
+        }
+
+        /// The `content-fade` of a row flying in with its own `options`.
+        fn content_fade_for(&self, options: &ArrivalOptions) -> ContentFade {
+            options.content_fade.unwrap_or(self.content_fade.get())
         }
 
         /// `move-as-picture`: the texture a row flying in is drawn from, taken from its
@@ -2090,10 +2106,13 @@ mod imp {
             let scroll = scroll_of(&list);
             // Where it is drawn: still flying in, as noted before this turn's change, or
             // its row now.
-            let flight_look = self.flight_look(&list);
             let mut carried = None;
+            let mut options = ArrivalOptions::default();
             let arrival = self.arrivals.borrow().iter().find(|a| a.key == key && !a.leaving).map(|a| {
                 let r = a.drawn(now, scroll);
+                // (Its own options go on with it.)
+                options = a.options;
+                let flight_look = self.flight_look(&list, &a.options);
                 // In the middle of a crossfade into its row: the receiver goes on with it,
                 // from the old look as it is drawn in the box now.
                 carried = a.look.as_ref().filter(|l| !l.progress.is_settled(now)).and_then(|l| {
@@ -2103,6 +2122,7 @@ mod imp {
                     draw_fitted(&snapshot, bounds, l.old.size, fitted, 1.0, |t| l.old.snapshot(t));
                     Some(crate::departure::CarriedLook {
                         old: crate::picture::Picture::of_drawing(&snapshot.to_node()?, bounds),
+                        receivers_mode: false,
                         mode: l.mode,
                         progress: ((l.progress.value(now) / SHOWN).clamp(0.0, 1.0), l.progress.velocity(now) / SHOWN),
                     })
@@ -2148,6 +2168,7 @@ mod imp {
                 time: glib::monotonic_time(),
                 source: Some(Source::List(obj.downgrade(), item.downgrade())),
                 look: carried,
+                arrival: options,
             })
         }
 
@@ -2545,6 +2566,7 @@ mod imp {
                             live: false,
                             seen: None,
                             placed: None,
+                            options: ArrivalOptions::default(),
                         });
                         self.clock.borrow_mut().started();
                     }
@@ -2558,11 +2580,18 @@ mod imp {
                 // Its old look: carried from where it left (in the middle of a crossfade
                 // there, or a drop's icon), or with `content-fade` the look it had there,
                 // fading into the row's.
-                let content_fade = self.content_fade.get();
+                // Its own options: the app's function's, then its departure's.
+                let func = self.arrival_options_func.borrow().clone();
+                let options = func.map_or(ArrivalOptions::default(), |f| f(&obj, &inc.item)).or(inc.departure.arrival);
+                let content_fade = self.content_fade_for(&options);
                 let look = match (&inc.departure.look, &inc.picture) {
                     (Some(l), _) => Some(ArrivalLook {
                         old: l.old.clone(),
-                        mode: l.mode,
+                        mode: match (l.receivers_mode, content_fade) {
+                            (false, _) => l.mode,
+                            (true, ContentFade::None) => ContentFade::Cross,
+                            (true, mode) => mode,
+                        },
                         progress: Channel::moving(fade, now, SHOWN, l.progress.0 * SHOWN, l.progress.1 * SHOWN),
                         fitted: content_fade != ContentFade::None,
                     }),
@@ -2590,6 +2619,7 @@ mod imp {
                     live: false,
                     seen: None,
                     placed: None,
+                    options,
                 };
                 if target.is_none() {
                     // Nowhere to go: it fades out where it is.
@@ -2756,11 +2786,13 @@ mod imp {
                     continue;
                 };
                 let key = b.key();
-                let flying = key.and_then(|key| self.arrivals.borrow().iter().find(|a| a.key == key && a.to_row && !a.leaving).map(|a| a.drawn(now, scroll)));
-                if let Some(drawn) = flying {
+                let flying = key.and_then(|key| {
+                    self.arrivals.borrow().iter().find(|a| a.key == key && a.to_row && !a.leaving).map(|a| (a.drawn(now, scroll), a.options.size_mode.unwrap_or(self.size_mode.get())))
+                });
+                if let Some((drawn, mode)) = flying {
                     // Flying in: drawn in flight by us; the list view draws nothing here.
                     // In a `reflow` mode laid out at the size of its box in flight.
-                    let (w, h) = self.flight_size(&widget, base, drawn);
+                    let (w, h) = Self::flight_size(&widget, mode, base, drawn);
                     place_sized(&widget, base, -PARK, 0.0, w, h);
                     if let Some(a) = self.arrivals.borrow_mut().iter_mut().find(|a| Some(a.key) == key && !a.leaving) {
                         a.placed = Some(Rect::new(base.x - PARK, base.y, w, h));
@@ -2790,12 +2822,12 @@ mod imp {
             }
         }
 
-        /// The size a row flying in is laid out at while its box in flight is `drawn`:
-        /// the list view's (`base`) in `clip` and `scale`; the box's in `reflow-all`; the
-        /// box's width in steps and the row's height in `reflow-width` (as a container's
-        /// child); never less than the row can take.
-        fn flight_size(&self, widget: &gtk::Widget, base: Rect, drawn: Rect) -> (f64, f64) {
-            let (w, h) = match self.size_mode.get() {
+        /// The size a row flying in (in its size `mode`) is laid out at while its box in
+        /// flight is `drawn`: the list view's (`base`) in `clip` and `scale`; the box's in
+        /// `reflow-all`; the box's width in steps and the row's height in `reflow-width`
+        /// (as a container's child); never less than the row can take.
+        fn flight_size(widget: &gtk::Widget, mode: SizeMode, base: Rect, drawn: Rect) -> (f64, f64) {
+            let (w, h) = match mode {
                 SizeMode::Clip | SizeMode::Scale => return (base.w, base.h),
                 SizeMode::ReflowAll => (drawn.w, drawn.h),
                 SizeMode::ReflowWidth => (((drawn.w / REFLOW_STEP).ceil() * REFLOW_STEP).max(drawn.w), base.h),
@@ -3046,11 +3078,10 @@ mod imp {
                         picture.snapshot(&snapshot, size.0, size.1);
                         d.look = snapshot.to_node().map(|node| crate::departure::CarriedLook {
                             old: crate::picture::Picture::of_drawing(&node, *size),
-                            mode: match self.content_fade.get() {
-                                ContentFade::None => ContentFade::Cross,
-                                mode => mode,
-                            },
+                            // (The row's `content-fade`, known once it is put in.)
+                            mode: ContentFade::Cross,
                             progress: (0.0, 0.0),
+                            receivers_mode: true,
                         });
                         return Some(d);
                     }
@@ -3398,6 +3429,13 @@ impl ListAnimator {
     ///
     /// A row with no row laid out (far down the list, scrolled away mid-flight) is drawn
     /// from a picture: scaled by the fit in `scale`, stretched to the box otherwise.
+    ///
+    /// This and the other options for rows flying in (`scale-fit`, `scale-xalign`,
+    /// `scale-yalign`, `move-as-picture`, `content-fade`) are the default for every
+    /// item; one item can have its own ([`ArrivalOptions`], from
+    /// [`set_arrival_options_func`](Self::set_arrival_options_func) or its
+    /// [`Departure`](Departure::with_arrival_options)), as an
+    /// [`AnimatedContainerItem`](crate::AnimatedContainerItem) can in a container.
     pub fn set_size_mode(&self, mode: SizeMode) {
         self.set_property("size-mode", mode);
     }
@@ -3473,6 +3511,45 @@ impl ListAnimator {
     /// How an item's old look fades into its row's while it flies in.
     pub fn content_fade(&self) -> ContentFade {
         self.imp().content_fade.get()
+    }
+
+    /// Give each item flying in options of its own: `func` is asked once for every item
+    /// whose flight into the list starts (from a container, another list, a drop, an
+    /// [`arrive_with`](Self::arrive_with)), with the item, and what it sets overrides the
+    /// animator's `size-mode`, `scale-fit`, `scale-xalign`, `scale-yalign`,
+    /// `move-as-picture` and `content-fade` for that item, as an
+    /// [`AnimatedContainerItem`](crate::AnimatedContainerItem)'s own options override its
+    /// container's. What it leaves unset comes from the item's
+    /// [`Departure`](Departure::with_arrival_options), then from the animator. The item
+    /// keeps them until it lands, and takes them on if it is sent on mid-flight (the
+    /// departure taken from it carries them). The animator's options changed while it
+    /// flies still reach the ones it doesn't set. `func` must not change the list's
+    /// model.
+    ///
+    /// ```no_run
+    /// # use gtk::{glib, prelude::*};
+    /// # fn f(animator: &gtk_smth::ListAnimator) {
+    /// use gtk_smth::{ArrivalOptions, ContentFade, SizeMode};
+    /// // Photos scale in from a picture; the other rows re-flow (the animator's
+    /// // size mode) and crossfade from the card's look.
+    /// animator.set_size_mode(SizeMode::ReflowAll);
+    /// animator.set_arrival_options_func(|_, item| {
+    ///     if item.downcast_ref::<gtk::StringObject>().is_some_and(|s| s.string().starts_with("photo:")) {
+    ///         ArrivalOptions::new().with_size_mode(SizeMode::Scale).with_move_as_picture(true)
+    ///     } else {
+    ///         ArrivalOptions::new().with_content_fade(ContentFade::Cross)
+    ///     }
+    /// });
+    /// # }
+    /// ```
+    pub fn set_arrival_options_func<F: Fn(&ListAnimator, &glib::Object) -> ArrivalOptions + 'static>(&self, func: F) {
+        self.imp().arrival_options_func.replace(Some(Rc::new(func)));
+    }
+
+    /// Stop asking for each item's options: items flying in from now on take their
+    /// departure's and the animator's (those already flying keep theirs).
+    pub fn unset_arrival_options_func(&self) {
+        self.imp().arrival_options_func.take();
     }
 
     /// Where the row of `item` is drawn now, in its window, with its speed: for an item
