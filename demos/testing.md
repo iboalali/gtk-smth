@@ -193,7 +193,12 @@ frame clock's time (`frame_time`), not per frame: after a frame that came late (
 machine, a slow first frame) an animation on frame time is as much further on as the
 time that went by, which is no jump, while a step in a frame that came on time counts in
 full. Waits for a change to be laid out or drawn count frames (`frames(widget, n)`),
-not a fixed time, which can go by without a frame on a busy machine. A check against a
+not a fixed time, which can go by without a frame on a busy machine; a wait for
+something to settle waits until it is unchanged for a few frames, and one for an input
+event sent through the remote desktop until the window has seen it (`tab_strip.rs`'
+`Keyboard`). A fixed time stays only where time is what is tested (a pause, an expiry,
+a slow frame) and says so. A check that reads a drawing waits for one: an empty drawing
+read as transparent makes a "not drawn" check pass on nothing. A check against a
 jump compares a step with the steps just before it (as at a turn in
 `shared_nav_lists`' `Scene::steps_at_turn`) rather than with a fixed share of the
 widget's size, which a jump can stay under: make sure it fails with the code that

@@ -2087,6 +2087,39 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   (with the old guard it failed 1 in 3 at that point). The other navigation tests,
   the tours with turns (gallery, mail, springs, long-list, columns, the dialog,
   declarative) and every `drive-*.py` script pass.
+- The other tests' fixed waits (left on 2026-12-08): every `iterate(ms)` in
+  `widget.rs`, `list_animator.rs`, `tab_strip.rs` and `relm4_tabs.rs` now waits for
+  frames of the widget's own clock, for the condition (a drag settled: every tab
+  still for three frames; the attention mark grown), or for the main loop to have
+  nothing ready. The remote-desktop key and button presses in `tab_strip.rs` wait until
+  the window has seen the event (a capture-phase counter) instead of a time; only the
+  warm-up resends a key not seen in 50 ms (a give-up time, not a wait). `alpha_at`
+  waited for nothing and read an empty drawing as transparent, which let a "not drawn"
+  check pass on no drawing at all and made "60 % of the content" fail 4 in 5 under
+  load; it now waits for a drawing. Fixed times kept, because time is what they test:
+  `shared.rs`' 80 ms sleeps (past the layer's 30 ms warm-up pause) and its 300 ms slow
+  first frame, `moves.rs`' 1.1 s (a departure expires after a second), the slow
+  painters' sleeps, `list_animator.rs`' 10 s watchdog against a hang, the 60 ms late
+  frame in `shared_nav_lists.rs` and its self-check in `shared_nav.rs`. The whole
+  suite ran in 326.6 s before and 331 s after, idle, with the new
+  crossfade test (two runs; 400 and 410 s with every core busy, all passing).
+- `content-fade`: a child hidden, removed or sent to another container in the middle of
+  a crossfade left a picture of its new look only; the old look's part of the mix went
+  at once (a red card crossfading in over blue at 0.59 red went to 0.90 in the first
+  frame). Material and Compose go on with a leaving item's content animation (a
+  `LazyColumn` item fading out with `animateItem` keeps its composition and its running
+  `Crossfade`; Android's disappearing views in a `ViewOverlay` keep drawing live), so the
+  crossfade goes on rather than freezing. The picture a hidden or removed child leaves
+  carries both looks (the old look's picture and one of the new, each in the box the
+  child was drawn in) and the crossfade's progress and speed, and draws the mix as it
+  fades and shrinks; shown again mid-fade the child takes the crossfade back. A
+  `Departure` carries the old look and the progress (`CarriedLook`), and the receiving
+  container, or list view (over the row drawn in flight), goes on with it from where it
+  was. `going_mid_crossfade_carries_the_mix` (`content_fade.rs`) reads the red share in
+  the card's box every frame, hidden, removed, shown again, moved to another container
+  and into a list view: mixed when it goes, no step over 0.12 nor back, and the new look
+  at the end; before the change the first frame jumped from 0.59 to 0.90 in all four
+  going cases. 5 in 5 idle and 5 in 5 with every core busy.
 
 ## Findings from flights into and out of a list view
 
