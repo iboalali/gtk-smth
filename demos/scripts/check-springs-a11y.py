@@ -6,13 +6,17 @@
 #
 #   check-springs-a11y.py target/release/springs
 #
-# It starts the demo with SMTH_SPRINGS_PROBE=1 (it opens box 3 with the focus on the
+# First it starts the demo as it is and checks the tree once the canvas is shown,
+# untouched: the boxes were registered before the canvas was in a window, and nothing
+# has had the focus (the boxes aren't attached to their group yet; see bounds_a11y.rs).
+# Then it starts the demo with SMTH_SPRINGS_PROBE=1 (it opens box 3 with the focus on the
 # canvas and says when it is ready), clicks on the page's text to make the window
 # active, and goes back twice: with Alt+Left (Alt+Right right to left) on the keyboard (through the headless
 # shell's remote desktop), and, after opening box 3 again with its number key, with the
 # page's back button pressed through AT-SPI's action interface. Each time, once the page
 # has closed into the box, it checks the tree: the canvas, a group under it, six buttons
-# named "Box 1" to "Box 6" inside the canvas's extents, and box 3 focused with the
+# named "Box 1" to "Box 6" inside the canvas's extents, shown, each a child of the group
+# at its place, and box 3 focused with the
 # canvas (the keyboard focus is back on the canvas, as on the row a page opens from).
 # Exit status 1 if anything failed. With SMTH_RTL=1 in the environment the demo is
 # right to left.
@@ -29,8 +33,6 @@ if not session or os.environ.get('WAYLAND_DISPLAY') != session:
              '  demos/scripts/headless.sh demos/scripts/check-springs-a11y.py ...')
 
 binary = sys.argv[1]
-env = dict(os.environ, SMTH_SPRINGS_PROBE='1', GTK_A11Y='atspi')
-proc = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
 lines, cond = [], threading.Condition()
 def reader():
     for line in proc.stdout:
@@ -38,7 +40,19 @@ def reader():
         with cond:
             lines.append(line.strip())
             cond.notify_all()
-threading.Thread(target=reader, daemon=True).start()
+def start(**extra):
+    global proc
+    lines.clear()
+    proc = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                            env=dict(os.environ, GTK_A11Y='atspi', **extra))
+    threading.Thread(target=reader, daemon=True).start()
+
+def stop():
+    proc.terminate()
+    try:
+        proc.wait(5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
 
 def wait_for(prefix, start=0, timeout=20):
     end = time.time() + timeout
@@ -127,8 +141,9 @@ def back_button():
     a.clear_cache()
     return find(a, lambda n: n.get_role() == Atspi.Role.BUTTON and n.get_name() == 'Back' and showing(n))
 
-def check_tree(how):
-    """The tree once the page has closed into box 3 (`how` it was closed)."""
+def check_tree(how, returned=True):
+    """The tree once the page has closed into box 3 (`how` it was closed); or, not
+    `returned`, as the demo starts, before anything has had the focus."""
     a.clear_cache()
     canvas = until('the canvas', lambda: find(a, lambda n: n.get_name() == 'Canvas with six boxes'))
     check(f'{how}: the canvas is in the tree', canvas is not None)
@@ -148,6 +163,15 @@ def check_tree(how):
     check(f'{how}: each inside the canvas', bool(boxes) and all(inside(b) for b in boxes),
           str([(e.x, e.y, e.width, e.height) for e in (b.get_extents(Atspi.CoordType.WINDOW) for b in boxes)]) + f' in {(ce.x, ce.y, ce.width, ce.height)}')
     check(f'{how}: each focusable', bool(boxes) and all(b.get_state_set().contains(Atspi.StateType.FOCUSABLE) for b in boxes))
+    shown = [b.get_state_set().contains(Atspi.StateType.SHOWING) and b.get_state_set().contains(Atspi.StateType.VISIBLE) for b in boxes]
+    check(f'{how}: each shown', bool(boxes) and all(shown), str(shown))
+    parents = [b.get_parent() for b in boxes]
+    check(f'{how}: each a child of the group', bool(boxes) and all(p is not None and p.get_role() == Atspi.Role.GROUPING for p in parents),
+          str([p and p.get_role_name() for p in parents]))
+    indices = [b.get_index_in_parent() for b in boxes]
+    check(f'{how}: each at its place in the group', indices == list(range(len(boxes))), str(indices))
+    if not returned:
+        return
     def focused():
         for b in boxes:
             b.clear_cache()
@@ -158,6 +182,18 @@ def check_tree(how):
     check(f'{how}: the canvas has the keyboard focus', canvas.get_state_set().contains(Atspi.StateType.FOCUSED))
 
 try:
+    # As it starts, untouched: the boxes were registered before the canvas was in a
+    # window, and nothing has had the focus yet.
+    start()
+    a = until('the app on the bus', app, timeout=30)
+    if a is None:
+        sys.exit('check-springs-a11y.py: the demo is not on the accessibility bus')
+    check('start: the canvas shown', until('the canvas shown', canvas_shown, timeout=20))
+    check_tree('start', returned=False)
+    stop()
+    time.sleep(0.5)
+
+    start(SMTH_SPRINGS_PROBE='1')
     if not wait_for('probe: ready', timeout=30):
         sys.exit('check-springs-a11y.py: the demo never got ready')
     a = until('the app on the bus', app)
@@ -189,10 +225,6 @@ try:
     time.sleep(1.0)
     check_tree('back button')
 finally:
-    proc.terminate()
-    try:
-        proc.wait(5)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+    stop()
 print(f'checks: {failed} failed', flush=True)
 sys.exit(1 if failed else 0)

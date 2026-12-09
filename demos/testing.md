@@ -153,7 +153,9 @@ layer draws it. Works with `SMTH_RTL=1` and `GSK_RENDERER=cairo`.
 
 [scripts/check-springs-a11y.py](scripts/check-springs-a11y.py) checks what a screen
 reader sees of the boxes of `springs`' canvas, over AT-SPI: the canvas, a group under
-it, six buttons "Box 1" to "Box 6" inside it, and, after going back from box 3's page
+it, six buttons "Box 1" to "Box 6" inside it, each shown and a child of the group at
+its place; as the demo starts (the boxes were registered before the canvas was in a
+window, and nothing has had the focus), and, after going back from box 3's page
 with Alt+Left and with the back button pressed through AT-SPI, box 3 focused with the
 canvas. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1`, `SMTH_ANIMATIONS=0` and
 `GSK_RENDERER=cairo`:

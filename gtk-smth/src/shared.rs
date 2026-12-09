@@ -1547,8 +1547,23 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
             .filter(|f| wanted(&f.key))
             .filter_map(|f| {
                 let target = f.target.as_ref()?;
-                let (content, spec) = match &f.last_content {
-                    Some((content, spec)) => (Some(content.clone()), *spec),
+                // A container transform draws each end's own content: what goes on is
+                // what was drawn of its target in its last frame, or, if nothing was
+                // (that end hadn't faded in yet, or it was still held at its source),
+                // that end's content as it is now. One content moved and scaled goes on
+                // with what it drew.
+                let container = f.container.or(target.container).or(f.source.container).is_some();
+                let drawn = f.last_content.clone().filter(|_| !container || f.stage == Stage::Flying);
+                let now = || {
+                    let element = target.element.upgrade()?;
+                    captured.iter().find(|c| c.element.upgrade().as_ref() == Some(&element)).and_then(|c| Some((c.content.clone()?, c.spec)))
+                };
+                let (content, spec) = match drawn {
+                    Some((content, spec)) => (Some(content), spec),
+                    None if container => match now().or_else(|| Some((target.content.clone()?, target.spec))) {
+                        Some((content, spec)) => (Some(content), spec),
+                        None => (f.source.content.clone(), f.source.spec),
+                    },
                     None => (f.source.content.clone(), f.source.spec),
                 };
                 Some(Interrupted {
@@ -2920,12 +2935,14 @@ fn draw_container(
         snapshot.append_color(&color, &to_graphene(rect));
     }
     let mut from_picture = false;
+    // (What is drawn of each end in this frame.)
+    let mut drawn: [Option<Content>; 2] = [None, None];
     // Two whole screens of content, scaled and faded: text in them is worth a picture
     // from the first frame it is seen in (a frame of scaled text costs more than taking
     // one), and an end that isn't seen yet gets its picture a little ahead of the frame
     // that shows it. (An end that is drawn anew in every frame gets one picture too
     // many, then flies live.)
-    let mut one = |(end, frozen, looked): (&mut End, &mut Option<Content>, &mut bool), opacity: f64, soon: bool| {
+    let mut one = |(end, frozen, looked): (&mut End, &mut Option<Content>, &mut bool), opacity: f64, soon: bool, which: usize| {
         if opacity <= 0.0 && !soon {
             return;
         }
@@ -2948,21 +2965,25 @@ fn draw_container(
         from_picture |= picture;
         let (scale, x, y) = fit.place(content.size, rect);
         append_scaled(snapshot, &content, x, y, scale, scale, opacity, grid);
+        drawn[which] = Some(content);
     };
     if look.fade.open_on_top() {
-        one(closed, closed_opacity, closed_soon);
-        one(open, open_opacity, open_soon);
+        one(closed, closed_opacity, closed_soon, 0);
+        one(open, open_opacity, open_soon, 1);
     } else {
-        one(open, open_opacity, open_soon);
-        one(closed, closed_opacity, closed_soon);
+        one(open, open_opacity, open_soon, 1);
+        one(closed, closed_opacity, closed_soon, 0);
     }
     snapshot.pop();
     if clip.is_some() {
         snapshot.pop();
     }
     flight.from_picture = from_picture;
-    // A flight that takes over comes from this one's target, with that end's content.
-    flight.last_content = flight.target.as_ref().and_then(|t| Some((t.content.clone()?, t.spec)));
+    // A flight that takes over comes from this one's target, with what was drawn of it
+    // (none: that end isn't seen yet, and the flight that takes over records it then).
+    let [closed_drawn, open_drawn] = drawn;
+    let target_drawn = if opens { open_drawn } else { closed_drawn };
+    flight.last_content = target_drawn.zip(flight.target.as_ref().map(|t| t.spec));
 }
 
 /// Once per frame while anything shared is going on: time moves, what has landed is

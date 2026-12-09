@@ -2628,6 +2628,52 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     flying in from a container in `clip` and `reflow-all`, on both. Both tests fail
     without the fix (step 0; a first step of −65329 px). Not tested: `scale`.
 
+- **The two findings of the review at `ce7f733`** that a test couldn't show
+  (2026-12-07), looked at again with a flight whose ends change on the way and an
+  AT-SPI check.
+
+  A container transform turned around before its open end's content was drawn. With
+  the default fade range (0–0.25) it can't be seen: the open end is recorded at take
+  off and, with fade through, looked at from the first frame (it shows from 0.0875
+  open and is fetched 0.12 ahead), so the way back carries its live content. Two cases
+  did show a wrong frame, both on a way back held near its start (a gesture holding
+  it, `seek(0.0)`), where the box opens all the way: turned while the open end was
+  still postponed (the flight never took off, `Interrupted` fell back to the closed
+  end's content: the row's content scaled into the page's box), and with a fade that
+  starts late (0.4–0.9) and the page's content changed after take off (the content
+  of take off, never drawn, carried instead of the page as it is). A way back that
+  runs by itself never shows it (it closes from where it was, the open end at
+  nothing).
+
+  The fix: a container transform's flight remembers only what it drew of its target
+  in its last frame; if nothing was drawn of it (or it was still held at its source),
+  the flight that takes over gets that end's content as the transition captured it
+  when it began (its element is still shown then), else as last recorded, else the
+  source's. A flight of one content moved and scaled goes on with what it drew, as
+  before.
+  - **Test** (`container_transform_turned_before_its_open_end_showed`,
+    `gtk-smth/tests/shared.rs`): fade through, opened a little, the page's content
+    changed, then back and held at the start, for the default fade range, a late one
+    and a postponed page; every frame's contents checked by their scale (the row's
+    for the closed end, the page's for the open end), and the open box's pixels (the
+    page's new colour, neither the row's nor the page's old one). Then a way back that
+    runs by itself, every frame. Without the fix the late fade case draws the page's
+    old content and the postponed one the row's content in the page's end; both pass
+    with it. The tours with container transforms (`mail` and its explicit
+    transitions, `springs`, `long-list` with rows and as containers, `columns` in
+    bounds mode, `declarative`, `gallery`) pass.
+
+  A canvas's boxes registered before the canvas is rooted aren't named on their
+  contexts until focus or another box comes. A screen reader sees them right anyway:
+  `demos/scripts/check-springs-a11y.py` now first starts `springs` untouched (its boxes
+  are registered before the canvas is in a window) and reads the tree as soon as the
+  canvas is shown: the group, six buttons "Box 1" to "Box 6" with their names, inside
+  the canvas, focusable, shown, each a child of the group at its index. All pass, left
+  to right and right to left, with no box attached yet (checked with a print in
+  `attach`): GTK realizes a box's context when the group is asked for its children,
+  and the boxes answer for their parent and siblings. No change to the library; the
+  check stays as a guard.
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`

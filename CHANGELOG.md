@@ -27,6 +27,13 @@ bumps the patch version.
   apart, closing a gap) left at rest, and one in a row flying into the list left from
   where the row is laid out out of sight. Both leave from where the row is drawn now,
   with its speed, as a source an `AnimatedContainer` moves does
+- Shared element transitions: a container transform turned around before its open end
+  was seen carried the wrong content for that end on the way back: the closed end's,
+  when it was still held at its source (a postponed target), or the content as it was
+  when the flight took off, when the fade starts late in the way (`fade-range-start`)
+  and the open end changed meanwhile. A way back held near its start (a gesture) showed
+  it in the open box. It now carries what was drawn of that end, or its content as it
+  is when the way back begins
 
 ## 0.5.1 — 2026-12-09
 

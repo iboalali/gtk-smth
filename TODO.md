@@ -146,14 +146,6 @@ Behaviour:
 
 ## Housekeeping
 
-- [ ] Two findings of the review at `ce7f733` that a test couldn't show (2026-12-07),
-      left as they are: a container transform interrupted before its open end's content
-      was drawn (fade through, early) carries the source's content for that end
-      (`Interrupted` falls back to `source.content`; the way back never shows it, and the
-      turned-around flight still draws from pictures); and a canvas's boxes registered
-      before the canvas is rooted are attached to their group (and so put on the bus) only
-      on focus or another box (they answer for their parent and siblings themselves
-      meanwhile). Look again with an AT-SPI check and a flight whose ends change mid-way
 - [ ] Re-record the showcase videos on an idle machine (the current ones still show the
       settle jump and the shadow pop)
 

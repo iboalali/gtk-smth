@@ -101,6 +101,7 @@ fn settings() -> gtk::Settings {
 
 const RED: (f64, f64, f64) = (0.9, 0.1, 0.1);
 const BLUE: (f64, f64, f64) = (0.1, 0.1, 0.9);
+const GREEN: (f64, f64, f64) = (0.1, 0.9, 0.1);
 
 fn is_red(p: [u8; 4]) -> bool {
     p[2] > 180 && p[1] < 80 && p[0] < 80
@@ -108,6 +109,10 @@ fn is_red(p: [u8; 4]) -> bool {
 
 fn is_blue(p: [u8; 4]) -> bool {
     p[0] > 180 && p[1] < 80 && p[2] < 80
+}
+
+fn is_green(p: [u8; 4]) -> bool {
+    p[1] > 180 && p[0] < 80 && p[2] < 80
 }
 
 /// A block of one colour that counts how often it is drawn.
@@ -1615,6 +1620,101 @@ fn container_transform_turned_around() {
     s.window.destroy();
 }
 
+/// Turned around before its open end was ever drawn (fade through, early on), with the
+/// open end's content changed on the way: the way back carries that end's content as it
+/// is now, not the closed end's nor what it was when the flight took off. Seen when the
+/// way back is held near its start (a gesture that holds it open): with the default fade
+/// range, with one that starts later (the open end isn't looked at until then), and
+/// turned while the open end was still postponed (the flight never took off); and in
+/// every frame of a way back that runs by itself.
+fn container_transform_turned_before_its_open_end_showed() {
+    let s = BoundsScene::new();
+    let white = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
+    let page_content = |colour| {
+        let (area, _) = swatch(colour, 200, 200);
+        area.set_hexpand(true);
+        area.set_vexpand(true);
+        s.page.set_child(Some(area));
+    };
+    // Which end each content drawn is, by its scale: as wide as the box (both by width).
+    let check = |frame: &str| {
+        let Some(f) = s.layer.shared_flights().first().cloned() else { return };
+        let Some(d) = Drawn::of(&s.layer) else { return };
+        let (closed, open) = s.page.container().opacities(f.openness);
+        let box_w = d.outline().w;
+        let row = |c: &(f32, f32, f32, f32)| near(c.1 as f64, box_w / s.row_rect.w, 1e-3);
+        let page = |c: &(f32, f32, f32, f32)| near(c.1 as f64, box_w / s.page_rect.w, 1e-3);
+        let contents = d.contents();
+        assert_eq!(contents.len(), (closed > 0.0) as usize + (open > 0.0) as usize, "{frame}: {f:?} {d:?}");
+        if closed > 0.0 {
+            assert!(row(&contents[0]), "{frame}: the row's content for the row: {f:?} {d:?}");
+        }
+        if open > 0.0 {
+            assert!(page(contents.last().unwrap()), "{frame}: the page's content for the page: {f:?} {d:?}");
+        }
+    };
+
+    for (case, fade, postponed) in [("default", ProgressRange::new(0.0, 0.25), false), ("late fade", ProgressRange::new(0.4, 0.9), false), ("postponed", ProgressRange::new(0.0, 0.25), true)] {
+        let ranges = ProgressRanges { fade, ..Default::default() };
+        s.page.set_container(ContainerTransform::default().with_fade(FadeMode::Through).with_color(Some(white)).with_ranges(ranges));
+        page_content(RED);
+        frames(&s.layer, 1);
+        s.page.set_postponed(postponed);
+        let t = s.seek_to("page");
+        t.seek(0.05);
+        frames(&s.layer, 2);
+        check(&format!("{case}: opening"));
+        let f = s.flight();
+        assert_eq!(f.stage, if postponed { "waiting" } else { "flying" }, "{case}: {f:?}");
+        if !postponed {
+            assert_eq!(Drawn::of(&s.layer).expect("drawn").contents().len(), 1, "{case}: the page's content isn't drawn yet");
+        }
+        // The page's content changes before it is seen; then back, held at the way back's
+        // start, where the box is all open.
+        page_content(GREEN);
+        frames(&s.layer, 1);
+        let back = s.layer.begin_transition();
+        back.seek(0.0);
+        s.stack.set_visible_child_name("list");
+        s.page.set_postponed(false);
+        for n in 0..60 {
+            frames(&s.layer, 1);
+            check(&format!("{case}: held back, frame {n}"));
+        }
+        assert!(s.flight().openness > 0.99, "{case}: open where it is held: {:?}", s.flight());
+        let shot = Shot::of(&s.layer);
+        assert!(shot.bbox(is_blue).is_none() && shot.bbox(is_red).is_none(), "{case}: neither the row's content nor the page's old one in the open box: blue {:?}, red {:?}", shot.bbox(is_blue), shot.bbox(is_red));
+        assert!(close(shot.bbox(is_green).expect("the page's content"), s.page_rect, 1.5), "{case}");
+        back.finish(true, 0.0);
+        s.landed();
+        assert!(t.is_finished() && back.is_finished());
+        assert!(close(Shot::of(&s.layer).bbox(is_blue).expect("back in the row"), s.row_rect, 1.0), "{case}");
+    }
+
+    // On its own: opened, turned in its second frame, the right content for each end in
+    // every frame of the way back.
+    page_content(RED);
+    frames(&s.layer, 1);
+    let t = s.layer.begin_transition();
+    s.stack.set_visible_child_name("page");
+    frames(&s.layer, 2);
+    check("opening on its own");
+    page_content(GREEN);
+    frames(&s.layer, 1);
+    let back = s.layer.begin_transition();
+    s.stack.set_visible_child_name("list");
+    for n in 0..120 {
+        frames(&s.layer, 1);
+        if s.layer.shared_flights().is_empty() {
+            break;
+        }
+        check(&format!("back on its own, frame {n}"));
+    }
+    s.landed();
+    assert!(t.is_finished() && back.is_finished());
+    s.window.destroy();
+}
+
 fn container_transform_on_material_motion() {
     let s = BoundsScene::new();
     let t = s.layer.begin_transition();
@@ -1817,7 +1917,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 19] = [
+    let tests: [(&str, fn()); 20] = [
         ("flies_from_the_source_and_lands", flies_from_the_source_and_lands),
         ("back_through_a_stack_transition", back_through_a_stack_transition),
         ("scale_never_lays_out_on_the_way", scale_never_lays_out_on_the_way),
@@ -1835,6 +1935,7 @@ fn main() {
         ("software_effects_leave_the_gpu_alone", software_effects_leave_the_gpu_alone),
         ("container_transform_properties", container_transform_properties),
         ("container_transform_turned_around", container_transform_turned_around),
+        ("container_transform_turned_before_its_open_end_showed", container_transform_turned_before_its_open_end_showed),
         ("container_transform_on_material_motion", container_transform_on_material_motion),
         ("windows_with_the_hook", windows_with_the_hook),
     ];

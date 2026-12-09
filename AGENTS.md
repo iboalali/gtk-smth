@@ -71,7 +71,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   picture only, keys, reduced motion and off, and the container transform, read from
   the render nodes the layer draws: the scrim, the shadow, the rounded box, both
   contents with their scale and opacity for every fade and fit mode, the way back, a
-  turn in the middle, Material's curve, its properties and `.ui`;
+  turn in the middle and one before the open end showed, Material's curve, its
+  properties and `.ui`;
   `gtk-smth/tests/shared.rs`; its maths by value in
   `gtk-smth/src/container_transform.rs`) and
   following a real `AdwNavigationView` (the progress is the page's in every frame, a
@@ -143,7 +144,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   `demos/scripts/drive-long-list.py` to a row's page in `long-list` (back into a row,
   or over the list's edge), and `demos/scripts/drive-springs.py` to a box's page in
   `springs` (back into a box of the canvas), and `demos/scripts/check-springs-a11y.py`
-  checks the canvas's boxes over AT-SPI (the focus on the box after the return), and
+  checks the canvas's boxes over AT-SPI (as the demo starts, and the focus on the box
+  after the return), and
   `demos/scripts/drive-dialog.py` closes the gallery's details dialog with Escape, its
   close button and (`SMTH_DIALOG=sheet`) a swipe down.
 - The library doesn't link libadwaita: `TransitionLayer` follows an `AdwNavigationView`

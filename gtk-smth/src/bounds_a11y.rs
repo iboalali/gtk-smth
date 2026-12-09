@@ -254,7 +254,9 @@ impl BoundsAccessible {
     /// the widget is rooted, which it refuses on a realized one. Until then (and
     /// for a box nobody asked about) the group and the boxes answer for their children
     /// and siblings themselves; once named, the next sibling is named again whenever it
-    /// changes.
+    /// changes. Unnamed is enough for a screen reader: GTK puts a box on the bus when
+    /// the group is asked for its children, and the tree reads right as soon as the
+    /// canvas is shown, with no focus anywhere (`demos/scripts/check-springs-a11y.py`).
     fn attach(&self) {
         let Some(group) = self.imp().group.upgrade() else { return };
         if !self.imp().attached.get() && group.root().is_none() {

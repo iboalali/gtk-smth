@@ -217,7 +217,8 @@ property of its own:
 | The corner radius at this end | `radius` | 0 |
 
 All of it is a function of how far open the box is: a pop is the push in reverse, a
-swipe back scrubs it, a turn in the middle goes on from the look it has. Following a
+swipe back scrubs it, a turn in the middle goes on from the look it has (each end with
+its own content, an end not seen yet with its content as it is then). Following a
 navigation view, a transform that is the whole page takes the place of the view's slide
 (the list stays where it is under the scrim). For your own transitions,
 `ContainerTransform::material_curve()` is Material's motion (300 ms on the emphasized
