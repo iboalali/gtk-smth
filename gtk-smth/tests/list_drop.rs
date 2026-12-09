@@ -15,7 +15,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gtk::{gio, glib, graphene, prelude::*};
+use gtk::{gdk, gio, glib, graphene, prelude::*};
 use gtk_smth::{ListAnimator, Rect, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -396,6 +396,57 @@ fn drop_starts_at_the_pointer() {
     s.window.destroy();
 }
 
+/// A drag icon unlike the row (a card): the gap opens where the icon's centre is, and
+/// the item flies from the icon's box (at the icon's size) into its row, the box
+/// shrinking to the row's size without a jump.
+fn drop_icon() {
+    let s = list_scene();
+    let (w, h) = (200.0, 100.0);
+    let icon = gdk::MemoryTexture::new(200, 100, gdk::MemoryFormat::R8g8b8a8, &glib::Bytes::from_owned(vec![200u8; 200 * 100 * 4]), 200 * 4);
+    let hotspot = (20.0, 20.0);
+    let row6 = s.store.item(6).unwrap();
+    let r = base(&s, &row6);
+    // The pointer 3 px into row 6: the icon's centre is 30 px further down, in row 6's
+    // far half (after it); a box the row's size held there would be in its near half.
+    let p = s.list.compute_point(&s.animator, &graphene::Point::new((r.x + 30.0) as f32, (r.y + 3.0) as f32)).unwrap();
+    let (px, py) = (p.x() as f64, p.y() as f64);
+    s.animator.set_drop_icon(&icon, w, h);
+    let stand_in = string("x");
+    assert!(s.animator.begin_drop(&stand_in, px, py, hotspot));
+    assert_eq!(s.animator.drop_position(), Some(7), "at the icon's centre");
+    wait_for("open", || {
+        frames(&s.window, 1);
+        !s.animator.is_animating()
+    });
+    let gap = base(&s, &stand_in);
+    let item = string("in");
+    s.animator.finish_drop_with(|position| s.store.insert(position, &item));
+    frames(&s.window, 1);
+    let (start, _) = s.animator.arrival_rect(&item).expect("flies");
+    let held = s.animator.compute_point(&s.list, &graphene::Point::new((px - hotspot.0) as f32, (py - hotspot.1) as f32)).unwrap();
+    assert!((start.x - held.x() as f64).abs() < 1.5 && (start.y - held.y() as f64).abs() < 1.5, "from the icon's box: {start:?}");
+    assert!((start.w - w).abs() < 2.0 && (start.h - h).abs() < 2.0, "at the icon's size: {start:?}");
+    // It shrinks to the row's size and lands in the gap, a step at a time.
+    let mut last = start;
+    while let Some((now, _)) = s.animator.arrival_rect(&item) {
+        let step = (now.x - last.x).abs().max((now.y - last.y).abs()).max((now.w - last.w).abs()).max((now.h - last.h).abs());
+        assert!(step < 40.0, "no jump: {last:?} → {now:?}");
+        last = now;
+        frames(&s.window, 1);
+    }
+    assert!((last.w - gap.w).abs() < 3.0 && (last.h - gap.h).abs() < 3.0 && (last.y - gap.y).abs() < 3.0, "into the gap: {last:?} vs {gap:?}");
+    assert!(near(base(&s, &item), gap), "its row is the gap's");
+    // The icon is forgotten with the drop: the next drop holds a box the row's size, its
+    // centre (2 px below the pointer here) in row 6's near half.
+    let p = s.list.compute_point(&s.animator, &graphene::Point::new((r.x + 30.0) as f32, (base(&s, &row6).y + 3.0) as f32)).unwrap();
+    let other = string("y");
+    assert!(s.animator.begin_drop(&other, p.x() as f64, p.y() as f64, hotspot));
+    let at6 = s.store.find(&row6).unwrap();
+    assert_eq!(s.animator.drop_position(), Some(at6), "without the icon");
+    s.animator.cancel_drop();
+    s.window.destroy();
+}
+
 fn grid_view() {
     let store = strings(120, "cell ");
     let grid = gtk::GridView::new(Some(gtk::NoSelection::new(Some(store.clone()))), Some(factory()));
@@ -683,10 +734,11 @@ fn main() {
         return;
     }
     type Test = (&'static str, fn());
-    let tests: [Test; 9] = [
+    let tests: [Test; 10] = [
         ("gap_opens_follows_and_closes", gap_opens_follows_and_closes),
         ("drop_lands_in_the_gap", drop_lands_in_the_gap),
         ("drop_starts_at_the_pointer", drop_starts_at_the_pointer),
+        ("drop_icon", drop_icon),
         ("grid_view", grid_view),
         ("sorted_and_filtered", sorted_and_filtered),
         ("sections", sections),

@@ -618,6 +618,9 @@ mod imp {
         pub(super) arrived: RefCell<Vec<glib::Object>>,
         /// A drag and drop hovering over the list.
         pub(super) dropping: RefCell<Option<DropGap>>,
+        /// What the pointer holds in a drop when it isn't drawn like the row
+        /// (`set_drop_icon`): a texture of it and its size.
+        pub(super) drop_icon: RefCell<Option<(gdk::Paintable, (f64, f64))>>,
         pub(super) incoming: RefCell<Vec<Incoming>>,
         pub(super) arrivals: RefCell<Vec<Arrival>>,
         /// Items taken out here that fly on elsewhere: no picture of them is left.
@@ -656,6 +659,7 @@ mod imp {
                 arriving: RefCell::default(),
                 arrived: RefCell::default(),
                 dropping: RefCell::default(),
+                drop_icon: RefCell::default(),
                 incoming: RefCell::default(),
                 arrivals: RefCell::default(),
                 flown: RefCell::default(),
@@ -2181,7 +2185,7 @@ mod imp {
         }
 
         /// Put the gap where the drop would land now (the pointer, or the model's sorter).
-        fn update_drop(&self) {
+        pub(super) fn update_drop(&self) {
             let Some(model) = self.model.borrow().clone() else { return };
             let target = {
                 let drop = self.dropping.borrow();
@@ -2236,7 +2240,8 @@ mod imp {
                 return (model.n_inner() == 0).then_some(0);
             }
             rows.sort_by_key(|r| r.0);
-            let size = lead_size.unwrap_or_else(|| {
+            let icon = self.drop_icon.borrow().as_ref().map(|i| i.1);
+            let size = icon.or(lead_size).unwrap_or_else(|| {
                 let r = rows[0].1;
                 if vertical { (r[3] - r[2], r[1] - r[0]) } else { (r[1] - r[0], r[3] - r[2]) }
             });
@@ -2302,6 +2307,7 @@ mod imp {
 
         fn forget_drop(&self) {
             self.dropping.take();
+            self.drop_icon.take();
             let marked: Vec<glib::Object> = self.bound.borrow().values().filter(|b| b.stand_in.is_some()).map(|b| b.object.clone()).collect();
             for object in marked {
                 self.mark_stand_in(&object, false);
@@ -2341,8 +2347,9 @@ mod imp {
             self.arrived.take()
         }
 
-        /// Where the stand-ins are let go: the lead's row box held at the hotspot under the
-        /// pointer, the others where their rows are from it; with a picture of each row.
+        /// Where the stand-ins are let go: the lead's row box (or the drop icon's) held at
+        /// the hotspot under the pointer, the others where their rows are from it; with a
+        /// picture of each row (the icon for the lead, which then crossfades into its row).
         fn drop_departures(&self, list: &gtk::Widget, stand_ins: &[glib::Object], lead: usize, pointer: (f64, f64), hotspot: (f64, f64)) -> Vec<Departure> {
             let obj = self.obj();
             let Some(p) = obj.compute_point(list, &graphene::Point::new(pointer.0 as f32, pointer.1 as f32)) else { return Vec::new() };
@@ -2359,10 +2366,27 @@ mod imp {
                 .collect();
             let fallback = self.bound.borrow().values().find_map(|b| b.base).map_or((0.0, 0.0), |r| (r.w, r.h));
             let lead_row = rows.get(lead).cloned().flatten();
-            let lead_size = lead_row.as_ref().map_or(fallback, |(r, _)| (r.w, r.h));
+            let icon = self.drop_icon.borrow().clone();
+            let lead_size = icon.as_ref().map(|i| i.1).or(lead_row.as_ref().map(|(r, _)| (r.w, r.h))).unwrap_or(fallback);
             let lead_box = Rect::new(p.x() as f64 - hotspot.0, p.y() as f64 - hotspot.1, lead_size.0, lead_size.1);
             rows.into_iter()
-                .filter_map(|row| {
+                .enumerate()
+                .filter_map(|(k, row)| {
+                    if k == lead
+                        && let Some((picture, size)) = &icon
+                    {
+                        // The icon: it flies from where it is held and crossfades into the
+                        // row on the way (as a child that leaves mid-crossfade does).
+                        let mut d = Departure::from_bounds(list, lead_box, Some(picture.clone()))?;
+                        let snapshot = gtk::Snapshot::new();
+                        picture.snapshot(&snapshot, size.0, size.1);
+                        d.look = snapshot.to_node().map(|node| crate::departure::CarriedLook {
+                            old: crate::picture::Picture::of_drawing(&node, *size),
+                            mode: crate::ContentFade::Cross,
+                            progress: (0.0, 0.0),
+                        });
+                        return Some(d);
+                    }
                     let (rect, picture) = match (&row, &lead_row) {
                         (Some((r, widget)), Some((l, _))) => (Rect::new(lead_box.x + r.x - l.x, lead_box.y + r.y - l.y, r.w, r.h), row_picture(list, widget)),
                         (Some((r, widget)), None) => (Rect::new(lead_box.x, lead_box.y, r.w, r.h), row_picture(list, widget)),
@@ -2801,6 +2825,27 @@ impl ListAnimator {
     /// or [`cancel_drop`](Self::cancel_drop).
     pub fn begin_drop_many(&self, stand_ins: &[glib::Object], lead: usize, x: f64, y: f64, hotspot: (f64, f64)) -> bool {
         self.imp().begin_drop(stand_ins, lead, x, y, hotspot)
+    }
+
+    /// What the pointer holds in a drop over the list, when it isn't drawn like the
+    /// list's row: the drag icon (a card dragged in from an
+    /// [`AnimatedContainer`](crate::AnimatedContainer), say), as `picture` at `width` ×
+    /// `height`. The drop's `hotspot` is then where the pointer holds the icon, the gap
+    /// opens where the icon's centre is, and on the drop the item flies from the icon's
+    /// box into its row, the icon crossfading into the row as the box takes the row's
+    /// size (with reduced motion the icon fades out where it was let go). Without it, the
+    /// pointer holds a box the size of the stand-in's row. For the drop going on, or the
+    /// next one if none is (call it before [`begin_drop`](Self::begin_drop)); forgotten
+    /// when that drop ends.
+    pub fn set_drop_icon(&self, picture: &impl IsA<gdk::Paintable>, width: f64, height: f64) {
+        let imp = self.imp();
+        let picture = picture.as_ref().clone();
+        // (Drawn every frame of the flight: a texture, once.)
+        let texture = imp.list.borrow().as_ref().and_then(|l| to_texture(&picture, width, height, 1.0, l)).unwrap_or(picture);
+        imp.drop_icon.replace(Some((texture, (width.max(1.0), height.max(1.0)))));
+        if imp.dropping.borrow().is_some() {
+            imp.update_drop();
+        }
     }
 
     /// The drag from outside moved to `(x, y)` (the animator's coordinates): the gap
