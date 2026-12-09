@@ -54,8 +54,13 @@ in). GTK's list view scrolls by itself near its edges during a drag and drop; th
 follows. Several items: `begin_drop_many` and `finish_drop_many_with`. When the drag icon
 isn't drawn like the list's row (a card dragged onto a backlog list), `set_drop_icon`
 gives its picture and size: the gap opens where the icon's middle is, and the dropped
-item flies from the icon's box, crossfading from the icon into its row. Reduced motion
-crossfades, animations off jump, as for a container.
+item flies from the icon's box, crossfading from the icon into its row (cross, or the
+animator's `content-fade` mode when it has one). The animator's `size-mode` says how the
+row is sized on the way from the icon's box to the gap: cut to the box (`clip`, the
+default), laid out at the box's size (`reflow-all`), or scaled into it (`scale`, with
+`scale-fit`; `move-as-picture` for a texture), as in
+[the container guide](animated-container.md#listanimator-a-stock-list-view-animated).
+Reduced motion crossfades, animations off jump, as for a container.
 
 ```rust
 use gtk::{gdk, gio, glib, prelude::*};

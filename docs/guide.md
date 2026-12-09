@@ -657,6 +657,31 @@ pub fn list_moves(backlog: &ListAnimator, items: &gio::ListStore, cards: &gio::L
   flight is drawn on top of the list and cut off by what clips the animator.
 - `set_accept_arrivals(false)` on the animator, or `Departure::forget(&item)` for one move,
   turns flying in off (the row grows in).
+- A card that is wide in a column and narrow in the list (or the other way round): by
+  default the row flies at its own size, cut to the box shrinking from the card's
+  (`SizeMode::Clip`). The animator has the container's choices for it, one for all its
+  rows:
+
+  ```rust
+  use gtk_smth::{ContentFade, ListAnimator, ScaleFit, SizeMode};
+
+  pub fn size_rows_flying_in(backlog: &ListAnimator) {
+      // Laid out once at the row's size and scaled from the card's width...
+      backlog.set_size_mode(SizeMode::Scale);
+      backlog.set_scale_fit(ScaleFit::FillWidth);
+      // ...from a texture of the row (rows with much text).
+      backlog.set_move_as_picture(true);
+      // The card's look fades into the row's on the way.
+      backlog.set_content_fade(ContentFade::Cross);
+      // Or: laid out at the box's size in every frame, text re-wrapping.
+      backlog.set_size_mode(SizeMode::ReflowAll);
+  }
+  ```
+
+  The same as properties in a `.ui` file (`size-mode`, `scale-fit`, `scale-xalign`,
+  `scale-yalign`, `move-as-picture`, `content-fade`). Out of the list, the receiving
+  container's own size mode applies, and its `content-fade` fades the row's look into
+  the card.
 
 ### Drag out, drop in and DragReturn
 

@@ -2236,6 +2236,62 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   starts close to nothing). The check was proven by drawing the child at opacity 0 for
   two frames after the show: it then fails on both frames.
 
+- **Size modes for a row flying into a list view** (`ListAnimator`'s `size-mode`,
+  `scale-fit`, `scale-xalign`, `scale-yalign`, `move-as-picture`, `content-fade`; the
+  to-do item "a row flying into a list view is drawn at its own size and cut to the box
+  growing from where it left"). A card that is wide in a board column and narrow in the
+  list now flies the ways a child moving between containers can:
+  - **Re-flowing works**, though the list view allocates its rows: a row flying in is
+    already put aside (allocated 65536 px to the left) and drawn by the animator, and
+    the animator's own allocation runs right after the list view's, so it lays the row
+    out again there at the box's size (`reflow-all`; `reflow-width`: the box's width in
+    12 px steps and the row's height), never below the row's minimum size (cut to the
+    box then). The list view never sees it: the place the row takes in the list (the
+    gap the others make room for) is the list view's own. When the list view lays its
+    rows out again (scrolling), it gives the row its own size back and the animator
+    lays it out at the box's again in the same frame; a row recycled or scrolled away
+    mid-flight, a landing, `finish` and a change of motion settings put it back at its
+    own size (`reflow_all` checks every row's width after a recycle).
+  - `scale`: laid out once by the list view, drawn scaled into the box with the fit and
+    alignment (mirrored right to left), cut to the box where it sticks out.
+    `move-as-picture` (in `scale` and `clip`): a texture of the row taken the first
+    time it is drawn in flight, sharp at the largest scale it is drawn at. New content
+    is seen by the row's own render node changing (GTK keeps it while nothing in the
+    row changes; there is no `redraws` count on a list view's row as on a container's
+    item): frozen until it lands, or with `content-fade` a crossfade into a new
+    texture, and changed again in the middle of a crossfade, from the mix as drawn into
+    the live row, as in a container.
+  - `content-fade`: the picture of where it left (a container's fading picture, the
+    other list's row, a drop's own picture) is the old look, fitted into the box as the
+    row is (unscaled in `clip`, by the fit otherwise), fading into the row on the fade
+    curve; the flight lands only when the crossfade is done. A row sent on in the
+    middle of it carries the crossfade on (`Departure`'s look, the old look as drawn in
+    the box), and a drop's icon fades with this mode. Without `content-fade` a look
+    carried from elsewhere is stretched to the box as before. Out of a list, an
+    `AnimatedContainer` with `content-fade` now crossfades from the row's look (the
+    picture the list gives it, which it threw away before) into its child, in its own
+    size mode.
+  - **A bug found on the way:** a row in flight was drawn from its border box at the
+    corner of the box in flight, which is its outer box (the list view's allocation,
+    margins included): with the theme's 2 px row margins it landed 2 px off and jumped.
+    It is now drawn as its whole allocation from where it is put aside.
+  - Cost (`board`'s `SMTH_BACKLOG_BENCH=12`, CPU per frame of the frames in which a
+    card flies into the backlog, 3 interleaved rounds, this machine's headless session
+    on the Intel GPU): `clip` 2.57 ms (2.40, 2.64, 2.68), `clip` with `content-fade`
+    cross 2.60 (+1 %), `reflow-all` 2.80 (+9 %, the row laid out every frame),
+    `scale` 4.62 (+80 %: live text scaled is drawn again at every scale, the cost the
+    open to-do item on scaled text describes), `scale` with `move-as-picture` 2.65
+    (+3 %).
+  - Tests: `gtk-smth/tests/list_sizes.rs` checks every frame of each mode from what the
+    animator drew (`ListAnimator::arrival_drawn`), the row's allocation and the layer's
+    render nodes (`TransitionLayer::flight_nodes`), right to left, a texture and new
+    content in it with and without `content-fade`, the crossfade modes, carried on both
+    ways, a row not built, recycled mid-flight, a container's size mode, a drop, a grid
+    view's cells, reduced motion and off. Mutating the code (no re-flow; no crossfade from the card's look)
+    fails it. `board`'s tour flies a card into the backlog in each mode with the
+    crossfade and out of it, every frame checked, with a model, right to left, reduced
+    motion, timed curves and Cairo.
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`
@@ -2272,7 +2328,8 @@ call included. Each frame's drawing is kept as a paintable (`GtkSnapshot::to_pai
 no rendering), the picture to fly on with if the row goes. The flight's box is in
 content coordinates (list coordinates plus the scroll position), so scrolling moves it
 with the rows, like a container's flight in a scrolled container; it is drawn at the
-row's own size, cut to the box growing from where it left (a card into a narrower row).
+row's own size, cut to the box growing from where it left (a card into a narrower row;
+other size modes since 2026-12-09, see "Done: closed from the to-do list on 2026-12-09").
 The list view rebuilds rows on scrolling and resets their allocation; the animator puts
 the row aside again in the same frame (as it puts its glide offsets back).
 

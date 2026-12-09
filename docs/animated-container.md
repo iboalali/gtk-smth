@@ -379,8 +379,8 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   `Departure::from_bounds` where it was let go), or `ListAnimator::arrive_with(departure,
   || store.insert(..))` for the first item put in during it. The arriving row is the
   list view's own row widget, drawn in flight by the animator (put aside meanwhile, so
-  nothing shows at its place), at its own size and cut to the box that grows from where
-  it left; it keeps its speed when it is sent on mid-flight. When its row isn't laid out
+  nothing shows at its place), its whole allocation landing in the row's box (below for
+  how it is sized on the way); it keeps its speed when it is sent on mid-flight. When its row isn't laid out
   (far down the list) or goes mid-flight (scrolled away, recycled), it flies to where the
   row is, over the list's edge, cut off by the list's visible part (as a shared element's
   `Resolve::Auto`), drawn from the picture of where it left or its row's last drawing;
@@ -389,6 +389,44 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   the place it left fades out its picture; `Departure::forget(&item)` opts one move out.
   Reduced motion: the row fades in, the place it left fades out; animations off: it is
   just there. Remove the item first, then insert it (as between containers).
+- **How a row flying in is sized** (a card wide in a board column and narrow in the
+  list, or the other way round), as a child moving between containers, with the same
+  properties on the animator: `size-mode` (`set_size_mode`), `scale-fit`,
+  `scale-xalign`, `scale-yalign`, `move-as-picture` and `content-fade`, one choice for
+  all its rows. The default is today's `clip`:
+  - `clip`: the row at the size the list view gives it, cut to the box growing or
+    shrinking from where it left. Nothing is laid out again.
+  - `reflow-all`: the row laid out at the box's size in every frame (text re-wraps as
+    the card's width turns into the row's), never below its minimum size (cut to the box
+    then); `reflow-width`: the box's width in 12 px steps, the row's height. The list
+    view allocates its rows, but the row in flight is put aside, and the animator's
+    allocation runs right after the list view's: it lays the row out again there. The
+    list never sees that size: the room the row takes in the list is the list view's.
+    When the list view lays its rows out again (scrolling), the row gets its own size back
+    and the animator its in-between size in the same frame; landed, recycled or scrolled
+    away mid-flight, it is at its own size again.
+  - `scale`: laid out once at the row's size and fitted into the box (`scale-fit`,
+    `FillWidth` by default; `scale-xalign` 0.5, mirrored right to left; `scale-yalign`
+    0, the top), cut to the box where it sticks out. Live text scaled costs rendering
+    (the glyphs are drawn again at each scale): with `move-as-picture` (in `scale` and
+    `clip`) the row is drawn from a texture of it taken the first time it is drawn in
+    flight. What changes in the row on the way shows when it lands, or with
+    `content-fade` crossfades into a new texture (changed again in the middle of that:
+    from what is drawn into the live row).
+  - `content-fade` (`ContentFade`, none by default): the look the item had where it left
+    (the card's picture, the other list's row, a drop's picture) fades into the row's on
+    the way, fitted into the box as the row is (unscaled in `clip`, by the fit
+    otherwise), on the animator's curve for fading; the flight lands when the crossfade
+    is done. A drop's icon (`set_drop_icon`) fades with this mode (cross without one). A
+    row sent on in the middle of the crossfade carries it on. The other way, out of a
+    list into an `AnimatedContainer` with `content-fade`, the row's look fades into the
+    child, which flies in its container's own size mode.
+  A row without a row laid out (far down the list, scrolled away) is drawn from its
+  picture: scaled by the fit in `scale`, stretched to the box otherwise. The cost, CPU a
+  frame of the board's flights into its backlog: `clip` 2.57 ms, with `content-fade`
+  2.60, `reflow-all` 2.80, `scale` 4.62 (the scaled live text), `scale` as a picture
+  2.65 (this machine's headless session; see
+  [findings](../findings.md#done-closed-from-the-to-do-list-on-2026-12-09)).
 - **A drop with a live gap.** `begin_drop(&stand_in, x, y, hotspot)` / `drop_motion` /
   `cancel_drop` / `finish_drop_with`, as on a container: the stand-in is an item the
   list's factory binds, put into the pass-through model only (the app's model and

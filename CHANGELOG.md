@@ -8,6 +8,23 @@ bumps the patch version.
 
 ### Added
 
+- `ListAnimator`: a row flying into the list (from a container, another list, a drop)
+  is sized and drawn as a child moving between containers can be. New properties
+  `size-mode` (`clip`, the default and the behaviour so far: the row at its own size cut
+  to the box from where it left; `reflow-all` and `reflow-width`: the row laid out at
+  the box's size in every frame, which works because the row is put aside while it
+  flies; `scale`: laid out once and fitted into the box), `scale-fit`, `scale-xalign`,
+  `scale-yalign`, `move-as-picture` (a texture of the row taken once; new content
+  crossfades with `content-fade`, or shows when it lands) and `content-fade` (the look
+  the item had where it left fades into the row's on the way; a drop's icon fades with
+  this mode; a row sent on mid-crossfade carries it on). Setters and getters
+  `set_size_mode` / `size_mode`, `set_scale_fit` / `scale_fit`, `set_scale_xalign` /
+  `scale_xalign`, `set_scale_yalign` / `scale_yalign`, `set_move_as_picture` /
+  `moves_as_picture`, `set_content_fade` / `content_fade`. An `AnimatedContainer` with
+  `content-fade` crossfades from a list row's look into the child that flies in from
+  it. The `board` demo's backlog has a menu for the mode and a **Fade** toggle
+  (`SMTH_BACKLOG_MODE`, `SMTH_BACKLOG_FADE`, `SMTH_BACKLOG_BENCH`), and its tour checks
+  every frame of each.
 - `ListAnimator`: drag and drop with a live gap over a stock `GtkListView` /
   `GtkGridView`, as `begin_drop` makes room in a container. While a drag hovers, the rows
   part where the item would land (gliding with the animator's spring), the gap follows the
@@ -88,6 +105,9 @@ bumps the patch version.
 
 ### Fixed
 
+- `ListAnimator`: a row flying into the list is drawn as its whole allocation (margins
+  included), the box the list view gives it, so it lands where the row is drawn instead
+  of a row margin off (2 px with GTK's default theme) and jumping there.
 - `content-fade`: a child hidden, removed or sent to another container or into a list
   view in the middle of a content crossfade no longer drops the old look's part of the
   mix in one frame. The picture that fades out of the container, and the flight to the

@@ -68,14 +68,16 @@ From [moving children](findings.md#findings-from-moving-children):
 - [ ] A list view's drop under a real pointer is checked on Wayland only
       (`drive-board.py`); X11 needs a headless shell with Xwayland, which `headless.sh`
       doesn't start
-- [ ] A row flying into a list view is drawn at its own size and cut to the box growing
-      from where it left (the container's `Clip`); no `Scale` or re-flowing size mode for
-      it (the list view allocates its rows)
+- [ ] A list's size mode, fit, `move-as-picture` and `content-fade` for rows flying in
+      are the animator's, one for all its rows (a container's item can have its own);
+      no per-item choice (a callback or the departure)
 - [ ] Velocities across a scale between the two containers (now carried unscaled)
 - [ ] A live child scaled with much text costs rendering (the glyphs are drawn again at
       every scale); `move-as-picture` avoids it, but with `content-fade` content that
       keeps changing while it moves is drawn live from its second change on, with that
-      cost (new content as a picture crossfades in since 2026-12-08)
+      cost (new content as a picture crossfades in since 2026-12-08). The same for a row
+      flying into a list in `scale`: +80 % CPU a frame over `clip` in the board's backlog,
+      +3 % as a picture
 
 For the owner to check by hand, a real session and a real mouse
 ([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)):
