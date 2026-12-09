@@ -181,14 +181,9 @@ Behaviour:
 - [ ] Re-check the possible ~2 % (~0.1 ms) `tiles-prototype` cost of the curve enum
       (b0763f0 against the timed-curves commit; see
       [findings](findings.md#findings-from-timed-curves-reduced-motion-and-frame-pacing))
-      on an idle machine, in the same session as the Pango benchmark below, and the
+      on an idle machine, and the
       possible ~1 % of the tab-strip interface hooks (aec4c82 against the tab-strip
       commits; see [findings](findings.md#findings-from-the-tab-strip))
-- [ ] Benchmark the patched Pango on an idle machine (fps on the low-end setup; the
-      2026-12-01 runs had other builds and an emulator competing, so only CPU time per
-      frame is usable from them). Publish the results in the "Numbers" section of the
-      fork's README ([iboalali/pango](https://github.com/iboalali/pango), branch
-      `shape-cache`) as well as in [shaping-cache.md](shaping-cache.md)
 - [ ] Let GTK know (a note, no merge request, written by hand like the Pango note): the
       stock 4.22 bug where splicing thousands of items so the anchored row moves far away
       leaves a `GtkListView` blank until it is scrolled 1 px (reproduces without

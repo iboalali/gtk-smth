@@ -202,6 +202,59 @@ Next:
    GNOME/pango points to the fork, with these numbers and an AI-assistance disclosure.
 2. Look at the remaining line breaking cost (17–22 µs against a few µs in `FastLabel`).
 
+## Idle-machine benchmark, 2026-12-09
+
+The fork, upstream `main` and Ubuntu's Pango side by side on the reference laptop, with the frame rate on the low-end setup that the 2026-12-01 runs couldn't give.
+
+**Machine.** AMD Ryzen AI 7 PRO 350 (16 threads) with Radeon 860M, kernel 7.0.0-48-generic, governor and power profile `performance`; Ubuntu 26.04, GTK 4.22.4, libadwaita 1.9.1, HarfBuzz 12.3.2; gtk-smth at bd34caa.
+
+**Method.**
+
+- Three release builds, none installed, each picked with `LD_LIBRARY_PATH` (checked with `ldd`): the fork at tag `shape-cache-1`, upstream `main` at 9902da6 (a worktree of the same clone), and Ubuntu's 1.57.0. Meson options as in "Local clone" below.
+- Every program in its own `demos/scripts/headless.sh` session, one session at a time. Five interleaved rounds: in each round every setup runs the three builds, in an order rotated each round.
+- `tiles-prototype` with `SMTH_SEED=7 SMTH_BENCH=10` (34 cards, Exact size mode, `GtkLabel`): CPU time per frame of the GTK thread, by phase, and frames a second on screen.
+  - GPU: GTK's choice, the Vulkan renderer on the Radeon 860M (RADV).
+  - Low-end, as in [demos/testing.md](demos/testing.md): `GSK_RENDERER=cairo systemd-run --user --scope -p CPUQuota=50% taskset -c 6` (half of core 6, a 5.1 GHz core).
+  - A quarter core: the same with `CPUQuota=25%`, run as a second batch right after the first, because on half a core every build holds 60 fps.
+- `pango_breakdown` and `pango_cost`, in the same rounds.
+- Load: the script waited 30 minutes for the machine to go idle, then measured anyway. Another session's Android emulator and its screen recording kept running throughout (about 0.5-0.9 of one core together). The 1-minute load was 0.58 at the start (13:00), 0.71-1.98 during the runs and 1.27 at the end (13:10), on 16 threads, so below the limit of one per four threads (4). Nothing else heavy ran.
+- Raw output: `captures/bench/2026-12-09-pango-idle/` (not committed).
+
+**Results**, min-max (median) of five rounds. µs per call:
+
+| | 1.57 (Ubuntu) | main (9902da6) | fork |
+|---|---|---|---|
+| New width, wrapped | 34.6-35.5 (35.2) | 17.7-18.7 (18.0) | **5.8-6.3 (5.9)** |
+| New width, ellipsized after 2 lines (the tiles) | 28.9-30.8 (29.3) | 26.8-29.4 (27.5) | **6.6-7.1 (6.8)** |
+| No width (one line: itemize + shape) | 14.4-15.0 (14.5) | 13.6-17.0 (13.8) | 13.5-14.5 (13.6) |
+| `pango_itemize` alone | 5.3-5.4 (5.4) | 5.3-5.4 (5.3) | 5.3-5.5 (5.4) |
+| Shaping the whole text (HarfBuzz) alone | 7.2-8.2 (7.4) | 6.6-7.3 (6.8) | 6.6-7.4 (6.8) |
+| `GtkLabel` measure + allocate at a new width | 7.9-8.1 (8.0) | 4.4-5.0 (4.6) | **3.2-3.5 (3.4)** |
+
+The demo:
+
+| | 1.57 (Ubuntu) | main (9902da6) | fork |
+|---|---|---|---|
+| GPU: CPU ms per frame | 2.17-2.20 (2.19) | 2.07-2.14 (2.12) | **1.77-1.88 (1.82)** |
+| GPU: of which snapshotting the tiles | 1.12-1.16 (1.14) | 1.06-1.09 (1.08) | **0.74-0.78 (0.76)** |
+| GPU: fps on screen | 59.5 | 59.4-59.5 (59.5) | 59.5-59.6 (59.5) |
+| Half a core: CPU ms per frame | 5.93-6.18 (6.07) | 5.89-6.31 (6.02) | **5.60-5.93 (5.75)** |
+| Half a core: of which snapshotting the tiles | 1.32-1.38 (1.35) | 1.21-1.44 (1.24) | **0.90-0.93 (0.91)** |
+| Half a core: fps on screen | 58.6-59.0 (58.9) | 58.1-59.3 (59.1) | 59.1-59.7 (59.2) |
+| Half a core: dropped frames in 10 s | 10-16 (13) | 8-20 (11) | 4-11 (8) |
+| A quarter core: CPU ms per frame | 6.17-6.61 (6.32) | 6.26-6.44 (6.40) | **5.72-6.03 (5.79)** |
+| A quarter core: fps on screen | 35.9-38.2 (37.6) | 36.7-37.8 (37.2) | **39.1-41.0 (40.5)** |
+
+`pango_cache_check` against the fork, in the same session: 6840 of 6840 layouts match (layout, vertical, context and font map 1140 each, copy 2280), exit status 0.
+
+What it says:
+
+- The fork re-lays out the card text at a new width in a third of the time of upstream `main` and a sixth of 1.57, wrapped; ellipsized (where `main` gains nothing over 1.57) in a quarter.
+- With the GPU the fork saves 0.37 ms of CPU per frame (-17%; `main` -3%), all of it in snapshotting the tiles. Every build holds 60 fps.
+- On half a core the frame costs about 6 ms of CPU against a quota of 8.3 ms a frame, so every build holds 59 fps; the fork saves 0.3 ms (-5%) and drops fewer frames. About 70% of that frame is Cairo rendering (4.0-4.4 ms in every build), which the fork doesn't touch.
+- On a quarter core the quota limits the frame rate, and the fork's saving shows on screen: 40.5 fps against 37.6 (1.57) and 37.2 (`main`), +8%.
+- The 2026-12-01 tables above are about three times slower in every column (1.57 wrapped 114-126 µs here 35; the demo with the GPU 6.5-7.6 ms here 2.2), with the same ratios between the builds. Most likely they came from the 2017 development machine, which reads 3-4 times the CPU per frame of this one ([demos/benchmarks.md](demos/benchmarks.md)), and the demo has got cheaper since (moving cards drawn from cached images with software rendering). Compare builds within one table.
+
 ## Local clone
 
 The patched Pango is published as a public fork,

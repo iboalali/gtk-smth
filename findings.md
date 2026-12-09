@@ -2291,6 +2291,7 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     fails it. `board`'s tour flies a card into the backlog in each mode with the
     crossfade and out of it, every frame checked, with a model, right to left, reduced
     motion, timed curves and Cairo.
+- **The patched Pango, benchmarked with the frame rate** (details and method in [shaping-cache.md](shaping-cache.md#idle-machine-benchmark-2026-12-09), also in the "Numbers" section of the fork's README): the fork (`shape-cache-1`), upstream `main` (9902da6) and Ubuntu's 1.57 side by side on the reference laptop, five interleaved rounds each in the headless shell, load 0.58-1.98 on 16 threads (another session's emulator kept running, about half a core). Re-layout at a new width: 5.9 µs with the fork against 18.0 (`main`) and 35.2 (1.57) wrapped, 6.8 against 27.5 and 29.3 ellipsized. `tiles-prototype` (Exact, `GtkLabel`), CPU per frame, medians: GPU 1.82 ms against 2.12 and 2.19, all at 60 fps; Cairo on half a core 5.75 against 6.02 and 6.07, all at 59 fps (the frame fits the quota there now, so fps can't tell the builds apart); Cairo on a quarter core 40.5 fps against 37.2 and 37.6. `pango_cache_check`: 6840 of 6840 layouts match. The 2026-12-01 numbers are about three times slower in every column with the same ratios, most likely from the 2017 development machine.
 
 ## Findings from flights into and out of a list view
 
