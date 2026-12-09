@@ -254,7 +254,8 @@ prevents the jump switched off.
   frame (the stand-in's row empty, no row jumping); the drop lands in the gap from the
   pointer, drawn once, the rows still; a drag icon unlike the row (`set_drop_icon`); a
   grid view; sorted and filtered models; a list the app sorts with the gap following
-  the pointer (`DropOrder::Pointer`); sections; the model changing and the list
+  the pointer (`DropOrder::Pointer`); sections, and the gap passing headers and opening
+  a section of its own (`DropSections`); the model changing and the list
   scrolling while it hovers; several items; reduced motion and off.
 - **[`gtk-smth/tests/list_sizes.rs`](../gtk-smth/tests/list_sizes.rs)**: how a row flying
   in from a wider, taller card is sized and drawn, every frame read from what the

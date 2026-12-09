@@ -249,7 +249,7 @@ pub use layout_manager::{
     default_accessible_positions, default_navigate, default_reorder_target,
 };
 pub use layouts::{ChildLayout, TileLayoutKind};
-pub use list_animator::{DropOrder, DropSection, ListAnimator};
+pub use list_animator::{DropOrder, DropSection, DropSections, ListAnimator};
 pub use list_animator_model::ListAnimatorModel;
 pub use pane_layout::PaneLayout;
 pub use resolve::{Resolve, SharedFallback};

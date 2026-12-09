@@ -463,6 +463,11 @@ impl ListAnimatorModel {
         self.imp().gap.borrow().as_ref().map(|g| g.at)
     }
 
+    /// The list's position of the wrapped model's `position`.
+    pub(crate) fn outer_position(&self, position: u32) -> u32 {
+        self.imp().gap.borrow().as_ref().map_or(position, |g| g.outer(position))
+    }
+
     /// The stand-ins' section.
     pub(crate) fn gap_join(&self) -> Option<Join> {
         self.imp().gap.borrow().as_ref().map(|g| g.join)

@@ -79,6 +79,27 @@ pub enum DropOrder {
     Pointer,
 }
 
+/// How a drop's gap meets the section headers of a list with sections, where the pointer
+/// places it (the `drop-sections` property of a [`ListAnimator`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, glib::Enum)]
+#[enum_type(name = "SmthDropSections")]
+#[non_exhaustive]
+pub enum DropSections {
+    /// The gap joins the section of the item before it, the first section at the start
+    /// of the list. The default.
+    #[default]
+    Join,
+    /// The headers are passed like rows: between two sections, the gap is at the end of
+    /// the section before while the middle of the box the pointer holds is before the
+    /// next section's header's middle, and at the start of that section once past it.
+    /// At the start of the list it joins the first section.
+    Headers,
+    /// As `Headers`, and the gap opens a section of its own, with its header: before
+    /// the first header's middle, and between two sections once the box's middle is
+    /// past the last row of the section before (but not past the next header's middle).
+    Open,
+}
+
 /// Which section a drop's gap is in, in a list with sections
 /// ([`ListAnimator::drop_section`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, glib::Enum)]
@@ -957,6 +978,8 @@ mod imp {
         /// Whether the pointer or the model's sorter places a drop's gap over a sorted
         /// model (`drop-order`).
         pub(super) drop_order: Cell<DropOrder>,
+        /// How the gap meets section headers (`drop-sections`).
+        pub(super) drop_sections: Cell<DropSections>,
         /// While `finish_drop_with`'s `insert` runs: where the gap was, and its section.
         pub(super) landing: Cell<Option<(u32, Option<DropSection>)>>,
         pub(super) incoming: RefCell<Vec<Incoming>>,
@@ -1018,6 +1041,7 @@ mod imp {
                 dropping: RefCell::default(),
                 drop_icon: RefCell::default(),
                 drop_order: Cell::new(DropOrder::Sorter),
+                drop_sections: Cell::new(DropSections::Join),
                 landing: Cell::new(None),
                 incoming: RefCell::default(),
                 arrivals: RefCell::default(),
@@ -1072,6 +1096,7 @@ mod imp {
                     glib::ParamSpecObject::builder::<gtk::ListItemFactory>("stand-in-factory").explicit_notify().build(),
                     glib::ParamSpecObject::builder::<gtk::ListItemFactory>("stand-in-header-factory").explicit_notify().build(),
                     glib::ParamSpecEnum::builder_with_default("drop-order", DropOrder::Sorter).explicit_notify().build(),
+                    glib::ParamSpecEnum::builder_with_default("drop-sections", DropSections::Join).explicit_notify().build(),
                 ]
             })
         }
@@ -1108,6 +1133,13 @@ mod imp {
                         self.obj().notify("drop-order");
                     }
                 }
+                "drop-sections" => {
+                    let sections: DropSections = value.get().unwrap();
+                    if self.drop_sections.replace(sections) != sections {
+                        self.update_drop();
+                        self.obj().notify("drop-sections");
+                    }
+                }
                 _ => unreachable!(),
             }
         }
@@ -1129,6 +1161,7 @@ mod imp {
                 "stand-in-factory" => self.stand_in_factory.borrow().to_value(),
                 "stand-in-header-factory" => self.stand_in_header_factory.borrow().to_value(),
                 "drop-order" => self.drop_order.get().to_value(),
+                "drop-sections" => self.drop_sections.get().to_value(),
                 _ => unreachable!(),
             }
         }
@@ -2989,8 +3022,8 @@ mod imp {
                     Some((at, drop.order.join(&items, at, lead, true)))
                 } else {
                     // (The app's own order: the pointer decides, as without a sorter.)
-                    let at = self.drop_place(&model, drop).or(model.gap_at()).unwrap_or(items.len() as u32);
-                    Some((at, drop.order.join(&items, at, lead, false)))
+                    let (at, join) = self.drop_place(&model, drop).unwrap_or_else(|| (model.gap_at().unwrap_or(items.len() as u32), None));
+                    Some((at, join.unwrap_or_else(|| drop.order.join(&items, at, lead, false))))
                 }
             };
             let Some(stand_ins) = self.dropping.borrow().as_ref().map(|d| d.stand_ins.clone()) else { return };
@@ -2999,8 +3032,10 @@ mod imp {
 
         /// Where the pointer puts the drop among the rows laid out (the wrapped model's
         /// position): before the first row its box's centre is before (an earlier line,
-        /// or the near half of the row in its line), after the last one otherwise.
-        fn drop_place(&self, model: &ListAnimatorModel, drop: &DropGap) -> Option<u32> {
+        /// or the near half of the row in its line), after the last one otherwise. With
+        /// `drop-sections` other than `Join`, also its section at a section's start (by
+        /// the section's header); `None` there for the usual one.
+        fn drop_place(&self, model: &ListAnimatorModel, drop: &DropGap) -> Option<(u32, Option<Join>)> {
             let obj = self.obj();
             let list = self.list.borrow().clone()?;
             let p = obj.compute_point(&list, &graphene::Point::new(drop.pointer.0 as f32, drop.pointer.1 as f32))?;
@@ -3028,7 +3063,7 @@ mod imp {
                 rows.push((inner, r));
             }
             if rows.is_empty() {
-                return (model.n_inner() == 0).then_some(0);
+                return (model.n_inner() == 0).then_some((0, None));
             }
             rows.sort_by_key(|r| r.0);
             let icon = self.drop_icon.borrow().as_ref().map(|i| i.1);
@@ -3060,7 +3095,39 @@ mod imp {
                     cross < (r[2] + r[3]) / 2.0
                 }
             };
-            Some(rows.iter().find(|r| before(&r.1)).map_or(rows[rows.len() - 1].0 + 1, |r| r.0))
+            let at = rows.iter().find(|r| before(&r.1)).map_or(rows[rows.len() - 1].0 + 1, |r| r.0);
+            let sections = self.drop_sections.get();
+            let join = if sections == DropSections::Join || !lines {
+                None
+            } else {
+                // The header of the section starting with the wrapped model's `at`, as the
+                // list has it now: by its item (the first stand-in when they start the
+                // section), or by its start (GTK 4.22 leaves a header's start as it was
+                // after a change before it, and its item when the first one goes).
+                let header = model.model().and_then(|m| m.downcast::<gtk::SectionModel>().ok()).filter(|s| at < model.n_inner() && s.section(at).0 == at).and_then(|s| {
+                    let first = if model.gap_at() == Some(at) && model.gap_join() == Some(Join::Next) { drop.stand_ins.first().cloned() } else { s.item(at) };
+                    let start = model.section(model.outer_position(at)).0;
+                    let bound = self.bound.borrow();
+                    let b = bound.values().filter(|b| b.header).find(|b| b.item.is_some() && b.item == first).or_else(|| bound.values().find(|b| b.header && b.position() == start))?;
+                    let base = self.current_base(b, &b.widget()?, &list)?;
+                    let x = if rtl { width - base.x - base.w } else { base.x };
+                    Some(if vertical { [base.y, base.y + base.h] } else { [x, x + base.w] })
+                });
+                header.map(|h| {
+                    // (A row's middle and its far end, as for rows; positions as laid out
+                    // now, so the header moving away as the gap goes in keeps it there.)
+                    if main >= (h[0] + h[1]) / 2.0 {
+                        Join::Next
+                    } else if at == 0 {
+                        if sections == DropSections::Open { Join::Own } else { Join::Next }
+                    } else if sections == DropSections::Open && rows.iter().find(|r| r.0 == at - 1).is_some_and(|r| main >= r.1[1]) {
+                        Join::Own
+                    } else {
+                        Join::Prev
+                    }
+                })
+            };
+            Some((at, join))
         }
 
         /// Look again where the gap goes once the list view has laid its rows out again
@@ -3729,9 +3796,10 @@ impl ListAnimator {
     /// the sorter puts the item, which is where it lands (the gap doesn't follow the
     /// pointer then), unless the app sorts by a rule of its own and lets the pointer
     /// decide ([`set_drop_order`](Self::set_drop_order)); over a filter that refuses it,
-    /// nowhere. In a list with sections it
-    /// joins the section it is in (with a section sorter, the one it belongs to, or one
-    /// of its own with its header). The list view scrolls itself while a drag hovers
+    /// nowhere. In a list with sections it joins the section it is in (with a section
+    /// sorter, the one it belongs to, or one of its own with its header); where the
+    /// pointer places it, the section before it, unless headers are passed like rows or
+    /// a section of its own can open ([`set_drop_sections`](Self::set_drop_sections)). The list view scrolls itself while a drag hovers
     /// near its edges, and the gap follows the rows under the pointer, as it does when
     /// the model changes meanwhile. With reduced motion the rows go straight to their
     /// places and crossfade there; with animations off they just move.
@@ -3841,6 +3909,40 @@ impl ListAnimator {
     /// What places a drop's gap over a sorted list ([`set_drop_order`](Self::set_drop_order)).
     pub fn drop_order(&self) -> DropOrder {
         self.imp().drop_order.get()
+    }
+
+    /// How a drop's gap meets the section headers of a list view with sections, where
+    /// the pointer places it (a model without a sorter, a section model of the app's own
+    /// such as a `GtkFlattenListModel`, or [`DropOrder::Pointer`]; with a sorter deciding,
+    /// the gap is in the section the sorter puts the item in). The `drop-sections`
+    /// property:
+    ///
+    /// - [`DropSections::Join`] (the default): the gap joins the section of the item
+    ///   before it, at the start of the list the first section.
+    /// - [`DropSections::Headers`]: a header is passed like a row. Between two sections
+    ///   the gap is at the end of the section before until the middle of the box the
+    ///   pointer holds is past the next header's middle, then at the start of that
+    ///   section, as in a list whose headers are items (a `RecyclerView`'s).
+    /// - [`DropSections::Open`]: as `Headers`, and the gap opens a section of its own,
+    ///   with a header of its own (the list's header factory's, or
+    ///   [`set_stand_in_header_factory`](Self::set_stand_in_header_factory)'s): before the
+    ///   first header's middle, and between two sections once the box's middle is past
+    ///   the last row of the section before (over that row's far half it is still at the
+    ///   end of its section).
+    ///
+    /// [`drop_section`](Self::drop_section) says which the gap is in; on the drop the
+    /// app puts the item there: for [`DropSection::Own`] into a new section of its model
+    /// (a new list in a `GtkFlattenListModel`, a new section key), and the new section's
+    /// header takes the place of the gap's. Grid views have no headers (GTK 4.22), nor
+    /// has a list view without a header factory, and a header out of view can't be
+    /// passed: the gap joins as with `Join` there.
+    pub fn set_drop_sections(&self, sections: DropSections) {
+        self.set_property("drop-sections", sections);
+    }
+
+    /// How a drop's gap meets section headers ([`set_drop_sections`](Self::set_drop_sections)).
+    pub fn drop_sections(&self) -> DropSections {
+        self.imp().drop_sections.get()
     }
 
     /// The drag from outside moved to `(x, y)` (the animator's coordinates): the gap

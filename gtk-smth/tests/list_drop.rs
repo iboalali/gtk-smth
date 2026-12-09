@@ -7,10 +7,11 @@
 //! flight is drawn once and lands in the gap's box while the rows around stay put. Also a
 //! grid view (the near half of a cell), a sorted model (the gap where the sorter puts the
 //! item, or under the pointer when the app sorts by its own rule), a filter that refuses
-//! it, sections (the section it joins, its own header), the
-//! selection and positions of the app's model (the stand-in isn't in them), several items
-//! at once, a stand-in that is in the model (refused), reduced motion and animations off,
-//! and the rows' position in the set and set size for screen readers (as a stock list's).
+//! it, sections (the section it joins, its own header; passing headers and opening a
+//! section of its own where the pointer places it), the selection and positions of the
+//! app's model (the stand-in isn't in them), several items at once, a stand-in that is
+//! in the model (refused), reduced motion and animations off, and the rows' position in
+//! the set and set size for screen readers (as a stock list's).
 //! Needs a display (skipped without one) and fails on any GTK warning or critical. Own
 //! `main` (`harness = false`).
 
@@ -709,6 +710,183 @@ fn sections() {
     });
     assert_eq!(sections.section(5), (4, 6));
     assert_headers(&list, &bound, "cranberry, dropped");
+    s.window.destroy();
+}
+
+/// A list with sections of the app's own (a `GtkFlattenListModel`: each list a section)
+/// and headers: the default gap joins the section before it (the first at the start);
+/// with `DropSections::Headers` a header is passed like a row (the end of one section
+/// or the start of the next); with `DropSections::Open` the gap also opens a section of
+/// its own, before the first header and between two sections, with a header, and the
+/// app's new section takes its place on the drop.
+fn drop_sections() {
+    let outer = gio::ListStore::new::<gio::ListStore>();
+    for (letter, n) in [("a", 3), ("b", 3), ("c", 2)] {
+        outer.append(&strings(n, &format!("{letter} ")));
+    }
+    let section = |k: u32| outer.item(k).and_downcast::<gio::ListStore>().unwrap();
+    let flat = gtk::FlattenListModel::new(Some(outer.clone()));
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(flat.clone()))), Some(factory()));
+    let headers = gtk::SignalListItemFactory::new();
+    headers.connect_setup(|_, h| {
+        h.downcast_ref::<gtk::ListHeader>().unwrap().set_child(Some(&gtk::Label::builder().height_request(24).build()));
+    });
+    headers.connect_bind(|_, h| {
+        let h = h.downcast_ref::<gtk::ListHeader>().unwrap();
+        h.child().and_downcast::<gtk::Label>().unwrap().set_label(&text(&h.item().unwrap())[..1]);
+    });
+    let bound = track_headers(&headers);
+    list.set_header_factory(Some(&headers));
+    let s = scene_with(list.clone().upcast(), gio::ListStore::new::<gtk::StringObject>());
+    let sections = shown(&s).dynamic_cast::<gtk::SectionModel>().unwrap();
+    let item = |p: u32| flat.item(p).unwrap();
+    let row = base(&s, &item(0));
+    let hotspot = (10.0, 10.0);
+    // The pointer holding a row-sized box whose middle is at `y` (the list's coordinates).
+    let at_y = |y: f64| {
+        let p = s.list.compute_point(&s.animator, &graphene::Point::new((row.x + hotspot.0) as f32, (y - row.h / 2.0 + hotspot.1) as f32)).unwrap();
+        (p.x() as f64, p.y() as f64)
+    };
+    // The box of the header whose section starts with `first` (the list's coordinates).
+    let header = |first: &glib::Object| -> Rect {
+        let h = bound.borrow().iter().find(|h| h.item().as_ref() == Some(first)).cloned().expect("its header is shown");
+        let b = h.child().unwrap().parent().unwrap().compute_bounds(&s.list).unwrap();
+        Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64)
+    };
+    let settle = || {
+        wait_for("settled", || {
+            frames(&s.window, 1);
+            !s.animator.is_animating()
+        })
+    };
+    let check = |at: u32, join: gtk_smth::DropSection, own: (u32, u32), what: &str| {
+        assert_eq!(s.animator.drop_position(), Some(at), "{what}: the position");
+        assert_eq!(s.animator.drop_section(), Some(join), "{what}: the section");
+        assert_eq!(sections.section(at), own, "{what}: the gap's section");
+        frames(&s.window, 1);
+        assert_headers(&list, &bound, what);
+    };
+    use gtk_smth::DropSection::{Next, Own, Previous};
+
+    // The default: over the first header, the first section; over b's header, the end of a.
+    assert_eq!(s.animator.drop_sections(), gtk_smth::DropSections::Join);
+    let stand_in = string("new");
+    let (x, y) = at_y(header(&item(0)).y + 2.0);
+    assert!(s.animator.begin_drop(&stand_in, x, y, hotspot));
+    check(0, Next, (0, 4), "join, the start");
+    settle();
+    let hb = header(&item(3));
+    let (x, y) = at_y(hb.y + hb.h * 0.75);
+    s.animator.drop_motion(x, y);
+    check(3, Previous, (0, 4), "join, b's header");
+    s.animator.cancel_drop();
+    settle();
+
+    // Headers: past b's header's middle, the start of b; before it, the end of a.
+    s.animator.set_drop_sections(gtk_smth::DropSections::Headers);
+    let hb = header(&item(3));
+    let (x, y) = at_y(hb.y + hb.h * 0.25);
+    assert!(s.animator.begin_drop(&stand_in, x, y, hotspot));
+    check(3, Previous, (0, 4), "headers, before b's header's middle");
+    settle();
+    check(3, Previous, (0, 4), "headers, before b's header's middle, settled");
+    let hb = header(&item(3));
+    let (x, y) = at_y(hb.y + hb.h * 0.75);
+    s.animator.drop_motion(x, y);
+    check(3, Next, (3, 7), "headers, past b's header's middle");
+    // (The header moves up past the gap; the rows stay.)
+    let before = drawn(&s, &item(3));
+    settle();
+    assert!(near(drawn(&s, &item(3)), before), "b's first row stays");
+    check(3, Next, (3, 7), "headers, past b's header's middle, settled");
+    let hb = header(&stand_in);
+    let (x, y) = at_y(hb.y + hb.h * 0.25);
+    s.animator.drop_motion(x, y);
+    check(3, Previous, (0, 4), "headers, back before b's header's middle");
+    settle();
+    // Over the first header: still the first section (there is none before it).
+    let (x, y) = at_y(header(&item(0)).y + 2.0);
+    s.animator.drop_motion(x, y);
+    check(0, Next, (0, 4), "headers, the start");
+    settle();
+    // Dropped at the start of b: the app puts it first in its b list.
+    let hb = header(&item(3));
+    let (x, y) = at_y(hb.y + hb.h * 0.75);
+    s.animator.drop_motion(x, y);
+    settle();
+    check(3, Next, (3, 7), "headers, b's start again");
+    let gap = in_window(&s, base(&s, &stand_in));
+    let took = s.animator.finish_drop_with(|position| {
+        assert_eq!((position, s.animator.drop_section()), (3, Some(Next)));
+        section(1).insert(0, &string("b new"));
+    });
+    let dropped = took.expect("an item took the gap");
+    settle();
+    assert_eq!(sections.section(3), (3, 7), "first in b");
+    assert!(near(in_window(&s, base(&s, &dropped)), gap), "it lands in the gap");
+    // (Only its own section's header: after an insert GTK 4.22 leaves the later headers'
+    // start and end as they were, with or without a drop; see TODO.md, "Let GTK know".)
+    assert!(bound.borrow().iter().any(|h| h.item().as_ref() == Some(&dropped) && (h.start(), h.end()) == (3, 7)), "b's header starts with it");
+
+    // Open: before the first header's middle, a section of its own at the start, with a
+    // header; the app's new section takes its place on the drop.
+    s.animator.set_drop_sections(gtk_smth::DropSections::Open);
+    let ha = header(&item(0));
+    let (x, y) = at_y(ha.y + ha.h * 0.25);
+    assert!(s.animator.begin_drop(&stand_in, x, y, hotspot));
+    check(0, Own, (0, 1), "open, the start");
+    assert_eq!(sections.section(1), (1, 4), "a after it");
+    settle();
+    check(0, Own, (0, 1), "open, the start, settled");
+    assert!(bound.borrow().iter().any(|h| h.item().as_ref() == Some(&stand_in)), "a header for the gap's section");
+    // Past a's header's middle (moved down by the new one): the first section again.
+    let ha = header(&item(0));
+    let (x, y) = at_y(ha.y + ha.h * 0.75);
+    s.animator.drop_motion(x, y);
+    check(0, Next, (0, 4), "open, past the first header");
+    settle();
+    let ha = header(&stand_in);
+    let (x, y) = at_y(ha.y + ha.h * 0.25);
+    s.animator.drop_motion(x, y);
+    check(0, Own, (0, 1), "open, the start again");
+    settle();
+    let gap = in_window(&s, base(&s, &stand_in));
+    let took = s.animator.finish_drop_with(|position| {
+        assert_eq!((position, s.animator.drop_section()), (0, Some(Own)));
+        let new = gio::ListStore::new::<gtk::StringObject>();
+        new.append(&string("n new"));
+        outer.insert(0, &new);
+    });
+    let dropped = took.expect("an item took the gap");
+    settle();
+    assert_eq!(sections.section(0), (0, 1), "a section of its own");
+    assert!(near(in_window(&s, base(&s, &dropped)), gap), "it lands in the gap");
+    assert!(bound.borrow().iter().any(|h| h.item().as_ref() == Some(&dropped) && (h.start(), h.end()) == (0, 1)), "its section's header");
+
+    // Between a (1–3) and b (4–7, with the item dropped there): past a's last row, before b's header's middle, a
+    // section of its own; over that row's far half, the end of a; past b's header's
+    // middle, the start of b.
+    let (a_last, b_first) = (item(3), item(4));
+    let hb = header(&b_first);
+    let (x, y) = at_y(hb.y + 1.0);
+    assert!(s.animator.begin_drop(&stand_in, x, y, hotspot));
+    check(4, Own, (4, 5), "open, between a and b");
+    settle();
+    check(4, Own, (4, 5), "open, between a and b, settled");
+    let r = base(&s, &a_last);
+    let (x, y) = at_y(r.y + r.h * 0.75);
+    s.animator.drop_motion(x, y);
+    check(4, Previous, (1, 5), "open, over a's last row's far half");
+    settle();
+    check(4, Previous, (1, 5), "open, over a's last row's far half, settled");
+    let hb = header(&b_first);
+    let (x, y) = at_y(hb.y + hb.h * 0.75);
+    s.animator.drop_motion(x, y);
+    check(4, Next, (4, 9), "open, past b's header's middle");
+    settle();
+    s.animator.cancel_drop();
+    settle();
+    assert_headers(&list, &bound, "open, cancelled");
     s.window.destroy();
 }
 
@@ -1433,7 +1611,7 @@ fn main() {
         return;
     }
     type Test = (&'static str, fn());
-    let tests: [Test; 16] = [
+    let tests: [Test; 17] = [
         ("gap_opens_follows_and_closes", gap_opens_follows_and_closes),
         ("drop_lands_in_the_gap", drop_lands_in_the_gap),
         ("drop_starts_at_the_pointer", drop_starts_at_the_pointer),
@@ -1442,6 +1620,7 @@ fn main() {
         ("sorted_and_filtered", sorted_and_filtered),
         ("drop_order_pointer", drop_order_pointer),
         ("sections", sections),
+        ("drop_sections", drop_sections),
         ("model_changes_and_scrolling", model_changes_and_scrolling),
         ("several_items", several_items),
         ("reduced_motion_and_off", reduced_motion_and_off),

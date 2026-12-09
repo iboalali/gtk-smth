@@ -55,17 +55,30 @@ follows the pointer there too, and on the drop the app gives the item the sort k
 the position `finish_drop_with` gets (between the items now at `position - 1` and
 `position` of the sorted model) and the section `drop_section` says, then puts it into
 its store; the sorter puts it into the gap. A `GtkFilterListModel` whose filter refuses
-the stand-in gets no gap (the drop still flies in). GTK's list view scrolls by itself near its edges during a drag and drop; the gap
-follows. Several items: `begin_drop_many` and `finish_drop_many_with`. When the drag icon
-isn't drawn like the list's row (a card dragged onto a backlog list), `set_drop_icon`
-gives its picture and size: the gap opens where the icon's middle is, and the dropped
-item flies from the icon's box, crossfading from the icon into its row (cross, or the
-animator's `content-fade` mode when it has one). The animator's `size-mode` says how the
-row is sized on the way from the icon's box to the gap: cut to the box (`clip`, the
-default), laid out at the box's size (`reflow-all`), or scaled into it (`scale`, with
-`scale-fit`; `move-as-picture` for a texture), as in
-[the container guide](animated-container.md#listanimator-a-stock-list-view-animated).
-Reduced motion crossfades, animations off jump, as for a container.
+the stand-in gets no gap (the drop still flies in). GTK's list view scrolls by itself near
+its edges during a drag and drop; the gap follows. Several items: `begin_drop_many` and
+`finish_drop_many_with`. When the drag icon isn't drawn like the list's row (a card
+dragged onto a backlog list), `set_drop_icon` gives its picture and size: the gap opens
+where the icon's middle is, and the dropped item flies from the icon's box, crossfading
+from the icon into its row (cross, or the animator's `content-fade` mode when it has one).
+The animator's `size-mode` says how the row is sized on the way from the icon's box to the
+gap: cut to the box (`clip`, the default), laid out at the box's size (`reflow-all`), or
+scaled into it (`scale`, with `scale-fit`; `move-as-picture` for a texture), as in [the
+container guide](animated-container.md#listanimator-a-stock-list-view-animated). Reduced
+motion crossfades, animations off jump, as for a container.
+
+In a list with sections the gap joins the section it is in: with a section sorter (and
+the default order) the one the sorter puts the item in, or one of its own; where the
+pointer places it, the section of the row before it (the first section at the start).
+`set_drop_sections` changes that for a list view with headers: `DropSections::Headers`
+passes a header like a row (before a header's middle the gap ends the section above,
+past it it starts the header's section), and `DropSections::Open` also opens a section
+of its own, with a header of its own (the header factory's, or the stand-in header
+factory's): before the first header's middle, and between two sections once the box's
+middle is past the last row of the section above. `drop_section` says which
+(`Previous`, `Next`, `Own`); on the drop the app puts the item there (for `Own`, a new
+list in its `GtkFlattenListModel`, a new section key), and the new section's header
+takes the gap's place.
 
 When the list's factory can't bind a stand-in (relm4's typed views take every item for
 their own type; a `bind` with side effects, such as loading a picture or counting rows),

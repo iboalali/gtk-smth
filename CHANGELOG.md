@@ -15,6 +15,12 @@ bumps the patch version.
   `DropOrder::Sorter`, is as before. `drop_section` (`DropSection`) says which section
   the gap is in (the one before, the one after, its own), also while the app puts the
   item in; `drop_position` answers then too
+- `ListAnimator::set_drop_sections` (`drop-sections`, `DropSections`): where the pointer
+  places a drop's gap in a list view with section headers, `Headers` passes a header
+  like a row (the end of the section above or the start of the header's section), and
+  `Open` also lets the gap open a section of its own with its header, before the first
+  header and between two sections. The default, `Join`, joins the section before as
+  before
 
 ### Fixed
 

@@ -444,10 +444,12 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   follow the pointer), unless the app sorts by a rule of its own and says so
   (`set_drop_order(DropOrder::Pointer)`: the gap follows the pointer and the app gives
   the dropped item the sort key for its position, and the section `drop_section` says);
-  a filter that refuses the stand-in means no gap. On the drop the
-  item flies from where it was let go into the gap (drawn once; the rows don't move
-  again). `begin_drop_many` / `finish_drop_many_with` for several; `set_drop_icon` when
-  the drag icon isn't drawn like the row (it crossfades into the row as it lands).
+  where the pointer places it, the gap joins the section before it, or passes section
+  headers like rows and opens a section of its own (`set_drop_sections`); a filter
+  that refuses the stand-in means no gap. On the drop the item flies from where it was
+  let go into the gap (drawn once; the rows don't move again). `begin_drop_many` /
+  `finish_drop_many_with` for several; `set_drop_icon` when the drag icon isn't drawn
+  like the row (it crossfades into the row as it lands).
   `set_stand_in_factory` (and `set_stand_in_header_factory` for a section's header)
   gives the gap's row a factory of the animator's own, so the list's factory never
   binds a stand-in: the list view's `factory` is then the animator's, handing every

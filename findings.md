@@ -2757,6 +2757,59 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     with `drop-order` ignored it fails (`Some(100)`, the sorter's place), and with the
     section sorter judging the join it fails (`Own`).
 
+- **A drop's gap that passes section headers and opens a section of its own**
+  (`ListAnimator::set_drop_sections`, `DropSections`; the to-do item "a list view's drop
+  gap at the very start of a sectioned list without a section sorter joins the first
+  section; there's no way to open a section of its own").
+  - **Elsewhere.** No stock toolkit makes a new section from a drop. GTK has no drag
+    to reorder in a list view, and its headers aren't items. In a `RecyclerView` the
+    headers are items, so with `ItemTouchHelper` a dragged row passes a header like any
+    row: on one side it is the last row of the section above, on the other the first of
+    the header's section. UIKit's table and collection views take a drop into an
+    existing section at an index path; a new section is made by the app, not by the
+    drop. Apps that let the user make a section by dragging (a list of to-dos with
+    user sections) give it a target of its own.
+  - **Before.** Where the pointer places the gap (no sorter, a section model of the
+    app's own such as a `GtkFlattenListModel`), a gap at a section's start always joined
+    the section above (the first one at the start of the list): the start of any later
+    section couldn't be reached, nor a section of its own.
+  - **Choice.** Keep `Join` as the default, and add two modes. `Headers`: a header is
+    passed like a row, by the middle of the box the pointer holds against the header's
+    middle (as against a row's), so both the end of the section above and the start of
+    the header's section can be reached, as with header items. `Open`: as `Headers`,
+    and the gap opens a section of its own (the model's `Join::Own`, already used when a
+    section sorter puts the stand-in in a section of its own, so its header comes from
+    the header factory or the stand-in header factory) before the first header's
+    middle, and between two sections once the box's middle is past the last row of the
+    section above (over that row's far half it still ends that section). A new section
+    at the very start is the one place with nothing to join but the first section;
+    between sections it is the space between the section above and the next header,
+    which only exists once the gap is there. The end of the list stays the end of the
+    last section (no zone after the last row that wouldn't take the end of that section
+    away). `drop_section` tells the app where to put the item; for `Own` it makes the
+    section (a new list in its flatten model, a new section key).
+  - **No flip-flop.** All of it is judged against the rows and headers as laid out
+    now, with the gap in, as the rows are: the header moves away from the pointer when
+    the gap passes it, and a section of its own pushes the next header down, so a still
+    pointer keeps its place. The test checks every place again once the rows settle.
+  - **Found on the way.** The header was first looked for by its `start`, which GTK
+    4.22 leaves as it was after an insert before it (the quirk under "Let GTK know";
+    also after a plain insert into a `GtkFlattenListModel`, no drop needed): it is found
+    by its item now (the first stand-in when the gap starts the section), its start as a
+    fallback.
+  - **Test.** `drop_sections` (`gtk-smth/tests/list_drop.rs`): a `GtkFlattenListModel`
+    of three lists with headers. `Join` as before (over the first header the first
+    section, over the next header the end of the section above); `Headers`: before and
+    past a header's middle, back, settled each time, and a drop at a section's start
+    that the app puts first in that list; `Open`: a section of its own before the first
+    header (a header bound to the stand-in), the first section past it, a drop that the
+    app makes a new list for (its header takes the gap's place), and between two
+    sections a section of its own, the end of the section above over its last row's far
+    half, the next section's start past its header. Every check reads the gap's
+    position, `drop_section`, the list model's sections and the bound headers. The API
+    is new, so it doesn't build without the change; with the header rule left out it
+    fails ("past b's header's middle: the section").
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`
