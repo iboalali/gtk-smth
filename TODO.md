@@ -193,7 +193,21 @@ Behaviour:
       idle, 31cb20e); and after an insert or a removal in a 4.22 `GtkListView` the rows
       after it keep their old position in the set over AT-SPI (`Row 2 3/21` next to the
       new `3/21`) until they are bound again: `gtklistitemmanager.c` sets `POS_IN_SET`
-      only when it binds a row, and on `notify::n-items` updates only `SET_SIZE`
+      only when it binds a row, and on `notify::n-items` updates only `SET_SIZE`; and in
+      a 4.22 `GtkListView` with a header factory, a `GtkListHeader` whose section loses
+      its first item (the section stays) keeps the removed item as its `item` (the docs
+      say "the item at the start of the section"), and the headers of later sections keep
+      their old `start` / `end` / `n-items` after a change before them. Smallest steps,
+      plain GTK: a `GListStore` of apple, avocado, banana, blueberry, cherry in a
+      `GtkSortListModel` with a section sorter by first letter, shown; remove apple: the
+      "a" header's `item` is still apple (`start` 0, `end` 1), the "b" header says
+      `start` 2, `end` 4 for a section at 1–3. An inserted item that starts a section and
+      is removed again (in the same or a later main loop turn) stays the header's `item`
+      the same way. `ensure_items` in `gtklistitemmanager.c` keeps a matched header's
+      item and shifts `start` / `end` only for the first header of each shown range (a
+      later `GTK_LIST_TILE_HEADER` is skipped); `remove_items` drops a header only when
+      its whole section goes. `sections-changed` over the section binds it again
+      (`ListAnimator` sets the header factory again on idle after a drop, cb29582)
 - [ ] Let libadwaita know (a note, no merge request, written by hand like the Pango
       note): a request for a public transition progress on `AdwNavigationView` (push, pop
       and the swipe; today a follower has to read the moving page's allocation offset) and

@@ -2374,11 +2374,34 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     its own items only. (A 200-row list in the test window had a widget for every row, so
     nothing was recycled there: the test uses 3000.)
   - **Headers.** A header whose section starts with the stand-in keeps the stand-in as
-    its `item` after the stand-in leaves (seen with GTK 4.22 under the animator's model,
-    not yet checked on a plain list view): the header isn't bound again while its section
+    its `item` after the stand-in leaves: the header isn't bound again while its section
     still exists. With a header stand-in factory it would keep that factory's look, so
     after a drop the animator has the list view bind its headers again (on idle, the
     header factory set again) when one still shows a stand-in.
+    - **Stock GTK does it too** (checked 2026-12-09 with 4.22.4, no gtk-smth: a
+      `GListStore` in a `GtkSortListModel` with a section sorter by first letter, a
+      `GtkListView` with a header factory, in the headless shell). Removing the first item
+      of a section that stays (apple from apple, avocado) leaves the "a" header's `item`
+      on apple. Inserting aardvark (the header is bound again to it) and removing it,
+      in a later main loop turn or the same one, leaves it on aardvark. A splice that
+      removes apple and adds azure in one `items-changed` is right (the section's header
+      is bound again because something was added in it). Headers of later sections also
+      keep their old `start` / `end` after a change before them (the "b" header says 2–4
+      for a section at 1–3). `GtkGridView` has no headers in 4.22.
+    - **Why** (`gtklistitemmanager.c`, 4.22.4). `remove_items` drops a header only when
+      its whole section goes; otherwise the header tile stays matched. `ensure_items`
+      then calls `gtk_list_header_base_update` with the header's *old* item and only
+      shifts `start` / `end`, and only for the first header of each shown range: a
+      matched `GTK_LIST_TILE_HEADER` met later in the range is skipped. A header is
+      bound to a new item only when it becomes unmatched: an add inside its section
+      (`add_items`), a whole section removed, or `sections-changed` over it (checked:
+      `sections_changed(0, 1)` after removing apple binds the header to avocado; the
+      docs say `items-changed` implies `sections-changed` for the items it covers, and a
+      removal covers none that stay).
+    - So the animator's model is not at fault and the idle rebind stays. Emitting
+      `sections-changed` over the stand-ins' old section after they leave would be a
+      lighter way than setting the header factory again (it binds only that header);
+      not changed. In the "Let GTK know" to-do item as a fact.
   - **Not needed.** A row kept for the stand-in when the app puts the stand-in itself in
     on the drop: the stand-ins leave the model in one `items-changed` and the app's
     insert is another, so GTK never hands the stand-in's row to the new item (checked).
