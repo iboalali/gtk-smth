@@ -26,6 +26,21 @@
 //! card moving there keeps its line breaks and is scaled (`SizeMode::Scale`, laid out
 //! once) instead of re-wrapping every frame. **+** adds a card.
 //!
+//! A card is wider and taller than a backlog row and looks different (a title and a
+//! description; the row has one line and a button). The **Backlog** menu says how a card
+//! flying into the backlog is sized (the `ListAnimator`'s `size-mode`): **Clip** (the
+//! default: the row at its own size, cut to the box shrinking from the card's), **Reflow**
+//! (the row laid out at the box's size in every frame), **Scale** (laid out once and
+//! scaled from the card's width) or **Picture** (scaled, from a texture of the row taken
+//! once, `move-as-picture`). **Fade** crossfades the card's look into the row's on the way
+//! (`content-fade`, and the columns' for the row's look into the card's on the way out).
+//! `SMTH_BACKLOG_MODE=clip|reflow|reflow-width|scale|picture` and
+//! `SMTH_BACKLOG_FADE=none|in|out|cross|through` set them from the start.
+//!
+//! `SMTH_BACKLOG_BENCH=<seconds>` moves To do's first card into the backlog's top and back
+//! every 700 ms for that long, prints the CPU per frame of the frames in which a card
+//! flies into the backlog (in the mode set), and quits.
+//!
 //! `SMTH_BOARD_MODEL=1` binds each column to a `GListStore`: moves remove the item from
 //! one store and insert the same item into the other, and the containers (and the
 //! backlog) match it by identity; a drop goes through `finish_drop_with`. Without it, a
@@ -49,7 +64,7 @@ use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
 use gtk::{gdk, glib, graphene, pango};
-use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, Departure, DragReturn, ListAnimator, ListLayout, Rect, SizeMode, TransitionLayer};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, AnimatedLayoutManager, ChildLayout, ContentFade, Departure, DragReturn, ListAnimator, ListLayout, Rect, SizeMode, TransitionLayer};
 use gtk_smth_demos::tour::Tour;
 
 /// What a dragged card carries: a type of this app's own, so only this app can take it.
@@ -447,6 +462,30 @@ impl Board {
         }
         self.update_headings();
         None
+    }
+
+    /// How a card flying into the backlog is sized: `clip`, `reflow`, `reflow-width`,
+    /// `scale` or `picture` (scaled, from a texture).
+    fn set_backlog_mode(&self, mode: &str) {
+        let a = &self.backlog.animator;
+        let (size, picture) = match mode {
+            "reflow" => (SizeMode::ReflowAll, false),
+            "reflow-width" => (SizeMode::ReflowWidth, false),
+            "scale" => (SizeMode::Scale, false),
+            "picture" => (SizeMode::Scale, true),
+            _ => (SizeMode::Clip, false),
+        };
+        a.set_size_mode(size);
+        a.set_move_as_picture(picture);
+    }
+
+    /// The card's look crossfading into the row's on the way into the backlog, and the
+    /// row's into the card's on the way out (the columns' `content-fade`).
+    fn set_fade(&self, fade: ContentFade) {
+        self.backlog.animator.set_content_fade(fade);
+        for c in &self.columns {
+            c.container.set_content_fade(fade);
+        }
     }
 
     fn set_scale(&self, on: bool) {
@@ -890,9 +929,48 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
             me.to_backlog(&card, 39);
         }
     });
+    // How a card flying into the backlog is sized, and whether its look crossfades.
+    const MODES: [(&str, &str); 4] = [("clip", "Clip"), ("reflow", "Reflow"), ("scale", "Scale"), ("picture", "Picture")];
+    let mode = gtk::DropDown::from_strings(&MODES.map(|m| m.1));
+    mode.set_tooltip_text(Some("How a card flying into the backlog is sized: its row cut to the box, laid out at the box's size, scaled, or scaled from a picture"));
+    let me = Rc::downgrade(&board);
+    mode.connect_selected_notify(move |d| {
+        if let (Some(me), Some(m)) = (me.upgrade(), MODES.get(d.selected() as usize)) {
+            me.set_backlog_mode(m.0);
+        }
+    });
+    let from_env = std::env::var("SMTH_BACKLOG_MODE").unwrap_or_default();
+    match MODES.iter().position(|m| m.0 == from_env) {
+        Some(n) => mode.set_selected(n as u32),
+        None => board.set_backlog_mode(&from_env),
+    }
+    let fade = gtk::ToggleButton::builder().label("Fade").tooltip_text("A card's look crossfades into its backlog row's on the way, and back").build();
+    let me = Rc::downgrade(&board);
+    fade.connect_toggled(move |t| {
+        if let Some(me) = me.upgrade() {
+            me.set_fade(if t.is_active() { ContentFade::Cross } else { ContentFade::None });
+        }
+    });
+    let fade_env = std::env::var("SMTH_BACKLOG_FADE").unwrap_or_default();
+    let fade_mode = match fade_env.as_str() {
+        "in" => ContentFade::In,
+        "out" => ContentFade::Out,
+        "cross" => ContentFade::Cross,
+        "through" => ContentFade::Through,
+        _ => ContentFade::None,
+    };
+    if fade_mode != ContentFade::None {
+        fade.set_active(true);
+        board.set_fade(fade_mode);
+    }
+    let backlog_box = gtk::Box::builder().spacing(4).build();
+    backlog_box.append(&gtk::Label::new(Some("Backlog")));
+    backlog_box.append(&mode);
+    backlog_box.append(&fade);
     header.pack_start(&add);
     header.pack_start(&scale);
     header.pack_start(&far);
+    header.pack_start(&backlog_box);
     header.pack_end(&another);
 
     let shortcuts = gtk::ShortcutController::new();
@@ -936,13 +1014,57 @@ fn build(app: &adw::Application) {
     if let Some(path) = std::env::var_os("SMTH_BOARD") {
         SCRIPTED.set(true);
         script(app, &board, path.into());
+    } else if let Some(seconds) = std::env::var("SMTH_BACKLOG_BENCH").ok().and_then(|v| v.parse::<u64>().ok()) {
+        backlog_bench(app, &board, seconds);
     }
     probe_board(&board);
     board.window.present();
 }
 
+/// `SMTH_BACKLOG_BENCH`: To do's first card into the backlog's top and back every 700 ms
+/// for `seconds`, and the frame stats of the frames in which it flies into the backlog.
+fn backlog_bench(app: &adw::Application, board: &Rc<Board>, seconds: u64) {
+    use gtk_smth_demos::stats::FrameStats;
+    use std::time::Duration;
+    let b = Rc::downgrade(board);
+    let stats = FrameStats::attach(&board.window, move || b.upgrade().is_some_and(|b| b.backlog.animator.n_arrivals() > 0));
+    let (b, s, a) = (board.clone(), stats.clone(), app.clone());
+    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+        s.reset();
+        let b2 = b.clone();
+        let moved = Rc::new(Cell::new(0_u32));
+        let (m, item) = (moved.clone(), Rc::new(RefCell::new(None::<glib::Object>)));
+        glib::timeout_add_local(Duration::from_millis(700), move || {
+            let taken = item.borrow_mut().take();
+            match taken {
+                Some(object) => {
+                    b2.from_backlog(&object);
+                }
+                None => {
+                    if let Some(card) = b2.columns[0].container.layout_children().first().cloned() {
+                        let object = b2.object_of(&card);
+                        b2.to_backlog(&card, 0);
+                        *item.borrow_mut() = object;
+                        m.set(m.get() + 1);
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+        glib::timeout_add_local_once(Duration::from_secs(seconds), move || {
+            let st = s.get();
+            let a8 = &b.backlog.animator;
+            let mode = format!("{:?}{}", a8.size_mode(), if a8.moves_as_picture() { " as picture" } else { "" });
+            println!("backlog {mode}, fade {:?}: {} · {} moves in", a8.content_fade(), st.summary(), moved.get());
+            println!("{}", st.phases_summary());
+            println!("{}", st.presented_summary());
+            a.quit();
+        });
+    });
+}
+
 fn main() -> glib::ExitCode {
-    let scripted = std::env::var_os("SMTH_BOARD").is_some();
+    let scripted = std::env::var_os("SMTH_BOARD").is_some() || std::env::var_os("SMTH_BACKLOG_BENCH").is_some();
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Board").flags(flags).build();
     app.connect_activate(build);
@@ -1084,6 +1206,88 @@ fn watch_gap(board: &Rc<Board>, tour: &Tour, what: &str, flights: bool, done: im
             return Frame::Done;
         }
         Frame::Going
+    });
+}
+
+/// To do's first card into the backlog's top in `mode` (see `Board::set_backlog_mode`)
+/// with the crossfade on, every frame checked: drawn once by the layer (the row put
+/// aside, no picture left in To do), never missing, the row laid out and drawn as the
+/// mode says (its own size cut to the box; the box's size; its own size scaled to the
+/// box's width; the same from a texture), the card's look fading into the row's (cross:
+/// the two opacities sum to one, the card's only falls), landing in the row's box on the
+/// row's look.
+fn into_backlog_as(board: &Rc<Board>, tour: &Tour, ms: u64, mode: &'static str) {
+    use gtk_smth::motion::{MotionLevel, level};
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(ms, move || {
+        b.set_backlog_mode(mode);
+        let c = &b.columns[0].container;
+        let Some(card) = c.layout_children().first().cloned() else { return t.report("a card in To do", false) };
+        let (Some(item), Some(p)) = (b.object_of(&card), c.drawn_placement(&card)) else { return t.report("a card in To do", false) };
+        let from = rect_in_window(&b, c, p.rect);
+        // What a row's margins add to its widget (its outer box is the list view's): from
+        // the top row, at rest.
+        let a = &b.backlog.animator;
+        let margins = b.backlog.store.item(0).and_then(|i| Some((a.row_rects(&i)?.1, a.row_widget(&i)?))).map_or((0.0, 0.0), |(r, w)| (r.w - w.width() as f64, r.h - w.height() as f64));
+        b.to_backlog(&card, 0);
+        let full = level(&b.window) == MotionLevel::Full;
+        let (last, step, last_fade) = (Cell::new(None::<Rect>), Cell::new(0.0), Cell::new((1.0, 0.0)));
+        every_frame(&b, &t, &format!("into the backlog, {mode}, crossfading: drawn once and as the mode says in every frame, lands in its row"), move |b, n| {
+            let a = &b.backlog.animator;
+            if !full {
+                let ok = a.n_arrivals() == 0 && backlog_row_in_place(b, &item) && a.row_widget(&item).is_some_and(|w| w.opacity() < 1.0);
+                return if ok { Frame::Done } else { Frame::Wrong("reduced: it should fade in at its row".into()) };
+            }
+            if b.columns[0].container.n_fading() > 0 {
+                return Frame::Wrong(format!("frame {n}: a picture left in To do"));
+            }
+            let Some((r, to_row)) = a.arrival_rect(&item) else {
+                if n == 1 {
+                    return Frame::Wrong("not flying in the first frame".into());
+                }
+                let row = a.row_rects(&item).map(|(r, _)| rect_in_window(b, &b.backlog.list, r));
+                let lands = |l: Rect, row: Rect| far(l, row) + (l.w - row.w).abs() + (l.h - row.h).abs() <= step.get() * 1.2 + 2.0;
+                return match (last.get(), row) {
+                    (Some(l), Some(row)) if lands(l, row) && b.layer.n_flights() == 0 && backlog_row_in_place(b, &item) && last_fade.get().1 > 0.95 => Frame::Done,
+                    (l, row) => Frame::Wrong(format!("landed at {l:?} with {:?}, the row is at {row:?}, {} flights", last_fade.get(), b.layer.n_flights())),
+                };
+            };
+            if b.layer.n_flights() != 1 {
+                return Frame::Wrong(format!("frame {n}: {} flights", b.layer.n_flights()));
+            }
+            if to_row && backlog_row_in_place(b, &item) {
+                return Frame::Wrong(format!("frame {n}: the row is drawn at its place too"));
+            }
+            let Some(d) = a.arrival_drawn(&item) else { return Frame::Wrong(format!("frame {n}: not drawn")) };
+            let w = rect_in_window(b, &b.backlog.list, r);
+            if n == 1 && far(w, from) > 60.0 {
+                return Frame::Wrong(format!("starts at {w:?}, the card was at {from:?}"));
+            }
+            if to_row && d.row {
+                let (Some((_, base)), Some(row)) = (a.row_rects(&item), a.row_widget(&item)) else { return Frame::Wrong(format!("frame {n}: no row")) };
+                let laid_out = (row.width() as f64 + margins.0, row.height() as f64 + margins.1);
+                let fill_width = (d.scale.0 - r.w / base.w).abs() < 1e-6 && (d.scale.1 - d.scale.0).abs() < 1e-9;
+                let ok = match mode {
+                    "clip" => d.content == (base.w, base.h) && laid_out == d.content && d.scale == (1.0, 1.0),
+                    "reflow" => (d.content.0 - r.w.ceil()).abs() < 0.5 && d.content.1 >= r.h.ceil() - 0.5 && laid_out == d.content && d.scale == (1.0, 1.0),
+                    "scale" => d.content == (base.w, base.h) && laid_out == d.content && fill_width && !d.picture,
+                    _ => d.content == (base.w, base.h) && laid_out == d.content && fill_width && d.picture,
+                };
+                if !ok {
+                    return Frame::Wrong(format!("frame {n}: {mode}: drawn {d:?}, laid out {laid_out:?}, the row's box {base:?}"));
+                }
+            }
+            let (old, new) = d.opacities;
+            if d.old.is_none() || (old + new - 1.0).abs() > 1e-6 || old > last_fade.get().0 + 1e-9 {
+                return Frame::Wrong(format!("frame {n}: crossfade {:?} after {:?}", d.opacities, last_fade.get()));
+            }
+            last_fade.set(d.opacities);
+            if let Some(l) = last.get() {
+                step.set(far(l, w) + (l.w - w.w).abs() + (l.h - w.h).abs());
+            }
+            last.set(Some(w));
+            Frame::Going
+        });
     });
 }
 
@@ -1888,9 +2092,79 @@ fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBu
         n.len() == 2 && b.backlog.store.n_items() == n[0] + 1 && counts(b)[1] as u32 + 1 == n[1] && calm(b) && DRAG.with_borrow(|d| d.is_none()) && b.backlog.animator.drop_position().is_none()
     }));
 
-    report(19800, "end");
+    // How a card flying into the backlog is sized, in each mode, with its look
+    // crossfading into the row's: every frame checked (drawn once, never missing, the
+    // row's box as the mode says, the crossfade's opacities), landing in its row.
+    let b = board.clone();
+    tour.at(19700, move || {
+        for _ in 0..5 {
+            b.add_card(0);
+        }
+        b.set_fade(ContentFade::Cross);
+        if let Some(a) = b.backlog.list.vadjustment() {
+            a.set_value(0.0);
+        }
+    });
+    check(19750, "cards in To do for the backlog's modes", Box::new(|b| calm(b) && b.columns[0].container.layout_children().len() >= 5));
+    for (k, mode) in ["clip", "reflow", "scale", "picture"].into_iter().enumerate() {
+        let ms = 20000 + k as u64 * 1200;
+        into_backlog_as(board, &tour, ms, mode);
+        tour.check(ms + 100, format!("into the backlog, {mode}: landed"), {
+            let b = board.clone();
+            move || calm(&b)
+        });
+    }
+    shot(24900, "16-backlog-modes.png");
+    // Out of the backlog with the crossfade: the row's look fades into the card's.
+    let (b, t) = (board.clone(), tour.clone());
+    tour.at(25000, move || {
+        let Some(item) = b.backlog.store.item(1) else { return t.report("a backlog row", false) };
+        let Some(card) = b.from_backlog(&item) else { return t.report("the card from the backlog", false) };
+        let full = full();
+        let last_old = Cell::new(1.0f64);
+        every_frame(&b, &t, "out of the backlog with a crossfade: the row's look fades into the card's, in every frame", move |b, n| {
+            let c = &b.columns[0].container;
+            if !full {
+                let ok = !c.is_flying(&card) && c.content_fades_begun(&card) == 0;
+                return if ok { Frame::Done } else { Frame::Wrong("reduced: it should only fade in at its place".into()) };
+            }
+            if c.is_flying(&card) {
+                if b.layer.n_flights() != 1 {
+                    return Frame::Wrong(format!("frame {n}: {} flights", b.layer.n_flights()));
+                }
+                if c.content_fades_begun(&card) != 1 {
+                    return Frame::Wrong(format!("frame {n}: {} crossfades begun", c.content_fades_begun(&card)));
+                }
+                match c.content_fade_drawn(&card) {
+                    Some((old, new)) => {
+                        if (old + new - 1.0).abs() > 1e-6 || old > last_old.get() + 1e-9 {
+                            return Frame::Wrong(format!("frame {n}: opacities {old} + {new} after {}", last_old.get()));
+                        }
+                        last_old.set(old);
+                    }
+                    None if last_old.get() > 0.02 => return Frame::Wrong(format!("frame {n}: the crossfade stopped at {}", last_old.get())),
+                    None => {}
+                }
+                Frame::Going
+            } else if n == 1 {
+                Frame::Wrong("not flying in the first frame".into())
+            } else if b.layer.n_flights() == 0 {
+                Frame::Done
+            } else {
+                Frame::Wrong(format!("frame {n}: landed, and still a flight"))
+            }
+        });
+    });
+    check(25100, "out of the backlog with a crossfade: landed", Box::new(|b| calm(b)));
+    let b = board.clone();
+    tour.at(26000, move || {
+        b.set_fade(ContentFade::None);
+        b.set_backlog_mode("clip");
+    });
+
+    report(26200, "end");
     let (a, r, w, t) = (app.clone(), recorder.clone(), board.window.clone(), tour.clone());
-    tour.at(20000, move || {
+    tour.at(26400, move || {
         if let (Some(rec), Some(clock)) = (r.borrow_mut().take(), w.frame_clock()) {
             rec.finish(clock.frame_time());
         }
