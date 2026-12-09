@@ -37,7 +37,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   `ListAnimator` on real list and grid views (`gtk-smth/tests/list_animator.rs`), items
   flying into and out of them (to and from an `AnimatedContainer` and another list, sent
   on mid-flight, to rows not built or scrolled away, the opt-outs, a drop, reduced motion
-  and off, drawn once in every frame; `gtk-smth/tests/list_moves.rs`),
+  and off, drawn once in every frame; `gtk-smth/tests/list_moves.rs`), drops with a live
+  gap over them (`gtk-smth/tests/list_drop.rs`),
   `TabStripLayout` in a real container (joined tabs, never drawn apart in any frame, with and without a bound model, multiple selection, several tabs dropped in), its window-wide shortcuts one by one with real keys from the headless shell (`gtk-smth/tests/tab_strip.rs`), the scale size
   mode, pictures while moving, children flying between containers and the receiver's
   opt-out (`accept-arrivals`, `Departure::forget`), drag out of every built-in layout
@@ -51,7 +52,7 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   removed, shown again, sent to another container or into a list mid-crossfade; read from
   the opacities, the render nodes and the pixels; `gtk-smth/tests/content_fade.rs`), the
   demo's ring layout (`demos/tests/ring.rs`), `ListAnimator` on relm4's
-  `TypedListView` (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
+  `TypedListView`, with a drop's live gap (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
   (`demos/tests/relm4_moves.rs`), and moving children drawn from cached images with the
   Cairo renderer, live again when they change, and shared element flights drawn the

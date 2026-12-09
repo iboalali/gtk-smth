@@ -2121,6 +2121,70 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   at the end; before the change the first frame jumped from 0.59 to 0.90 in all four
   going cases. 5 in 5 idle and 5 in 5 with every core busy.
 
+- **Drag and drop with a live gap over a list view** (`ListAnimator::begin_drop`,
+  `drop_motion`, `cancel_drop`, `finish_drop_with`, `begin_drop_many`,
+  `finish_drop_many_with`, `drop_position`, `drop_stand_ins`, `set_drop_icon`). A list
+  view can't hold a widget that isn't one of its rows, and the app's model must not see
+  a placeholder, so the stand-in is an **item put into the animator's pass-through
+  model** (`ListAnimatorModel`) only. The list view then lays its row out itself: grid
+  columns, sections, the end of the list and scrolling are GTK's own, and the rows
+  around glide apart through the animator's ordinary insert animation (and close
+  through its removal). The app gives the stand-in (an object its factory binds; relm4's
+  typed views take a `glib::BoxedAnyObject`); one already in the model is refused.
+  - **Kept empty.** The row's list item is set not focusable, selectable or activatable
+    at bind (restored at unbind). Its widget can't be touched there: at bind GTK's row
+    widget is still floating, and a Rust reference to it (`child().parent()`) sinks and
+    then frees it, so the row was never parented (`GTK_IS_WIDGET` criticals). The widget
+    is made transparent, untargetable and `hidden` for screen readers after each layout,
+    once the list has parented it. Over AT-SPI (`drive-board.py a11y`) the backlog's
+    rows while the gap is open are the 14 real ones, the stand-in isn't there.
+  - **Positions.** The model maps everything around the gap: `items-changed` of the
+    wrapped model before, after or across it (a change spanning it puts the stand-ins
+    back after the added items), the selection (a `Bitset` splice), `set_selection`,
+    sections (the gap joins the section before it, the next at position 0, or with a
+    section sorter the one it sorts into, or one of its own). The app's selection model
+    never hears of the gap.
+  - **Where.** The middle of the box the pointer holds (the row's size, or the drag
+    icon's with `set_drop_icon`) against the rows' laid-out boxes: before a row means an
+    earlier line, or the near half of the row within its line (the main axis for a list
+    or a one-column grid, the cross axis within a grid's line; mirrored for right to
+    left). A `GtkSortListModel` with a sorter (or a section sorter) under the list: the
+    gap opens where the sorter puts the item and stays there; a `GtkFilterListModel`
+    whose filter refuses the stand-in: no gap.
+  - **Autoscroll.** GTK's list base already scrolls during a drag and drop near its
+    edges (`SCROLL_EDGE_SIZE`, 30 px, `gtklistbase.c`); after each layout the gap is
+    looked for again from the last pointer position (an idle), so it follows the
+    scrolled rows.
+  - **The drop.** The departures are made while the stand-in rows are still laid out:
+    the lead box is the pointer minus the hotspot, at the row's (or icon's) size; the
+    picture is the row drawn with `snapshot_child` with its opacity briefly 1
+    (`GtkWidgetPaintable` uses the cached render node, which is empty for a transparent
+    widget; and a row without an allocation yet can't be drawn, so only laid-out rows
+    give pictures). Then the stand-ins go and the app inserts the item in the same
+    turn: the item's row takes the gap's place, so the other rows don't move again, and
+    it flies in, drawn once. With `set_drop_icon` the flight starts at the icon's box
+    with its picture and crossfades into the row (a `CarriedLook`) as the box takes the
+    row's size.
+  - **Tests.** `gtk-smth/tests/list_drop.rs` (new; fails without the change: the API
+    doesn't exist): the gap opens, follows and closes, judged every 1/60 s of animation
+    time (no step over half the move, the stand-in row empty in every frame; with the
+    glide switched off the check fails, tried); the drop starts at the pointer and lands
+    in the gap, drawn once by the layer, the next row still; the drop icon; a grid view;
+    sorted and filtered models; sections; the model changing and the list scrolling
+    during the hover; several items; reduced motion and off. `demos/tests/relm4_list.rs`
+    `drop_into_typed_views`: a `TypedListView` and a `TypedGridView`. The `board` tour
+    drags a card from Doing over the backlog and checks every frame of the gap opening,
+    following, closing on leave and on cancel, and the drop flying from the card's box
+    into the gap with the rows still (51 checks: plain, `SMTH_REDUCED_MOTION`,
+    `SMTH_BOARD_MODEL`, `SMTH_RTL`); `drive-board.py` does it with the headless shell's
+    real pointer (Wayland): gap opens, follows, closes over the header bar, opens again,
+    and the drop is taken.
+  - **Left open** (in [TODO.md](TODO.md#moving-children-and-drag-and-drop)): a sorted
+    gap doesn't follow the pointer; no section of its own at the start of a sectioned
+    list without a section sorter; the stand-in shares the list's factory; AT-SPI
+    positions of the rows after a dropped row looked stale (`3/60` next to the new
+    `3/61`), not yet compared with a stock list view; the real pointer only on Wayland.
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`
@@ -2186,9 +2250,10 @@ frame, with a model, right to left, at reduced motion and on timed curves.
 **Limits.** A row put aside has its allocation 65536 px to the left while it flies (a
 few hundred milliseconds), so its accessible bounds should be there too (not checked
 over AT-SPI); a container's flying child reports its moving box. The order matters as between containers: remove first, then
-insert, in one main loop turn. No live gap while dragging over a list (to
-[TODO.md](TODO.md#moving-children-and-drag-and-drop)); a drop flies from where it was let
-go with `Departure::from_bounds` + `expect`.
+insert, in one main loop turn. A drop with a live gap over a list came later
+(`ListAnimator::begin_drop`, in "Done: closed from the to-do list on 2026-12-09"); before
+it, a drop flew from where it was let go with `Departure::from_bounds` + `expect`, which
+still works.
 
 **Tests that fail if a piece is undone** (`gtk-smth/tests/list_moves.rs`, checked by
 mutating the code): no putting aside (the row is drawn at its place too, frame 1), no

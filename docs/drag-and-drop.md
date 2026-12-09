@@ -34,14 +34,70 @@ column.connect_drag_out(|column, item, x, y| {
 // emits that before a drop target in the same app gets its `drop`.
 ```
 
-**Lists.** A stock list view run by a `ListAnimator` has no `begin_drop`: a list view
-can't make room for a stand-in widget (only the app can, with an item of its own in the
-model). A drop into one flies the item from where it was let go: in the list's
-`GtkDropTarget`, `Departure::from_bounds(&list, rect, picture)` at the dropped box (in
-the list's coordinates), then `expect(&item)` (or the animator's `arrive_with`), then
-insert the item; the rows glide apart as it lands. A drag out of a list is the app's
-`GtkDragSource` on the row; for a cancel, `DragReturn::departure()` and `expect(&item)`
-put it back the same way.
+**Lists.** A stock list view run by a `ListAnimator` makes room too, the same way:
+`begin_drop(&stand_in, x, y, hotspot)` on the list's `GtkDropTarget` (in the animator's
+coordinates), `drop_motion`, `cancel_drop`, and on the drop `finish_drop_with(|position|
+store.insert(position, &item))`. A list view only shows its model's items, so the
+stand-in is an item: one the list's factory can bind (its own item type; relm4's typed
+views take a `glib::BoxedAnyObject`), put into the animator's pass-through model only,
+never into the app's. The list lays its row out like any other (in a grid, in a section,
+at the end, while it scrolls) and keeps it empty: not drawn, not targeted, hidden from
+screen readers, not focusable, selectable or activatable. The rows around glide apart
+with the animator's spring, follow the pointer, and close the gap on leave or cancel;
+selection and sections are mapped around the gap, so the app's model and selection never
+see it. On the drop the item flies from the box under the pointer into the gap, drawn
+once (the row put aside while it flies), and the rows stay where they are: the gap was
+there already. Over a sorted list (a `GtkSortListModel` with a sorter, or a section
+sorter) the gap opens where the sorter puts the item and doesn't follow the pointer; a
+`GtkFilterListModel` whose filter refuses the stand-in gets no gap (the drop still flies
+in). GTK's list view scrolls by itself near its edges during a drag and drop; the gap
+follows. Several items: `begin_drop_many` and `finish_drop_many_with`. When the drag icon
+isn't drawn like the list's row (a card dragged onto a backlog list), `set_drop_icon`
+gives its picture and size: the gap opens where the icon's middle is, and the dropped
+item flies from the icon's box, crossfading from the icon into its row. Reduced motion
+crossfades, animations off jump, as for a container.
+
+```rust
+use gtk::{gdk, gio, glib, prelude::*};
+use gtk_smth::ListAnimator;
+
+/// What the drag carries: a type only this app knows.
+#[derive(Clone, Debug, glib::Boxed)]
+#[boxed_type(name = "MyAppItemDrag")]
+pub struct ItemDrag(pub glib::Object);
+
+/// Drops on the list view `animator` runs, over `store` (of `gtk::StringObject`s): its
+/// rows part where the item would land, and the item flies into the gap. `hotspot` is
+/// where the pointer holds the dragged row (from the drag source).
+pub fn list_drops(animator: &ListAnimator, store: &gio::ListStore, hotspot: (f64, f64)) {
+    let target = gtk::DropTarget::new(ItemDrag::static_type(), gdk::DragAction::MOVE);
+    let a = animator.clone();
+    target.connect_enter(move |_, x, y| {
+        // A stand-in the list's factory can bind; its row is kept empty while it holds
+        // the gap. (With a drag icon that isn't the row, a card, say: set_drop_icon.)
+        let stand_in = gtk::StringObject::new("");
+        if a.begin_drop(&stand_in, x, y, hotspot) { gdk::DragAction::MOVE } else { gdk::DragAction::empty() }
+    });
+    let a = animator.clone();
+    target.connect_motion(move |_, x, y| {
+        a.drop_motion(x, y);
+        gdk::DragAction::MOVE
+    });
+    let a = animator.clone();
+    target.connect_leave(move |_| a.cancel_drop());
+    let (a, store) = (animator.clone(), store.clone());
+    target.connect_drop(move |_, value, _, _| {
+        let Ok(ItemDrag(item)) = value.get::<ItemDrag>() else { return false };
+        // Into the store where the gap is: it flies from where it was let go.
+        a.finish_drop_with(|position| store.insert(position, &item)).is_some()
+    });
+    // On the animator: x and y are in its coordinates, as begin_drop takes them.
+    animator.add_controller(target);
+}
+```
+
+A drag out of a list is the app's `GtkDragSource` on the row; for a cancel,
+`DragReturn::departure()` and `expect(&item)` put it back with a flight.
 
 `DragReturn` follows the pointer over every window of the app, so a drag cancelled over
 another of its windows flies back from where it was let go there (from outside the

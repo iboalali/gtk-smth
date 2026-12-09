@@ -42,7 +42,7 @@ follows the desktop's animation and reduced-motion settings.
 | A container's children should animate when the layout changes: insert, remove, filter, sort, resize, drag to reorder, switching layouts | `AnimatedContainer` with a layout (`GridLayout`, `FlowLayout`, `ListLayout`, `MasonryLayout`, `FeaturedLayout`, `PaneLayout`, or your own `AnimatedLayoutManager` subclass) | [The container](#animatedcontainer-layouts-and-models), [animated-container.md](animated-container.md) |
 | A long list (thousands of rows) should animate model changes | `ListAnimator` around a stock `GtkListView` or `GtkGridView` | [ListAnimator](#listanimator) |
 | A child moves to another container and should fly there, not jump | `move_child_to`, `Departure`, under a `TransitionLayer` | [Moving children](#moving-children-between-containers) |
-| Drag and drop between containers or windows | the container's `can-drag-out` and `drag-out`, `begin_drop` / `finish_drop`, `DragReturn` | [Drag and drop](#drag-out-drop-in-and-dragreturn), [drag-and-drop.md](drag-and-drop.md) |
+| Drag and drop between containers or windows | the container's `can-drag-out` and `drag-out`, `begin_drop` / `finish_drop` (on a container or a `ListAnimator`), `DragReturn` | [Drag and drop](#drag-out-drop-in-and-dragreturn), [drag-and-drop.md](drag-and-drop.md) |
 | A browser-like tab strip | `TabStripLayout`, `TabGroup`, `TabStripShortcuts` | [Tab strip](#tab-strip) |
 | A photo, title or row should fly from one screen to the next, or a row should open into a page | `SharedElement`, `TransitionLayer`, `SharedMode::Bounds` (container transform) | [Shared elements](#shared-elements), [shared-elements.md](shared-elements.md) |
 | Springs or timed curves on a canvas you draw yourself | `spring::SpringAnimation`, `timed::TimedAnimation`, or `SpringValue` / `TimedValue` with `motion::AnimationClock` | [Springs and timed curves](#springs-and-timed-curves) |
@@ -793,6 +793,60 @@ Gotchas:
 
 The `board` demo does all of this with bound models too, across windows, and with every
 way a drag can end.
+
+A stock `GtkListView` or `GtkGridView` run by a [`ListAnimator`](#listanimator) takes
+drops the same way: `begin_drop` with a stand-in **item** (a list view shows only its
+model's items) that its factory can bind, `drop_motion`, `cancel_drop`, and
+`finish_drop_with`. The stand-in goes into the animator's pass-through model only; its
+row is laid out by the list view and kept empty, and the rows around glide apart:
+
+```rust
+use gtk::{gdk, gio, glib, prelude::*};
+use gtk_smth::ListAnimator;
+
+/// What the drag carries: a type only this app knows.
+#[derive(Clone, Debug, glib::Boxed)]
+#[boxed_type(name = "MyAppItemDrag")]
+pub struct ItemDrag(pub glib::Object);
+
+/// Drops on the list view `animator` runs, over `store` (of `gtk::StringObject`s): its
+/// rows part where the item would land, and the item flies into the gap. `hotspot` is
+/// where the pointer holds the dragged row (from the drag source).
+pub fn list_drops(animator: &ListAnimator, store: &gio::ListStore, hotspot: (f64, f64)) {
+    let target = gtk::DropTarget::new(ItemDrag::static_type(), gdk::DragAction::MOVE);
+    let a = animator.clone();
+    target.connect_enter(move |_, x, y| {
+        // A stand-in the list's factory can bind; its row is kept empty while it holds
+        // the gap. (With a drag icon that isn't the row, a card, say: set_drop_icon.)
+        let stand_in = gtk::StringObject::new("");
+        if a.begin_drop(&stand_in, x, y, hotspot) { gdk::DragAction::MOVE } else { gdk::DragAction::empty() }
+    });
+    let a = animator.clone();
+    target.connect_motion(move |_, x, y| {
+        a.drop_motion(x, y);
+        gdk::DragAction::MOVE
+    });
+    let a = animator.clone();
+    target.connect_leave(move |_| a.cancel_drop());
+    let (a, store) = (animator.clone(), store.clone());
+    target.connect_drop(move |_, value, _, _| {
+        let Ok(ItemDrag(item)) = value.get::<ItemDrag>() else { return false };
+        // Into the store where the gap is: it flies from where it was let go.
+        a.finish_drop_with(|position| store.insert(position, &item)).is_some()
+    });
+    // On the animator: x and y are in its coordinates, as begin_drop takes them.
+    animator.add_controller(target);
+}
+```
+
+- The stand-in must be a new object: one already in the model is refused (`begin_drop`
+  returns false, with a critical).
+- With a drag icon that isn't the list's row (the `board` demo drags cards onto its
+  backlog list), call `set_drop_icon(&picture, width, height)` after `begin_drop`.
+- Over a sorted model the gap opens where the sorter puts the item; it doesn't follow
+  the pointer. A filter that refuses the stand-in means no gap.
+- Several items: `begin_drop_many(&items, lead, x, y, hotspot)` and
+  `finish_drop_many_with`.
 
 ### ListAnimator
 

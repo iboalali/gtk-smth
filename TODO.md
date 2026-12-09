@@ -42,11 +42,21 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 From [moving children](findings.md#findings-from-moving-children):
 
-- [ ] Drag and drop with a live gap over a list view run by `ListAnimator` (as
-      `begin_drop` makes room in a container): a list view can't hold a stand-in widget;
-      the app would have to put a placeholder item into its model. Today a drop flies the
-      item from where it was let go into its row (`Departure::from_bounds` + `expect`)
-      ([findings](findings.md#findings-from-flights-into-and-out-of-a-list-view))
+- [ ] A list view's drop gap (`ListAnimator::begin_drop`) over a sorted model opens where
+      the sorter puts the item and doesn't follow the pointer (a drop can't change the
+      order a sorter makes); a list sorted by the app's own rule could be asked where
+      the pointer is
+- [ ] A list view's drop gap at the very start of a sectioned list without a section
+      sorter joins the first section; there's no way to open a section of its own
+- [ ] A list view's drop stand-in shares the list's factory: an app whose `bind` can't
+      handle a stand-in item has no other way in (a factory of the animator's own for the
+      stand-in row)
+- [ ] After a drop into the board's backlog, AT-SPI showed the rows after the new one
+      with their old position in the set (`n/60` next to the new `3/61`); compare with
+      an insert into a stock `GtkListView` without the animator
+- [ ] A list view's drop under a real pointer is checked on Wayland only
+      (`drive-board.py`); X11 needs a headless shell with Xwayland, which `headless.sh`
+      doesn't start
 - [ ] A row flying into a list view is drawn at its own size and cut to the box growing
       from where it left (the container's `Clip`); no `Scale` or re-flowing size mode for
       it (the list view allocates its rows)

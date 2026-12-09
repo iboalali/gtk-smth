@@ -133,7 +133,7 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   rubber band. Touch: a swipe scrolls, a long press then drag reorders (the scrolled
   window gives the drag up after a long press). Drags between containers use GTK's drag
   and drop (`GtkDragSource` / `GtkDropTarget`) with `begin_drop` on the receiving
-  container (`board`, `tabs`). A layout can have other children move with the dragged one
+  container (`board`, `tabs`), or on a `ListAnimator` (below). A layout can have other children move with the dragged one
   as a **run** (`drag_companions`: a tab strip's joined tabs, its selected tabs): they
   gather beside it, move and land as one block (a `reorder` per child, so a relm4 factory
   or a bound model follows), and Escape puts each back; dragged out, `drag-out` comes once
@@ -389,6 +389,21 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   the place it left fades out its picture; `Departure::forget(&item)` opts one move out.
   Reduced motion: the row fades in, the place it left fades out; animations off: it is
   just there. Remove the item first, then insert it (as between containers).
+- **A drop with a live gap.** `begin_drop(&stand_in, x, y, hotspot)` / `drop_motion` /
+  `cancel_drop` / `finish_drop_with`, as on a container: the stand-in is an item the
+  list's factory binds, put into the pass-through model only (the app's model and
+  selection never see it; selection, sections and the wrapped model's changes are mapped
+  around it). The list view lays its row out (grids, sections, the end of the list,
+  scrolling: GTK's own) and the animator keeps it empty: opacity 0, not targeted, hidden
+  from screen readers, the list item not focusable, selectable or activatable. The rows
+  around glide apart, the gap follows the pointer (by the middle of the box it holds:
+  before a row is an earlier line, or the near half of the row's line) and closes on
+  leave or cancel; GTK's list view scrolls near its edges during a drag and the gap
+  follows. A sorted model puts the gap where the sorter would put the item (it doesn't
+  follow the pointer); a filter that refuses the stand-in means no gap. On the drop the
+  item flies from where it was let go into the gap (drawn once; the rows don't move
+  again). `begin_drop_many` / `finish_drop_many_with` for several; `set_drop_icon` when
+  the drag icon isn't drawn like the row (it crossfades into the row as it lands).
 
 A row whose widget the app hides is not animated: a stock list view keeps the row (the
 item stays in the model and its selection; GTK lays the row out with no height, checked

@@ -8,6 +8,24 @@ bumps the patch version.
 
 ### Added
 
+- `ListAnimator`: drag and drop with a live gap over a stock `GtkListView` /
+  `GtkGridView`, as `begin_drop` makes room in a container. While a drag hovers, the rows
+  part where the item would land (gliding with the animator's spring), the gap follows the
+  pointer and closes on leave or cancel; dropped, the item flies from the box under the
+  pointer into the gap, drawn once, while the rows around stay put. The stand-in is an item
+  the list's factory binds, put into the animator's pass-through model only (selection,
+  sections and the wrapped model's changes are mapped around it); its row is kept empty
+  (not drawn, not targeted, hidden from screen readers, not focusable, selectable or
+  activatable). Grids, sections, GTK's own autoscroll near the edges and the model
+  changing during the hover work; over a sorted model the gap opens where the sorter puts
+  the item, and a filter that refuses the stand-in means no gap. New:
+  `ListAnimator::begin_drop`, `begin_drop_many`, `drop_motion`, `drop_position`,
+  `drop_stand_ins`, `set_drop_icon` (a drag icon unlike the row: the gap opens at its
+  middle and it crossfades into the row as it lands), `finish_drop_with`,
+  `finish_drop_many_with`, `cancel_drop`. Works with relm4's `TypedListView` /
+  `TypedGridView` (a `glib::BoxedAnyObject` stand-in). Reduced motion crossfades,
+  animations off jump. The `board` demo's backlog takes cards dropped on it; its tour and
+  `drive-board.py` (a real pointer) check it.
 - Items fly into and out of a stock `GtkListView` / `GtkGridView` run by a
   `ListAnimator`: an item removed from one model and inserted into another in the same
   main loop turn (a bound `AnimatedContainer`'s, another animated list's, or back) flies
