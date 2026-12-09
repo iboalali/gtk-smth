@@ -40,14 +40,6 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn iterate(ms: u64) {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(ms) {
-        glib::MainContext::default().iteration(false);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 fn measure_works_without_a_scrolled_window() {
     let layout = AnimatedContainer::new();
     tiles(&layout).set_columns(2);
@@ -236,7 +228,7 @@ fn keyboard_reorder() {
 
     // Right-to-left: Left moves forward.
     layout.set_direction(gtk::TextDirection::Rtl);
-    iterate(50);
+    frames(&layout, 2);
     layout.activate_action("animated-layout.move-left", None).unwrap();
     assert_eq!(order(&layout), [0, 1, 2, 3, 4, 5]);
     window.destroy();
@@ -281,12 +273,12 @@ fn removal_fades_out_and_can_come_back() {
     let focused_item = layout.item_for(&children[3]).unwrap();
     focused_item.grab_focus();
     children[3].set_visible(false);
-    iterate(50);
+    frames(&layout, 2);
     assert!(!focused_item.is_mapped());
     let focus = gtk::prelude::GtkWindowExt::focus(&window);
     assert!(focus.as_ref() != Some(focused_item.upcast_ref()), "focus stays on a hidden item");
     children[3].set_visible(true);
-    iterate(50);
+    frames(&layout, 2);
     assert!(focused_item.is_mapped());
 
     layout.remove_all();
@@ -434,7 +426,7 @@ fn selection_like_flowbox() {
     assert_eq!(selected(&layout, &children), [1, 4]);
     // Right to left: Left moves forward, the selection follows the cursor.
     layout.set_direction(gtk::TextDirection::Rtl);
-    iterate(50);
+    frames(&layout, 2);
     layout.item_for(&layout.layout_children()[0]).unwrap().grab_focus();
     move_cursor(&layout, gtk::MovementStep::VisualPositions, -1, false, false);
     assert_eq!(layout.selected_children(), [layout.item_for(&layout.layout_children()[1]).unwrap()]);
@@ -472,7 +464,7 @@ fn rubberband() {
     // From the padding (outside the content box, so negative).
     layout.script_rubberband_begin((-PADDING / 2.0, -PADDING / 2.0), NONE);
     layout.script_rubberband_to(pos(4));
-    iterate(30);
+    frames(&layout, 2);
     let band = layout.first_child().into_iter().chain(std::iter::successors(layout.first_child(), |w| w.next_sibling())).find(|w| w.css_name() == "rubberband");
     assert!(band.as_ref().is_some_and(|b| b.width() > 0 && b.height() > 0), "the band is a `rubberband` CSS node");
     let active: Vec<usize> = (0..9).filter(|&n| layout.item_for(&children[n]).unwrap().state_flags().contains(gtk::StateFlags::ACTIVE)).collect();
@@ -481,7 +473,7 @@ fn rubberband() {
     assert_eq!(selected(&layout, &children), [0, 1, 3, 4]);
     assert_eq!(changed.get(), 1);
     assert!(!layout.item_for(&children[0]).unwrap().state_flags().contains(gtk::StateFlags::ACTIVE));
-    iterate(30);
+    frames(&layout, 2);
     assert!(!std::iter::successors(layout.first_child(), |w| w.next_sibling()).any(|w| w.css_name() == "rubberband"));
 
     // Shift adds, Ctrl toggles, no modifier replaces.
@@ -561,7 +553,7 @@ fn model_binding() {
     // Insert and remove follow the model; a removal fades out.
     store.insert(1, &gtk::StringObject::new("x"));
     assert_eq!(names(&layout), ["a", "x", "b", "c", "d", "e"]);
-    iterate(50);
+    frames(&layout, 2);
     store.remove(1);
     assert_eq!(names(&layout), ["a", "b", "c", "d", "e"]);
     assert_eq!(layout.n_fading(), usize::from(animations));
@@ -594,14 +586,14 @@ fn model_binding() {
     assert_eq!(created.get(), created_before);
     assert!(layout.item_for(&d).unwrap().is_selected(), "keeps its selection");
     assert_eq!(gtk::prelude::GtkWindowExt::focus(&window).as_ref(), Some(layout.item_for(&d).unwrap().upcast_ref()), "and focus");
-    iterate(20);
+    frames(&layout, 2);
     assert_eq!(layout.n_fading(), 0, "its picture stopped fading");
 
     // Removed for good: left the selection, a later insert of the same item is new.
     let object = store.item(2).unwrap();
     store.remove(2);
     assert!(!names(&layout).contains(&"b".to_string()));
-    iterate(20);
+    frames(&layout, 2);
     store.append(&object);
     assert_eq!(created.get(), created_before + 1);
     assert!(!layout.item_for(&label("b")).unwrap().is_selected());
@@ -715,14 +707,14 @@ fn filter_and_sort() {
     hide.borrow_mut().retain(|n| *n != "d");
     label("d").changed();
     assert!(shown(&layout).contains(&"d".to_string()));
-    iterate(50);
+    frames(&layout, 2);
     // Filtered back in while still fading: it turns around (the picture is picked up).
     hide.borrow_mut().push("d");
     layout.invalidate_filter();
     assert_eq!(layout.n_fading(), usize::from(animations));
     hide.borrow_mut().retain(|n| *n != "d");
     layout.invalidate_filter();
-    iterate(20);
+    frames(&layout, 2);
     assert_eq!(layout.n_fading(), 0, "the picture became the child again");
     layout.unset_filter_func();
     assert_eq!(shown(&layout).len(), 7);
@@ -943,7 +935,7 @@ fn drag_to_reorder() {
     layout.script_drag_to((ax + 20.0, ay + 5.0));
     assert_eq!(layout.dragged_child(), Some(item("a")));
     assert!(item("a").has_css_class("dragging"));
-    iterate(30);
+    frames(&layout, 2);
     let (px, py) = layout.position_of(&item("a")).unwrap();
     assert_eq!((px, py), (20.0, 5.0), "drawn where the pointer took it");
     // Over another child's place it takes that place (through `reorder`), the others make room.
@@ -965,7 +957,7 @@ fn drag_to_reorder() {
     layout.script_drag_end(true);
     assert!(layout.dragged_child().is_none());
     assert!(!item("a").has_css_class("dragging"));
-    iterate(50);
+    frames(&layout, 2);
     wait_for("the drop to settle", || !layout.is_animating());
     assert_eq!(layout.position_of(&item("a")), layout.child_at_slot(cx, cy).and_then(|w| layout.position_of(&w)));
     let slot = layout.child_at_slot(cx, cy).unwrap();
@@ -1227,7 +1219,7 @@ fn sticky_section_headers() {
     let window = gtk::Window::builder().child(&scrolled).default_width(200).default_height(200).build();
     window.present();
     wait_for("allocation", || container.height() > 0 && scrolled.vadjustment().page_size() > 0.0);
-    iterate(50);
+    frames(&container, 2);
     let on_screen = |w: &gtk::Widget| {
         let r = container.drawn_placement(w).unwrap().rect;
         container.compute_point(&scrolled, &gtk::graphene::Point::new(0.0, r.y as f32)).unwrap().y() as f64
@@ -1236,7 +1228,7 @@ fn sticky_section_headers() {
     let adjustment = scrolled.vadjustment();
     let scroll_to = |v: f64| {
         adjustment.set_value(v);
-        iterate(30);
+        frames(&container, 2);
         assert!(!container.is_animating(), "scrolling doesn't animate");
     };
     // Scrolled into its section: the header stays at the top, the rows scroll on.
@@ -1442,7 +1434,7 @@ fn flow_layout_matches_gtk_flowbox() {
         for width in [900, 600, 420] {
             window.set_default_size(width, -1);
             wait_for("resize", || row.width() <= width && !layout.is_animating());
-            iterate(30);
+            frames(&layout, 2);
             let fb: Vec<gtk::graphene::Rect> =
                 (0..texts.len()).map(|k| flowbox.child_at_index(k as i32).unwrap().compute_bounds(&flowbox).unwrap()).collect();
             let ours = layout.final_rects();
@@ -1515,7 +1507,9 @@ fn panes_become_a_snapping_row_when_narrow() {
     let between = rects[1].unwrap().x * 0.8;
     scrolled.hadjustment().set_value(between);
     scrolled.set_visible(false);
-    iterate(600);
+    // (Nothing to wait for: frames go by, as many as the snap would take, and it doesn't
+    // move. A snap runs on the frame clock, so frames, not a time.)
+    frames(&layout.root().unwrap(), 36);
     assert_eq!(scrolled.hadjustment().value(), between, "no snapping while hidden");
     scrolled.set_visible(true);
     wait_for("snapping once shown", || {
@@ -1524,13 +1518,12 @@ fn panes_become_a_snapping_row_when_narrow() {
     });
     scrolled.hadjustment().set_value(between);
     wait_for("snapping under way", || {
-        iterate(10);
         let v = scrolled.hadjustment().value();
         (v - between).abs() > 2.0
     });
     scrolled.set_visible(false);
     let held = scrolled.hadjustment().value();
-    iterate(400);
+    frames(&layout.root().unwrap(), 24);
     assert_eq!(scrolled.hadjustment().value(), held, "stopped when hidden");
     scrolled.set_visible(true);
     // Wide again: side by side.
@@ -1579,7 +1572,7 @@ fn spring_animation_on_the_frame_clock() {
     wait_for("mapping again", || area.is_mapped());
     anim.animate_to(70.0);
     drop(anim);
-    iterate(50);
+    frames(&area, 3);
     window.destroy();
 }
 
@@ -1611,7 +1604,7 @@ fn reduced_motion_crossfades() {
     assert_eq!(level.get(), MotionLevel::Reduced, "told about the change");
     assert_eq!(other.get(), 0, "a disconnected listener isn't told");
     // The settings change reloads the theme, which may resize the labels: let that pass.
-    iterate(100);
+    frames(&layout, 2);
     wait_for("the theme change", || !layout.is_animating() && layout.n_fading() == 0);
     // The container crossfades: children are at their new places at once, pictures of
     // where they were fade out, and they fade in.
@@ -1893,7 +1886,7 @@ fn squeezed_window() -> (gtk::Window, AnimatedContainer, Vec<gtk::Widget>, gtk::
     let window = gtk::Window::builder().child(&row).default_width(600).build();
     window.present();
     wait_for("allocation", || layout.width() > 0 && !layout.is_animating());
-    iterate(30);
+    frames(&layout, 2);
     (window, layout, children, side)
 }
 
@@ -1919,7 +1912,7 @@ fn content_change_with_a_resize() {
     layout.remove(&children[1]);
     assert_eq!(layout.n_fading(), 1);
     // (The removal's layout pass first.)
-    iterate(30);
+    frames(&layout, 2);
     assert_eq!(layout.n_fading(), 1);
     let width = layout.width();
     side.set_size_request(80, -1);
@@ -1959,12 +1952,16 @@ fn removing_the_dragged_child() {
     assert!(!item.has_css_class("dragging"));
     // (The view may still glide a little, to the focus that moved on; an autoscroll
     // would go on to the end.)
-    let last = Cell::new(adjustment.value());
-    wait_for("the view to stop", || {
-        iterate(100);
-        last.replace(adjustment.value()) == adjustment.value()
-    });
-    let (last, end) = (last.get(), adjustment.upper() - adjustment.page_size());
+    // Stopped: where it was for six frames running (an autoscroll steps in every frame).
+    let (mut last, mut still) = (adjustment.value(), 0);
+    let waited = Instant::now();
+    while still < 6 {
+        frames(&layout, 1);
+        still = if adjustment.value() == last { still + 1 } else { 0 };
+        last = adjustment.value();
+        assert!(waited.elapsed() < Duration::from_secs(5), "timed out waiting for the view to stop");
+    }
+    let end = adjustment.upper() - adjustment.page_size();
     assert!(last < end - 100.0, "the view stopped scrolling: at {last} of {end}");
     // A press and a drag on another child works as ever.
     layout.script_drag_end(true);
@@ -2177,7 +2174,7 @@ fn hiding_fades_out_and_turns_around() {
     let item = layout.dragged_child().expect("dragging");
     held.set_visible(false);
     painted(&layout);
-    iterate(30);
+    frames(&layout, 2);
     assert!(layout.dragged_child().is_none(), "the drag ended with it");
     assert!(!item.has_css_class("dragging"));
     assert_eq!(layout.fading_of(&held).len(), usize::from(animations));
@@ -2211,7 +2208,8 @@ fn hidden_focus_like_flowbox() {
     stock[2].grab_focus();
     children[2].set_visible(false);
     stock[2].parent().unwrap().set_visible(false);
-    iterate(100);
+    frames(&layout, 2);
+    frames(&stock_window, 2);
     let ours = gtk::prelude::GtkWindowExt::focus(&window);
     let theirs = gtk::prelude::GtkWindowExt::focus(&stock_window);
     assert_eq!(index(ours.clone(), &children), index(theirs.clone(), &stock), "focus moved as in GtkFlowBox: {ours:?} / {theirs:?}");
@@ -2237,7 +2235,7 @@ fn hiding_at_reduced_motion_and_off() {
         let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
         let before = settings.property_value("gtk-interface-reduced-motion");
         settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
-        iterate(100);
+        frames(&layout, 2);
         settle();
         let last = children[3].clone();
         let at = layout.drawn_placement(&last).unwrap().rect;
@@ -2252,7 +2250,7 @@ fn hiding_at_reduced_motion_and_off() {
         last.set_visible(true);
         settle();
         settings.set_property_from_value("gtk-interface-reduced-motion", &before);
-        iterate(100);
+        frames(&layout, 2);
         settle();
     }
     settings.set_gtk_enable_animations(false);
