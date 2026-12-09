@@ -4,9 +4,11 @@
 //! in the middle of a crossfade, `crossfade_content` (at rest, from the child's own
 //! allocation while it reflows), the item's own mode, reduced motion and animations off,
 //! a child hidden, removed, shown again, sent to another container or into a list view in
-//! the middle of a crossfade (the mix goes on as drawn); read from what is drawn (the opacities, the render nodes and the pixels: no jump). GTK
-//! runs on the main thread, so this test has its own `main` (`harness = false`). Without
-//! a display it is skipped.
+//! the middle of a crossfade (the mix goes on as drawn), and a hidden child shown again
+//! with no blank frame (`animate-hiding` on and off, mid-fade and after, shown between
+//! frames, from a tick and from the layout phase); read from what is drawn (the
+//! opacities, the render nodes and the pixels: no jump). GTK runs on the main thread, so
+//! this test has its own `main` (`harness = false`). Without a display it is skipped.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -748,6 +750,194 @@ fn at_rest_reduced_and_off() {
     g.window.destroy();
 }
 
+/// How a hidden card is shown again: between frames (an idle callback), from a tick
+/// callback (the frame's update phase, before it is laid out), or from the frame's
+/// layout phase after the window was laid out (GTK lays it out again before drawing).
+#[derive(Clone, Copy, Debug)]
+enum Show {
+    Between,
+    Tick,
+    Layout,
+}
+
+/// A card hidden and shown again (`animate-hiding` on or off, while its picture fades or
+/// after it has gone, `how`): every frame painted from the one it is shown in on, read
+/// back from what the container draws (its drawing then, rendered), shows something in
+/// the card's box: the fading picture, or the child, which may only grow in from
+/// nothing like a new child (a drawn box under a pixel high). Problems, one line each.
+fn shown_again(animate_hiding: bool, mid_fade: bool, how: Show) -> Vec<String> {
+    let g = grid();
+    let c = g.c.clone();
+    c.set_animate_hiding(animate_hiding);
+    let card = g.areas[3].clone();
+    // (The last card: nothing moves into its place while it is hidden.)
+    let place = c.drawn_placement(&card).expect("drawn").rect;
+    let before = mean(&pixels(&c, place));
+    let alpha = |c: &AnimatedContainer, r: Rect| -> f64 {
+        if r.w < 1.0 || r.h < 1.0 {
+            return 0.0;
+        }
+        let p = pixels(c, r);
+        p.iter().skip(3).step_by(4).map(|a| *a as f64).sum::<f64>() / (p.len() / 4) as f64 / 255.0
+    };
+    let full_alpha = alpha(&c, place);
+    // What the box reads with the card hidden and its picture gone (not quite nothing: the
+    // read of a box at rest takes in a strip of the drawing around it).
+    card.set_visible(false);
+    frames(&c, 3);
+    wait_for("gone", || c.n_fading() == 0 && !c.is_animating());
+    frames(&c, 2);
+    let empty = alpha(&c, place);
+    assert!(empty < full_alpha - 0.5, "the empty box reads apart from the card: {empty} against {full_alpha}");
+    card.set_visible(true);
+    wait_for("back", || !c.is_animating() && c.n_fading() == 0);
+    frames(&c, 2);
+    card.set_visible(false);
+    // (The picture is made in the layout pass after it hid.)
+    frames(&c, 3);
+    if animate_hiding && motion_level(&c) != "off" {
+        assert_eq!(c.fading_of(&card).len(), 1, "its picture fades");
+    }
+    if !mid_fade {
+        wait_for("gone", || c.n_fading() == 0 && !c.is_animating());
+        frames(&c, 2);
+    }
+    let clock = c.frame_clock().expect("a frame clock");
+    let painted = Rc::new(Cell::new(0u32));
+    let (cc, cd, pt) = (c.clone(), card.clone(), painted.clone());
+    // Each painted frame's read of the box, from the last one drawn hidden on.
+    let reads: Rc<std::cell::RefCell<Vec<(i64, f64, bool)>>> = Rc::default();
+    let rd = reads.clone();
+    let after = clock.connect_after_paint(move |clock| {
+        if !cd.is_visible() {
+            rd.borrow_mut().clear();
+            rd.borrow_mut().push((clock.frame_counter(), alpha(&cc, place), false));
+            return;
+        }
+        pt.set(pt.get() + 1);
+        let drawn = cc.drawn_placement(&cd).map(|p| p.rect);
+        let growing = drawn.is_some_and(|r| r.h < 1.0 || r.w < 1.0);
+        let a = alpha(&cc, place);
+        rd.borrow_mut().push((clock.frame_counter(), a, growing));
+    });
+    // (The last frame drawn while hidden: the show may come before another is painted.)
+    reads.borrow_mut().push((clock.frame_counter(), alpha(&c, place), false));
+    match how {
+        Show::Between => {
+            let cd = card.clone();
+            glib::idle_add_local_once(move || cd.set_visible(true));
+        }
+        Show::Tick => {
+            let cd = card.clone();
+            c.add_tick_callback(move |_, _| {
+                cd.set_visible(true);
+                glib::ControlFlow::Break
+            });
+        }
+        Show::Layout => {
+            let cd = card.clone();
+            let once: Rc<Cell<Option<glib::SignalHandlerId>>> = Rc::default();
+            let o = once.clone();
+            once.set(Some(clock.connect_layout(move |clock| {
+                cd.set_visible(true);
+                if let Some(h) = o.take() {
+                    clock.disconnect(h);
+                }
+            })));
+            clock.request_phase(gdk::FrameClockPhase::LAYOUT);
+        }
+    }
+    wait_for("shown", || card.is_visible());
+    frames(&c, 3);
+    wait_for("settled", || !c.is_animating() && c.n_fading() == 0);
+    frames(&c, 2);
+    clock.disconnect(after);
+    let mut problems = Vec::new();
+    // A blank frame: the box reads empty after it had something in it (the picture still
+    // fading, or the card come back), or for more than the first two frames after the
+    // show (a fade in from nothing starts close to nothing at an easing's start).
+    let reads = reads.take();
+    let blank = |a: f64| a <= empty + 0.01;
+    let mut had = !reads.is_empty() && !blank(reads[0].1);
+    for (n, &(frame, a, growing)) in reads.iter().enumerate().skip(1) {
+        if blank(a) && !growing && (had || n > 2) {
+            problems.push(format!("frame {frame}: nothing drawn in the card's box ({a:.3}, empty {empty:.3}); reads {reads:?}"));
+        }
+        had |= !blank(a);
+    }
+    let fades = animate_hiding && motion_level(&c) != "off";
+    if mid_fade && fades && reads.first().is_some_and(|r| blank(r.1)) {
+        problems.push(format!("mid-fade, but the last hidden frame read empty: {reads:?}"));
+    }
+    let full = {
+        let p = pixels(&c, place);
+        mean(&p)
+    };
+    if (full.0 - before.0).abs() > 0.02 || (full.2 - before.2).abs() > 0.02 {
+        problems.push(format!("at the end not the card in its box: {full:?}, before {before:?}"));
+    }
+    if painted.get() < 3 {
+        problems.push(format!("only {} frames painted after it was shown", painted.get()));
+    }
+    g.window.destroy();
+    problems
+}
+
+/// The motion level the container goes by: "full", "reduced" or "off".
+fn motion_level(c: &AnimatedContainer) -> &'static str {
+    match gtk_smth::motion::level(c) {
+        gtk_smth::motion::MotionLevel::Full => "full",
+        gtk_smth::motion::MotionLevel::Reduced => "reduced",
+        _ => "off",
+    }
+}
+
+/// A hidden card shown again never leaves its box blank for a frame: with `animate-hiding`
+/// on and off, while its picture fades and after, shown between frames, from a tick
+/// callback and from the layout phase (`shown_again`).
+fn shown_again_every_frame() {
+    for animate_hiding in [true, false] {
+        for mid_fade in [true, false] {
+            for how in [Show::Between, Show::Tick, Show::Layout] {
+                let problems = shown_again(animate_hiding, mid_fade, how);
+                assert!(problems.is_empty(), "animate-hiding {animate_hiding}, mid-fade {mid_fade}, {how:?}: {problems:#?}");
+            }
+        }
+    }
+}
+
+/// `shown_again_every_frame` at reduced motion (the picture turns around, or the child
+/// fades in) and with animations off (it is there at once).
+fn shown_again_reduced_and_off() {
+    let settings = gtk::Settings::default().unwrap();
+    if !settings.is_gtk_enable_animations() {
+        return;
+    }
+    let cases = || {
+        for animate_hiding in [true, false] {
+            for mid_fade in [true, false] {
+                for how in [Show::Between, Show::Tick, Show::Layout] {
+                    let problems = shown_again(animate_hiding, mid_fade, how);
+                    assert!(problems.is_empty(), "animate-hiding {animate_hiding}, mid-fade {mid_fade}, {how:?}: {problems:#?}");
+                }
+            }
+        }
+    };
+    if let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") {
+        let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+        let before = settings.property_value("gtk-interface-reduced-motion");
+        settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+        cases();
+        settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+    }
+    settings.set_gtk_enable_animations(false);
+    for how in [Show::Between, Show::Tick, Show::Layout] {
+        let problems = shown_again(true, false, how);
+        assert!(problems.is_empty(), "animations off, {how:?}: {problems:#?}");
+    }
+    settings.set_gtk_enable_animations(true);
+}
+
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     LOGGED.lock().unwrap().clear();
     f();
@@ -766,7 +956,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 7] = [
+    let tests: [(&str, fn()); 8] = [
         ("resize_crossfades", resize_crossfades),
         ("clip_lays_out_the_end", clip_lays_out_the_end),
         ("picture_crossfades_to_new_content", picture_crossfades_to_new_content),
@@ -774,6 +964,7 @@ fn main() {
         ("per_item_mode", per_item_mode),
         ("crossfade_from_allocation", crossfade_from_allocation),
         ("going_mid_crossfade_carries_the_mix", going_mid_crossfade_carries_the_mix),
+        ("shown_again_every_frame", shown_again_every_frame),
     ];
     // (A test's name runs only that one.)
     let only = std::env::args().nth(1);
@@ -785,13 +976,16 @@ fn main() {
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
     }
-    if only.as_ref().is_some_and(|o| o != "at_rest_reduced_and_off") {
-        return;
-    }
-    // This one changes the motion settings, which reloads the theme (a theme the test
+    // These change the motion settings, which reloads the theme (a theme the test
     // session can't find complains then).
-    let mut complaints = gtk_complaints(at_rest_reduced_and_off);
-    complaints.retain(|c| !c.contains("Theme parser error"));
-    assert!(complaints.is_empty(), "at_rest_reduced_and_off: GTK complained: {complaints:?}");
-    println!("test at_rest_reduced_and_off ... ok");
+    let settings_tests: [(&str, fn()); 2] = [("at_rest_reduced_and_off", at_rest_reduced_and_off), ("shown_again_reduced_and_off", shown_again_reduced_and_off)];
+    for (name, test) in settings_tests {
+        if only.as_ref().is_some_and(|o| o != name) {
+            continue;
+        }
+        let mut complaints = gtk_complaints(test);
+        complaints.retain(|c| !c.contains("Theme parser error"));
+        assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
+        println!("test {name} ... ok");
+    }
 }

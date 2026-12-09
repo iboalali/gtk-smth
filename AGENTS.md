@@ -49,7 +49,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   content crossfading while it moves (`content-fade` in each size and fade mode, new
   content twice while it moves as a picture, a resize mid-crossfade, `crossfade_content`
   at rest and from the child's own allocation, reduced motion and off, a child hidden,
-  removed, shown again, sent to another container or into a list mid-crossfade; read from
+  removed, shown again, sent to another container or into a list mid-crossfade, a hidden
+  child shown again never leaving a blank frame, in every frame; read from
   the opacities, the render nodes and the pixels; `gtk-smth/tests/content_fade.rs`), the
   demo's ring layout (`demos/tests/ring.rs`), `ListAnimator` on relm4's
   `TypedListView`, with a drop's live gap (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a

@@ -2218,6 +2218,24 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   and group), the gaps while a mixed selection is held, and single tabs joining groups
   by a drag (not wanted for now): see TODO.
 
+- **No blank frame when a hidden child is shown again** (checked, no change to the
+  library). The earlier measurement read nothing in a shown child's box because it took
+  the container's snapshot straight after `set_visible(true)`, outside a frame: showing a
+  child queues a resize, so the container has no current allocation until the next layout
+  pass, and `gtk_widget_snapshot` then draws nothing (GTK warns "Trying to snapshot
+  SmthAnimatedContainer … without a current allocation"). That read was never on screen.
+  In a frame the clock runs the layout phase before paint (and runs it again when a show
+  during layout asks for it), and the item's visibility handler takes the fading picture
+  back at once, so the frame that first draws the child draws it or its picture.
+  `shown_again_every_frame` and `shown_again_reduced_and_off` (`content_fade.rs`) read
+  the card's box in every painted frame (an after-paint handler on the frame clock),
+  with `animate-hiding` on and off, while its picture fades and after it has gone, the
+  show coming between frames, from a tick callback and from the layout phase, in full
+  and reduced motion, and with animations off: the box never reads empty once it had
+  something in it, and after the fade it shows the card within two frames (a fade in
+  starts close to nothing). The check was proven by drawing the child at opacity 0 for
+  two frames after the show: it then fails on both frames.
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`
