@@ -6,6 +6,16 @@ bumps the patch version.
 
 ## Unreleased
 
+### Added
+
+- `ListAnimator::set_drop_order` (`drop-order`, `DropOrder`): over a list sorted by the
+  app's own rule (a position it keeps for each item), `DropOrder::Pointer` lets a
+  drop's gap follow the pointer instead of opening where the sorter puts the item; on
+  the drop the app gives the item the sort key for the position it gets. The default,
+  `DropOrder::Sorter`, is as before. `drop_section` (`DropSection`) says which section
+  the gap is in (the one before, the one after, its own), also while the app puts the
+  item in; `drop_position` answers then too
+
 ### Fixed
 
 - Shared element transitions: a source that an `AnimatedContainer` is moving when the

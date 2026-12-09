@@ -62,6 +62,47 @@ const MIN_MOVE: f64 = 0.5;
 /// two, so moving it back is exact.
 const PARK: f64 = 65536.0;
 
+/// What decides where a drop's gap opens over a list whose model sorts (the
+/// `drop-order` property of a [`ListAnimator`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, glib::Enum)]
+#[enum_type(name = "SmthDropOrder")]
+#[non_exhaustive]
+pub enum DropOrder {
+    /// The model's sorter: the gap opens where the sorter puts the dropped item, which
+    /// is where it lands, and doesn't follow the pointer. The default.
+    #[default]
+    Sorter,
+    /// The pointer, as in a list that doesn't sort: the app sorts by a rule of its own (a
+    /// position it keeps for each item) and, on the drop, gives the item the sort key
+    /// that puts it at the position it gets (and its section,
+    /// [`ListAnimator::drop_section`]).
+    Pointer,
+}
+
+/// Which section a drop's gap is in, in a list with sections
+/// ([`ListAnimator::drop_section`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, glib::Enum)]
+#[enum_type(name = "SmthDropSection")]
+#[non_exhaustive]
+pub enum DropSection {
+    /// The section of the item before it.
+    Previous,
+    /// The section of the item after it (at the start of the list: the first section).
+    Next,
+    /// A section of its own, with its own header.
+    Own,
+}
+
+impl From<Join> for DropSection {
+    fn from(join: Join) -> Self {
+        match join {
+            Join::Prev => DropSection::Previous,
+            Join::Next => DropSection::Next,
+            Join::Own => DropSection::Own,
+        }
+    }
+}
+
 /// `set_arrival_options_func`'s function.
 type ArrivalOptionsFunc = Rc<dyn Fn(&ListAnimator, &glib::Object) -> ArrivalOptions>;
 /// Width step for a row flying in with `SizeMode::ReflowWidth`, as in a container.
@@ -496,10 +537,11 @@ impl Order {
     }
 
     /// The section of stand-ins at `at` among `items`: the one of the item before or
-    /// after it the section sorter puts them in, or one of their own.
-    fn join(&self, items: &[glib::Object], at: u32, item: &glib::Object) -> Join {
+    /// after it the section sorter puts them in (`by_sorter`), or one of their own;
+    /// otherwise the one before, the first at the start.
+    fn join(&self, items: &[glib::Object], at: u32, item: &glib::Object, by_sorter: bool) -> Join {
         let at = at as usize;
-        match &self.section_sorter {
+        match self.section_sorter.as_ref().filter(|_| by_sorter) {
             Some(s) => {
                 if at > 0 && s.compare(&items[at - 1], item) == gtk::Ordering::Equal {
                     Join::Prev
@@ -912,6 +954,11 @@ mod imp {
         /// What the pointer holds in a drop when it isn't drawn like the row
         /// (`set_drop_icon`): a texture of it and its size.
         pub(super) drop_icon: RefCell<Option<(gdk::Paintable, (f64, f64))>>,
+        /// Whether the pointer or the model's sorter places a drop's gap over a sorted
+        /// model (`drop-order`).
+        pub(super) drop_order: Cell<DropOrder>,
+        /// While `finish_drop_with`'s `insert` runs: where the gap was, and its section.
+        pub(super) landing: Cell<Option<(u32, Option<DropSection>)>>,
         pub(super) incoming: RefCell<Vec<Incoming>>,
         pub(super) arrivals: RefCell<Vec<Arrival>>,
         /// Items taken out here that fly on elsewhere: no picture of them is left.
@@ -970,6 +1017,8 @@ mod imp {
                 arrived: RefCell::default(),
                 dropping: RefCell::default(),
                 drop_icon: RefCell::default(),
+                drop_order: Cell::new(DropOrder::Sorter),
+                landing: Cell::new(None),
                 incoming: RefCell::default(),
                 arrivals: RefCell::default(),
                 flown: RefCell::default(),
@@ -1022,6 +1071,7 @@ mod imp {
                     glib::ParamSpecEnum::builder_with_default("content-fade", ContentFade::None).explicit_notify().build(),
                     glib::ParamSpecObject::builder::<gtk::ListItemFactory>("stand-in-factory").explicit_notify().build(),
                     glib::ParamSpecObject::builder::<gtk::ListItemFactory>("stand-in-header-factory").explicit_notify().build(),
+                    glib::ParamSpecEnum::builder_with_default("drop-order", DropOrder::Sorter).explicit_notify().build(),
                 ]
             })
         }
@@ -1051,6 +1101,13 @@ mod imp {
                 "content-fade" => self.set_flight_option(&self.content_fade, value.get().unwrap(), "content-fade"),
                 "stand-in-factory" => self.set_stand_in_factory(false, value.get().unwrap()),
                 "stand-in-header-factory" => self.set_stand_in_factory(true, value.get().unwrap()),
+                "drop-order" => {
+                    let order: DropOrder = value.get().unwrap();
+                    if self.drop_order.replace(order) != order {
+                        self.update_drop();
+                        self.obj().notify("drop-order");
+                    }
+                }
                 _ => unreachable!(),
             }
         }
@@ -1071,6 +1128,7 @@ mod imp {
                 "content-fade" => self.content_fade.get().to_value(),
                 "stand-in-factory" => self.stand_in_factory.borrow().to_value(),
                 "stand-in-header-factory" => self.stand_in_header_factory.borrow().to_value(),
+                "drop-order" => self.drop_order.get().to_value(),
                 _ => unreachable!(),
             }
         }
@@ -2926,12 +2984,13 @@ mod imp {
                 let items = model.inner_items();
                 if !drop.order.shows(lead) {
                     None
-                } else if drop.order.sorted() {
+                } else if drop.order.sorted() && self.drop_order.get() == DropOrder::Sorter {
                     let at = drop.order.place(&items, lead);
-                    Some((at, drop.order.join(&items, at, lead)))
+                    Some((at, drop.order.join(&items, at, lead, true)))
                 } else {
+                    // (The app's own order: the pointer decides, as without a sorter.)
                     let at = self.drop_place(&model, drop).or(model.gap_at()).unwrap_or(items.len() as u32);
-                    Some((at, drop.order.join(&items, at, lead)))
+                    Some((at, drop.order.join(&items, at, lead, false)))
                 }
             };
             let Some(stand_ins) = self.dropping.borrow().as_ref().map(|d| d.stand_ins.clone()) else { return };
@@ -3069,12 +3128,16 @@ mod imp {
             let at = model.gap_at();
             let departures = self.list.borrow().clone().map(|list| self.drop_departures(&list, &stand_ins, lead, pointer, hotspot)).unwrap_or_default();
             let position = at.unwrap_or_else(|| model.n_inner());
+            let section = model.gap_join().map(DropSection::from);
             self.end_drop_gap();
             // (The app may put a stand-in itself in: an item like any from here on.)
             self.forget_drop();
             self.arriving.replace(departures);
             self.arrived.take();
+            // (`drop_position` and `drop_section` still answer while it runs.)
+            let before = self.landing.replace(Some((position, section)));
             insert(position);
+            self.landing.set(before);
             self.arriving.take();
             self.arrived.take()
         }
@@ -3664,7 +3727,9 @@ impl ListAnimator {
     /// cell puts it before the cell); over a model that sorts (a `GtkSortListModel` with
     /// a sorter or a section sorter, under the selection model and filter models), where
     /// the sorter puts the item, which is where it lands (the gap doesn't follow the
-    /// pointer then); over a filter that refuses it, nowhere. In a list with sections it
+    /// pointer then), unless the app sorts by a rule of its own and lets the pointer
+    /// decide ([`set_drop_order`](Self::set_drop_order)); over a filter that refuses it,
+    /// nowhere. In a list with sections it
     /// joins the section it is in (with a section sorter, the one it belongs to, or one
     /// of its own with its header). The list view scrolls itself while a drag hovers
     /// near its edges, and the gap follows the rows under the pointer, as it does when
@@ -3733,6 +3798,51 @@ impl ListAnimator {
         }
     }
 
+    /// What places a drop's gap over a list whose model sorts (a `GtkSortListModel` with
+    /// a sorter or a section sorter; the `drop-order` property):
+    ///
+    /// - [`DropOrder::Sorter`] (the default): the gap opens where the sorter puts the
+    ///   item and stays there. A drop can't change the order a sorter makes (by name, by
+    ///   date), so that is where the item lands.
+    /// - [`DropOrder::Pointer`]: the gap follows the pointer, as over a list that doesn't
+    ///   sort, and joins the section it is in (as without a section sorter). For a list
+    ///   sorted by the app's own rule, a position it keeps for each item: on the drop,
+    ///   [`finish_drop_with`](Self::finish_drop_with) gives the position in the sorted
+    ///   model the item should get, and the app gives it the sort key that puts it there
+    ///   (between the items now at `position - 1` and `position`) and the section
+    ///   [`drop_section`](Self::drop_section) says, then puts it into its store. The
+    ///   sorted model puts it into the gap. An item given another key flies to where its
+    ///   row ends up. As a `RecyclerView`'s `ItemTouchHelper` hands its adapter the target
+    ///   position to move its data to.
+    ///
+    /// ```no_run
+    /// # use gtk::{gio, glib, prelude::*};
+    /// # fn f(animator: &gtk_smth::ListAnimator, sorted: &gtk::SortListModel, store: &gio::ListStore, item: glib::Object) {
+    /// // Items with a "rank" (f64) the app's sorter orders by.
+    /// animator.set_drop_order(gtk_smth::DropOrder::Pointer);
+    /// // ... on the drop:
+    /// animator.finish_drop_with(|position| {
+    ///     let rank = |p: u32| sorted.item(p).map(|i| i.property::<f64>("rank"));
+    ///     let r = match (position.checked_sub(1).and_then(rank), rank(position)) {
+    ///         (Some(a), Some(b)) => (a + b) / 2.0,
+    ///         (Some(a), None) => a + 1.0,
+    ///         (None, Some(b)) => b - 1.0,
+    ///         (None, None) => 0.0,
+    ///     };
+    ///     item.set_property("rank", r);
+    ///     store.append(&item);
+    /// });
+    /// # }
+    /// ```
+    pub fn set_drop_order(&self, order: DropOrder) {
+        self.set_property("drop-order", order);
+    }
+
+    /// What places a drop's gap over a sorted list ([`set_drop_order`](Self::set_drop_order)).
+    pub fn drop_order(&self) -> DropOrder {
+        self.imp().drop_order.get()
+    }
+
     /// The drag from outside moved to `(x, y)` (the animator's coordinates): the gap
     /// follows.
     pub fn drop_motion(&self, x: f64, y: f64) {
@@ -3742,10 +3852,30 @@ impl ListAnimator {
     /// Where a drop would land now: the position in the list's own model (the one the
     /// animator wraps, without the stand-ins), or `None` without a drop or while a filter
     /// keeps the item out of the list.
+    ///
+    /// Inside [`finish_drop_with`](Self::finish_drop_with)'s `insert`, the position it
+    /// gets.
     pub fn drop_position(&self) -> Option<u32> {
         let imp = self.imp();
-        imp.dropping.borrow().as_ref()?;
+        if imp.dropping.borrow().is_none() {
+            return imp.landing.get().map(|l| l.0);
+        }
         imp.model.borrow().as_ref()?.gap_at()
+    }
+
+    /// Which section a drop's gap is in, in a list with sections: the section of the item
+    /// before it ([`DropSection::Previous`]), of the item after it
+    /// ([`DropSection::Next`]: at the start of the list, the first section) or one of its
+    /// own ([`DropSection::Own`]). A list without sections is one section: `Previous`,
+    /// `Next` at the start. `None` without a drop, or while a filter keeps the item out. Inside [`finish_drop_with`](Self::finish_drop_with)'s
+    /// `insert`, the gap's section as it was let go: an app that sorts by a rule of its
+    /// own ([`DropOrder::Pointer`]) puts the item in that section.
+    pub fn drop_section(&self) -> Option<DropSection> {
+        let imp = self.imp();
+        if imp.dropping.borrow().is_none() {
+            return imp.landing.get().and_then(|l| l.1);
+        }
+        imp.model.borrow().as_ref()?.gap_join().map(DropSection::from)
     }
 
     /// The stand-ins holding the gap of the drop hovering over the list, in order (empty
@@ -3758,7 +3888,8 @@ impl ListAnimator {
     /// app's item where it was, at the position it gets (in the list's own model: the
     /// one the animator wraps, a selection model's positions; over a filter or sort model
     /// the app finds the place in its store, and a sorted model puts the item where the
-    /// gap was anyway). The first item put into the list while `insert` runs flies from
+    /// gap was anyway; with [`DropOrder::Pointer`] the app gives the item the sort key for
+    /// that position). The first item put into the list while `insert` runs flies from
     /// where the pointer let the drag go (the stand-in's row box held at the hotspot)
     /// into its row, which takes the gap's place: the rows around stay where they are.
     /// It is drawn as its own row on the way, once in every frame, through the

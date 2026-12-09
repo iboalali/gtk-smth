@@ -48,9 +48,14 @@ selection and sections are mapped around the gap, so the app's model and selecti
 see it. On the drop the item flies from the box under the pointer into the gap, drawn
 once (the row put aside while it flies), and the rows stay where they are: the gap was
 there already. Over a sorted list (a `GtkSortListModel` with a sorter, or a section
-sorter) the gap opens where the sorter puts the item and doesn't follow the pointer; a
-`GtkFilterListModel` whose filter refuses the stand-in gets no gap (the drop still flies
-in). GTK's list view scrolls by itself near its edges during a drag and drop; the gap
+sorter) the gap opens where the sorter puts the item and doesn't follow the pointer: a
+drop can't change the order a sorter makes. A list sorted by the app's own rule (a
+position it keeps for each item) sets `set_drop_order(DropOrder::Pointer)`: the gap
+follows the pointer there too, and on the drop the app gives the item the sort key for
+the position `finish_drop_with` gets (between the items now at `position - 1` and
+`position` of the sorted model) and the section `drop_section` says, then puts it into
+its store; the sorter puts it into the gap. A `GtkFilterListModel` whose filter refuses
+the stand-in gets no gap (the drop still flies in). GTK's list view scrolls by itself near its edges during a drag and drop; the gap
 follows. Several items: `begin_drop_many` and `finish_drop_many_with`. When the drag icon
 isn't drawn like the list's row (a card dragged onto a backlog list), `set_drop_icon`
 gives its picture and size: the gap opens where the icon's middle is, and the dropped

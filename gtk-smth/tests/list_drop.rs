@@ -6,7 +6,8 @@
 //! without a jump, the gap's row is never drawn, nothing is left behind as a picture, the
 //! flight is drawn once and lands in the gap's box while the rows around stay put. Also a
 //! grid view (the near half of a cell), a sorted model (the gap where the sorter puts the
-//! item), a filter that refuses it, sections (the section it joins, its own header), the
+//! item, or under the pointer when the app sorts by its own rule), a filter that refuses
+//! it, sections (the section it joins, its own header), the
 //! selection and positions of the app's model (the stand-in isn't in them), several items
 //! at once, a stand-in that is in the model (refused), reduced motion and animations off,
 //! and the rows' position in the set and set size for screen readers (as a stock list's).
@@ -515,6 +516,99 @@ fn sorted_and_filtered() {
     assert_eq!(s.animator.drop_position(), None);
     assert_eq!(shown(&s).n_items(), 101, "nothing opens");
     s.animator.cancel_drop();
+    s.window.destroy();
+}
+
+/// A list sorted by the app's own rule (`DropOrder::Pointer`): the gap follows the
+/// pointer over the sorted model, and on the drop the app gives the item a key that sorts
+/// it into the gap (here its name: between its neighbours' names). With a section sorter
+/// the gap joins the section it is in, and the app reads which (`drop_section`).
+fn drop_order_pointer() {
+    let store = strings(100, "row ");
+    let expr = gtk::PropertyExpression::new(gtk::StringObject::static_type(), gtk::Expression::NONE, "string");
+    let sorted = gtk::SortListModel::new(Some(store.clone()), Some(gtk::StringSorter::new(Some(expr.clone()))));
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(sorted.clone()))), Some(factory()));
+    let s = scene_with(list.upcast(), store);
+    assert_eq!(s.animator.drop_order(), gtk_smth::DropOrder::Sorter);
+    s.animator.set_drop_order(gtk_smth::DropOrder::Pointer);
+    // The sorter would put "zzz" last; the gap opens under the pointer instead.
+    let (row1, row2, row9) = (s.store.item(1).unwrap(), s.store.item(2).unwrap(), s.store.item(9).unwrap());
+    let (x, y) = over(&s, &row9, 0.5, 0.2);
+    let stand_in = string("zzz");
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), Some(9), "under the pointer, not where the sorter puts it");
+    follow_glide(&s, std::slice::from_ref(&row9), Some(&stand_in), "the gap opens at the pointer");
+    let (x, y) = over(&s, &row1, 0.5, 0.2);
+    s.animator.drop_motion(x, y);
+    assert_eq!(s.animator.drop_position(), Some(1), "it follows the pointer");
+    follow_glide(&s, &[row1.clone(), row2.clone()], Some(&stand_in), "the gap follows");
+    // Dropped: the app names the item to sort between its neighbours ("row 000" and
+    // "row 001"), and the sorted model puts it into the gap.
+    let gap = in_window(&s, base(&s, &stand_in));
+    let took = s.animator.finish_drop_with(|position| {
+        assert_eq!(position, 1, "the position in the sorted model");
+        assert_eq!(s.animator.drop_position(), Some(1), "asked while it is put in");
+        let before = text(&sorted.item(position - 1).unwrap());
+        s.store.append(&string(&format!("{before}m")));
+    });
+    let item = took.expect("an item took the gap");
+    assert_eq!(text(&item), "row 000m");
+    assert_eq!(s.animator.drop_position(), None, "after the drop");
+    assert_eq!(sorted.item(1).as_ref(), Some(&item), "sorted into the gap");
+    wait_for("landed", || {
+        frames(&s.window, 1);
+        s.animator.n_arrivals() == 0 && !s.animator.is_animating()
+    });
+    assert!(near(in_window(&s, base(&s, &item)), gap), "it lands in the gap");
+    // Back to the sorter mid-drop: the gap goes where the sorter puts it.
+    let stand_in = string("row 004x");
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), Some(1));
+    s.animator.set_drop_order(gtk_smth::DropOrder::Sorter);
+    assert_eq!(s.animator.drop_position(), Some(6), "where the sorter puts it (after the drop's row 000m)");
+    s.animator.cancel_drop();
+    s.window.destroy();
+
+    // Sections by the first letter: "zebra" would sort into a section of its own at the
+    // end; under the pointer, at the start of banana's section, it joins the a section.
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for word in ["apple", "avocado", "banana", "blueberry", "cherry"] {
+        store.append(&gtk::StringObject::new(word));
+    }
+    let by_letter = gtk::CustomSorter::new(|a, b| text(a)[..1].cmp(&text(b)[..1]).into());
+    let sorted = gtk::SortListModel::new(Some(store.clone()), Some(gtk::StringSorter::new(Some(expr))));
+    sorted.set_section_sorter(Some(&by_letter));
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(sorted.clone()))), Some(factory()));
+    let s = scene_with(list.upcast(), store);
+    s.animator.set_drop_order(gtk_smth::DropOrder::Pointer);
+    let sections = shown(&s).dynamic_cast::<gtk::SectionModel>().unwrap();
+    let (x, y) = over(&s, &s.store.item(2).unwrap(), 0.5, 0.2);
+    let stand_in = string("zebra");
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), Some(2));
+    assert_eq!(s.animator.drop_section(), Some(gtk_smth::DropSection::Previous));
+    assert_eq!(sections.section(2), (0, 3), "in the a section");
+    assert_eq!(sections.section(3), (3, 5), "b after it");
+    wait_for("open", || {
+        frames(&s.window, 1);
+        !s.animator.is_animating()
+    });
+    let gap = in_window(&s, base(&s, &stand_in));
+    let item = s.animator.finish_drop_with(|position| {
+        assert_eq!(s.animator.drop_section(), Some(gtk_smth::DropSection::Previous));
+        // In the a section (the one before), after avocado.
+        let before = text(&sorted.item(position - 1).unwrap());
+        s.store.append(&string(&format!("{before}z")));
+    });
+    let item = item.expect("an item took the gap");
+    assert_eq!(s.animator.drop_section(), None);
+    assert_eq!(sorted.item(2).as_ref(), Some(&item));
+    assert_eq!(sections.section(2), (0, 3));
+    wait_for("landed", || {
+        frames(&s.window, 1);
+        s.animator.n_arrivals() == 0 && !s.animator.is_animating()
+    });
+    assert!(near(in_window(&s, base(&s, &item)), gap), "it lands in the gap");
     s.window.destroy();
 }
 
@@ -1339,13 +1433,14 @@ fn main() {
         return;
     }
     type Test = (&'static str, fn());
-    let tests: [Test; 15] = [
+    let tests: [Test; 16] = [
         ("gap_opens_follows_and_closes", gap_opens_follows_and_closes),
         ("drop_lands_in_the_gap", drop_lands_in_the_gap),
         ("drop_starts_at_the_pointer", drop_starts_at_the_pointer),
         ("drop_icon", drop_icon),
         ("grid_view", grid_view),
         ("sorted_and_filtered", sorted_and_filtered),
+        ("drop_order_pointer", drop_order_pointer),
         ("sections", sections),
         ("model_changes_and_scrolling", model_changes_and_scrolling),
         ("several_items", several_items),

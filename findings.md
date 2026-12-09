@@ -2711,6 +2711,52 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   and the boxes answer for their parent and siblings. No change to the library; the
   check stays as a guard.
 
+## Done: closed from the to-do list on 2026-12-10
+
+- **A drop's gap that follows the pointer over a list the app sorts**
+  (`ListAnimator::set_drop_order`, `DropOrder`, `drop_section`, `DropSection`; the to-do
+  item "a list view's drop gap over a sorted model opens where the sorter puts the item
+  and doesn't follow the pointer").
+  - **Elsewhere.** No toolkit lets a drop change the order a sorter makes; where a list
+    is both sorted and reordered by hand, the view hands the app the target position
+    and the app changes its own data. GTK has no reordering in `GtkListView` and
+    `GtkListBox` at all; `GtkSortListModel` places every item by its sorter. Android's
+    `ItemTouchHelper` calls `onMove(from, to)` and the adapter moves its data;
+    `SortedList` can't move an item (its place comes from `compare`), so an app that
+    keeps a manual order stores a position for each item, writes it when the drag ends
+    and lets the list sort by it (`recalculatePositionOfItemAt`). Compose's
+    `LazyColumn` has no reordering of its own; the usual libraries give an
+    `onMove(from, to)` and the app reorders its state, or writes an order column into
+    the database that sorts it. UIKit's `moveRowAt:to:` is the same, with an order
+    field under a sorted fetched results controller.
+  - **Choice.** A switch, not a key exchange: `DropOrder::Pointer` makes the gap
+    follow the pointer over a sorted model exactly as over one that doesn't sort, and
+    `finish_drop_with` gives the position in the sorted model; the app gives the item the
+    key that puts it there (between the items at `position - 1` and `position`) and
+    puts it in. Asking the app for the stand-in's key at every motion (the animator
+    then letting the sorter place it) was the other way: it needs a stand-in of the app's
+    type whose key the sorter reads, a key space with room between any two keys, and a
+    call per pointer move, where the app only needs to act once, on the drop, as with
+    `onMove`. The stand-in isn't judged by the sorter in this mode, so it can be any
+    object (with a stand-in factory). An item given another key still flies into
+    whatever row it gets. Default `DropOrder::Sorter`: as before, for stock sorters
+    (by name, by date), where the item lands where the sorter puts it.
+  - **Sections.** With a section sorter the gap joins the section it is in under the
+    pointer (the one before, the first at the start), as without one, since the app
+    decides the section too; `drop_section` says which (`Previous`, `Next`, `Own`), and
+    `drop_section` and `drop_position` still answer inside `finish_drop_with`'s
+    closure, where the gap is already gone (they read what it was). Switching the mode
+    mid-drop moves the gap at once.
+  - **Test.** `drop_order_pointer` (`gtk-smth/tests/list_drop.rs`): over a
+    `GtkSortListModel` by name, the gap opens under the pointer (the sorter would put
+    the stand-in last), follows it with the rows gliding, and the item the app names to
+    sort between its neighbours lands in the gap; back to `Sorter` mid-drop the gap goes
+    where the sorter puts the stand-in; with a section sorter by first letter, a gap at
+    the start of the b section joins the a section (`Previous`) and the item the app
+    puts there lands in it. The API is new, so it doesn't build without the change;
+    with `drop-order` ignored it fails (`Some(100)`, the sorter's place), and with the
+    section sorter judging the join it fails (`Own`).
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`

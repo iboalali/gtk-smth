@@ -51,10 +51,6 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 From [moving children](findings.md#findings-from-moving-children):
 
-- [ ] A list view's drop gap (`ListAnimator::begin_drop`) over a sorted model opens where
-      the sorter puts the item and doesn't follow the pointer (a drop can't change the
-      order a sorter makes); a list sorted by the app's own rule could be asked where
-      the pointer is
 - [ ] A list view's drop gap at the very start of a sectioned list without a section
       sorter joins the first section; there's no way to open a section of its own
 - [ ] A list view's drop under a real pointer is checked on Wayland only

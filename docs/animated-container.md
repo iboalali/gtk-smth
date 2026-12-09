@@ -441,7 +441,10 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   before a row is an earlier line, or the near half of the row's line) and closes on
   leave or cancel; GTK's list view scrolls near its edges during a drag and the gap
   follows. A sorted model puts the gap where the sorter would put the item (it doesn't
-  follow the pointer); a filter that refuses the stand-in means no gap. On the drop the
+  follow the pointer), unless the app sorts by a rule of its own and says so
+  (`set_drop_order(DropOrder::Pointer)`: the gap follows the pointer and the app gives
+  the dropped item the sort key for its position, and the section `drop_section` says);
+  a filter that refuses the stand-in means no gap. On the drop the
   item flies from where it was let go into the gap (drawn once; the rows don't move
   again). `begin_drop_many` / `finish_drop_many_with` for several; `set_drop_icon` when
   the drag icon isn't drawn like the row (it crossfades into the row as it lands).
