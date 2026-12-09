@@ -1263,6 +1263,7 @@ fn without_a_layer_and_in_another_window() {
     let w2 = board.cards[2].clone();
     a.move_child_to(&w2, &hidden, 0).unwrap();
     assert!(hidden.is_flying(&w2), "waits for the receiver to show");
+    // (A departure older than a second isn't trusted: the time is what is tested.)
     std::thread::sleep(Duration::from_millis(1100));
     stack.set_visible_child_name("second");
     wait_for("shown", || hidden.is_mapped());

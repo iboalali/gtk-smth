@@ -848,6 +848,8 @@ fn text_flies_from_a_warm_picture_only() {
     let takes = s.takes();
     let (pictures, _) = s.fly("detail");
     assert_eq!(pictures, 0);
+    // (Longer than the layer's pause before it takes a picture while nothing moves, a
+    // timer of 30 ms: the time is what is tested, nothing comes to wait for.)
     std::thread::sleep(Duration::from_millis(80));
     frames(&s.layer, 2);
     assert!(!s.hero.has_picture() && s.takes() == takes);
@@ -860,6 +862,8 @@ fn text_flies_from_a_warm_picture_only() {
     frames(&s.layer, 2);
     assert!(!s.flight().as_picture);
     s.landed();
+    // (Longer than the layer's pause before it takes a picture while nothing moves, a
+    // timer of 30 ms: the time is what is tested, nothing comes to wait for.)
     std::thread::sleep(Duration::from_millis(80));
     frames(&s.layer, 3);
     assert!(!s.hero.has_picture());
@@ -1748,6 +1752,8 @@ fn container_transform_text_from_pictures() {
     let window = gtk::Window::builder().child(&layer).default_width(300).default_height(200).build();
     window.present();
     wait_for("shown", || row.is_mapped() && row.width() > 0);
+    // (Longer than the layer's pause before it takes a picture while nothing moves, a
+    // timer of 30 ms: the time is what is tested, nothing comes to wait for.)
     std::thread::sleep(Duration::from_millis(80));
     frames(&layer, 3);
     assert!(!row.has_picture() && layer.shared_picture_counts().0 == 0);

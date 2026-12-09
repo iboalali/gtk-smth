@@ -53,11 +53,27 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn iterate(ms: u64) {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(ms) {
-        glib::MainContext::default().iteration(false);
-        std::thread::sleep(Duration::from_millis(1));
+/// Run until `widget`'s frame clock has drawn `n` more frames: a change made before is
+/// laid out and drawn then, however long the frames take.
+fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    wait_for("frames", || {
+        let done = clock.frame_counter() >= start + n;
+        if !done {
+            widget.as_ref().queue_draw();
+        }
+        done
+    });
+}
+
+/// Run what the main loop has ready (idle callbacks, events) until nothing is left.
+fn pending() {
+    let context = glib::MainContext::default();
+    for _ in 0..10_000 {
+        if !context.iteration(false) {
+            return;
+        }
     }
 }
 
@@ -75,7 +91,8 @@ fn rect(container: &AnimatedContainer, title: &str) -> gtk_smth::Rect {
 }
 
 fn settle(container: &AnimatedContainer) {
-    iterate(40);
+    // (A change queues a layout pass: two frames first, nothing animates before them.)
+    frames(container, 2);
     wait_for("settling", || !container.is_animating() && container.n_fading() == 0);
 }
 
@@ -118,7 +135,7 @@ fn factory_drop() {
     // Held 15 px right of its place.
     let slot = container.final_rects()[3].unwrap();
     container.drop_motion(slot.x + hold.0 + 15.0, y);
-    iterate(20);
+    frames(&container, 2);
     assert_eq!(titles(&container), ["a", "0", "1", "in", "2"]);
     let before = container.drawn_placement(&placeholder).unwrap().rect;
 
@@ -135,7 +152,7 @@ fn factory_drop() {
     assert_eq!(factory_titles(&tabs), ["a", "0", "1", "in", "2"]);
     assert_eq!(container.n_fading(), 0);
     assert_eq!(container.drawn_placement(&new).unwrap().rect.x, before.x, "no jump");
-    iterate(16);
+    frames(&container, 1);
     let x = container.drawn_placement(&new).unwrap().rect.x;
     assert!(x <= before.x && x > slot.x + 7.0, "on its way: {x}");
     settle(&container);
@@ -161,7 +178,7 @@ fn main() {
         glib::log_writer_default(level, fields)
     });
     factory_drop();
-    iterate(20);
+    pending();
     let complaints = LOGGED.lock().unwrap().clone();
     assert!(complaints.is_empty(), "complaints: {complaints:?}");
     println!("test factory_drop ... ok");

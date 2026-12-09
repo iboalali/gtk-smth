@@ -20,14 +20,6 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn iterate(ms: u64) {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(ms) {
-        glib::MainContext::default().iteration(false);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
 /// Run until the next frame has been laid out.
 fn next_frame(widget: &impl IsA<gtk::Widget>) {
     let clock = widget.frame_clock().expect("realized");
@@ -77,7 +69,7 @@ fn window_with(list: &impl IsA<gtk::Widget>, width: i32, height: i32) -> Fixture
     let window = gtk::Window::builder().child(&animator).default_width(width).default_height(height).build();
     window.present();
     wait_for("rows", || list.first_child().is_some() && list.height() > 0);
-    iterate(50);
+    frames(&list, 2);
     assert!(!animator.is_animating(), "nothing animates when the window opens");
     Fixture { window, animator, list }
 }
@@ -98,7 +90,7 @@ fn drawn_origin(f: &Fixture, item: &glib::Object) -> Option<(f64, f64)> {
 
 fn settle(f: &Fixture) {
     wait_for("animations to settle", || !f.animator.is_animating() && f.animator.n_ghosts() == 0);
-    iterate(30);
+    frames(&f.list, 2);
 }
 
 fn removal_and_insertion_animate() {
@@ -279,7 +271,7 @@ fn rows_created_mid_flight() {
     // Scroll far down mid-flight: newly bound rows start mid-way too.
     let adj = f.list.property::<gtk::Adjustment>("vadjustment");
     adj.set_value(2000.0);
-    iterate(100);
+    frames(&f.list, 2);
     let item = (40..120).map(|i| items[i].clone()).find(|it| f.animator.row_widget(it).is_some()).expect("rows near 2000 px");
     let (drawn, base) = f.animator.row_rects(&item).unwrap();
     assert!(drawn.y < base.y - 50.0, "a row bound mid-flight starts from where the change found it: {drawn:?} {base:?}");
@@ -419,7 +411,7 @@ fn headers_bound_before() {
     // Watched again, with every row and header bound already.
     f.animator.set_list(None::<&gtk::Widget>);
     f.animator.set_list(Some(&list));
-    iterate(50);
+    frames(&list, 2);
     // Where the header rows are drawn.
     let tops = || -> Vec<f64> {
         let mut found = Vec::new();
@@ -490,8 +482,9 @@ fn reduced_motion_crossfades() {
     let items = strings(100, "item ");
     let (f, store, _) = list_window(&items);
     settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
-    // The settings change reloads the theme, which may resize the rows: let that pass.
-    iterate(100);
+    // The settings change reloads the theme, which may resize the rows: let that pass
+    // (laid out and drawn).
+    frames(&f.list, 2);
     settle(&f);
     // Rows drawn below the one that goes.
     let rows = (3..100).filter(|&i| f.animator.row_rects(&items[i]).is_some()).count();
@@ -577,15 +570,15 @@ fn stock_reference() {
     let window = gtk::Window::builder().child(&scrolled).default_width(300).default_height(400).build();
     window.present();
     wait_for("rows", || list.first_child().is_some() && list.height() > 0);
-    iterate(50);
+    frames(&list, 2);
     let far = items[150].clone();
     store.remove(150);
     store.insert(0, &far);
-    iterate(50);
+    frames(&list, 2);
     let mut all: Vec<glib::Object> = (0..store.n_items()).filter_map(|i| store.item(i)).collect();
     all.reverse();
     store.splice(0, store.n_items(), &all);
-    iterate(50);
+    frames(&list, 2);
     window.destroy();
 }
 
@@ -611,7 +604,7 @@ fn list_window_with_slow_frame(items: &[glib::Object]) -> (Fixture, gio::ListSto
     window.present();
     let list = list.upcast::<gtk::Widget>();
     wait_for("rows", || list.first_child().is_some() && list.height() > 0);
-    iterate(50);
+    frames(&list, 2);
     (Fixture { window, animator, list }, store, area, armed)
 }
 
