@@ -2160,7 +2160,9 @@ mod imp {
             Some(Departure {
                 native: native.downgrade(),
                 rect: Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64),
-                velocity,
+                // (In the window's units: a list drawn scaled moves it faster or slower on
+                // screen than in its own coordinates.)
+                velocity: crate::departure::velocity_through(&m, rect, velocity),
                 tf: None,
                 shown,
                 // (The list leaves its own picture where it was, for the crossfade.)
@@ -2606,7 +2608,7 @@ mod imp {
                 let mut arrival = Arrival {
                     key,
                     item: inc.item.downgrade(),
-                    geo: BoxChannels::moving(curve, now, target.unwrap_or(from), from, inc.departure.velocity),
+                    geo: BoxChannels::moving(curve, now, target.unwrap_or(from), from, inc.departure.velocity_in(list)),
                     shown: if shown < SHOWN { Channel::moving(fade, now, SHOWN, shown, speed) } else { Channel::at_rest(SHOWN) },
                     from,
                     picture: inc.picture,

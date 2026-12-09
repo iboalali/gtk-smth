@@ -55,11 +55,13 @@ const MAX_AGE_US: i64 = 1_000_000;
 #[derive(Clone, Debug)]
 pub struct Departure {
     pub(crate) native: glib::WeakRef<gtk::Native>,
-    /// The box in the native's coordinates, and its speed in px/s (x, y, w, h).
+    /// The box in the native's coordinates, and its speed in px/s (x, y, w, h) of the
+    /// native too: through the scale of the place it left (see `velocity_through`).
     pub(crate) rect: Rect,
     pub(crate) velocity: [f64; 4],
-    /// The layout's transform and opacity channels (container units, see `N_TF`) with
-    /// their speeds, from an `AnimatedContainer`; `None` from anywhere else.
+    /// The layout's transform and opacity channels (see `N_TF`, the shift and the
+    /// perspective in the window's pixels) with their speeds, from an
+    /// `AnimatedContainer`; `None` from anywhere else.
     pub(crate) tf: Option<Vec<(f64, f64)>>,
     /// How visible it was (percent) and how fast that changed.
     pub(crate) shown: (f64, f64),
@@ -305,7 +307,7 @@ impl Departure {
             && glib::monotonic_time() - self.time <= MAX_AGE_US
     }
 
-    /// The box in `to`'s coordinates (and the speed, unscaled), if `to` can resolve it.
+    /// The box in `to`'s coordinates, if `to` can resolve it.
     pub(crate) fn rect_in(&self, to: &gtk::Widget) -> Option<Rect> {
         let native = self.native.upgrade()?;
         let m = native.compute_transform(to)?;
@@ -313,6 +315,83 @@ impl Departure {
         let b = m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
         Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))
     }
+
+    /// Its speed in `to`'s units (px/s of `to`: x, y, width, height): a receiver drawn at
+    /// another scale than the window (zoomed, or inside something scaled) moves it that
+    /// much slower or faster in its own coordinates. Zero if `to` can't resolve it.
+    pub(crate) fn velocity_in(&self, to: &gtk::Widget) -> [f64; 4] {
+        let Some(m) = self.native.upgrade().and_then(|n| n.compute_transform(to)) else { return [0.0; 4] };
+        velocity_through(&m, self.rect, self.velocity)
+    }
+
+    /// The layout's transform channels it left with (see `tf`), in `to`'s units.
+    pub(crate) fn tf_in(&self, to: &gtk::Widget) -> Option<Vec<(f64, f64)>> {
+        let tf = self.tf.as_ref()?;
+        let Some(m) = self.native.upgrade().and_then(|n| n.compute_transform(to)) else { return Some(tf.clone()) };
+        let r = self.rect;
+        Some(tf_through(&m, (r.x + r.w / 2.0, r.y + r.h / 2.0), tf))
+    }
+}
+
+/// Where `m` puts the point (x, y), in f64 (a 3D tilt's perspective included).
+fn point_through(m: &[f32; 16], x: f64, y: f64) -> Option<(f64, f64)> {
+    let c = |i: usize| m[i] as f64;
+    let w = x * c(3) + y * c(7) + c(15);
+    if !w.is_finite() || w.abs() < 1e-9 {
+        return None;
+    }
+    Some(((x * c(0) + y * c(4) + c(12)) / w, (y * c(5) + x * c(1) + c(13)) / w))
+}
+
+/// The bounds of the box `r` through `m`, in f64.
+fn bounds_through(m: &[f32; 16], r: Rect) -> Option<Rect> {
+    let corners = [(r.x, r.y), (r.x + r.w, r.y), (r.x, r.y + r.h), (r.x + r.w, r.y + r.h)];
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for (x, y) in corners {
+        let (x, y) = point_through(m, x, y)?;
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+/// How fast the bounds of the box `r` move through `m` (to the coordinates `m` maps to)
+/// when `r` moves at `v` (px/s: x, y, width, height): a speed carried from one widget's
+/// units to another's, through a scale, a mirror, a rotation or a tilt between them.
+pub(crate) fn velocity_through(m: &graphene::Matrix, r: Rect, v: [f64; 4]) -> [f64; 4] {
+    // (Over a short time: exact for a plain scale or move, the speed as it is now for a
+    // tilt.)
+    const DT: f64 = 1e-3;
+    if v == [0.0; 4] {
+        return v;
+    }
+    let m = m.to_float();
+    let later = Rect::new(r.x + v[0] * DT, r.y + v[1] * DT, r.w + v[2] * DT, r.h + v[3] * DT);
+    let (Some(a), Some(b)) = (bounds_through(&m, r), bounds_through(&m, later)) else { return v };
+    [(b.x - a.x) / DT, (b.y - a.y) / DT, (b.w - a.w) / DT, (b.h - a.h) / DT]
+}
+
+/// A layout's transform channels (`flight::N_TF`, as `TransformChannels::capture` gives
+/// them) carried through `m` at the point `at`: the shift and its speed as a vector, the
+/// perspective distance and its speed by the scale (both are pixels of the widget they
+/// are in); angles, scales and the opacity have no unit.
+pub(crate) fn tf_through(m: &graphene::Matrix, at: (f64, f64), tf: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let f = m.to_float();
+    let Some(o) = point_through(&f, at.0, at.1) else { return tf.to_vec() };
+    let vector = |dx: f64, dy: f64| point_through(&f, at.0 + dx, at.1 + dy).map(|p| (p.0 - o.0, p.1 - o.1));
+    let mut out = tf.to_vec();
+    if out.len() < 10 {
+        return out;
+    }
+    // (Per unit: exact for a plain scale, the local scale for a tilt.)
+    let (Some(ux), Some(uy)) = (vector(1.0, 0.0), vector(0.0, 1.0)) else { return out };
+    let map = |dx: f64, dy: f64| (ux.0 * dx + uy.0 * dy, ux.1 * dx + uy.1 * dy);
+    let (tx, ty) = map(tf[0].0, tf[1].0);
+    let (vx, vy) = map(tf[0].1, tf[1].1);
+    out[0] = (tx, vx);
+    out[1] = (ty, vy);
+    let scale = (ux.0 * uy.1 - ux.1 * uy.0).abs().sqrt();
+    out[9] = (tf[9].0 * scale, tf[9].1 * scale);
+    out
 }
 
 /// The `AnimatedContainer` and item that hold `widget` (the item itself, or its child).

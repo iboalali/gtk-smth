@@ -2695,7 +2695,9 @@ mod imp {
             if slot.placeholder || !slot.placed || !slot.item.is_laid_out() || !obj.is_mapped() || self.level() == MotionLevel::Off {
                 return None;
             }
-            if !slot.drawn_bounds().intersects(&self.visible_rect()) {
+            // (One flying in is drawn above everything, in sight outside this container
+            // too.)
+            if slot.flying.is_none() && !slot.drawn_bounds().intersects(&self.visible_rect()) {
                 return None;
             }
             let native = obj.native()?;
@@ -2712,11 +2714,13 @@ mod imp {
                     receivers_mode: false,
                 })
             });
+            // (Its speed and the layout's shift in the window's units: a container drawn
+            // scaled moves it faster or slower on screen than in its own coordinates.)
             Some(Departure {
                 native: native.downgrade(),
                 rect: Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64),
-                velocity: slot.geo.velocity(now),
-                tf: Some(slot.tf.capture(now)),
+                velocity: crate::departure::velocity_through(&m, r, slot.geo.velocity(now)),
+                tf: Some(crate::departure::tf_through(&m, (r.x + r.w / 2.0, r.y + r.h / 2.0), &slot.tf.capture(now))),
                 shown: (slot.shown.value(now), slot.shown.velocity(now)),
                 picture: None,
                 time: glib::monotonic_time(),
@@ -3759,9 +3763,11 @@ mod imp {
                             slot.placed = true;
                             slot.snap_to(&placement);
                             let start = Rect { x: from.x - offset.0, y: from.y - offset.1, ..from };
-                            slot.geo = BoxChannels::moving(p, now, t, start, departure.velocity);
-                            if let Some(tf) = &departure.tf {
-                                slot.tf.arrive(p, now, &placement, tf);
+                            // (Its speed in this container's units: through the scale
+                            // of the place it left and this one's.)
+                            slot.geo = BoxChannels::moving(p, now, t, start, departure.velocity_in(obj.upcast_ref()));
+                            if let Some(tf) = departure.tf_in(obj.upcast_ref()) {
+                                slot.tf.arrive(p, now, &placement, &tf);
                             }
                             let (shown, speed) = departure.shown;
                             slot.shown = if shown < SHOWN { Channel::moving(fade_curve, now, SHOWN, shown, speed) } else { Channel::at_rest(SHOWN) };

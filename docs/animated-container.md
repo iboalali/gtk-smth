@@ -143,6 +143,8 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   another in the same main loop turn (`move_child_to`, or `remove` and `append`), or a model
   item moved from one bound model to another (the same object), flies from where it was
   drawn, keeping its speed, above both containers through the `TransitionLayer` above them.
+  The speed is kept on screen: a receiver drawn at another scale (zoomed, in a `Scale`
+  size-mode card) takes it into its own units.
   From a plain GTK container: `Departure::remember(&widget)` before removing it; for a
   widget the app or a relm4 factory makes anew: `insert_from` / `arrive_with` with a
   `Departure::capture`d one. Reduced motion crossfades, animations off jump, another window

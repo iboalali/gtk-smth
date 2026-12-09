@@ -838,8 +838,8 @@ down, so in our `size_allocate` our own transform to the window is current (unli
 `compute_bounds` before the first allocation, which is silently 0 × 0 or stale). The slot's
 channels start at the departure box with its velocity (`Channel::moving`) and head for the
 layout's target; the transform channels likewise (a tilted card from a ring layout
-straightens out on the way). Velocities are carried as they are (a scale between the two
-containers isn't applied to them).
+straightens out on the way). Velocities and the transform's shift are carried in the
+window's units, through both places' transforms (since 2026-12-09, see below).
 
 How a departure reaches the receiver: every `remove_index` in a mapped container (a
 visible, placed child; animations on) registers one in a thread-local list keyed by the
@@ -2570,6 +2570,44 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     reduced motion the box stays on the base path, off nothing flies. The flight's
     first frame is judged as one refresh interval even when it came late (the first
     frame of every animation here counts no longer than that).
+- **Speeds across a scale between two places.** A child sent on with its speed from an
+  `AnimatedContainer` or a `ListAnimator`'s list to another one drawn at another scale
+  (under a scale transform, in a `Scale` size-mode card, a zoomed view) carried the
+  speed in the old place's units while its box was converted through the window: on
+  screen it went on at the receiver's scale over the sender's times its pace (twice as
+  fast into a container drawn at 2, half as fast out of one). `Departure` said its
+  speed was the window's; it wasn't. The layout's transform channels (a ring's tilt and
+  shift) had the same fault for the shift and the perspective distance, which are
+  pixels.
+
+  The fix: a departure's speed is the window's now. The place it leaves takes it
+  through its transform to the window (`departure::velocity_through`: the bounds of the
+  box now and a millisecond on, in f64, so a mirror, a rotation or a tilt between them
+  is right too; for a box the width's speed moves a mirrored left edge), the receiver
+  through the window's transform to it (`Departure::velocity_in`), for both kinds of
+  place and both ways. The transform's shift goes through as a vector and the
+  perspective by the scale (`tf_through`); angles, scales and the opacity have no unit.
+  Right to left needs nothing of its own (the containers mirror in their layout, so
+  their boxes are drawn coordinates), scrolling neither (a scrolled window is a move).
+  A drop and a cancelled drag start from the pointer at rest: no speed to carry; their
+  boxes were already converted.
+
+  Found on the way: a child still flying into a container gave no departure when its
+  box was outside the container's view (the check for a child scrolled out of sight),
+  though the layer draws it there; sent on mid-flight from outside the receiver, it
+  then started at rest from its bounds. A child flying in is in sight now.
+  - **Test** (`gtk-smth/tests/scaled_moves.rs`, new): places side by side, each in a
+    zoom of its own (a bin that lays its child out at its size over the scale and draws
+    it scaled). The sender moves the child on a 0.3 s linear curve (rows closing a gap,
+    a column span growing); its pace on screen, from three frames on the place's own
+    animation clock, must be the departure's speed (10 %), and after the send the
+    receiver, on a 3 s linear curve, must move it at the curve's pace (distance over
+    duration) plus that speed over its scale. Container to container at 1→2, 2→0.5 and
+    0.6→1, container to list, list to container and list to list, right to left, every
+    place scrolled, sent on mid-flight from a container and from a list, a resize (the
+    width's speed) left to right and right to left. Every test fails without the fix
+    (−386 px/s against −168 expected into a container at 2; a resize's width at 310
+    against 465; the mid-flight departure at rest), passes with it three runs in three.
 
 ## Findings from flights into and out of a list view
 

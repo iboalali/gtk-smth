@@ -15,6 +15,14 @@ bumps the patch version.
   and timed curves, also for a source deeper inside a moving child or in a container
   inside one, and goes on with it when the source goes away mid-flight while it moves.
   Reduced motion still crossfades in place
+- Moving children: a child sent on with its speed between two places drawn at different
+  scales (`AnimatedContainer`s or `ListAnimator` lists under a scale transform, in a
+  `Scale` size-mode card, in a zoomed view) went on at the wrong pace on screen: its
+  speed was carried in the sender's units. `Departure::velocity` is now the window's as
+  documented, and the receiver takes it into its own units, the layout transform's
+  shift too; both ways between containers and lists, sent on mid-flight, right to left
+  and scrolled. A child still flying into a container from outside its view gave no
+  departure (it started at rest when sent on); it does now
 
 ## 0.5.1 — 2026-12-09
 

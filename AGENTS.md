@@ -48,7 +48,10 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   (the container's `can-drag-out`, left to right and right to left, kept across layout
   swaps) and drop in with a live placeholder hidden from screen readers, with and without
   a bound model, and a cancelled drag flying back (`DragReturn`, reduced motion and off,
-  over another window, a drop on nothing) (`gtk-smth/tests/moves.rs`), a child's
+  over another window, a drop on nothing) (`gtk-smth/tests/moves.rs`), the speed kept
+  on screen when a child is sent between places drawn at different scales (containers
+  and lists, mid-flight, a resize, right to left, scrolled;
+  `gtk-smth/tests/scaled_moves.rs`), a child's
   content crossfading while it moves (`content-fade` in each size and fade mode, new
   content twice while it moves as a picture, a resize mid-crossfade, `crossfade_content`
   at rest and from the child's own allocation, reduced motion and off, a child hidden,
