@@ -4,7 +4,12 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.0 — 2026-12-09
+
+Items fly into and out of stock list and grid views, with a live drop gap and the size
+modes a container has; children an app hides fade out; a child's content can crossfade
+while it moves; a drag of a tab selection takes all of it, as Chrome's does. Nothing
+breaks code written for 0.4; the minor version marks the size of the new features.
 
 ### Added
 

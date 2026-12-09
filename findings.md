@@ -1868,7 +1868,8 @@ Five interleaved rounds each, median (range), CPU ms per frame:
       guide has its summary
 - [x] The release decision (the owner's): 0.2.0 with everything since 0.1.0, see the
       design's phase 8 for what was checked. Released as 0.2.0 (2026-12-06), then 0.3.0
-      (2026-12-07) and 0.4.0 (2026-12-08); see [CHANGELOG.md](CHANGELOG.md)
+      (2026-12-07), 0.4.0 (2026-12-08) and 0.5.0 (2026-12-09); see
+      [CHANGELOG.md](CHANGELOG.md)
 
 ## Done: closed from the to-do list on 2026-12-07
 
