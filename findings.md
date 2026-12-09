@@ -2320,6 +2320,82 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     one); every row's `posinset`/`setsize` (read with GTK's test API) must be the stock
     list's, every set size the model's count, and while a drop hovers the app's count.
     Fails before the fix at the insert (`/200` next to `new 3/201`).
+- **A factory of the animator's own for a drop's stand-in rows** (the to-do item "the
+  stand-in shares the list's factory"). `ListAnimator::set_stand_in_factory` and
+  `set_stand_in_header_factory` (properties `stand-in-factory`,
+  `stand-in-header-factory`). Before, the list's own factory bound the stand-in, so it
+  had to be an item that factory could show: relm4's typed views needed a
+  `glib::BoxedAnyObject` of their type (their `bind` takes every item for one), and a
+  `bind` with side effects (loading a picture, counting rows) ran for the gap.
+  - **What GTK offers.** A list view has one item factory (and a list view one header
+    factory, called per section header, not per item); no factory per item, and
+    `GtkListItemFactory`'s `setup` / `update` / `teardown` are private, so it can't be
+    subclassed outside GTK. `GtkSignalListItemFactory` is only its four signals;
+    `GtkBuilderListItemFactory` builds a `.ui` template onto the list item at setup and
+    binds nothing (its expressions follow `item`). GTK's own way to give rows another
+    factory is a factory that hands them on: `GtkColumnView` wraps its columns'
+    factories in one of its own.
+  - **Ways looked at.** Blocking the app's `bind` handlers for a stand-in from a GLib
+    emission hook: an emission can't be stopped from a hook (GLib refuses with a
+    critical), so every other handler on the factory would have to be blocked and
+    unblocked around each emission, process-wide. Setting the list view's factory to
+    another one for the length of a drop: it builds every row again on each enter and
+    leave. Wrapping the app's factory (chosen): only public API, GTK's own pattern, and
+    the animator already requires signal factories (to learn which row shows which item)
+    and already puts a model of its own between the list view and the app's.
+  - **How.** Opt-in: without a stand-in factory nothing changes. With one, the list
+    view's `factory` (and `header-factory`, with a header stand-in factory) is a
+    `GtkSignalListItemFactory` of the animator's whose handlers emit the app's factory's
+    own `setup`, `bind`, `unbind` and `teardown` for every row, except a row bound to a
+    stand-in: its list item's child (the app's widget, from the app's `setup`) is put
+    aside with the list item's own settings (focusable, selectable, activatable, the
+    accessible label and description), and the stand-in factory sets up and binds it; on
+    unbind the stand-in factory unbinds and tears it down, and the app's widget and
+    settings are put back before the app's next `bind`. A `GtkBuilderListItemFactory` as
+    the stand-in factory is built as GTK does it (a `GtkBuilder` with the list item as
+    current object, the factory's scope, `extend_with_template`); its scope comes from
+    the `.ui` file's builder. A factory the app sets on the list view later is wrapped in
+    turn (on idle, never from inside the list view's setter); `None`, `set_list(None)`
+    and disposing the animator give the list view the app's factory back. The gap's row
+    is kept empty as before (the list item not focusable, selectable or activatable even
+    if a template sets it; the row transparent, untargeted, hidden), and over AT-SPI
+    (`drive-board.py a11y`) the backlog shows its 14 real rows while hovering, as before.
+  - **Recycling.** In a 3000-row list the list view gives a row widget that held the gap
+    to another item while the list scrolls under a hovering drop: the app gets its own
+    widget back as its `unbind` left it, and its `bind` and `unbind` come in pairs for
+    its own items only. (A 200-row list in the test window had a widget for every row, so
+    nothing was recycled there: the test uses 3000.)
+  - **Headers.** A header whose section starts with the stand-in keeps the stand-in as
+    its `item` after the stand-in leaves (seen with GTK 4.22 under the animator's model,
+    not yet checked on a plain list view): the header isn't bound again while its section
+    still exists. With a header stand-in factory it would keep that factory's look, so
+    after a drop the animator has the list view bind its headers again (on idle, the
+    header factory set again) when one still shows a stand-in.
+  - **Not needed.** A row kept for the stand-in when the app puts the stand-in itself in
+    on the drop: the stand-ins leave the model in one `items-changed` and the app's
+    insert is another, so GTK never hands the stand-in's row to the new item (checked).
+  - **Limits.** The list's sorters and filters still judge the stand-in (they place it):
+    relm4's typed views with filters or sorting still need a `BoxedAnyObject` stand-in.
+    Without `set_drop_icon` the stand-in row's picture is what the item flies from on the
+    drop (and fades out with reduced motion), so a stand-in factory that draws nothing
+    wants an icon. Setting it builds the list view's rows again once. The list view's
+    `factory` is the animator's while it is set, as its `model` is. The app's factory
+    must still be a `GtkSignalListItemFactory`.
+  - **Tests** (`gtk-smth/tests/list_drop.rs`; the API is new, so they don't build
+    without it): `stand_in_factory` (an app factory that notes any stand-in, foreign
+    widget or unpaired bind; a plain object as the stand-in; the gap moving and the list
+    scrolling 30000 px under it, a row widget recycled from the gap to an item; the drop;
+    a string stand-in the app puts in itself; cancel; `None`), mutating the code to leave
+    the app's widget out fails it; `stand_in_factory_grid_and_later` (a grid view, a
+    factory the app sets after, `set_list(None)`), `stand_in_header_factory` (sections:
+    a section of its own and the start of the first; without the header release it
+    fails), `stand_in_factory_from_ui` (a `GtkBuilderListItemFactory` template with a
+    closure from the builder's scope, setting the list item's settings).
+    `demos/tests/relm4_list.rs` `stand_in_factory_on_typed_views`: a plain object over a
+    `TypedListView` and a `TypedGridView`. The `board` backlog uses one (its rows' →
+    button never points at a stand-in); its tour checks that the backlog's factory never
+    binds a stand-in and the gap is a row's height (63 checks: plain,
+    `SMTH_REDUCED_MOTION`, `SMTH_BOARD_MODEL`, `SMTH_RTL`); `drive-board.py`: 6 of 6.
 
 ## Findings from flights into and out of a list view
 

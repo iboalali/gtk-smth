@@ -443,6 +443,12 @@ Android's `ItemAnimator` does for a `RecyclerView`:
   item flies from where it was let go into the gap (drawn once; the rows don't move
   again). `begin_drop_many` / `finish_drop_many_with` for several; `set_drop_icon` when
   the drag icon isn't drawn like the row (it crossfades into the row as it lands).
+  `set_stand_in_factory` (and `set_stand_in_header_factory` for a section's header)
+  gives the gap's row a factory of the animator's own, so the list's factory never
+  binds a stand-in: the list view's `factory` is then the animator's, handing every
+  other row to the app's; the app's row widgets come back as they were when a row is
+  recycled between the gap and an item. A signal factory or a `.ui` template
+  (`GtkBuilderListItemFactory`, the `stand-in-factory` property).
 
 A row whose widget the app hides is not animated: a stock list view keeps the row (the
 item stays in the model and its selection; GTK lays the row out with no height, checked

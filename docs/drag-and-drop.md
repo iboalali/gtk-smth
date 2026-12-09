@@ -62,6 +62,20 @@ default), laid out at the box's size (`reflow-all`), or scaled into it (`scale`,
 [the container guide](animated-container.md#listanimator-a-stock-list-view-animated).
 Reduced motion crossfades, animations off jump, as for a container.
 
+When the list's factory can't bind a stand-in (relm4's typed views take every item for
+their own type; a `bind` with side effects, such as loading a picture or counting rows),
+give the animator a factory of its own for the gap's row: `set_stand_in_factory` (a
+`GtkSignalListItemFactory`, or a `GtkBuilderListItemFactory` from a `.ui` template; the
+`stand-in-factory` property). The stand-in can then be any object, and the list's
+factory gets only its own items, `bind` and `unbind` in pairs, its row widgets back as
+it left them when the list view recycles a row between the gap and an item. Its row gives
+the gap its size and is kept empty like any gap. The list's sorters and filters still
+see the stand-in (they place it). A list with sections whose header factory can't bind
+it either sets `set_stand_in_header_factory` for the header of a section the stand-in
+starts. While a stand-in factory is set, the list view's `factory` is the animator's,
+handing every other row to the app's (as its `model` is the animator's); `None` gives
+the app's back. The `board` demo's backlog does this.
+
 ```rust
 use gtk::{gdk, gio, glib, prelude::*};
 use gtk_smth::ListAnimator;

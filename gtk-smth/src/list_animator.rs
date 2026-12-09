@@ -116,6 +116,124 @@ struct Bound {
 #[derive(Clone, Copy)]
 struct Kept(bool, bool, bool);
 
+/// One of the list view's factories (`name`) wrapped while a stand-in factory is set:
+/// `ours` is the list view's now, and hands every row that isn't a stand-in's to the
+/// app's `app` (a factory delegating to another, as a `GtkColumnView` wraps its
+/// columns' factories).
+struct Wrapped {
+    name: &'static str,
+    app: gtk::SignalListItemFactory,
+    ours: gtk::SignalListItemFactory,
+}
+
+/// A list item (or header) showing a stand-in through a stand-in factory: the factory
+/// that set it up, the app's widget put aside meanwhile, and the list item's own
+/// settings, all given back when the stand-in goes.
+struct Swapped {
+    object: glib::Object,
+    factory: gtk::ListItemFactory,
+    app_child: Option<gtk::Widget>,
+    settings: Option<ItemSettings>,
+}
+
+/// What a stand-in factory may change on a `GtkListItem` (a `.ui` template sets any).
+struct ItemSettings {
+    focusable: bool,
+    selectable: bool,
+    activatable: bool,
+    label: Option<glib::GString>,
+    description: Option<glib::GString>,
+}
+
+impl ItemSettings {
+    fn of(object: &glib::Object) -> Option<Self> {
+        let item = object.downcast_ref::<gtk::ListItem>()?;
+        Some(Self {
+            focusable: item.is_focusable(),
+            selectable: item.is_selectable(),
+            activatable: item.is_activatable(),
+            // (Read as properties: unset, they are NULL, which the getters' bindings
+            // don't allow.)
+            label: item.property("accessible-label"),
+            description: item.property("accessible-description"),
+        })
+    }
+
+    fn restore(&self, object: &glib::Object) {
+        let Some(item) = object.downcast_ref::<gtk::ListItem>() else { return };
+        item.set_focusable(self.focusable);
+        item.set_selectable(self.selectable);
+        item.set_activatable(self.activatable);
+        // (Only if changed: setting one tells the row's accessible.)
+        for (name, value) in [("accessible-label", &self.label), ("accessible-description", &self.description)] {
+            if item.property::<Option<glib::GString>>(name) != *value {
+                item.set_property(name, value);
+            }
+        }
+    }
+}
+
+/// The list view's factory properties: `factory`, and a list view's `header-factory`.
+fn factory_names(list: &gtk::Widget) -> Vec<&'static str> {
+    let mut names = vec!["factory"];
+    if list.find_property("header-factory").is_some() {
+        names.push("header-factory");
+    }
+    names
+}
+
+/// The child of a `GtkListItem` or `GtkListHeader`.
+fn child_of(object: &glib::Object) -> Option<gtk::Widget> {
+    match object.downcast_ref::<gtk::ListItem>() {
+        Some(item) => item.child(),
+        None => object.downcast_ref::<gtk::ListHeader>()?.child(),
+    }
+}
+
+fn set_child_of(object: &glib::Object, child: Option<&gtk::Widget>) {
+    if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
+        item.set_child(child);
+    } else if let Some(header) = object.downcast_ref::<gtk::ListHeader>() {
+        header.set_child(child);
+    }
+}
+
+/// A factory a stand-in factory can be: one whose work we can do on a list item
+/// ourselves.
+fn is_stand_in_factory(factory: &gtk::ListItemFactory) -> bool {
+    factory.is::<gtk::SignalListItemFactory>() || factory.is::<gtk::BuilderListItemFactory>()
+}
+
+/// Do stand-in factory `factory`'s `step` (`setup`, `bind`, `unbind`, `teardown`) on
+/// `object`, as the list view would: a signal factory's signal, or a builder factory's
+/// template built onto the list item at setup (as `GtkBuilderListItemFactory` does; its
+/// expressions follow the item, so it has nothing to bind).
+fn stand_in_step(factory: &gtk::ListItemFactory, step: &str, object: &glib::Object) {
+    if let Some(signals) = factory.downcast_ref::<gtk::SignalListItemFactory>() {
+        signals.emit_by_name::<()>(step, &[object]);
+        return;
+    }
+    let Some(template) = factory.downcast_ref::<gtk::BuilderListItemFactory>() else { return };
+    match step {
+        "setup" => {
+            let builder = gtk::Builder::new();
+            builder.set_current_object(Some(object));
+            if let Some(scope) = template.scope() {
+                builder.set_scope(Some(&scope));
+            }
+            let bytes = template.bytes();
+            let result = std::str::from_utf8(&bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|text| builder.extend_with_template(object, object.type_(), text).map_err(|e| e.to_string()));
+            if let Err(e) = result {
+                glib::g_critical!("ListAnimator", "the stand-in factory's template: {e}");
+            }
+        }
+        "teardown" => set_child_of(object, None),
+        _ => {}
+    }
+}
+
 impl Bound {
     fn key(&self) -> Option<Key> {
         let item = ptr(self.item.as_ref()?);
@@ -801,6 +919,15 @@ mod imp {
         pub(super) scale_yalign: Cell<f64>,
         pub(super) move_as_picture: Cell<bool>,
         pub(super) content_fade: Cell<ContentFade>,
+        /// The factories of the animator's own for the rows (`stand-in-factory`) and
+        /// headers (`stand-in-header-factory`) of a drop's stand-ins.
+        pub(super) stand_in_factory: RefCell<Option<gtk::ListItemFactory>>,
+        pub(super) stand_in_header_factory: RefCell<Option<gtk::ListItemFactory>>,
+        /// The list view's factories we wrap now, so the stand-ins go to ours.
+        pub(super) wrapped: RefCell<Vec<Wrapped>>,
+        /// List items and headers showing a stand-in through a stand-in factory, by
+        /// pointer.
+        pub(super) swapped: RefCell<HashMap<Ptr, Swapped>>,
     }
 
     impl Default for ListAnimator {
@@ -844,6 +971,10 @@ mod imp {
                 scale_yalign: Cell::new(0.0),
                 move_as_picture: Cell::new(false),
                 content_fade: Cell::new(ContentFade::None),
+                stand_in_factory: RefCell::default(),
+                stand_in_header_factory: RefCell::default(),
+                wrapped: RefCell::default(),
+                swapped: RefCell::default(),
             }
         }
     }
@@ -879,6 +1010,8 @@ mod imp {
                     glib::ParamSpecDouble::builder("scale-yalign").minimum(0.0).maximum(1.0).default_value(0.0).explicit_notify().build(),
                     glib::ParamSpecBoolean::builder("move-as-picture").default_value(false).explicit_notify().build(),
                     glib::ParamSpecEnum::builder_with_default("content-fade", ContentFade::None).explicit_notify().build(),
+                    glib::ParamSpecObject::builder::<gtk::ListItemFactory>("stand-in-factory").explicit_notify().build(),
+                    glib::ParamSpecObject::builder::<gtk::ListItemFactory>("stand-in-header-factory").explicit_notify().build(),
                 ]
             })
         }
@@ -906,6 +1039,8 @@ mod imp {
                 "scale-yalign" => self.set_flight_option(&self.scale_yalign, value.get().unwrap(), "scale-yalign"),
                 "move-as-picture" => self.set_flight_option(&self.move_as_picture, value.get().unwrap(), "move-as-picture"),
                 "content-fade" => self.set_flight_option(&self.content_fade, value.get().unwrap(), "content-fade"),
+                "stand-in-factory" => self.set_stand_in_factory(false, value.get().unwrap()),
+                "stand-in-header-factory" => self.set_stand_in_factory(true, value.get().unwrap()),
                 _ => unreachable!(),
             }
         }
@@ -924,6 +1059,8 @@ mod imp {
                 "scale-yalign" => self.scale_yalign.get().to_value(),
                 "move-as-picture" => self.move_as_picture.get().to_value(),
                 "content-fade" => self.content_fade.get().to_value(),
+                "stand-in-factory" => self.stand_in_factory.borrow().to_value(),
+                "stand-in-header-factory" => self.stand_in_header_factory.borrow().to_value(),
                 _ => unreachable!(),
             }
         }
@@ -1266,6 +1403,7 @@ mod imp {
                 for id in self.list_handlers.take() {
                     old.disconnect(id);
                 }
+                self.unwrap_factories(&old);
                 self.disconnect_factories();
                 self.disconnect_adjustments();
                 // Give the list view its own model back.
@@ -1383,13 +1521,22 @@ mod imp {
             }
             self.disconnect_factories();
             self.bound.borrow_mut().clear();
-            let mut names = vec!["factory"];
-            if list.find_property("header-factory").is_some() {
-                names.push("header-factory");
-            }
-            let mut rebind = false;
+            let names = factory_names(list);
+            // A stand-in factory: the list view's factories are wrapped (not from inside
+            // the list view's setter: see below). The ones wrapped just now have bound
+            // their rows through us.
+            let fresh = if from_notify { Vec::new() } else { self.wrap_factories(list) };
+            let wrap_later = from_notify && self.needs_wrapping(list);
+            let mut rebind = Vec::new();
             for &name in &names {
                 let Some(factory) = list.property::<Option<gtk::ListItemFactory>>(name) else { continue };
+                // (Ours tells us of its rows itself.)
+                if self.wrapped.borrow().iter().any(|w| w.name == name && w.ours.upcast_ref::<gtk::ListItemFactory>() == &factory) {
+                    if !fresh.contains(&name) {
+                        rebind.push(name);
+                    }
+                    continue;
+                }
                 let Some(signals) = factory.downcast_ref::<gtk::SignalListItemFactory>() else {
                     if !self.warned.replace(true) {
                         glib::g_warning!(
@@ -1414,15 +1561,17 @@ mod imp {
                     }
                 });
                 self.factory_handlers.borrow_mut().push((factory.clone().upcast(), vec![bind, unbind]));
-                rebind = true;
+                rebind.push(name);
             }
             // Rows and headers bound before we listened: have the list view bind them
             // again.
-            if !rebind || list.first_child().is_none() {
+            if !from_notify {
+                if !rebind.is_empty() && list.first_child().is_some() {
+                    self.rebind(list, &rebind);
+                }
                 return;
             }
-            if !from_notify {
-                self.rebind(list, &names);
+            if !wrap_later && (rebind.is_empty() || list.first_child().is_none()) {
                 return;
             }
             // (Before the next frame lays the rows out: the redraw's priority is lower.)
@@ -1435,13 +1584,202 @@ mod imp {
                 if let Some(list) = list.upgrade()
                     && imp.list.borrow().as_ref() == Some(&list)
                 {
-                    imp.rebind(&list, &names);
+                    if wrap_later {
+                        imp.connect_factories(&list, false);
+                    } else {
+                        imp.rebind(&list, &rebind);
+                    }
                 }
                 glib::ControlFlow::Break
             });
             if let Some(old) = self.pending_rebind.replace(Some(id)) {
                 old.remove();
             }
+        }
+
+        /// The stand-in factory for rows, or for headers.
+        fn stand_in_factory_for(&self, header: bool) -> Option<gtk::ListItemFactory> {
+            if header { self.stand_in_header_factory.borrow().clone() } else { self.stand_in_factory.borrow().clone() }
+        }
+
+        /// `set_stand_in_factory` and `set_stand_in_header_factory`.
+        pub(super) fn set_stand_in_factory(&self, header: bool, factory: Option<gtk::ListItemFactory>) {
+            if let Some(f) = &factory
+                && !is_stand_in_factory(f)
+            {
+                glib::g_critical!("ListAnimator", "a stand-in factory is a GtkSignalListItemFactory or a GtkBuilderListItemFactory, not a {}", f.type_().name());
+                return;
+            }
+            let cell = if header { &self.stand_in_header_factory } else { &self.stand_in_factory };
+            if *cell.borrow() == factory {
+                return;
+            }
+            cell.replace(factory);
+            if let Some(list) = self.list.borrow().clone() {
+                self.connect_factories(&list, false);
+            }
+            self.obj().notify(if header { "stand-in-header-factory" } else { "stand-in-factory" });
+        }
+
+        /// Whether a factory of the list view is the one we wrap for `name`.
+        fn is_ours(&self, name: &str, factory: Option<&gtk::ListItemFactory>) -> bool {
+            factory.is_some_and(|f| self.wrapped.borrow().iter().any(|w| w.name == name && w.ours.upcast_ref::<gtk::ListItemFactory>() == f))
+        }
+
+        /// Whether the list view's factories are wrapped as the stand-in factories say.
+        fn needs_wrapping(&self, list: &gtk::Widget) -> bool {
+            factory_names(list).into_iter().any(|name| {
+                let current = list.property::<Option<gtk::ListItemFactory>>(name);
+                let want = self.stand_in_factory_for(name == "header-factory").is_some();
+                let ours = self.is_ours(name, current.as_ref());
+                if want { !ours && current.is_some_and(|f| f.is::<gtk::SignalListItemFactory>()) } else { ours }
+            })
+        }
+
+        /// Wrap the list view's factories for which a stand-in factory is set (and give
+        /// the app's back for which none is): returns the names set just now (their rows
+        /// are set up and bound again by the list view).
+        fn wrap_factories(&self, list: &gtk::Widget) -> Vec<&'static str> {
+            let mut changed = Vec::new();
+            self.rebinding.set(true);
+            for name in factory_names(list) {
+                let header = name == "header-factory";
+                let current = list.property::<Option<gtk::ListItemFactory>>(name);
+                let want = self.stand_in_factory_for(header).is_some();
+                if self.is_ours(name, current.as_ref()) {
+                    if !want {
+                        let app = self.wrapped.borrow().iter().find(|w| w.name == name).map(|w| w.app.clone());
+                        list.set_property(name, app);
+                        self.wrapped.borrow_mut().retain(|w| w.name != name);
+                        changed.push(name);
+                    }
+                    continue;
+                }
+                // (The app set a factory of its own since.)
+                self.wrapped.borrow_mut().retain(|w| w.name != name);
+                let Some(app) = current.and_then(|f| f.downcast::<gtk::SignalListItemFactory>().ok()) else { continue };
+                if !want {
+                    continue;
+                }
+                let ours = self.wrapper(&app, header);
+                self.wrapped.borrow_mut().push(Wrapped { name, app, ours: ours.clone() });
+                list.set_property(name, &ours);
+                changed.push(name);
+            }
+            self.rebinding.set(false);
+            changed
+        }
+
+        /// Give the list view the app's factories back.
+        fn unwrap_factories(&self, list: &gtk::Widget) {
+            let wrapped = self.wrapped.take();
+            self.rebinding.set(true);
+            for w in wrapped {
+                if list.property::<Option<gtk::ListItemFactory>>(w.name).as_ref() == Some(w.ours.upcast_ref()) {
+                    list.set_property(w.name, &w.app);
+                }
+            }
+            self.rebinding.set(false);
+        }
+
+        /// A factory for the list view that hands every row to `app` (its signals, in
+        /// the list view's order), except a stand-in's, which the stand-in factory gets.
+        fn wrapper(&self, app: &gtk::SignalListItemFactory, header: bool) -> gtk::SignalListItemFactory {
+            let ours = gtk::SignalListItemFactory::new();
+            let a = app.clone();
+            ours.connect_setup(move |_, object| a.emit_by_name::<()>("setup", &[object]));
+            let a = app.clone();
+            ours.connect_teardown(move |_, object| a.emit_by_name::<()>("teardown", &[object]));
+            let (a, weak) = (app.clone(), self.obj().downgrade());
+            ours.connect_bind(move |_, object| {
+                let obj = weak.upgrade();
+                if obj.as_ref().is_some_and(|o| o.imp().bind_stand_in(object, header)) {
+                    return;
+                }
+                a.emit_by_name::<()>("bind", &[object]);
+                if let Some(obj) = obj {
+                    obj.imp().bind(object, header);
+                }
+            });
+            let (a, weak) = (app.clone(), self.obj().downgrade());
+            ours.connect_unbind(move |_, object| {
+                let obj = weak.upgrade();
+                if obj.as_ref().is_some_and(|o| o.imp().unbind_stand_in(object)) {
+                    return;
+                }
+                a.emit_by_name::<()>("unbind", &[object]);
+                if let Some(obj) = obj {
+                    obj.imp().unbind(object);
+                }
+            });
+            ours
+        }
+
+        /// A wrapped factory binds `object`: if it shows a stand-in and a stand-in factory
+        /// is set for it, the app's widget is put aside and the stand-in factory sets up
+        /// and binds the list item instead (the row kept empty as any stand-in's).
+        fn bind_stand_in(&self, object: &glib::Object, header: bool) -> bool {
+            let Some(factory) = self.stand_in_factory_for(header) else { return false };
+            let item = object.property::<Option<glib::Object>>("item");
+            if !item.is_some_and(|i| self.is_stand_in(&i)) {
+                return false;
+            }
+            // (First: the list item's own settings are noted before the stand-in
+            // factory may change them.)
+            self.bind(object, header);
+            let settings = ItemSettings::of(object);
+            let app_child = child_of(object);
+            set_child_of(object, None);
+            stand_in_step(&factory, "setup", object);
+            stand_in_step(&factory, "bind", object);
+            if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
+                item.set_focusable(false);
+                item.set_selectable(false);
+                item.set_activatable(false);
+            }
+            self.swapped.borrow_mut().insert(ptr(object), Swapped { object: object.clone(), factory, app_child, settings });
+            true
+        }
+
+        /// A wrapped factory unbinds `object`: if a stand-in factory showed it, that
+        /// factory unbinds and tears it down, and the app's widget and settings are back
+        /// (for the app's next bind of the recycled row).
+        fn unbind_stand_in(&self, object: &glib::Object) -> bool {
+            let Some(s) = self.swapped.borrow_mut().remove(&ptr(object)) else { return false };
+            self.give_back(&s);
+            self.unbind(object);
+            true
+        }
+
+        fn give_back(&self, s: &Swapped) {
+            stand_in_step(&s.factory, "unbind", &s.object);
+            stand_in_step(&s.factory, "teardown", &s.object);
+            set_child_of(&s.object, s.app_child.as_ref());
+            if let Some(settings) = &s.settings {
+                settings.restore(&s.object);
+            }
+        }
+
+        /// After a drop: a header that showed a stand-in keeps it as its item when the
+        /// stand-in leaves (GTK 4.22 binds a section's header again only when the
+        /// section's first item is a new one, not when the first one goes), so it would
+        /// keep the stand-in header factory's look. Have the list view bind its headers
+        /// again (on idle: never from inside one of the list view's setters).
+        fn release_stand_in_headers(&self) {
+            if !self.swapped.borrow().values().any(|s| s.object.is::<gtk::ListHeader>()) {
+                return;
+            }
+            let weak = self.obj().downgrade();
+            glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                let Some(obj) = weak.upgrade() else { return glib::ControlFlow::Break };
+                let imp = obj.imp();
+                let stale = imp.swapped.borrow().values().any(|s| s.object.is::<gtk::ListHeader>() && s.object.property::<Option<glib::Object>>("item").is_none_or(|i| !imp.is_stand_in(&i)));
+                let list = imp.list.borrow().clone();
+                if stale && let Some(list) = list {
+                    imp.rebind(&list, &["header-factory"]);
+                }
+                glib::ControlFlow::Break
+            });
         }
 
         /// Set the list view's factories `names` again, so it binds its rows (and
@@ -2645,6 +2983,7 @@ mod imp {
             }
             self.end_drop_gap();
             self.forget_drop();
+            self.release_stand_in_headers();
         }
 
         /// `finish_drop_many_with`: the stand-ins leave and `insert` puts the app's items
@@ -2667,6 +3006,7 @@ mod imp {
             self.arriving.replace(departures);
             self.arrived.take();
             insert(position);
+            self.release_stand_in_headers();
             self.arriving.take();
             self.arrived.take()
         }
@@ -3202,7 +3542,10 @@ impl ListAnimator {
     /// binds it like any item, so it must be one the factory can show (the app's item
     /// type; relm4's typed views wrap theirs in a `glib::BoxedAnyObject`), and it gives
     /// the gap its size: the dragged item itself once it has left its list, or a new
-    /// item like it. Not an item that is in the list's model.
+    /// item like it. Not an item that is in the list's model. An app whose factory
+    /// shouldn't see it sets a factory of the animator's own for its row
+    /// ([`set_stand_in_factory`](Self::set_stand_in_factory)); the list's sorters and
+    /// filters still judge it.
     ///
     /// Where the gap opens: where the pointer is (in a grid view, the near half of a
     /// cell puts it before the cell); over a model that sorts (a `GtkSortListModel` with
@@ -3327,6 +3670,71 @@ impl ListAnimator {
     /// and the stand-ins leave the list's model.
     pub fn cancel_drop(&self) {
         self.imp().cancel_drop();
+    }
+
+    /// A factory of the animator's own for the rows of a drop's stand-ins
+    /// ([`begin_drop`](Self::begin_drop)), so the list's factory never sees one: its
+    /// `setup`, `bind`, `unbind` and `teardown` go to the app's factory for every other
+    /// row, and the stand-in can be any object (one the list's sorters and filters can
+    /// judge, as they place it). A `GtkSignalListItemFactory` or a
+    /// `GtkBuilderListItemFactory` (a `.ui` template for a `GtkListItem`, the
+    /// `stand-in-factory` property in a `.ui` file).
+    ///
+    /// Its row gives the gap its size, as the app's would, and is kept empty all the
+    /// same (not drawn, not under the pointer, left out for screen readers, its list
+    /// item not focusable, selectable or activatable); on a drop without
+    /// [`set_drop_icon`](Self::set_drop_icon) it is the picture the item flies from (and
+    /// fades out with reduced motion). The list view recycles its row widgets: a row
+    /// that showed one of the app's items and then a stand-in has the app's widget put
+    /// aside while this factory sets the list item up and binds it, and gets it back
+    /// (as the app's `unbind` left it, the list item's settings as they were) when the
+    /// stand-in goes, so the app's factory sees its own `bind` and `unbind` in pairs for
+    /// its own items only.
+    ///
+    /// How: GTK has one item factory per list view and no hook for a row of its own,
+    /// so while this is set the list view's `factory` is a `GtkSignalListItemFactory` of
+    /// the animator's that hands the rows to the app's (as its `model` is the animator's
+    /// [`ListAnimatorModel`]); a factory the app sets on the list view later is wrapped
+    /// in turn, and `None` here gives the list view the app's back. Setting it builds
+    /// the list view's rows again. A stand-in heading a section (in a list with
+    /// sections, a gap at the start of a section) shows the app's header unless
+    /// [`set_stand_in_header_factory`](Self::set_stand_in_header_factory) is set too.
+    ///
+    /// ```no_run
+    /// # use gtk::{glib, prelude::*};
+    /// # fn f(animator: &gtk_smth::ListAnimator, row_height: i32) {
+    /// // A plain box as tall as a row holds the gap; the app's factory only ever binds
+    /// // its own items.
+    /// let stand_ins = gtk::SignalListItemFactory::new();
+    /// stand_ins.connect_setup(move |_, item| {
+    ///     let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+    ///     item.set_child(Some(&gtk::Box::builder().height_request(row_height).build()));
+    /// });
+    /// animator.set_stand_in_factory(Some(&stand_ins));
+    /// animator.begin_drop(&glib::Object::new::<glib::Object>(), 10.0, 10.0, (0.0, 0.0));
+    /// # }
+    /// ```
+    pub fn set_stand_in_factory(&self, factory: Option<&impl IsA<gtk::ListItemFactory>>) {
+        self.imp().set_stand_in_factory(false, factory.map(|f| f.as_ref().clone()));
+    }
+
+    /// The factory of the animator's own for the stand-ins' rows, if set.
+    pub fn stand_in_factory(&self) -> Option<gtk::ListItemFactory> {
+        self.imp().stand_in_factory.borrow().clone()
+    }
+
+    /// [`set_stand_in_factory`](Self::set_stand_in_factory) for the header of a section
+    /// whose first item is a stand-in (a `GtkListHeader` whose `item` is the stand-in:
+    /// the gap at the start of a section, or a section of its own with a section
+    /// sorter), so the list view's `header-factory` never sees one either. A list view
+    /// only; the header is drawn (it shows the section).
+    pub fn set_stand_in_header_factory(&self, factory: Option<&impl IsA<gtk::ListItemFactory>>) {
+        self.imp().set_stand_in_factory(true, factory.map(|f| f.as_ref().clone()));
+    }
+
+    /// The factory of the animator's own for headers of a stand-in, if set.
+    pub fn stand_in_header_factory(&self) -> Option<gtk::ListItemFactory> {
+        self.imp().stand_in_header_factory.borrow().clone()
     }
 
     /// For tests: what was drawn of `item` flying in, in the last frame.

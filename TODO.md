@@ -59,9 +59,6 @@ From [moving children](findings.md#findings-from-moving-children):
       the pointer is
 - [ ] A list view's drop gap at the very start of a sectioned list without a section
       sorter joins the first section; there's no way to open a section of its own
-- [ ] A list view's drop stand-in shares the list's factory: an app whose `bind` can't
-      handle a stand-in item has no other way in (a factory of the animator's own for the
-      stand-in row)
 - [ ] A list view's drop under a real pointer is checked on Wayland only
       (`drive-board.py`); X11 needs a headless shell with Xwayland, which `headless.sh`
       doesn't start

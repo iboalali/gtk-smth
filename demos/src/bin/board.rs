@@ -20,8 +20,9 @@
 //! is let go; dropped anywhere else, or with Escape, it flies back into its place from
 //! where the pointer let it go (`DragReturn`). Over the backlog, the list's rows part
 //! where it would land (`ListAnimator::begin_drop`, the card's picture as the drop icon:
-//! `set_drop_icon`); the gap follows the pointer and closes when it leaves; dropped there,
-//! it flies from the pointer into the gap, the card's picture turning into the row.
+//! `set_drop_icon`, the gap's row from a factory of its own: `set_stand_in_factory`);
+//! the gap follows the pointer and closes when it leaves; dropped there, it flies from
+//! the pointer into the gap, the card's picture turning into the row.
 //! Alt+Shift+↑/↓ moves it within its column. **Done** is narrower: with **Scale** on, a
 //! card moving there keeps its line breaks and is scaled (`SizeMode::Scale`, laid out
 //! once) instead of re-wrapping every frame. **+** adds a card.
@@ -129,28 +130,59 @@ fn backlog_object(n: usize) -> glib::Object {
     gtk::StringObject::new(&format!("{} ({})\nSomeday.", IDEAS[n % IDEAS.len()], n + 1)).upcast()
 }
 
+/// A backlog row: the title and a → button.
+fn backlog_row() -> (gtk::Box, gtk::Button) {
+    let row = gtk::Box::builder().spacing(6).css_classes(["backlog-row"]).build();
+    let label = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
+    let on = gtk::Button::builder().icon_name("go-next-symbolic").tooltip_text("Move to To do").css_classes(["flat", "circular"]).valign(gtk::Align::Center).build();
+    row.append(&label);
+    row.append(&on);
+    (row, on)
+}
+
+/// The row holding the gap of a drop over the backlog (`ListAnimator`'s stand-in
+/// factory): kept empty while it does, but laid out as a row, so the gap is a row's
+/// height. The backlog's own factory never sees the stand-in, so its → button never
+/// points at one.
+fn backlog_stand_in_factory() -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        item.set_child(Some(&backlog_row().0));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let label = item.child().and_then(|c| c.first_child()).and_downcast::<gtk::Label>().unwrap();
+        label.set_label(&item.item().and_downcast::<gtk::StringObject>().map(|o| o.string().to_string()).unwrap_or_default());
+    });
+    factory
+}
+
 /// The backlog's rows: the title and a → button that moves it into To do.
 fn backlog_factory(board: Rc<RefCell<Weak<Board>>>) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
+    let me_later = board.clone();
     factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
-        let row = gtk::Box::builder().spacing(6).css_classes(["backlog-row"]).build();
-        let label = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(pango::EllipsizeMode::End).build();
-        let on = gtk::Button::builder().icon_name("go-next-symbolic").tooltip_text("Move to To do").css_classes(["flat", "circular"]).valign(gtk::Align::Center).build();
-        row.append(&label);
-        row.append(&on);
+        let (row, on) = backlog_row();
         item.set_child(Some(&row));
-        let (me, weak) = (board.clone(), item.downgrade());
+        let (me, weak) = (me_later.clone(), item.downgrade());
         on.connect_clicked(move |_| {
             if let (Some(me), Some(item)) = (me.borrow().upgrade(), weak.upgrade().and_then(|i| i.item())) {
                 me.from_backlog(&item);
             }
         });
     });
-    factory.connect_bind(|_, item| {
+    factory.connect_bind(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let label = item.child().and_then(|c| c.first_child()).and_downcast::<gtk::Label>().unwrap();
         label.set_label(&item.item().map(|o| card_text(&o).0).unwrap_or_default());
+        // (For the tour: the stand-in factory takes the drop's stand-ins.)
+        if let (Some(me), Some(shown)) = (board.borrow().upgrade(), item.item())
+            && me.backlog.animator.drop_stand_ins().contains(&shown)
+        {
+            STAND_INS_BOUND.set(STAND_INS_BOUND.get() + 1);
+        }
     });
     factory
 }
@@ -184,6 +216,9 @@ const BACKLOG: usize = usize::MAX;
 thread_local! {
     static DRAG: RefCell<Option<CurrentDrag>> = const { RefCell::new(None) };
     static DRAG_ID: Cell<u64> = const { Cell::new(0) };
+    /// Stand-ins of a drop the backlog's own factory bound (none: the stand-in factory
+    /// takes them).
+    static STAND_INS_BOUND: Cell<u32> = const { Cell::new(0) };
     /// Every open board window.
     static BOARDS: RefCell<Vec<Rc<Board>>> = const { RefCell::new(Vec::new()) };
     /// The next card's number (shared by the windows).
@@ -643,8 +678,8 @@ impl Board {
     fn drop_enter(self: &Rc<Self>, k: usize, x: f64, y: f64) -> bool {
         let Some((object, hotspot, icon, size)) = DRAG.with_borrow(|d| d.as_ref().map(|d| (d.object.clone(), d.hotspot, d.icon.clone(), d.size))) else { return false };
         if k == BACKLOG {
-            // A row for the stand-in (kept empty while it holds the gap): one the backlog's
-            // factory binds, as tall as the card's would be.
+            // A row for the stand-in (kept empty while it holds the gap), as tall as the
+            // card's would be: the stand-in factory's, not the backlog's own factory.
             let a = &self.backlog.animator;
             let stand_in = gtk::StringObject::new(&card_text(&object).0);
             if !a.begin_drop(&stand_in, x, y, hotspot) {
@@ -758,6 +793,7 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
     let animator = ListAnimator::new();
     animator.set_child(Some(&gtk::ScrolledWindow::builder().child(&list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build()));
     animator.set_list(Some(&list));
+    animator.set_stand_in_factory(Some(&backlog_stand_in_factory()));
     if let Some(t) = timed {
         animator.set_timed(Some(t));
     }
@@ -1981,6 +2017,16 @@ fn script(app: &adw::Application, board: &Rc<Board>, path_out: std::path::PathBu
     let b = board.clone();
     tour.at(16000, move || *n.borrow_mut() = vec![b.backlog.store.n_items(), counts(&b)[1] as u32]);
     enter_backlog(16500, "over the backlog: its rows part for the card, in every frame");
+    check(
+        16520,
+        "the gap's row is the stand-in factory's, a row's height; the backlog's factory never bound a stand-in",
+        Box::new(|b| {
+            let a = &b.backlog.animator;
+            let row = a.animator_model().and_then(|m| m.item(0)).and_then(|o| a.row_rects(&o)).map(|(_, r)| r.h);
+            let gap = a.drop_stand_ins().first().and_then(|s| a.row_rects(s)).map(|(_, r)| r.h);
+            STAND_INS_BOUND.get() == 0 && row.is_some() && gap.is_some_and(|g| (g - row.unwrap()).abs() < 1.0)
+        }),
+    );
     shot(16520, "14-backlog-gap.png");
     // The pointer moves three rows down: the gap follows.
     let b = board.clone();

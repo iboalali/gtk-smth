@@ -6,6 +6,20 @@ bumps the patch version.
 
 ## Unreleased
 
+### Added
+
+- `ListAnimator`: a factory of the animator's own for a drop's stand-in rows,
+  `set_stand_in_factory` / `stand_in_factory` (the `stand-in-factory` property), and for
+  the header of a section a stand-in starts, `set_stand_in_header_factory` /
+  `stand_in_header_factory` (`stand-in-header-factory`). A `GtkSignalListItemFactory` or
+  a `GtkBuilderListItemFactory` (a `.ui` template). With one set, the list's own factory
+  never sees a stand-in, so a stand-in can be any object (in relm4's typed views too):
+  the list view's `factory` (and `header-factory`) is then a factory of the animator's
+  that hands every other row to the app's; a row widget recycled between the gap and an
+  item gets the app's widget and list item settings back; a factory the app sets later
+  is wrapped too; `None` gives the list view the app's factory back. Nothing changes for
+  apps that don't set one
+
 ### Fixed
 
 - `ListAnimator`: after a change to the list's model (an insert, a removal, a drop),

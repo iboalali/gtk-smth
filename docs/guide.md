@@ -872,6 +872,10 @@ pub fn list_drops(animator: &ListAnimator, store: &gio::ListStore, hotspot: (f64
   the pointer. A filter that refuses the stand-in means no gap.
 - Several items: `begin_drop_many(&items, lead, x, y, hotspot)` and
   `finish_drop_many_with`.
+- A factory that can't bind a stand-in (relm4's typed views, a `bind` with side
+  effects): `set_stand_in_factory(Some(&factory))` gives the gap's row a factory of the
+  animator's own, and the stand-in can be any object the list's sorters and filters can
+  judge. `set_stand_in_header_factory` does the same for a section's header.
 
 ### ListAnimator
 
