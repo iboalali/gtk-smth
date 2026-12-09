@@ -35,13 +35,13 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use gtk::{gdk, glib, graphene, gsk, prelude::*, subclass::prelude::*};
+use gtk::{gdk, gio, glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use crate::channel::Channel;
 use crate::departure::{Departure, Source};
 use crate::flight::BoxChannels;
 use crate::layout_manager::Rect;
-use crate::list_animator_model::{Change, ListAnimatorModel};
+use crate::list_animator_model::{Change, Join, ListAnimatorModel};
 use crate::resolve::edge_place;
 use crate::transition_layer::TransitionLayer;
 use crate::motion::{self, AnimationClock, Curve, EasingPreset, MotionLevel, Preset};
@@ -99,7 +99,17 @@ struct Bound {
     /// The list view's row widget, once found (it owns the list item, so it never
     /// changes).
     row: OnceCell<glib::WeakRef<gtk::Widget>>,
+    /// It shows a stand-in of a drop (kept empty): the list item's own settings, to put
+    /// back, and whether its widget is kept empty yet (not in `bind`: the list view makes
+    /// the widget, binds it and only then takes it, and a new reference to a widget not
+    /// taken yet would be the only one).
+    stand_in: Option<(Kept, bool)>,
 }
+
+/// A list item's settings while its row holds the gap for a drop: focusable, selectable,
+/// activatable.
+#[derive(Clone, Copy)]
+struct Kept(bool, bool, bool);
 
 impl Bound {
     fn key(&self) -> Option<Key> {
@@ -249,6 +259,103 @@ struct Incoming {
     picture: Option<gdk::Paintable>,
     /// Fly it (full motion, and the list can see where it was); otherwise it fades in.
     fly: bool,
+}
+
+/// A drag and drop hovering over the list: the stand-ins holding the gap (rows the list
+/// view makes for items put into the list's model next to the app's, kept empty).
+struct DropGap {
+    stand_ins: Vec<glib::Object>,
+    lead: usize,
+    /// The pointer, in the animator's coordinates.
+    pointer: (f64, f64),
+    hotspot: (f64, f64),
+    /// The model's sorter decides where they go: the gap stays there.
+    order: Order,
+    /// A look at where the gap goes after the list was laid out again.
+    refresh: Option<glib::SourceId>,
+}
+
+/// What decides where an item goes in a list's model: the sorters and filters of the
+/// selection, filter and sort models it is made of.
+#[derive(Default)]
+struct Order {
+    sorter: Option<gtk::Sorter>,
+    section_sorter: Option<gtk::Sorter>,
+    filters: Vec<gtk::Filter>,
+}
+
+impl Order {
+    fn of(model: Option<gio::ListModel>) -> Self {
+        let mut order = Order::default();
+        let mut next = model;
+        while let Some(m) = next {
+            next = if let Some(x) = m.downcast_ref::<gtk::SingleSelection>() {
+                x.model()
+            } else if let Some(x) = m.downcast_ref::<gtk::MultiSelection>() {
+                x.model()
+            } else if let Some(x) = m.downcast_ref::<gtk::NoSelection>() {
+                x.model()
+            } else if let Some(x) = m.downcast_ref::<gtk::FilterListModel>() {
+                order.filters.extend(x.filter());
+                x.model()
+            } else if let Some(x) = m.downcast_ref::<gtk::SortListModel>() {
+                // The outermost one that sorts decides the order.
+                if order.sorter.is_none() && order.section_sorter.is_none() {
+                    order.sorter = x.sorter();
+                    order.section_sorter = x.section_sorter();
+                }
+                x.model()
+            } else {
+                // (Anything else, a map model, say, may hold other items.)
+                None
+            };
+        }
+        order
+    }
+
+    fn sorted(&self) -> bool {
+        self.sorter.is_some() || self.section_sorter.is_some()
+    }
+
+    fn compare(&self, a: &glib::Object, b: &glib::Object) -> gtk::Ordering {
+        if let Some(s) = &self.section_sorter {
+            let o = s.compare(a, b);
+            if o != gtk::Ordering::Equal {
+                return o;
+            }
+        }
+        self.sorter.as_ref().map_or(gtk::Ordering::Equal, |s| s.compare(a, b))
+    }
+
+    /// Whether the filters let `item` in.
+    fn shows(&self, item: &glib::Object) -> bool {
+        self.filters.iter().all(|f| f.match_(item))
+    }
+
+    /// Where the sorters put `item` among `items` (sorted): after its equals, as a sorted
+    /// model puts an item added last.
+    fn place(&self, items: &[glib::Object], item: &glib::Object) -> u32 {
+        items.partition_point(|i| self.compare(i, item) != gtk::Ordering::Larger) as u32
+    }
+
+    /// The section of stand-ins at `at` among `items`: the one of the item before or
+    /// after it the section sorter puts them in, or one of their own.
+    fn join(&self, items: &[glib::Object], at: u32, item: &glib::Object) -> Join {
+        let at = at as usize;
+        match &self.section_sorter {
+            Some(s) => {
+                if at > 0 && s.compare(&items[at - 1], item) == gtk::Ordering::Equal {
+                    Join::Prev
+                } else if at < items.len() && s.compare(item, &items[at]) == gtk::Ordering::Equal {
+                    Join::Next
+                } else {
+                    Join::Own
+                }
+            }
+            None if at > 0 => Join::Prev,
+            None => Join::Next,
+        }
+    }
 }
 
 /// The position after `steps` of `item`, which they put in.
@@ -505,9 +612,12 @@ mod imp {
         pub(super) pending_rebind: RefCell<Option<glib::SourceId>>,
         /// Items from elsewhere fly in (the `accept-arrivals` property).
         pub(super) accept_arrivals: Cell<bool>,
-        /// `arrive_with`: the departure for the first item put in during it.
-        pub(super) arriving: RefCell<Option<Departure>>,
-        pub(super) arrived: RefCell<Option<glib::Object>>,
+        /// `arrive_with` (and the end of a drop): the departures for the first items put
+        /// in during it, in order, and the items that took them.
+        pub(super) arriving: RefCell<Vec<Departure>>,
+        pub(super) arrived: RefCell<Vec<glib::Object>>,
+        /// A drag and drop hovering over the list.
+        pub(super) dropping: RefCell<Option<DropGap>>,
         pub(super) incoming: RefCell<Vec<Incoming>>,
         pub(super) arrivals: RefCell<Vec<Arrival>>,
         /// Items taken out here that fly on elsewhere: no picture of them is left.
@@ -545,6 +655,7 @@ mod imp {
                 accept_arrivals: Cell::new(true),
                 arriving: RefCell::default(),
                 arrived: RefCell::default(),
+                dropping: RefCell::default(),
                 incoming: RefCell::default(),
                 arrivals: RefCell::default(),
                 flown: RefCell::default(),
@@ -886,6 +997,7 @@ mod imp {
                 glib::g_critical!("ListAnimator", "ListAnimator animates a GtkListView or a GtkGridView, not a {}", list.type_().name());
                 return;
             }
+            self.cancel_drop();
             self.finish();
             if let Some(old) = self.list.take() {
                 for id in self.list_handlers.take() {
@@ -958,6 +1070,8 @@ mod imp {
             {
                 return;
             }
+            // (A drop's stand-ins are in the old one.)
+            self.cancel_drop();
             if let Some(old) = self.model.take() {
                 old.set_hook(None);
             }
@@ -1106,7 +1220,10 @@ mod imp {
                 let weak = self.obj().downgrade();
                 let id = adj.connect_value_changed(move |_| {
                     if let Some(obj) = weak.upgrade()
-                        && (obj.imp().is_animating() || !obj.imp().ghosts.borrow().is_empty() || !obj.imp().arrivals.borrow().is_empty())
+                        && (obj.imp().is_animating()
+                            || !obj.imp().ghosts.borrow().is_empty()
+                            || !obj.imp().arrivals.borrow().is_empty()
+                            || obj.imp().dropping.borrow().is_some())
                     {
                         obj.queue_allocate();
                         obj.queue_draw();
@@ -1118,29 +1235,106 @@ mod imp {
 
         fn bind(&self, object: &glib::Object, header: bool) {
             let item = object.property::<Option<glib::Object>>("item");
-            let mut bound = self.bound.borrow_mut();
-            let entry = bound.entry(ptr(object)).or_insert_with(|| Bound {
-                object: object.clone(),
-                item: None,
-                header,
-                seen: 0,
-                base: None,
-                applied: None,
-                touched: false,
-                row: OnceCell::new(),
-            });
-            entry.item = item;
-            entry.seen = 0;
-            entry.applied = None;
+            let stand_in = !header && item.as_ref().is_some_and(|i| self.is_stand_in(i));
+            {
+                let mut bound = self.bound.borrow_mut();
+                let entry = bound.entry(ptr(object)).or_insert_with(|| Bound {
+                    object: object.clone(),
+                    item: None,
+                    header,
+                    seen: 0,
+                    base: None,
+                    applied: None,
+                    touched: false,
+                    row: OnceCell::new(),
+                    stand_in: None,
+                });
+                entry.item = item;
+                entry.seen = 0;
+                entry.applied = None;
+            }
+            self.mark_stand_in(object, stand_in);
         }
 
         fn unbind(&self, object: &glib::Object) {
+            self.mark_stand_in(object, false);
             let removed = self.bound.borrow_mut().remove(&ptr(object));
             if let Some(b) = removed
                 && b.touched
                 && let Some(widget) = b.widget()
             {
                 widget.set_opacity(1.0);
+            }
+        }
+
+        /// Whether `item` is a stand-in of the drop hovering over the list.
+        fn is_stand_in(&self, item: &glib::Object) -> bool {
+            self.dropping.borrow().as_ref().is_some_and(|d| d.stand_ins.contains(item))
+        }
+
+        fn is_stand_in_key(&self, key: Key) -> bool {
+            matches!(key, Key::Row(p) if self.dropping.borrow().as_ref().is_some_and(|d| d.stand_ins.iter().any(|i| ptr(i) == p)))
+        }
+
+        /// The row of list item `object` holds the gap for a drop (`on`), or no longer:
+        /// its list item not focusable, selectable or activatable, and its widget (once
+        /// the list view has it, see [`hide_stand_in_rows`](Self::hide_stand_in_rows))
+        /// drawn empty, not under the pointer, left out for screen readers (as the
+        /// container's stand-in is); then all as it was.
+        fn mark_stand_in(&self, object: &glib::Object, on: bool) {
+            let (widget, was) = {
+                let mut bound = self.bound.borrow_mut();
+                let Some(b) = bound.get_mut(&ptr(object)) else { return };
+                if b.stand_in.is_some() == on {
+                    return;
+                }
+                let item = object.downcast_ref::<gtk::ListItem>();
+                let was = b.stand_in.take();
+                if on {
+                    b.stand_in = Some((item.map_or(Kept(true, true, true), |i| Kept(i.is_focusable(), i.is_selectable(), i.is_activatable())), false));
+                }
+                // (Its widget only if it was kept empty: the list view has it then.)
+                (was.filter(|w| w.1).and_then(|_| b.widget()), was)
+            };
+            if let Some(item) = object.downcast_ref::<gtk::ListItem>() {
+                let Kept(focusable, selectable, activatable) = was.map_or(Kept(false, false, false), |w| w.0);
+                item.set_focusable(focusable);
+                item.set_selectable(selectable);
+                item.set_activatable(activatable);
+            }
+            if let Some(widget) = widget {
+                widget.set_opacity(1.0);
+                widget.set_can_target(true);
+                widget.reset_state(gtk::AccessibleState::Hidden);
+            }
+        }
+
+        /// Keep the rows of a drop's stand-ins empty, once the list view has laid them out.
+        fn hide_stand_in_rows(&self, list: &gtk::Widget) {
+            let rows: Vec<gtk::Widget> = self
+                .bound
+                .borrow_mut()
+                .values_mut()
+                .filter_map(|b| {
+                    let s = b.stand_in.as_mut().filter(|s| !s.1)?;
+                    let widget = b.row.get().and_then(|w| w.upgrade()).or_else(|| {
+                        // (Only a widget the list view has: see `Bound::stand_in`.)
+                        let item = b.object.downcast_ref::<gtk::ListItem>()?;
+                        let row = item.child()?.parent()?;
+                        Some(row)
+                    })?;
+                    if widget.parent().as_ref() != Some(list) {
+                        return None;
+                    }
+                    let _ = b.row.set(widget.downgrade());
+                    s.1 = true;
+                    Some(widget)
+                })
+                .collect();
+            for widget in rows {
+                widget.set_opacity(0.0);
+                widget.set_can_target(false);
+                widget.update_state(&[gtk::accessible::State::Hidden(true)]);
             }
         }
 
@@ -1191,7 +1385,8 @@ mod imp {
             let mut items = HashMap::new();
             for b in self.bound.borrow().values() {
                 let (Some(key), Some(widget)) = (b.key(), b.widget()) else { continue };
-                if !widget.is_mapped() {
+                // (The gap of a drop: nothing to see, nothing leaves from there.)
+                if !widget.is_mapped() || b.stand_in.is_some() || self.is_stand_in_key(key) {
                     continue;
                 }
                 let Some(rect) = self.drawn_rect(b, &widget, &list) else { continue };
@@ -1241,18 +1436,24 @@ mod imp {
         /// Take the departures waiting for `added` (and the one `arrive_with` gives).
         fn claim_arrivals(&self, added: &[glib::Object]) {
             let obj = self.obj();
+            // (The stand-ins of a drop come from nowhere.)
+            let added: Vec<glib::Object> = added.iter().filter(|i| !self.is_stand_in(i)).cloned().collect();
             let mut claimed = Vec::new();
-            if let Some(first) = added.first()
-                && let Some(d) = self.arriving.take()
             {
-                self.arrived.replace(Some(first.clone()));
-                claimed.push((first.clone(), d));
+                let mut arriving = self.arriving.borrow_mut();
+                for item in &added {
+                    if arriving.is_empty() {
+                        break;
+                    }
+                    self.arrived.borrow_mut().push(item.clone());
+                    claimed.push((item.clone(), arriving.remove(0)));
+                }
             }
             // (With `accept-arrivals` off they are taken all the same, and not used.)
-            let by_key = crate::departure::claim_any(added);
+            let by_key = crate::departure::claim_any(&added);
             if self.accept_arrivals.get() {
-                let explicit = claimed.first().map(|(i, _)| i.clone());
-                claimed.extend(by_key.into_iter().filter(|(item, _)| explicit.as_ref() != Some(item)));
+                let explicit: Vec<glib::Object> = claimed.iter().map(|(i, _)| i.clone()).collect();
+                claimed.extend(by_key.into_iter().filter(|(item, _)| !explicit.contains(item)));
             }
             if claimed.is_empty() {
                 return;
@@ -1266,7 +1467,9 @@ mod imp {
                 }
                 let fly = full && departure.usable_for(obj.upcast_ref());
                 // It flies: the place it left draws nothing more of it.
-                let picture = if fly { departure.take_source_picture() } else { departure.picture.clone() };
+                // (A departure without a source, a drop's, has its own picture: for a row not
+                // laid out.)
+                let picture = if fly { departure.take_source_picture().or_else(|| departure.picture.clone()) } else { departure.picture.clone() };
                 incoming.retain(|i| i.item != item);
                 incoming.push(Incoming { item, departure, picture, fly });
             }
@@ -1452,6 +1655,8 @@ mod imp {
         /// rows created mid-flight, and move every animating row to where it is drawn now.
         fn after_layout(&self) {
             let Some(list) = self.list.borrow().clone() else { return };
+            self.hide_stand_in_rows(&list);
+            self.queue_drop_refresh();
             let capture = self.capture.take();
             // Nothing to do between animations (the list view scrolls without us).
             if capture.is_none()
@@ -1558,6 +1763,11 @@ mod imp {
                 present.insert(*key);
                 if matches!(key, Key::Row(_)) {
                     after_points.push((*position, *base));
+                }
+                if self.is_stand_in_key(*key) {
+                    // The gap of a drop: kept empty, it only takes room.
+                    self.anims.borrow_mut().remove(key);
+                    continue;
                 }
                 if flying_in.contains(key) || arriving.contains(key) {
                     // (Drawn in flight; an arrival heads for wherever its row is now.)
@@ -1835,7 +2045,7 @@ mod imp {
                     .collect()
             };
             for (key, base, position) in fresh {
-                if self.anims.borrow().contains_key(&key) || self.arrivals.borrow().iter().any(|a| a.key == key && !a.leaving) {
+                if self.anims.borrow().contains_key(&key) || self.arrivals.borrow().iter().any(|a| a.key == key && !a.leaving) || self.is_stand_in_key(key) {
                     continue;
                 }
                 if let Some(ghost) = self.take_ghost(key) {
@@ -1878,6 +2088,18 @@ mod imp {
                 if widget.parent().as_ref() != Some(list) {
                     continue;
                 }
+                if b.stand_in.is_some() {
+                    // The gap of a drop: where the list view put it, drawn empty.
+                    if b.touched {
+                        b.touched = false;
+                        b.applied = None;
+                        if let Some(base) = b.base {
+                            place(&widget, base, 0.0, 0.0);
+                        }
+                    }
+                    widget.set_opacity(0.0);
+                    continue;
+                }
                 let Some(base) = b.base else {
                     // Hidden by the list view: it lays it out again when it shows it.
                     if b.touched {
@@ -1915,6 +2137,240 @@ mod imp {
                     None => {}
                 }
             }
+        }
+
+        // A drag and drop over the list. The gap is made of stand-in items the list's
+        // model (our `ListAnimatorModel`) holds next to the app's: the list view lays
+        // their rows out as any (in a grid, in sections, at the end, scrolled), the rows
+        // around glide apart as for an insert, and we keep the stand-ins' rows empty.
+
+        /// `begin_drop_many`.
+        pub(super) fn begin_drop(&self, stand_ins: &[glib::Object], lead: usize, x: f64, y: f64, hotspot: (f64, f64)) -> bool {
+            self.cancel_drop();
+            let (Some(model), Some(list)) = (self.model.borrow().clone(), self.list.borrow().clone()) else { return false };
+            if stand_ins.is_empty() {
+                return false;
+            }
+            let items = model.inner_items();
+            if stand_ins.iter().any(|s| items.contains(s)) || (1..stand_ins.len()).any(|i| stand_ins[..i].contains(&stand_ins[i])) {
+                glib::g_critical!("ListAnimator", "a stand-in for a drop must be an item that isn't in the list's model (a new one, or the dragged one once it left)");
+                return false;
+            }
+            if !list.is_mapped() {
+                return false;
+            }
+            self.dropping.replace(Some(DropGap {
+                stand_ins: stand_ins.to_vec(),
+                lead: lead.min(stand_ins.len() - 1),
+                pointer: (x, y),
+                hotspot,
+                order: Order::of(model.model()),
+                refresh: None,
+            }));
+            self.update_drop();
+            true
+        }
+
+        /// `drop_motion`.
+        pub(super) fn drop_motion(&self, x: f64, y: f64) {
+            match self.dropping.borrow_mut().as_mut() {
+                Some(d) => d.pointer = (x, y),
+                None => return,
+            }
+            self.update_drop();
+        }
+
+        /// Put the gap where the drop would land now (the pointer, or the model's sorter).
+        fn update_drop(&self) {
+            let Some(model) = self.model.borrow().clone() else { return };
+            let target = {
+                let drop = self.dropping.borrow();
+                let Some(drop) = drop.as_ref() else { return };
+                let lead = &drop.stand_ins[drop.lead];
+                let items = model.inner_items();
+                if !drop.order.shows(lead) {
+                    None
+                } else if drop.order.sorted() {
+                    let at = drop.order.place(&items, lead);
+                    Some((at, drop.order.join(&items, at, lead)))
+                } else {
+                    let at = self.drop_place(&model, drop).or(model.gap_at()).unwrap_or(items.len() as u32);
+                    Some((at, drop.order.join(&items, at, lead)))
+                }
+            };
+            let Some(stand_ins) = self.dropping.borrow().as_ref().map(|d| d.stand_ins.clone()) else { return };
+            model.set_gap(target.map(|(at, join)| (at, stand_ins, join)));
+        }
+
+        /// Where the pointer puts the drop among the rows laid out (the wrapped model's
+        /// position): before the first row its box's centre is before (an earlier line,
+        /// or the near half of the row in its line), after the last one otherwise.
+        fn drop_place(&self, model: &ListAnimatorModel, drop: &DropGap) -> Option<u32> {
+            let obj = self.obj();
+            let list = self.list.borrow().clone()?;
+            let p = obj.compute_point(&list, &graphene::Point::new(drop.pointer.0 as f32, drop.pointer.1 as f32))?;
+            let vertical = self.vertical(&list);
+            let rtl = list.direction() == gtk::TextDirection::Rtl;
+            let width = list.width() as f64;
+            // Rows by the wrapped model's position, in logical coordinates: main and
+            // cross start and end (the list view mirrors x right to left).
+            let lead = &drop.stand_ins[drop.lead];
+            let mut lead_size = None;
+            let mut rows: Vec<(u32, [f64; 4])> = Vec::new();
+            for b in self.bound.borrow().values() {
+                let (Some(item), false) = (b.item.as_ref(), b.header) else { continue };
+                let Some(widget) = b.widget() else { continue };
+                let Some(base) = self.current_base(b, &widget, &list) else { continue };
+                if item == lead {
+                    lead_size = Some((base.w, base.h));
+                }
+                if b.stand_in.is_some() || drop.stand_ins.contains(item) {
+                    continue;
+                }
+                let Some(inner) = model.inner_position(b.position()) else { continue };
+                let x = if rtl { width - base.x - base.w } else { base.x };
+                let r = if vertical { [base.y, base.y + base.h, x, x + base.w] } else { [x, x + base.w, base.y, base.y + base.h] };
+                rows.push((inner, r));
+            }
+            if rows.is_empty() {
+                return (model.n_inner() == 0).then_some(0);
+            }
+            rows.sort_by_key(|r| r.0);
+            let size = lead_size.unwrap_or_else(|| {
+                let r = rows[0].1;
+                if vertical { (r[3] - r[2], r[1] - r[0]) } else { (r[1] - r[0], r[3] - r[2]) }
+            });
+            // The centre of the box the pointer holds.
+            let cx = p.x() as f64 - drop.hotspot.0 + size.0 / 2.0;
+            let cy = p.y() as f64 - drop.hotspot.1 + size.1 / 2.0;
+            let cx = if rtl { width - cx } else { cx };
+            let (main, cross) = if vertical { (cy, cx) } else { (cx, cy) };
+            // One row per line (a list view, a grid of one column): by the main direction.
+            let crosses = {
+                let mut c: Vec<f64> = rows.iter().map(|r| r.1[2]).collect();
+                c.sort_by(f64::total_cmp);
+                c.dedup_by(|a, b| (*a - *b).abs() < 1.0);
+                c.len()
+            };
+            let lines = list.is::<gtk::ListView>() || crosses < 2;
+            let before = |r: &[f64; 4]| {
+                if main < r[0] {
+                    true
+                } else if main >= r[1] {
+                    false
+                } else if lines {
+                    main < (r[0] + r[1]) / 2.0
+                } else {
+                    cross < (r[2] + r[3]) / 2.0
+                }
+            };
+            Some(rows.iter().find(|r| before(&r.1)).map_or(rows[rows.len() - 1].0 + 1, |r| r.0))
+        }
+
+        /// Look again where the gap goes once the list view has laid its rows out again
+        /// (it scrolled, the model changed).
+        fn queue_drop_refresh(&self) {
+            let mut drop = self.dropping.borrow_mut();
+            let Some(drop) = drop.as_mut() else { return };
+            if drop.refresh.is_some() {
+                return;
+            }
+            let weak = self.obj().downgrade();
+            drop.refresh = Some(glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
+                if let Some(obj) = weak.upgrade() {
+                    let imp = obj.imp();
+                    if let Some(d) = imp.dropping.borrow_mut().as_mut() {
+                        d.refresh = None;
+                    }
+                    imp.update_drop();
+                }
+                glib::ControlFlow::Break
+            }));
+        }
+
+        /// The drop is over: the stand-ins leave the list (the gap closes unless the app
+        /// puts its items there in the same main loop turn), the rows are as before.
+        fn end_drop_gap(&self) {
+            if let Some(id) = self.dropping.borrow_mut().as_mut().and_then(|d| d.refresh.take()) {
+                id.remove();
+            }
+            // (Still a drop while they leave: their rows leave no picture.)
+            if let Some(model) = self.model.borrow().clone() {
+                model.set_gap(None);
+            }
+        }
+
+        fn forget_drop(&self) {
+            self.dropping.take();
+            let marked: Vec<glib::Object> = self.bound.borrow().values().filter(|b| b.stand_in.is_some()).map(|b| b.object.clone()).collect();
+            for object in marked {
+                self.mark_stand_in(&object, false);
+            }
+        }
+
+        /// `cancel_drop`.
+        pub(super) fn cancel_drop(&self) {
+            if self.dropping.borrow().is_none() {
+                return;
+            }
+            self.end_drop_gap();
+            self.forget_drop();
+        }
+
+        /// `finish_drop_many_with`: the stand-ins leave and `insert` puts the app's items
+        /// where they were; the first items it puts in fly from where the pointer let the
+        /// stand-ins go, into their rows.
+        pub(super) fn finish_drop(&self, insert: Box<dyn FnOnce(u32) + '_>) -> Vec<glib::Object> {
+            let Some(model) = self.model.borrow().clone() else { return Vec::new() };
+            let (stand_ins, lead, pointer, hotspot) = {
+                let drop = self.dropping.borrow();
+                let Some(d) = drop.as_ref() else { return Vec::new() };
+                (d.stand_ins.clone(), d.lead, d.pointer, d.hotspot)
+            };
+            // (Where the gap is now: changes of the model move it.)
+            let at = model.gap_at();
+            let departures = self.list.borrow().clone().map(|list| self.drop_departures(&list, &stand_ins, lead, pointer, hotspot)).unwrap_or_default();
+            let position = at.unwrap_or_else(|| model.n_inner());
+            self.end_drop_gap();
+            // (The app may put a stand-in itself in: an item like any from here on.)
+            self.forget_drop();
+            self.arriving.replace(departures);
+            self.arrived.take();
+            insert(position);
+            self.arriving.take();
+            self.arrived.take()
+        }
+
+        /// Where the stand-ins are let go: the lead's row box held at the hotspot under the
+        /// pointer, the others where their rows are from it; with a picture of each row.
+        fn drop_departures(&self, list: &gtk::Widget, stand_ins: &[glib::Object], lead: usize, pointer: (f64, f64), hotspot: (f64, f64)) -> Vec<Departure> {
+            let obj = self.obj();
+            let Some(p) = obj.compute_point(list, &graphene::Point::new(pointer.0 as f32, pointer.1 as f32)) else { return Vec::new() };
+            let rows: Vec<Option<(Rect, gtk::Widget)>> = stand_ins
+                .iter()
+                .map(|item| {
+                    let bound = self.bound.borrow();
+                    // (Only a row laid out and kept empty: not one the list view made in
+                    // this main loop turn.)
+                    let b = bound.values().find(|b| !b.header && b.item.as_ref() == Some(item) && b.stand_in.is_some_and(|s| s.1))?;
+                    let widget = b.widget()?;
+                    Some((self.current_base(b, &widget, list)?, widget))
+                })
+                .collect();
+            let fallback = self.bound.borrow().values().find_map(|b| b.base).map_or((0.0, 0.0), |r| (r.w, r.h));
+            let lead_row = rows.get(lead).cloned().flatten();
+            let lead_size = lead_row.as_ref().map_or(fallback, |(r, _)| (r.w, r.h));
+            let lead_box = Rect::new(p.x() as f64 - hotspot.0, p.y() as f64 - hotspot.1, lead_size.0, lead_size.1);
+            rows.into_iter()
+                .filter_map(|row| {
+                    let (rect, picture) = match (&row, &lead_row) {
+                        (Some((r, widget)), Some((l, _))) => (Rect::new(lead_box.x + r.x - l.x, lead_box.y + r.y - l.y, r.w, r.h), row_picture(list, widget)),
+                        (Some((r, widget)), None) => (Rect::new(lead_box.x, lead_box.y, r.w, r.h), row_picture(list, widget)),
+                        (None, _) => (lead_box, None),
+                    };
+                    Departure::from_bounds(list, rect, picture)
+                })
+                .collect()
         }
 
         pub(super) fn is_animating(&self) -> bool {
@@ -1980,7 +2436,7 @@ mod imp {
                     if let (Some(widget), Some(base)) = (b.widget(), b.base)
                         && widget.parent().as_ref() == Some(&list)
                     {
-                        widget.set_opacity(1.0);
+                        widget.set_opacity(if b.stand_in.is_some() { 0.0 } else { 1.0 });
                         if list.is_mapped() {
                             place(&widget, base, 0.0, 0.0);
                         }
@@ -2026,6 +2482,21 @@ pub(crate) fn to_texture(image: &gdk::Paintable, w: f64, h: f64, zoom: f64, widg
     let node = snapshot.to_node()?;
     let bounds = graphene::Rect::new(0.0, 0.0, (w as f32 * scale).ceil(), (h as f32 * scale).ceil());
     Some(renderer.render_texture(node, Some(&bounds)).upcast())
+}
+
+/// A picture of a row kept empty (the gap of a drop) as it would be drawn: drawn anew
+/// for it (a widget's own picture is its last drawing, none for a row drawn empty).
+fn row_picture(list: &gtk::Widget, widget: &gtk::Widget) -> Option<gdk::Paintable> {
+    let p = widget.compute_point(list, &graphene::Point::new(0.0, 0.0))?;
+    let opacity = widget.opacity();
+    widget.set_opacity(1.0);
+    let own = gtk::Snapshot::new();
+    own.translate(&graphene::Point::new(-p.x(), -p.y()));
+    list.snapshot_child(widget, &own);
+    widget.set_opacity(opacity);
+    let (w, h) = (widget.width() as f64, widget.height() as f64);
+    let image = own.to_paintable(Some(&graphene::Size::new(w as f32, h as f32)))?;
+    Some(to_texture(&image, w, h, 1.0, widget).unwrap_or(image))
 }
 
 /// Lay a row out where the list view put it (`base`), moved by an offset. The list view
@@ -2091,6 +2562,12 @@ glib::wrapper! {
     /// size, cut to the box growing from where it left; a row that isn't laid out (far
     /// down) or goes mid-flight (scrolled away, recycled) is flown to over the list's
     /// edge, drawn from a picture.
+    ///
+    /// A drag and drop over the list opens a gap where the item would land, and the drop
+    /// flies the item into it ([`begin_drop`](Self::begin_drop),
+    /// [`drop_motion`](Self::drop_motion), [`finish_drop_with`](Self::finish_drop_with),
+    /// [`cancel_drop`](Self::cancel_drop)), as an
+    /// [`AnimatedContainer`](crate::AnimatedContainer) makes room for one.
     pub struct ListAnimator(ObjectSubclass<imp::ListAnimator>)
         @extends gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
@@ -2247,11 +2724,135 @@ impl ListAnimator {
     /// ```
     pub fn arrive_with<F: FnOnce()>(&self, departure: Departure, insert: F) -> Option<glib::Object> {
         let imp = self.imp();
-        imp.arriving.replace(Some(departure));
+        imp.arriving.replace(vec![departure]);
         imp.arrived.take();
         insert();
         imp.arriving.take();
-        imp.arrived.take()
+        imp.arrived.take().into_iter().next()
+    }
+
+    /// Open a gap for an item dragged in from outside, while a drag and drop hovers over
+    /// the list (call it from a `GtkDropTarget`'s `enter`), as
+    /// [`AnimatedContainer::begin_drop`](crate::AnimatedContainer::begin_drop) does in a
+    /// container: the rows part where an item held at `hotspot` (where the pointer holds
+    /// the drag's picture, from its top left corner) under the pointer `(x, y)` (the
+    /// animator's coordinates) would land, gliding apart as for an insert, and the gap
+    /// follows [`drop_motion`](Self::drop_motion). End it with
+    /// [`finish_drop_with`](Self::finish_drop_with) (dropped: the app puts its item into
+    /// the gap) or [`cancel_drop`](Self::cancel_drop) (the drag left or was cancelled).
+    ///
+    /// A list view shows its model, so the gap is an item: `stand_in` is put into the
+    /// list's model (the [`ListAnimatorModel`] around the app's, never the app's own) for
+    /// as long as the drop hovers, and its row is kept empty: not drawn, not under the
+    /// pointer, left out for screen readers, not focusable, selectable or activatable.
+    /// The app's model, its positions and its selection don't count it. The item factory
+    /// binds it like any item, so it must be one the factory can show (the app's item
+    /// type; relm4's typed views wrap theirs in a `glib::BoxedAnyObject`), and it gives
+    /// the gap its size: the dragged item itself once it has left its list, or a new
+    /// item like it. Not an item that is in the list's model.
+    ///
+    /// Where the gap opens: where the pointer is (in a grid view, the near half of a
+    /// cell puts it before the cell); over a model that sorts (a `GtkSortListModel` with
+    /// a sorter or a section sorter, under the selection model and filter models), where
+    /// the sorter puts the item, which is where it lands (the gap doesn't follow the
+    /// pointer then); over a filter that refuses it, nowhere. In a list with sections it
+    /// joins the section it is in (with a section sorter, the one it belongs to, or one
+    /// of its own with its header). The list view scrolls itself while a drag hovers
+    /// near its edges, and the gap follows the rows under the pointer, as it does when
+    /// the model changes meanwhile. With reduced motion the rows go straight to their
+    /// places and crossfade there; with animations off they just move.
+    ///
+    /// False (no gap) without a list shown or a model, or for a stand-in that is in the
+    /// list's model.
+    ///
+    /// ```no_run
+    /// # use gtk::{gdk, gio, glib, prelude::*};
+    /// # fn f(animator: &gtk_smth::ListAnimator, store: &gio::ListStore, dragged: glib::Object) {
+    /// let drop = gtk::DropTarget::new(glib::Object::static_type(), gdk::DragAction::MOVE);
+    /// let (a, item) = (animator.clone(), dragged.clone());
+    /// // (The hotspot: where the drag icon is held, as the drag source set it.)
+    /// drop.connect_enter(move |_, x, y| {
+    ///     a.begin_drop(&item, x, y, (20.0, 12.0));
+    ///     gdk::DragAction::MOVE
+    /// });
+    /// let a = animator.clone();
+    /// drop.connect_motion(move |_, x, y| {
+    ///     a.drop_motion(x, y);
+    ///     gdk::DragAction::MOVE
+    /// });
+    /// let a = animator.clone();
+    /// drop.connect_leave(move |_| a.cancel_drop());
+    /// let (a, store) = (animator.clone(), store.clone());
+    /// drop.connect_drop(move |_, value, _, _| {
+    ///     let Ok(item) = value.get::<glib::Object>() else { return false };
+    ///     a.finish_drop_with(|position| store.insert(position, &item));
+    ///     true
+    /// });
+    /// animator.add_controller(drop);
+    /// # }
+    /// ```
+    pub fn begin_drop(&self, stand_in: &impl IsA<glib::Object>, x: f64, y: f64, hotspot: (f64, f64)) -> bool {
+        self.imp().begin_drop(&[stand_in.as_ref().clone()], 0, x, y, hotspot)
+    }
+
+    /// [`begin_drop`](Self::begin_drop) for several items dragged in together:
+    /// `stand_ins` take the gap side by side, in order, held at `hotspot` on
+    /// `stand_ins[lead]`. End it with [`finish_drop_many_with`](Self::finish_drop_many_with)
+    /// or [`cancel_drop`](Self::cancel_drop).
+    pub fn begin_drop_many(&self, stand_ins: &[glib::Object], lead: usize, x: f64, y: f64, hotspot: (f64, f64)) -> bool {
+        self.imp().begin_drop(stand_ins, lead, x, y, hotspot)
+    }
+
+    /// The drag from outside moved to `(x, y)` (the animator's coordinates): the gap
+    /// follows.
+    pub fn drop_motion(&self, x: f64, y: f64) {
+        self.imp().drop_motion(x, y);
+    }
+
+    /// Where a drop would land now: the position in the list's own model (the one the
+    /// animator wraps, without the stand-ins), or `None` without a drop or while a filter
+    /// keeps the item out of the list.
+    pub fn drop_position(&self) -> Option<u32> {
+        let imp = self.imp();
+        imp.dropping.borrow().as_ref()?;
+        imp.model.borrow().as_ref()?.gap_at()
+    }
+
+    /// The stand-ins holding the gap of the drop hovering over the list, in order (empty
+    /// without one).
+    pub fn drop_stand_ins(&self) -> Vec<glib::Object> {
+        self.imp().dropping.borrow().as_ref().map(|d| d.stand_ins.clone()).unwrap_or_default()
+    }
+
+    /// The drag from outside was dropped here: the stand-in leaves and `insert` puts the
+    /// app's item where it was, at the position it gets (in the list's own model: the
+    /// one the animator wraps, a selection model's positions; over a filter or sort model
+    /// the app finds the place in its store, and a sorted model puts the item where the
+    /// gap was anyway). The first item put into the list while `insert` runs flies from
+    /// where the pointer let the drag go (the stand-in's row box held at the hotspot)
+    /// into its row, which takes the gap's place: the rows around stay where they are.
+    /// It is drawn as its own row on the way, once in every frame, through the
+    /// [`TransitionLayer`] above the animator if there is one (see
+    /// [`arrive_with`](Self::arrive_with)); with reduced motion it fades in at its place
+    /// while a picture of it fades out where it was let go. If nothing is put in, the gap
+    /// closes as in [`cancel_drop`](Self::cancel_drop). Returns the item that took the
+    /// gap. Without a drop going on, `insert` isn't called.
+    pub fn finish_drop_with<F: FnOnce(u32)>(&self, insert: F) -> Option<glib::Object> {
+        self.imp().finish_drop(Box::new(insert)).into_iter().next()
+    }
+
+    /// [`finish_drop_with`](Self::finish_drop_with) for a drop of several items
+    /// ([`begin_drop_many`](Self::begin_drop_many)): `insert` puts them all in at the
+    /// position (a `GListStore` splice, say), and they fly into their rows in order,
+    /// each from where its stand-in was held in the drag. Returns them, in order.
+    pub fn finish_drop_many_with<F: FnOnce(u32)>(&self, insert: F) -> Vec<glib::Object> {
+        self.imp().finish_drop(Box::new(insert))
+    }
+
+    /// The drag from outside left (or was cancelled): the gap closes, the rows glide back
+    /// and the stand-ins leave the list's model.
+    pub fn cancel_drop(&self) {
+        self.imp().cancel_drop();
     }
 
     #[doc(hidden)]

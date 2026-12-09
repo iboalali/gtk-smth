@@ -2,8 +2,10 @@
 //! model, and relm4's own operations (insert, remove, filters, which swap the selection
 //! model's model) animate; a row moved from one `TypedListView` to another (and into a
 //! `TypedGridView`) flies there (relm4 wraps the value anew, so the departure is handed
-//! over with `departure` and `arrive_with`). Own `main` (`harness = false`); skipped
-//! without a display; fails on any GTK warning or critical.
+//! over with `departure` and `arrive_with`), and a drop opens a gap in one (`begin_drop`
+//! with a stand-in relm4's factory can bind) that the dropped value flies into. Own
+//! `main` (`harness = false`); skipped without a display; fails on any GTK warning or
+//! critical.
 
 use std::time::{Duration, Instant};
 
@@ -171,6 +173,88 @@ fn moves_between_typed_views() {
     window.destroy();
 }
 
+/// A drop over a `TypedListView` (and a `TypedGridView`): the gap's stand-in is a
+/// `glib::BoxedAnyObject` like relm4's own items, so relm4's factory binds it; the typed
+/// view's store never holds it; the value relm4 wraps anew on the drop flies into the gap;
+/// a filter of the typed view that refuses the value opens no gap.
+fn drop_into_typed_views() {
+    let mut typed: TypedListView<Row, gtk::SingleSelection> = TypedListView::new();
+    typed.extend_from_iter((0..50).map(Row));
+    let mut grid: TypedGridView<Row, gtk::NoSelection> = TypedGridView::new();
+    grid.extend_from_iter((200..260).map(Row));
+    let (a, c) = (animated(&typed.view), animated(&grid.view));
+    let row = gtk::Box::builder().spacing(40).homogeneous(true).build();
+    row.append(&a);
+    row.append(&c);
+    let layer = TransitionLayer::new();
+    layer.set_child(Some(&row));
+    let window = gtk::Window::builder().child(&layer).default_width(700).default_height(400).build();
+    window.present();
+    wait_for("rows", || typed.view.first_child().is_some() && grid.view.first_child().is_some() && typed.view.height() > 0);
+    next_frame(&window);
+    wait_for("idle", || !a.is_animating() && !c.is_animating());
+
+    // Over the upper half of the fourth row.
+    let fourth = a.animator_model().unwrap().item(3).unwrap();
+    let (_, base) = a.row_rects(&fourth).unwrap();
+    let held = |x: f64, y: f64| {
+        let p = typed.view.compute_point(&a, &gtk::graphene::Point::new(x as f32, y as f32)).unwrap();
+        (p.x() as f64, p.y() as f64)
+    };
+    let (x, y) = held(base.x + 20.0, base.y + 4.0);
+    let stand_in = glib::BoxedAnyObject::new(Row(999));
+    assert!(a.begin_drop(&stand_in, x, y, (20.0, base.h * 0.75)));
+    assert_eq!(a.drop_position(), Some(3));
+    assert_eq!(typed.len(), 50, "relm4's store doesn't hold the stand-in");
+    wait_for("opened", || {
+        next_frame(&window);
+        !a.is_animating()
+    });
+    let gap = a.row_widget(&stand_in).expect("the gap's row");
+    assert_eq!(gap.opacity(), 0.0, "the gap is drawn empty");
+    let gap_box = a.row_rects(&stand_in).unwrap().1;
+    let took = a.finish_drop_with(|position| typed.insert(position, Row(999))).expect("relm4's new item takes the gap");
+    assert_eq!(typed.len(), 51);
+    assert_eq!(typed.get(3).map(|r| r.borrow().0), Some(999));
+    next_frame(&window);
+    assert!(a.arrival_rect(&took).is_some_and(|(_, to_row)| to_row), "it flies into its row");
+    assert_eq!(layer.n_flights(), 1);
+    wait_for("landed", || a.n_arrivals() == 0 && !a.is_animating());
+    let landed = a.row_rects(&took).unwrap().1;
+    assert!((landed.y - gap_box.y).abs() < 1.0, "in the gap: {landed:?} vs {gap_box:?}");
+
+    // A filter that refuses the value: nowhere to open a gap.
+    typed.add_filter(|r: &Row| r.0 < 500);
+    typed.set_filter_status(0, true);
+    wait_for("filtered", || {
+        next_frame(&window);
+        !a.is_animating()
+    });
+    let refused = glib::BoxedAnyObject::new(Row(777));
+    assert!(a.begin_drop(&refused, x, y, (20.0, 10.0)));
+    assert_eq!(a.drop_position(), None, "the filter keeps it out");
+    a.cancel_drop();
+
+    // A grid view: the cell's near half.
+    let cell = c.animator_model().unwrap().item(1).unwrap();
+    let (_, b) = c.row_rects(&cell).unwrap();
+    let p = grid.view.compute_point(&c, &gtk::graphene::Point::new((b.x + 4.0) as f32, (b.y + b.h / 2.0) as f32)).unwrap();
+    let stand_in = glib::BoxedAnyObject::new(Row(998));
+    assert!(c.begin_drop(&stand_in, p.x() as f64, p.y() as f64, (b.w / 2.0, b.h / 2.0)));
+    assert_eq!(c.drop_position(), Some(1));
+    wait_for("opened", || {
+        next_frame(&window);
+        !c.is_animating()
+    });
+    c.cancel_drop();
+    wait_for("closed", || {
+        next_frame(&window);
+        !c.is_animating()
+    });
+    assert_eq!(grid.len(), 60);
+    window.destroy();
+}
+
 fn main() {
     if gtk::init().is_err() {
         println!("no display: skipping the relm4 list test");
@@ -192,5 +276,9 @@ fn main() {
         let complaints = LOGGED.lock().unwrap().clone();
         assert!(complaints.is_empty(), "complaints: {complaints:?}");
         println!("test moves_between_typed_views ... ok");
+        drop_into_typed_views();
+        let complaints = LOGGED.lock().unwrap().clone();
+        assert!(complaints.is_empty(), "complaints: {complaints:?}");
+        println!("test drop_into_typed_views ... ok");
     }
 }

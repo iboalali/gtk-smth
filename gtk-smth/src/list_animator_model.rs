@@ -9,6 +9,12 @@
 //! the animator notes where every row is drawn and takes pictures of them, then the change
 //! goes on to the list view. It also keeps the items it has handed out, so it can say which
 //! items a change removed (they are gone from the wrapped model by then).
+//!
+//! While a drag and drop hovers over the list ([`ListAnimator::begin_drop`](crate::ListAnimator::begin_drop))
+//! it also holds a run of stand-in items that aren't in the wrapped model: the list view
+//! makes rows for them (the gap the drop opens) and the animator keeps those rows empty.
+//! Positions are mapped around them: the selection, sections and the wrapped model's
+//! changes all go by the wrapped model's positions, the list view sees the stand-ins too.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -25,6 +31,56 @@ pub(crate) struct Change<'a> {
 }
 
 type ChangeHook = Rc<dyn Fn(&Change<'_>)>;
+
+/// Which section the stand-ins of a drop belong to (with a sectioned model).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Join {
+    /// The section of the item before them.
+    Prev,
+    /// The section of the item after them.
+    Next,
+    /// A section of their own.
+    Own,
+}
+
+/// The stand-ins of a drop: in the list before the wrapped model's item `at`.
+pub(crate) struct Gap {
+    pub(crate) at: u32,
+    pub(crate) items: Vec<glib::Object>,
+    pub(crate) join: Join,
+}
+
+impl Gap {
+    fn k(&self) -> u32 {
+        self.items.len() as u32
+    }
+
+    /// The list's position of the wrapped model's `i`.
+    fn outer(&self, i: u32) -> u32 {
+        if i < self.at { i } else { i + self.k() }
+    }
+
+    /// The wrapped model's position of the list's `o`; `None` for a stand-in.
+    fn inner(&self, o: u32) -> Option<u32> {
+        if o < self.at {
+            Some(o)
+        } else if o < self.at + self.k() {
+            None
+        } else {
+            Some(o - self.k())
+        }
+    }
+
+    /// The list's position for the start of a section of the wrapped model at `s`.
+    fn section_start(&self, s: u32) -> u32 {
+        if s < self.at || (s == self.at && self.join == Join::Next) { s } else { s + self.k() }
+    }
+
+    /// The list's position for the end of a section of the wrapped model at `e`.
+    fn section_end(&self, e: u32) -> u32 {
+        if e < self.at || (e == self.at && self.join != Join::Prev) { e } else { e + self.k() }
+    }
+}
 
 mod imp {
     use std::cell::Cell;
@@ -44,6 +100,8 @@ mod imp {
         pub(super) hook: RefCell<Option<ChangeHook>>,
         /// Inside the hook (a change made from it is passed on without asking it again).
         pub(super) in_hook: Cell<bool>,
+        /// The stand-ins of a drop, if one hovers over the list.
+        pub(super) gap: RefCell<Option<Gap>>,
     }
 
     #[glib::object_subclass]
@@ -76,13 +134,18 @@ mod imp {
 
     impl SelectionModelImpl for ListAnimatorModel {
         fn selection_in_range(&self, position: u32, n_items: u32) -> gtk::Bitset {
-            match self.selection() {
-                Some(s) => s.selection_in_range(position, n_items),
-                None => gtk::Bitset::new_empty(),
-            }
+            let Some(s) = self.selection() else { return gtk::Bitset::new_empty() };
+            let gap = self.gap.borrow();
+            let Some(gap) = gap.as_ref() else { return s.selection_in_range(position, n_items) };
+            // The wrapped model's positions in the range, moved past the stand-ins.
+            let (lo, hi) = self.inner_range(gap, position, n_items);
+            let set = s.selection_in_range(lo, hi - lo);
+            set.splice(gap.at, 0, gap.k());
+            set
         }
 
         fn is_selected(&self, position: u32) -> bool {
+            let Some(position) = self.to_inner(position) else { return false };
             self.selection().is_some_and(|s| s.is_selected(position))
         }
 
@@ -91,15 +154,27 @@ mod imp {
         }
 
         fn select_item(&self, position: u32, unselect_rest: bool) -> bool {
+            let Some(position) = self.to_inner(position) else { return false };
             self.selection().is_some_and(|s| s.select_item(position, unselect_rest))
         }
 
         fn select_range(&self, position: u32, n_items: u32, unselect_rest: bool) -> bool {
-            self.selection().is_some_and(|s| s.select_range(position, n_items, unselect_rest))
+            let (lo, n) = self.inner_span(position, n_items);
+            self.selection().is_some_and(|s| s.select_range(lo, n, unselect_rest))
         }
 
         fn set_selection(&self, selected: &gtk::Bitset, mask: &gtk::Bitset) -> bool {
-            self.selection().is_some_and(|s| s.set_selection(selected, mask))
+            let Some(s) = self.selection() else { return false };
+            match self.gap.borrow().as_ref() {
+                Some(gap) => {
+                    // The stand-ins' bits out, the rest moved back.
+                    let (selected, mask) = (selected.copy(), mask.copy());
+                    selected.splice(gap.at, gap.k(), 0);
+                    mask.splice(gap.at, gap.k(), 0);
+                    s.set_selection(&selected, &mask)
+                }
+                None => s.set_selection(selected, mask),
+            }
         }
 
         fn unselect_all(&self) -> bool {
@@ -107,28 +182,113 @@ mod imp {
         }
 
         fn unselect_item(&self, position: u32) -> bool {
+            let Some(position) = self.to_inner(position) else { return false };
             self.selection().is_some_and(|s| s.unselect_item(position))
         }
 
         fn unselect_range(&self, position: u32, n_items: u32) -> bool {
-            self.selection().is_some_and(|s| s.unselect_range(position, n_items))
+            let (lo, n) = self.inner_span(position, n_items);
+            self.selection().is_some_and(|s| s.unselect_range(lo, n))
         }
     }
 
     impl SectionModelImpl for ListAnimatorModel {
         fn section(&self, position: u32) -> (u32, u32) {
-            if let Some(sections) = self.model.borrow().as_ref().and_then(|m| m.dynamic_cast_ref::<gtk::SectionModel>()) {
-                return sections.section(position);
-            }
-            // Like gtk_list_model_get_section() for a model without sections.
             let n = self.n_items();
-            if position >= n { (n, u32::MAX) } else { (0, n) }
+            if position >= n {
+                return (n, u32::MAX);
+            }
+            let model = self.model.borrow();
+            let Some(sections) = model.as_ref().and_then(|m| m.dynamic_cast_ref::<gtk::SectionModel>()) else {
+                // Like gtk_list_model_get_section() for a model without sections.
+                return (0, n);
+            };
+            let gap = self.gap.borrow();
+            let Some(gap) = gap.as_ref() else { return sections.section(position) };
+            let inner = match gap.inner(position) {
+                Some(i) => i,
+                None => match gap.join {
+                    Join::Own => return (gap.at, gap.at + gap.k()),
+                    Join::Prev if gap.at > 0 => gap.at - 1,
+                    _ => gap.at,
+                },
+            };
+            let inner_n = n - gap.k();
+            if inner >= inner_n {
+                // (No item after the stand-ins: theirs is the last section.)
+                return (gap.at, n);
+            }
+            let (s, e) = sections.section(inner);
+            (gap.section_start(s), gap.section_end(e).min(n))
         }
     }
 
     impl ListAnimatorModel {
         fn selection(&self) -> Option<gtk::SelectionModel> {
             self.model.borrow().as_ref().and_then(|m| m.clone().downcast::<gtk::SelectionModel>().ok())
+        }
+
+        /// The wrapped model's position of the list's `position`; `None` for a stand-in.
+        pub(super) fn to_inner(&self, position: u32) -> Option<u32> {
+            match self.gap.borrow().as_ref() {
+                Some(gap) => gap.inner(position),
+                None => Some(position),
+            }
+        }
+
+        /// The wrapped model's positions `[lo, hi)` among the list's `n` from `position`.
+        fn inner_range(&self, gap: &Gap, position: u32, n: u32) -> (u32, u32) {
+            let inner = |o: u32| if o < gap.at { o } else { o.saturating_sub(gap.k()).max(gap.at) };
+            let lo = inner(position);
+            (lo, inner(position.saturating_add(n)).max(lo))
+        }
+
+        /// [`inner_range`](Self::inner_range) as a start and a count.
+        fn inner_span(&self, position: u32, n: u32) -> (u32, u32) {
+            match self.gap.borrow().as_ref() {
+                Some(gap) => {
+                    let (lo, hi) = self.inner_range(gap, position, n);
+                    (lo, hi - lo)
+                }
+                None => (position, n),
+            }
+        }
+
+        /// The list's range for the wrapped model's `n` items from `position`.
+        pub(super) fn outer_range(&self, position: u32, n: u32) -> (u32, u32) {
+            match self.gap.borrow().as_ref() {
+                Some(gap) if n > 0 => {
+                    let lo = gap.outer(position);
+                    (lo, gap.outer(position + n - 1) + 1 - lo)
+                }
+                _ => (position, n),
+            }
+        }
+
+        /// A change of the wrapped model, passed on around the stand-ins.
+        fn apply_inner(&self, position: u32, removed: u32, added: Vec<glib::Object>) {
+            let gap = self.gap.borrow().as_ref().map(|g| (g.at, g.k()));
+            let Some((at, k)) = gap else { return self.apply(position, removed, added) };
+            let n_added = added.len() as u32;
+            if position >= at {
+                // After them (an insert right at them too).
+                self.apply(position + k, removed, added);
+            } else if position + removed <= at {
+                // Before them: they move along.
+                if let Some(g) = self.gap.borrow_mut().as_mut() {
+                    g.at = at - removed + n_added;
+                }
+                self.apply(position, removed, added);
+            } else {
+                // Around them: they stay, after what comes in.
+                let stand_ins = self.gap.borrow().as_ref().map(|g| g.items.clone()).unwrap_or_default();
+                if let Some(g) = self.gap.borrow_mut().as_mut() {
+                    g.at = position + n_added;
+                }
+                let mut added = added;
+                added.extend(stand_ins);
+                self.apply(position, removed + k, added);
+            }
         }
 
         fn disconnect_model(&self) {
@@ -149,6 +309,8 @@ mod imp {
                 return;
             }
             self.disconnect_model();
+            // (A drop over the list ends with the model: the animator cancels it first.)
+            self.gap.take();
             self.model.replace(model.clone());
             let added: Vec<glib::Object> = model.as_ref().map(|m| m.iter::<glib::Object>().filter_map(Result::ok).collect()).unwrap_or_default();
             let removed = self.items.borrow().len() as u32;
@@ -159,13 +321,14 @@ mod imp {
                 let mut ids = vec![model.connect_items_changed(move |model, position, removed, added| {
                     if let Some(obj) = weak.upgrade() {
                         let added = (position..position + added).filter_map(|i| model.item(i)).collect();
-                        obj.imp().apply(position, removed, added);
+                        obj.imp().apply_inner(position, removed, added);
                     }
                 })];
                 if let Some(selection) = model.dynamic_cast_ref::<gtk::SelectionModel>() {
                     let weak = obj.downgrade();
                     ids.push(selection.connect_selection_changed(move |_, position, n| {
                         if let Some(obj) = weak.upgrade() {
+                            let (position, n) = obj.imp().outer_range(position, n);
                             obj.selection_changed(position, n);
                         }
                     }));
@@ -174,6 +337,7 @@ mod imp {
                     let weak = obj.downgrade();
                     ids.push(sections.connect_sections_changed(move |_, position, n| {
                         if let Some(obj) = weak.upgrade() {
+                            let (position, n) = obj.imp().outer_range(position, n);
                             obj.sections_changed(position, n);
                         }
                     }));
@@ -184,7 +348,7 @@ mod imp {
         }
 
         /// Tell the animator, then take the change over and pass it on.
-        fn apply(&self, position: u32, removed: u32, added: Vec<glib::Object>) {
+        pub(super) fn apply(&self, position: u32, removed: u32, added: Vec<glib::Object>) {
             if removed == 0 && added.is_empty() {
                 return;
             }
@@ -222,6 +386,12 @@ glib::wrapper! {
     /// forwards; one section for everything otherwise, as GTK's selection models do). It
     /// hears of every change before the list view, so the animator can note where each row
     /// was drawn. The original model is [`model`](Self::model).
+    ///
+    /// While a drag and drop hovers over the list
+    /// ([`ListAnimator::begin_drop`](crate::ListAnimator::begin_drop)) it also holds the
+    /// drop's stand-in items, which aren't in the wrapped model: the list view makes the
+    /// gap's rows for them. Its positions then count them; the selection, the sections
+    /// and the wrapped model's changes are passed on around them.
     pub struct ListAnimatorModel(ObjectSubclass<imp::ListAnimatorModel>)
         @implements gio::ListModel, gtk::SelectionModel, gtk::SectionModel;
 }
@@ -234,6 +404,67 @@ impl ListAnimatorModel {
 
     pub(crate) fn set_hook(&self, hook: Option<ChangeHook>) {
         self.imp().hook.replace(hook);
+    }
+
+    /// The wrapped model's item count (the list's, without the stand-ins of a drop).
+    pub(crate) fn n_inner(&self) -> u32 {
+        let imp = self.imp();
+        imp.items.borrow().len() as u32 - imp.gap.borrow().as_ref().map_or(0, Gap::k)
+    }
+
+    /// The stand-ins' place: before the wrapped model's item `at`.
+    pub(crate) fn gap_at(&self) -> Option<u32> {
+        self.imp().gap.borrow().as_ref().map(|g| g.at)
+    }
+
+    /// The wrapped model's position of the list's `position`; `None` for a stand-in.
+    pub(crate) fn inner_position(&self, position: u32) -> Option<u32> {
+        self.imp().to_inner(position)
+    }
+
+    /// The wrapped model's items as the list shows them (without the stand-ins).
+    pub(crate) fn inner_items(&self) -> Vec<glib::Object> {
+        let imp = self.imp();
+        let items = imp.items.borrow();
+        match imp.gap.borrow().as_ref() {
+            Some(g) => items[..g.at as usize].iter().chain(&items[(g.at + g.k()) as usize..]).cloned().collect(),
+            None => items.clone(),
+        }
+    }
+
+    /// Put the stand-ins `items` into the list before the wrapped model's item `at`, or
+    /// move them there (a change taking them out and one putting them in), or (`None`)
+    /// take them out. A new `join` changes their section.
+    pub(crate) fn set_gap(&self, gap: Option<(u32, Vec<glib::Object>, Join)>) {
+        let imp = self.imp();
+        let old = imp.gap.borrow().as_ref().map(|g| (g.at, g.items.clone(), g.join));
+        match (&old, &gap) {
+            (Some((a, items, j)), Some((b, new_items, nj))) if a == b && items == new_items => {
+                if j != nj {
+                    if let Some(g) = imp.gap.borrow_mut().as_mut() {
+                        g.join = *nj;
+                    }
+                    // Their section and the ones on either side.
+                    let lo = a.saturating_sub(1);
+                    let hi = (a + items.len() as u32 + 1).min(self.n_items());
+                    self.sections_changed(lo, hi - lo);
+                }
+                return;
+            }
+            _ => {}
+        }
+        if let Some((at, items, _)) = old {
+            imp.gap.take();
+            imp.apply(at, items.len() as u32, Vec::new());
+        }
+        if let Some((at, items, join)) = gap {
+            let at = at.min(self.n_inner());
+            if items.is_empty() {
+                return;
+            }
+            imp.gap.replace(Some(Gap { at, items: items.clone(), join }));
+            imp.apply(at, 0, items);
+        }
     }
 }
 

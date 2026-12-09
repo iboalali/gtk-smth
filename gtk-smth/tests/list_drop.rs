@@ -1,0 +1,707 @@
+//! A drag and drop over a stock `GtkListView` / `GtkGridView` run by a `ListAnimator`
+//! (`begin_drop`, `drop_motion`, `finish_drop_with`, `cancel_drop`): the rows part where
+//! the item would land, the gap follows the pointer, the list's scrolling and the model's
+//! changes, and closes when the drag leaves; on the drop the item flies from where it was
+//! let go into the gap, which becomes its row. Checked in every frame: the rows glide
+//! without a jump, the gap's row is never drawn, nothing is left behind as a picture, the
+//! flight is drawn once and lands in the gap's box while the rows around stay put. Also a
+//! grid view (the near half of a cell), a sorted model (the gap where the sorter puts the
+//! item), a filter that refuses it, sections (the section it joins, its own header), the
+//! selection and positions of the app's model (the stand-in isn't in them), several items
+//! at once, a stand-in that is in the model (refused), reduced motion and animations off.
+//! Needs a display (skipped without one) and fails on any GTK warning or critical. Own
+//! `main` (`harness = false`).
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use gtk::{gio, glib, graphene, prelude::*};
+use gtk_smth::{ListAnimator, Rect, TransitionLayer};
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(start.elapsed() < Duration::from_secs(8), "timed out waiting for {what}");
+    }
+}
+
+/// Run until `n` more frames have been drawn.
+fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    wait_for("frames", || {
+        widget.as_ref().queue_draw();
+        clock.frame_counter() >= start + n
+    });
+}
+
+fn strings(n: usize, prefix: &str) -> gio::ListStore {
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for i in 0..n {
+        store.append(&gtk::StringObject::new(&format!("{prefix}{i:03}")));
+    }
+    store
+}
+
+fn text(item: &glib::Object) -> String {
+    item.downcast_ref::<gtk::StringObject>().unwrap().string().to_string()
+}
+
+fn string(s: &str) -> glib::Object {
+    gtk::StringObject::new(s).upcast()
+}
+
+thread_local! {
+    /// The list items bound last to each item (to read their settings).
+    static LIST_ITEMS: std::cell::RefCell<Vec<(glib::WeakRef<glib::Object>, glib::WeakRef<gtk::ListItem>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn list_item_of(item: &glib::Object) -> Option<gtk::ListItem> {
+    LIST_ITEMS.with_borrow(|v| v.iter().rev().filter_map(|(i, l)| Some((i.upgrade()?, l.upgrade()?))).find(|(i, l)| i == item && l.item().as_ref() == Some(item)).map(|(_, l)| l))
+}
+
+/// A label per row, 40 px tall.
+fn factory() -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        item.set_child(Some(&gtk::Label::builder().height_request(40).width_request(80).build()));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let label = item.child().and_downcast::<gtk::Label>().unwrap();
+        // (A stand-in is an item like any: the factory shows it.)
+        label.set_label(&text(&item.item().unwrap()));
+        LIST_ITEMS.with_borrow_mut(|v| {
+            v.retain(|(i, l)| i.upgrade().is_some() && l.upgrade().is_some());
+            v.push((item.item().unwrap().downgrade(), item.downgrade()));
+        });
+    });
+    factory
+}
+
+struct Scene {
+    window: gtk::Window,
+    layer: TransitionLayer,
+    animator: ListAnimator,
+    list: gtk::Widget,
+    store: gio::ListStore,
+}
+
+fn scene_with(list: gtk::Widget, store: gio::ListStore) -> Scene {
+    let scrolled = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).build();
+    let animator = ListAnimator::new();
+    animator.set_child(Some(&scrolled));
+    animator.set_list(Some(&list));
+    let layer = TransitionLayer::new();
+    layer.set_child(Some(&animator));
+    let window = gtk::Window::builder().child(&layer).default_width(360).default_height(480).build();
+    window.present();
+    wait_for("shown", || list.first_child().is_some() && list.height() > 0);
+    frames(&window, 3);
+    wait_for("idle", || !animator.is_animating());
+    Scene { window, layer, animator, list, store }
+}
+
+fn list_scene() -> Scene {
+    let store = strings(200, "row ");
+    let list = gtk::ListView::new(Some(gtk::SingleSelection::new(Some(store.clone()))), Some(factory()));
+    scene_with(list.upcast(), store)
+}
+
+/// The point at `(fx, fy)` of the box the list view gave `item`'s row, in the
+/// animator's coordinates.
+fn over(s: &Scene, item: &glib::Object, fx: f64, fy: f64) -> (f64, f64) {
+    let (_, base) = s.animator.row_rects(item).expect("its row is laid out");
+    let p = s.list.compute_point(&s.animator, &graphene::Point::new((base.x + base.w * fx) as f32, (base.y + base.h * fy) as f32)).unwrap();
+    (p.x() as f64, p.y() as f64)
+}
+
+/// Where the pointer is (the animator's coordinates) when the box it holds at `hotspot`,
+/// as large as `item`'s row, has its centre at `(fx, fy)` of that row.
+fn held_over(s: &Scene, item: &glib::Object, fx: f64, fy: f64, hotspot: (f64, f64)) -> (f64, f64) {
+    let (_, base) = s.animator.row_rects(item).expect("its row is laid out");
+    let (x, y) = over(s, item, fx, fy);
+    (x - base.w / 2.0 + hotspot.0, y - base.h / 2.0 + hotspot.1)
+}
+
+/// A box in the list's coordinates, in the window.
+fn in_window(s: &Scene, r: Rect) -> Rect {
+    let p = s.list.compute_point(&s.window, &graphene::Point::new(r.x as f32, r.y as f32)).unwrap();
+    Rect::new(p.x() as f64, p.y() as f64, r.w, r.h)
+}
+
+fn drawn(s: &Scene, item: &glib::Object) -> Rect {
+    s.animator.row_rects(item).expect("a row").0
+}
+
+fn base(s: &Scene, item: &glib::Object) -> Rect {
+    s.animator.row_rects(item).expect("a row").1
+}
+
+fn near(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0 && (a.w - b.w).abs() < 1.0 && (a.h - b.h).abs() < 1.0
+}
+
+/// The list's model (the animator's, with the stand-ins).
+fn shown(s: &Scene) -> gtk::SelectionModel {
+    s.list.property::<gtk::SelectionModel>("model")
+}
+
+/// Whether the list view draws `item`'s row at its place (not put aside for a flight).
+fn row_in_place(s: &Scene, item: &glib::Object) -> bool {
+    s.animator.row_widget(item).and_then(|w| w.compute_point(&s.list, &graphene::Point::new(0.0, 0.0))).is_some_and(|p| p.x() > -1000.0)
+}
+
+/// The stand-in's row: kept empty and out of the way.
+fn assert_empty_row(s: &Scene, stand_in: &glib::Object, what: &str) {
+    let row = s.animator.row_widget(stand_in).unwrap_or_else(|| panic!("{what}: the gap has a row"));
+    assert_eq!(row.opacity(), 0.0, "{what}: the gap's row isn't drawn");
+    assert!(!row.can_target(), "{what}: the gap's row isn't under the pointer");
+    let item = list_item_of(stand_in).unwrap_or_else(|| panic!("{what}: the gap's list item"));
+    assert!(!item.is_focusable() && !item.is_selectable() && !item.is_activatable(), "{what}: the gap can't be focused, selected or activated");
+}
+
+/// Follow rows `moving` frame by frame until nothing moves: each glides one way from
+/// where it was drawn and ends at its new place, without a jump: no step (per sixtieth
+/// of a second of the animation's time, so a late frame isn't one) takes a large share
+/// of the way, the first one included. The stand-in's row stays empty meanwhile.
+fn follow_glide(s: &Scene, moving: &[glib::Object], stand_in: Option<&glib::Object>, what: &str) {
+    let start: Vec<Rect> = moving.iter().map(|i| drawn(s, i)).collect();
+    let mut path: Vec<Vec<(f64, Rect)>> = start.iter().map(|r| vec![(s.animator.animation_time(), *r)]).collect();
+    let mut n = 0;
+    loop {
+        frames(&s.window, 1);
+        n += 1;
+        assert!(n < 300, "{what}: settles");
+        // (A row pushed out of view slides out as a picture, as for any insert; the
+        // gap leaves none: see `drop_and_follow` and the cancels.)
+        assert!(s.animator.n_ghosts() <= 2, "{what}, frame {n}: at most the rows pushed out of view as pictures");
+        if let Some(stand_in) = stand_in {
+            assert_empty_row(s, stand_in, what);
+        }
+        let t = s.animator.animation_time();
+        for (k, item) in moving.iter().enumerate() {
+            path[k].push((t, drawn(s, item)));
+        }
+        if !s.animator.is_animating() {
+            break;
+        }
+    }
+    for (k, item) in moving.iter().enumerate() {
+        let end = base(s, item);
+        let last = path[k].last().unwrap().1;
+        assert!(near(last, end), "{what}: {} ends at its place: {last:?} vs {end:?}", text(item));
+        let total = (end.x - start[k].x).hypot(end.y - start[k].y);
+        assert!(total > 1.0, "{what}: {} moves (from where it was drawn before the change)", text(item));
+        let mut signs = Vec::new();
+        for w in path[k].windows(2) {
+            let ((t0, a), (t1, b)) = (w[0], w[1]);
+            let intervals = ((t1 - t0) * 60.0).round().max(1.0);
+            let step = (b.x - a.x).hypot(b.y - a.y) / intervals;
+            assert!(step <= total * 0.5 + 1.0, "{what}: {} jumps by {step:.1} of {total:.1}: {:?}", text(item), path[k].iter().map(|p| p.1.y).collect::<Vec<_>>());
+            let along = (b.x - a.x) * (end.x - start[k].x) + (b.y - a.y) * (end.y - start[k].y);
+            if along.abs() > 0.05 {
+                signs.push(along > 0.0);
+            }
+        }
+        assert!(signs.windows(2).filter(|w| w[0] != w[1]).count() <= 2, "{what}: {} glides one way (a spring may overshoot once): {:?}", text(item), path[k].iter().map(|p| p.1.y).collect::<Vec<_>>());
+    }
+}
+
+fn gap_opens_follows_and_closes() {
+    let s = list_scene();
+    let stand_in = string("dragged");
+    let (row3, row4, row6) = (s.store.item(3).unwrap(), s.store.item(4).unwrap(), s.store.item(6).unwrap());
+    let (y3, h) = (base(&s, &row3).y, base(&s, &row3).h);
+    // The upper half of row 3 (the box held 20 px below its top edge): before row 3.
+    let (x, y) = over(&s, &row3, 0.5, 0.3);
+    assert!(s.animator.begin_drop(&stand_in, x, y, (20.0, 20.0)));
+    assert_eq!(s.animator.drop_position(), Some(3));
+    assert_eq!(s.animator.drop_stand_ins(), vec![stand_in.clone()]);
+    assert_eq!(shown(&s).n_items(), 201, "the list shows the gap");
+    assert_eq!(s.store.n_items(), 200, "the app's model doesn't");
+    assert_eq!(shown(&s).item(3).as_ref(), Some(&stand_in));
+    follow_glide(&s, &[row3.clone(), row4.clone()], Some(&stand_in), "the gap opens");
+    assert!((base(&s, &row3).y - (y3 + h)).abs() < 1.0, "row 3 makes room for a row");
+    let gap = base(&s, &stand_in);
+    assert!((gap.y - y3).abs() < 1.0 && (gap.h - h).abs() < 1.0, "the gap is where row 3 was: {gap:?}");
+
+    // The selection goes by the app's positions: the gap is never selected.
+    let selection = s.list.property::<gtk::SelectionModel>("model");
+    let inner = selection.downcast_ref::<gtk_smth::ListAnimatorModel>().unwrap().model().and_downcast::<gtk::SingleSelection>().unwrap();
+    inner.set_selected(5);
+    assert!(selection.is_selected(6) && !selection.is_selected(5) && !selection.is_selected(3));
+    assert!(!selection.select_item(3, true), "the gap can't be selected");
+    assert_eq!(inner.selected(), 5);
+    assert!(selection.select_item(7, true));
+    assert_eq!(inner.selected(), 6, "a row after the gap is the app's position before it");
+    let set = selection.selection_in_range(0, 20);
+    assert!(set.contains(7) && set.size() == 1, "the selection, moved past the gap");
+    inner.set_selected(gtk::INVALID_LIST_POSITION);
+
+    // Down to row 6's lower half: after row 6, the gap follows; rows 3..6 glide back up.
+    let (x, y) = over(&s, &row6, 0.5, 0.8);
+    s.animator.drop_motion(x, y);
+    assert_eq!(s.animator.drop_position(), Some(7));
+    assert_eq!(shown(&s).item(7).as_ref(), Some(&stand_in));
+    follow_glide(&s, &[row3.clone(), row4.clone(), row6.clone()], Some(&stand_in), "the gap follows");
+    assert!((base(&s, &row3).y - y3).abs() < 1.0, "row 3 is back");
+    // Moving within the gap keeps it there.
+    let gap = base(&s, &stand_in);
+    let p = s.list.compute_point(&s.animator, &graphene::Point::new(20.0, (gap.y + 25.0) as f32)).unwrap();
+    s.animator.drop_motion(p.x() as f64, p.y() as f64);
+    assert_eq!(s.animator.drop_position(), Some(7), "over the gap, it stays");
+
+    // The drag leaves: the gap closes, nothing is left.
+    s.animator.cancel_drop();
+    assert_eq!(shown(&s).n_items(), 200);
+    assert_eq!(s.animator.drop_position(), None);
+    assert!(s.animator.drop_stand_ins().is_empty());
+    follow_glide(&s, &[s.store.item(7).unwrap(), s.store.item(8).unwrap()], None, "the gap closes");
+    // Every row that showed the gap shows a row again, its list item as it was.
+    let again = s.store.item(7).unwrap();
+    let item = list_item_of(&again).expect("a list item");
+    assert!(item.is_focusable() && item.is_selectable() && item.is_activatable());
+    let mut row = s.list.first_child();
+    while let Some(w) = row {
+        if w.is_child_visible() {
+            assert!(w.opacity() == 1.0 && w.can_target(), "rows are back to normal");
+        }
+        row = w.next_sibling();
+    }
+    s.window.destroy();
+}
+
+/// Open the gap before `row` and wait for it.
+fn open(s: &Scene, stand_in: &glib::Object, row: u32, hotspot: (f64, f64)) {
+    let item = s.store.item(row).unwrap();
+    let r = base(s, &item);
+    // The box held so that its centre is a quarter down the row: its near half.
+    let p = s.list.compute_point(&s.animator, &graphene::Point::new((r.x + hotspot.0) as f32, (r.y - r.h * 0.25 + hotspot.1) as f32)).unwrap();
+    assert!(s.animator.begin_drop(stand_in, p.x() as f64, p.y() as f64, hotspot));
+    assert_eq!(s.animator.drop_position(), Some(row));
+    wait_for("open", || {
+        frames(&s.window, 1);
+        !s.animator.is_animating()
+    });
+}
+
+/// Drop now (the app inserts `item` at the position) and follow the flight: it starts
+/// where the box was let go, is drawn once in every frame by the layer (the row put
+/// aside), the rows around stay where they are, and it lands in the gap's box.
+fn drop_and_follow(s: &Scene, item: &glib::Object, after: &glib::Object, expect_at: u32) {
+    let gap = in_window(s, base(s, &s.animator.drop_stand_ins()[0]));
+    let after_at = drawn(s, after);
+    let took = s.animator.finish_drop_with(|position| {
+        assert_eq!(position, expect_at, "the position in the app's model");
+        s.store.insert(position, item);
+    });
+    assert_eq!(took.as_ref(), Some(item), "the item takes the gap");
+    assert_eq!(shown(s).n_items(), s.store.n_items(), "the stand-in is gone");
+    frames(&s.window, 1);
+    let (start, _) = s.animator.arrival_rect(item).expect("it flies");
+    let mut last = in_window(s, start);
+    let mut n = 0;
+    loop {
+        frames(&s.window, 1);
+        n += 1;
+        assert!(n < 300, "lands");
+        assert_eq!(s.animator.n_ghosts(), 0, "frame {n}: no picture of the gap");
+        assert!(near(drawn(s, after), after_at), "frame {n}: the rows around stay put: {:?} vs {:?}", drawn(s, after), after_at);
+        match s.animator.arrival_rect(item) {
+            Some((r, to_row)) => {
+                assert!(to_row, "frame {n}: heading for its row");
+                assert_eq!(s.layer.n_flights(), 1, "frame {n}: drawn by the layer");
+                assert!(!row_in_place(s, item), "frame {n}: its row isn't also drawn at its place");
+                last = in_window(s, r);
+            }
+            None => {
+                frames(&s.window, 1);
+                assert_eq!(s.layer.n_flights(), 0, "landed: nothing in flight");
+                assert!(row_in_place(s, item));
+                let row = s.animator.row_widget(item).unwrap();
+                assert_eq!(row.opacity(), 1.0);
+                assert!(row.can_target());
+                assert!(near(in_window(s, base(s, item)), gap), "its row is the gap: {:?} vs {gap:?}", in_window(s, base(s, item)));
+                assert!((last.x - gap.x).abs() < 2.0 && (last.y - gap.y).abs() < 2.0, "lands in the gap: {last:?} → {gap:?}");
+                return;
+            }
+        }
+    }
+}
+
+fn drop_lands_in_the_gap() {
+    let s = list_scene();
+    // The dragged item itself is the stand-in, and goes in.
+    let dragged = string("dragged");
+    open(&s, &dragged, 2, (30.0, 10.0));
+    let gap = base(&s, &dragged);
+    // Let go away from the gap: the box under the pointer.
+    let p = s.list.compute_point(&s.animator, &graphene::Point::new(150.0, (gap.y + 90.0) as f32)).unwrap();
+    // (Not over another row's near half: the gap stays.)
+    s.animator.drop_motion(p.x() as f64, p.y() as f64);
+    let at = s.animator.drop_position().unwrap();
+    wait_for("settled", || {
+        frames(&s.window, 1);
+        !s.animator.is_animating()
+    });
+    let after = s.store.item(at).unwrap();
+    drop_and_follow(&s, &dragged, &after, at);
+
+    // A new object for the dropped thing (as relm4's typed views make), into the gap.
+    let stand_in = string("copy");
+    open(&s, &stand_in, 5, (10.0, 10.0));
+    let copy = string("copy");
+    let after = s.store.item(5).unwrap();
+    // It starts where the box was let go: the pointer minus the hotspot.
+    drop_and_follow(&s, &copy, &after, 5);
+    assert_eq!(s.store.item(5).as_ref(), Some(&copy));
+
+    // Nothing put in: the gap closes as for a cancel.
+    let stand_in = string("nothing");
+    open(&s, &stand_in, 4, (10.0, 10.0));
+    assert!(s.animator.finish_drop_with(|_| {}).is_none());
+    assert_eq!(shown(&s).n_items(), s.store.n_items());
+    follow_glide(&s, &[s.store.item(4).unwrap()], None, "nothing dropped");
+    // Without a drop going on, nothing is asked.
+    assert!(s.animator.finish_drop_with(|_| panic!("no drop")).is_none());
+    s.window.destroy();
+}
+
+fn drop_starts_at_the_pointer() {
+    let s = list_scene();
+    let stand_in = string("x");
+    open(&s, &stand_in, 3, (12.0, 8.0));
+    let gap = base(&s, &stand_in);
+    // The pointer over the gap, 30 px right of where the box would sit.
+    let (px, py) = (gap.x + 12.0 + 30.0, gap.y + 8.0 + 3.0);
+    let p = s.list.compute_point(&s.animator, &graphene::Point::new(px as f32, py as f32)).unwrap();
+    s.animator.drop_motion(p.x() as f64, p.y() as f64);
+    assert_eq!(s.animator.drop_position(), Some(3));
+    let item = string("in");
+    s.animator.finish_drop_with(|position| s.store.insert(position, &item));
+    frames(&s.window, 1);
+    let (start, _) = s.animator.arrival_rect(&item).expect("flies");
+    assert!((start.x - (px - 12.0)).abs() < 1.5 && (start.y - (py - 8.0)).abs() < 1.5, "from the box under the pointer: {start:?}");
+    assert!((start.w - gap.w).abs() < 1.0 && (start.h - gap.h).abs() < 1.0, "at the gap's size");
+    wait_for("landed", || {
+        frames(&s.window, 1);
+        s.animator.n_arrivals() == 0
+    });
+    s.window.destroy();
+}
+
+fn grid_view() {
+    let store = strings(120, "cell ");
+    let grid = gtk::GridView::new(Some(gtk::NoSelection::new(Some(store.clone()))), Some(factory()));
+    grid.set_max_columns(3);
+    grid.set_min_columns(3);
+    let s = scene_with(grid.upcast(), store);
+    let cell4 = s.store.item(4).unwrap();
+    let cell5 = s.store.item(5).unwrap();
+    let r4 = base(&s, &cell4);
+    // The far half of cell 4 (the middle of its line): after it.
+    let stand_in = string("in grid");
+    let (x, y) = held_over(&s, &cell4, 0.85, 0.5, (5.0, 20.0));
+    assert!(s.animator.begin_drop(&stand_in, x, y, (5.0, 20.0)));
+    assert_eq!(s.animator.drop_position(), Some(5));
+    // Cell 5 (end of the line) moves to the next line's start.
+    let r5 = base(&s, &cell5);
+    follow_glide(&s, &[cell5.clone(), s.store.item(6).unwrap()], Some(&stand_in), "a grid's gap");
+    let now5 = base(&s, &cell5);
+    assert!(now5.y > r5.y + 30.0 && now5.x < r5.x, "cell 5 wraps to the next line: {r5:?} → {now5:?}");
+    let gap = base(&s, &stand_in);
+    assert!((gap.x - r5.x).abs() < 1.0 && (gap.y - r5.y).abs() < 1.0, "the gap is where cell 5 was");
+    // The near half of cell 4: before it.
+    let (x, y) = held_over(&s, &cell4, 0.1, 0.5, (5.0, 20.0));
+    s.animator.drop_motion(x, y);
+    assert_eq!(s.animator.drop_position(), Some(4));
+    follow_glide(&s, std::slice::from_ref(&cell4), Some(&stand_in), "a grid's gap moves");
+    assert!(base(&s, &cell4).x > r4.x, "cell 4 moves aside");
+    let item = string("cell new");
+    let after = s.store.item(4).unwrap();
+    drop_and_follow(&s, &item, &after, 4);
+    s.window.destroy();
+}
+
+fn sorted_and_filtered() {
+    let store = strings(100, "row ");
+    let sorter = gtk::StringSorter::new(Some(gtk::PropertyExpression::new(gtk::StringObject::static_type(), gtk::Expression::NONE, "string")));
+    let filter = gtk::CustomFilter::new(|o| !text(o).starts_with("hidden"));
+    let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter));
+    let sorted = gtk::SortListModel::new(Some(filtered), Some(sorter));
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(sorted))), Some(factory()));
+    let s = scene_with(list.upcast(), store);
+    // "row 004x" sorts after "row 004": the gap opens there, wherever the pointer is.
+    let row9 = s.store.item(9).unwrap();
+    let (x, y) = over(&s, &row9, 0.5, 0.2);
+    let stand_in = string("row 004x");
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), Some(5), "where the sorter puts it");
+    follow_glide(&s, &[s.store.item(5).unwrap()], Some(&stand_in), "a sorted gap");
+    let (x, y) = over(&s, &s.store.item(1).unwrap(), 0.5, 0.2);
+    s.animator.drop_motion(x, y);
+    assert_eq!(s.animator.drop_position(), Some(5), "the gap doesn't follow the pointer");
+    // Dropped: the app appends to its store; the sorted model puts it in the gap.
+    let item = string("row 004x");
+    let gap = in_window(&s, base(&s, &stand_in));
+    let took = s.animator.finish_drop_with(|_| s.store.append(&item));
+    assert_eq!(took.as_ref(), Some(&item));
+    wait_for("landed", || {
+        frames(&s.window, 1);
+        s.animator.n_arrivals() == 0 && !s.animator.is_animating()
+    });
+    assert!(near(in_window(&s, base(&s, &item)), gap), "it lands in the gap");
+    // A filter refuses it: no gap.
+    let hidden = string("hidden 1");
+    assert!(s.animator.begin_drop(&hidden, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), None);
+    assert_eq!(shown(&s).n_items(), 101, "nothing opens");
+    s.animator.cancel_drop();
+    s.window.destroy();
+}
+
+fn sections() {
+    // Sections by the first letter, with headers.
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for word in ["apple", "avocado", "banana", "blueberry", "cherry", "date", "dragonfruit"] {
+        store.append(&gtk::StringObject::new(word));
+    }
+    let expr = gtk::PropertyExpression::new(gtk::StringObject::static_type(), gtk::Expression::NONE, "string");
+    let by_letter = gtk::CustomSorter::new(|a, b| text(a)[..1].cmp(&text(b)[..1]).into());
+    let sorted = gtk::SortListModel::new(Some(store.clone()), Some(gtk::StringSorter::new(Some(expr))));
+    sorted.set_section_sorter(Some(&by_letter));
+    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(sorted))), Some(factory()));
+    let headers = gtk::SignalListItemFactory::new();
+    headers.connect_setup(|_, h| {
+        h.downcast_ref::<gtk::ListHeader>().unwrap().set_child(Some(&gtk::Label::new(None)));
+    });
+    headers.connect_bind(|_, h| {
+        let h = h.downcast_ref::<gtk::ListHeader>().unwrap();
+        h.child().and_downcast::<gtk::Label>().unwrap().set_label(&text(&h.item().unwrap())[..1]);
+    });
+    list.set_header_factory(Some(&headers));
+    let s = scene_with(list.upcast(), store);
+    let model = shown(&s);
+    let sections = model.dynamic_cast_ref::<gtk::SectionModel>().unwrap().clone();
+    let (x, y) = over(&s, &s.store.item(0).unwrap(), 0.5, 0.5);
+    // "blackberry" joins the b section: between banana and blueberry.
+    let stand_in = string("blackberry");
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), Some(3));
+    assert_eq!(sections.section(3), (2, 5), "in the b section");
+    assert_eq!(sections.section(0), (0, 2));
+    assert_eq!(sections.section(5), (5, 6), "c after it");
+    frames(&s.window, 2);
+    s.animator.cancel_drop();
+    assert_eq!(sections.section(3), (2, 4));
+    // "coconut" after cherry, in c; "elderberry" at the end, its own section with its own
+    // header.
+    let stand_in = string("elderberry");
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), Some(7));
+    assert_eq!(sections.section(7), (7, 8), "a section of its own");
+    assert_eq!(sections.section(6), (5, 7), "d ends before it");
+    frames(&s.window, 2);
+    s.animator.cancel_drop();
+    let stand_in = string("aardvark");
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), Some(0));
+    assert_eq!(sections.section(0), (0, 3), "first in the a section");
+    assert_eq!(sections.section(3), (3, 5));
+    frames(&s.window, 2);
+    s.animator.cancel_drop();
+    // "cranberry": its own section between b and c? No: c ("cherry" < "cranberry").
+    let stand_in = string("cranberry");
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    assert_eq!(s.animator.drop_position(), Some(5));
+    assert_eq!(sections.section(5), (4, 6), "after cherry, in c");
+    assert_eq!(sections.section(6), (6, 8), "d after it");
+    let item = string("cranberry");
+    s.animator.finish_drop_with(|_| s.store.append(&item));
+    wait_for("landed", || {
+        frames(&s.window, 1);
+        s.animator.n_arrivals() == 0 && !s.animator.is_animating()
+    });
+    assert_eq!(sections.section(5), (4, 6));
+    s.window.destroy();
+}
+
+fn model_changes_and_scrolling() {
+    let s = list_scene();
+    let stand_in = string("held");
+    open(&s, &stand_in, 6, (10.0, 10.0));
+    // Items put in before the gap: it moves with the rows (under the pointer it is
+    // looked for again once they are laid out).
+    s.store.insert(0, &string("new 1"));
+    assert_eq!(s.animator.drop_position(), Some(7), "the gap stays before row 6");
+    assert_eq!(shown(&s).item(7).as_ref(), Some(&stand_in));
+    // Removed around the gap: it stays, after what's left.
+    s.store.splice(5, 4, &[string("new 2")]);
+    assert_eq!(s.animator.drop_position(), Some(6));
+    assert_eq!(shown(&s).item(6).as_ref(), Some(&stand_in));
+    assert_eq!(shown(&s).item(5).map(|o| text(&o)).as_deref(), Some("new 2"));
+    // Put in right at the gap: after it.
+    s.store.insert(6, &string("new 3"));
+    assert_eq!(shown(&s).item(6).as_ref(), Some(&stand_in));
+    wait_for("settled", || {
+        frames(&s.window, 1);
+        !s.animator.is_animating()
+    });
+    // The pointer stays put while the list scrolls under it: the gap goes to the rows
+    // under the pointer.
+    let vadj = s.list.property::<gtk::Adjustment>("vadjustment");
+    let before = s.animator.drop_position().unwrap();
+    vadj.set_value(vadj.value() + 200.0);
+    wait_for("the gap follows the scrolling", || {
+        frames(&s.window, 1);
+        s.animator.drop_position().is_some_and(|p| p >= before + 4)
+    });
+    wait_for("settled", || {
+        frames(&s.window, 1);
+        !s.animator.is_animating()
+    });
+    assert_empty_row(&s, &stand_in, "after scrolling");
+    s.animator.cancel_drop();
+    assert_eq!(shown(&s).n_items(), s.store.n_items());
+    // A stand-in that is in the model is refused.
+    let complaints = gtk_complaints(|| {
+        assert!(!s.animator.begin_drop(&s.store.item(3).unwrap(), 10.0, 10.0, (0.0, 0.0)));
+    });
+    assert!(complaints.iter().any(|c| c.contains("stand-in")), "{complaints:?}");
+    s.window.destroy();
+}
+
+fn several_items() {
+    let s = list_scene();
+    let (a, b) = (string("a"), string("b"));
+    let row2 = s.store.item(2).unwrap();
+    let (y2, h) = (base(&s, &row2).y, base(&s, &row2).h);
+    // Held by the second one: its box's centre is in row 2's upper half.
+    let (x, y) = held_over(&s, &row2, 0.5, 0.25, (10.0, 4.0));
+    assert!(s.animator.begin_drop_many(&[a.clone(), b.clone()], 1, x, y, (10.0, 4.0)));
+    assert_eq!(s.animator.drop_position(), Some(2));
+    assert_eq!(shown(&s).n_items(), 202);
+    follow_glide(&s, std::slice::from_ref(&row2), Some(&a), "two make room");
+    assert_empty_row(&s, &b, "the second one");
+    assert!((base(&s, &row2).y - (y2 + 2.0 * h)).abs() < 1.0, "room for two");
+    let (ga, gb) = (in_window(&s, base(&s, &a)), in_window(&s, base(&s, &b)));
+    let (na, nb) = (string("a"), string("b"));
+    let took = s.animator.finish_drop_many_with(|p| s.store.splice(p, 0, &[na.clone(), nb.clone()]));
+    assert_eq!(took, vec![na.clone(), nb.clone()]);
+    frames(&s.window, 1);
+    let (sa, _) = s.animator.arrival_rect(&na).unwrap();
+    let (sb, _) = s.animator.arrival_rect(&nb).unwrap();
+    assert!((sb.y - sa.y - h).abs() < 1.0, "held as they were in the drag");
+    wait_for("landed", || {
+        frames(&s.window, 1);
+        s.animator.n_arrivals() == 0 && !s.animator.is_animating()
+    });
+    assert!(near(in_window(&s, base(&s, &na)), ga) && near(in_window(&s, base(&s, &nb)), gb), "each in its gap");
+    assert_eq!(s.animator.n_ghosts(), 0);
+    s.window.destroy();
+}
+
+fn reduced_motion_and_off() {
+    let settings = gtk::Settings::default().unwrap();
+    let s = list_scene();
+    if let Some(pspec) = settings.find_property("gtk-interface-reduced-motion") {
+        let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+        let before = settings.property_value("gtk-interface-reduced-motion");
+        settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+        frames(&s.window, 3);
+        // The gap opens without movement: the rows are at their places at once and
+        // crossfade there.
+        let row3 = s.store.item(3).unwrap();
+        let stand_in = string("reduced");
+        let (x, y) = over(&s, &row3, 0.5, 0.2);
+        assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+        frames(&s.window, 1);
+        assert!(near(drawn(&s, &row3), base(&s, &row3)), "reduced: no movement");
+        assert_empty_row(&s, &stand_in, "reduced");
+        wait_for("settled", || {
+            frames(&s.window, 1);
+            !s.animator.is_animating() && s.animator.n_ghosts() == 0
+        });
+        // Dropped: nothing flies; the row fades in in the gap, a picture fades out where
+        // it was let go.
+        let item = string("reduced in");
+        s.animator.finish_drop_with(|p| s.store.insert(p, &item));
+        frames(&s.window, 1);
+        assert_eq!(s.animator.n_arrivals(), 0, "reduced: nothing flies");
+        assert!(row_in_place(&s, &item) && s.animator.row_widget(&item).unwrap().opacity() < 1.0, "reduced: fades in in the gap");
+        assert_eq!(s.layer.n_flights(), 1, "reduced: the picture fades out where it was let go");
+        wait_for("settled", || {
+            frames(&s.window, 1);
+            !s.animator.is_animating() && s.layer.n_flights() == 0
+        });
+        settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+    }
+    settings.set_gtk_enable_animations(false);
+    let row3 = s.store.item(3).unwrap();
+    let stand_in = string("off");
+    let (x, y) = over(&s, &row3, 0.5, 0.2);
+    assert!(s.animator.begin_drop(&stand_in, x, y, (10.0, 10.0)));
+    frames(&s.window, 1);
+    assert!(!s.animator.is_animating() && s.animator.n_ghosts() == 0, "off: the gap is just there");
+    assert_empty_row(&s, &stand_in, "off");
+    let item = string("off in");
+    s.animator.finish_drop_with(|p| s.store.insert(p, &item));
+    frames(&s.window, 1);
+    assert!(s.animator.n_arrivals() == 0 && !s.animator.is_animating() && row_in_place(&s, &item), "off: it is just there");
+    assert_eq!(s.animator.row_widget(&item).unwrap().opacity(), 1.0);
+    settings.set_gtk_enable_animations(true);
+    s.window.destroy();
+}
+
+fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
+    let before = LOGGED.lock().unwrap().len();
+    f();
+    LOGGED.lock().unwrap().drain(before..).collect()
+}
+
+fn main() {
+    if gtk::init().is_err() {
+        println!("no display: skipping the list drop tests");
+        return;
+    }
+    glib::log_set_writer_func(|level, fields| {
+        if matches!(level, glib::LogLevel::Warning | glib::LogLevel::Critical) {
+            let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default().to_string();
+            LOGGED.lock().unwrap().push(format!("{}: {}", field("GLIB_DOMAIN"), field("MESSAGE")));
+            return glib::LogWriterOutput::Handled;
+        }
+        glib::log_writer_default(level, fields)
+    });
+    if !gtk::Settings::default().is_some_and(|s| s.is_gtk_enable_animations()) {
+        println!("animations are off: skipping the list drop tests");
+        return;
+    }
+    type Test = (&'static str, fn());
+    let tests: [Test; 9] = [
+        ("gap_opens_follows_and_closes", gap_opens_follows_and_closes),
+        ("drop_lands_in_the_gap", drop_lands_in_the_gap),
+        ("drop_starts_at_the_pointer", drop_starts_at_the_pointer),
+        ("grid_view", grid_view),
+        ("sorted_and_filtered", sorted_and_filtered),
+        ("sections", sections),
+        ("model_changes_and_scrolling", model_changes_and_scrolling),
+        ("several_items", several_items),
+        ("reduced_motion_and_off", reduced_motion_and_off),
+    ];
+    for (name, test) in tests {
+        LOGGED.lock().unwrap().clear();
+        test();
+        // (The refused stand-in's critical is checked where it is asked for. Changing the
+        // motion settings reloads the theme, which a theme the test session can't find
+        // complains about: not ours.)
+        let complaints: Vec<String> = LOGGED.lock().unwrap().drain(..).filter(|c| !c.contains("stand-in for a drop") && !c.contains("Theme parser error")).collect();
+        assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
+        println!("test {name} ... ok");
+    }
+}
