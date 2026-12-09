@@ -27,11 +27,13 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     }
 }
 
-fn iterate(ms: u64) {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(ms) {
-        glib::MainContext::default().iteration(false);
-        std::thread::sleep(Duration::from_millis(1));
+/// Run what the main loop has ready (idle callbacks, events) until nothing is left.
+fn pending() {
+    let context = glib::MainContext::default();
+    for _ in 0..10_000 {
+        if !context.iteration(false) {
+            return;
+        }
     }
 }
 
@@ -61,9 +63,8 @@ struct Strip {
 
 impl Strip {
     fn settle(&self) {
-        // A change queues a layout pass; let it run first. (And at least two frames: on
-        // a busy machine 40 ms can go by without one, and nothing animates yet then.)
-        iterate(40);
+        // A change queues a layout pass; let it run first: two frames, however long they
+        // take (nothing animates before them).
         frames(&self.container, 2);
         wait_for("settling", || !self.container.is_animating() && self.container.n_fading() == 0);
     }
@@ -72,9 +73,19 @@ impl Strip {
         self.container.layout_children_items()
     }
 
-    /// Mid-drag: wait until only the dragged children are still on their way.
+    /// Mid-drag, the pointer still: run until nothing moves any more, every child drawn
+    /// where it was for three frames running (the first frame of a move may not step
+    /// yet: it doesn't count, see `AnimationClock`).
     fn settle_drag(&self) {
-        iterate(300);
+        let drawn = || self.items().iter().map(|i| self.container.position_of(i)).collect::<Vec<_>>();
+        let (mut last, mut still, start) = (drawn(), 0, Instant::now());
+        while still < 2 {
+            frames(&self.container, 1);
+            let now = drawn();
+            still = if now == last { still + 1 } else { 0 };
+            last = now;
+            assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for the drag to settle");
+        }
     }
 
     fn titles(&self) -> Vec<String> {
@@ -296,10 +307,22 @@ fn pinned_tabs_stay_while_the_others_scroll() {
 fn alpha_at(container: &AnimatedContainer, x: f64, y: f64) -> f64 {
     let paintable = gtk::WidgetPaintable::new(Some(container));
     let (w, h) = (paintable.intrinsic_width(), paintable.intrinsic_height());
-    let snapshot = gtk::Snapshot::new();
-    paintable.snapshot(&snapshot, w as f64, h as f64);
-    // Nothing at all (between a change and the next frame): transparent everywhere.
-    let Some(node) = snapshot.to_node() else { return 0.0 };
+    // Nothing at all between a change (an animation's step asks for a draw) and the next
+    // frame: the drawing that frame makes is read.
+    let drawing = || {
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, w as f64, h as f64);
+        snapshot.to_node()
+    };
+    let mut node = drawing();
+    let start = Instant::now();
+    while node.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(5), "timed out waiting for a drawing");
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+        node = drawing();
+    }
+    let node = node.unwrap();
     let renderer = container.native().and_then(|n| n.renderer()).expect("a renderer");
     let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32)));
     let bounds = container.compute_bounds(container).unwrap();
@@ -346,7 +369,7 @@ fn attention_and_edge_fades() {
     // Scrolled to the end: the other way round.
     let adjustment = s.scrolled.hadjustment();
     adjustment.set_value(adjustment.upper() - adjustment.page_size());
-    iterate(30);
+    frames(&s.container, 2);
     let area = s.container.visible_area();
     assert!(alpha_at(&s.container, area.x + 2.0, y) < 0.1, "faded at the left edge");
     let last = s.rect(&s.tab("13"));
@@ -397,21 +420,21 @@ fn attention_mark_from_content() {
     let (cx, below) = (r.x + r.w / 2.0, r.y + r.h + 3.0);
     item.set_needs_attention(true);
     wait_for("the estimated mark", || alpha_at(&s.container, cx + 40.0, below) > 0.3);
-    // Grown to its full width (250 ms).
-    iterate(300);
+    // Grown to its full width (96 px).
+    wait_for("the mark grown", || alpha_at(&s.container, cx + 46.0, below) > 0.3);
     s.tabs.set_tab_content(&tab, Some(&content));
     assert_eq!(s.tabs.tab_content(&tab).as_ref(), Some(content.upcast_ref()));
-    iterate(30);
+    frames(&s.container, 2);
     assert!(alpha_at(&s.container, cx + 25.0, below) > 0.3, "60 % of the content");
     assert!(alpha_at(&s.container, cx + 35.0, below) < 0.05, "and no wider");
     assert!(alpha_at(&s.container, cx - 35.0, below) < 0.05, "centred");
     // A small content: the 20 px minimum.
     content.set_width_request(10);
-    iterate(30);
+    frames(&s.container, 2);
     assert!(alpha_at(&s.container, cx + 8.0, below) > 0.3 && alpha_at(&s.container, cx + 13.0, below) < 0.05, "at least 20 px");
     // Without: the estimate again.
     s.tabs.set_tab_content(&tab, None::<&gtk::Widget>);
-    iterate(30);
+    frames(&s.container, 2);
     assert!(alpha_at(&s.container, cx + 40.0, below) > 0.3);
     item.set_needs_attention(false);
     s.settle();
@@ -432,18 +455,18 @@ fn drag_on_the_row() {
     assert!(s.container.script_drag_begin((x, y)));
     // Down and right: it stays on the row; over tab 1's middle it takes its place.
     s.container.script_drag_to((x + 20.0, y + 15.0));
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.container.position_of(&zero).unwrap().1, s.rect(&zero).y, "on the row");
     s.container.script_drag_to((x + w * 0.7, y));
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["1", "0", "2", "3"], "covers tab 1's middle");
     // Back left past it: swaps back (no hysteresis needed).
     s.container.script_drag_to((x, y));
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["0", "1", "2", "3"]);
     // Past the end of the strip: kept inside.
     s.container.script_drag_to((x + 5000.0, y));
-    iterate(20);
+    frames(&s.container, 2);
     let drawn = s.container.position_of(&zero).unwrap().0;
     assert!(drawn + w <= s.container.width() as f64, "kept in the strip: {drawn}");
     assert_eq!(s.titles(), ["1", "2", "3", "0"]);
@@ -453,7 +476,7 @@ fn drag_on_the_row() {
     let (x, y) = centre(&s, &s.tab("1"));
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x + 2.0 * w, y));
-    iterate(20);
+    frames(&s.container, 2);
     assert_ne!(s.titles()[0], "1");
     s.container.script_drag_end(false);
     assert_eq!(s.titles(), ["1", "2", "3", "0"]);
@@ -520,7 +543,7 @@ fn groups() {
     // Far enough that the dragged box covers the group's middle.
     let group_mid = (s.rect(&header_item).x + group_end.x + group_end.w) / 2.0;
     s.container.script_drag_to((group_mid - w / 2.0 + 10.0 + (x - s.rect(&zero).x), y));
-    iterate(20);
+    frames(&s.container, 2);
     s.container.script_drag_end(true);
     s.settle();
     assert_eq!(s.titles(), ["Work", "2", "1", "0", "3", "4"], "after the group's last tab");
@@ -535,7 +558,7 @@ fn groups() {
     assert_eq!(s.container.selected_children(), [s.tab("0")], "the next shown tab");
     assert!(s.container.n_fading() >= 2, "both narrow away as pictures");
     // The layout pass that follows sees them hidden: still one picture each.
-    iterate(30);
+    frames(&s.container, 2);
     for tab in ["1", "2"] {
         assert!(s.container.fading_of(&s.tab(tab)).len() <= 1, "one picture of tab {tab}");
     }
@@ -592,7 +615,7 @@ fn unused_groups_are_let_go() {
     s.container.remove(&three);
     drop(group);
     s.settle();
-    iterate(40);
+    frames(&s.container, 2);
     assert!(weak.upgrade().is_none(), "a group whose tabs closed is let go");
     // A tab taken out and put back as the same item still follows its group.
     let group = TabGroup::new("Back", &gdk::RGBA::new(0.5, 0.2, 0.9, 1.0));
@@ -664,7 +687,7 @@ fn selection_passes_on_and_scrolls() {
     // Selecting a tab out of view scrolls there smoothly.
     let adjustment = s.scrolled.hadjustment();
     adjustment.set_value(0.0);
-    iterate(30);
+    frames(&s.container, 2);
     s.container.select_child(&s.tab("10"));
     let seen = Rc::new(RefCell::new(Vec::new()));
     let v = seen.clone();
@@ -692,7 +715,7 @@ fn right_to_left() {
     let w = s.rect(&one).w;
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x - w * 0.7, y));
-    iterate(20);
+    frames(&s.container, 2);
     s.container.script_drag_end(true);
     s.settle();
     assert_eq!(s.titles(), ["0", "1", "2"]);
@@ -709,7 +732,7 @@ fn right_to_left() {
     assert!(x0 > 300.0, "at the right: {x0}");
     let value = adjustment.value();
     adjustment.set_value(if value > 200.0 { value - 300.0 } else { value + 300.0 });
-    iterate(30);
+    frames(&s.container, 2);
     assert!((on_screen(&s, &zero) - x0).abs() < 0.5, "stays put");
     let area = s.container.visible_area();
     let pinned = s.container.drawn_placement(&zero).unwrap().rect;
@@ -747,7 +770,7 @@ fn right_to_left_attention() {
     let mut checked = 0;
     for value in [0.0, adjustment.upper() - adjustment.page_size()] {
         adjustment.set_value(value);
-        iterate(30);
+        frames(&s.container, 2);
         let area = s.container.visible_area();
         for title in ["0", "13"] {
             let tab = s.tab(title);
@@ -762,7 +785,7 @@ fn right_to_left_attention() {
             };
             tab.set_needs_attention(true);
             wait_for("a mark", || edge_marks_on_screen(&s) != (false, false));
-            iterate(30);
+            frames(&s.container, 2);
             assert_eq!(edge_marks_on_screen(&s), want, "tab {title} at {centre}, the view shows {area:?}");
             tab.set_needs_attention(false);
             wait_for("no mark", || edge_marks_on_screen(&s) == (false, false));
@@ -858,7 +881,7 @@ fn drop_from_outside() {
     assert!(alpha_at(&s.container, middle.x + middle.w / 2.0, y) < 0.05, "not drawn");
     // It follows the pointer like a dragged tab.
     s.container.drop_motion(s.rect(&s.tab("3")).x + 80.0, y);
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["0", "1", "2", "3", "in"]);
     // The drag leaves: its place closes, with no picture fading.
     s.tabs.cancel_drop();
@@ -885,7 +908,7 @@ fn drop_from_outside() {
     let s = strip(14, 500);
     let adjustment = s.scrolled.hadjustment();
     adjustment.set_value(300.0);
-    iterate(30);
+    frames(&s.container, 2);
     let r = s.rect(&s.tab("5"));
     let label = gtk::Label::builder().label("in").height_request(30).build();
     s.tabs.begin_drop(&label, r.x + 10.0, r.y + 10.0, hold).unwrap();
@@ -956,18 +979,18 @@ fn drop_into_a_model() {
     // Moving it is the container's business only.
     s.settle();
     s.container.drop_motion(s.rect(&s.tab("2")).x + 80.0, y);
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["a", "0", "1", "2", "in"]);
     assert_eq!(store_titles(&store), ["a", "0", "1", "2"], "the model didn't move");
     let r0 = s.rect(&s.tab("0"));
     s.container.drop_motion(r0.x + r0.w + 10.0, y);
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["a", "0", "in", "1", "2"]);
     s.settle();
     // Held 15 px right of its place: drawn there, not in its slot.
     let slot = s.rect(&placeholder);
     s.container.drop_motion(slot.x + hold.0 + 15.0, y);
-    iterate(20);
+    frames(&s.container, 2);
     let before = s.container.drawn_placement(&placeholder).unwrap().rect;
     assert!((before.x - (slot.x + 15.0)).abs() < 1.0, "drawn where the pointer holds it");
     // Dropped: the app inserts into its model where the drop says.
@@ -987,7 +1010,7 @@ fn drop_into_a_model() {
     assert!(s.container.drop_child().is_none() && s.container.dragged_child().is_none());
     // No jump: it starts where the stand-in was drawn and glides into its slot.
     assert_eq!(s.container.drawn_placement(&new).unwrap().rect.x, before.x);
-    iterate(16);
+    frames(&s.container, 1);
     let x = s.container.drawn_placement(&new).unwrap().rect.x;
     assert!(x <= before.x && x > slot.x + 7.0, "on its way from the drop: {x} (from {} to {})", before.x, slot.x);
     s.settle();
@@ -1013,7 +1036,7 @@ fn drag_out_source_side() {
     s.container.set_can_drag_out(true);
     let adjustment = s.scrolled.hadjustment();
     adjustment.set_value(300.0);
-    iterate(30);
+    frames(&s.container, 2);
     let area = s.container.visible_area();
     let tab = s.items().into_iter().find(|i| {
         let r = s.rect(i);
@@ -1033,7 +1056,7 @@ fn drag_out_source_side() {
     let (x, y) = centre(&s, &tab);
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x + 10.0, y));
-    iterate(20);
+    frames(&s.container, 2);
     s.container.script_drag_to((x + 10.0, y + 300.0));
     assert!(out.get(), "dragged out");
     wait_for("the view scrolls back by half the tab", || (adjustment.value() - (300.0 - half)).abs() < 1.0);
@@ -1042,7 +1065,7 @@ fn drag_out_source_side() {
     // Cancelled: back where it was, from a view scrolled elsewhere. It opens there and
     // the view follows it.
     adjustment.set_value(adjustment.upper() - adjustment.page_size());
-    iterate(30);
+    frames(&s.container, 2);
     let item = s.container.insert(&widget, index as i32, ChildLayout::default()).unwrap();
     s.settle();
     wait_for("the tab scrolled into view", || {
@@ -1117,6 +1140,10 @@ fn shortcut_flags() {
 struct Keyboard {
     bus: gio::DBusConnection,
     session: String,
+    /// Key presses and releases and button presses and releases the watched window has
+    /// seen (see [`Keyboard::watch`]).
+    seen: Rc<Cell<u32>>,
+    watching: Cell<bool>,
 }
 
 impl Keyboard {
@@ -1148,7 +1175,7 @@ impl Keyboard {
             )
             .ok()?;
         let session = reply.child_value(0).str()?.to_string();
-        let keyboard = Keyboard { bus, session };
+        let keyboard = Keyboard { bus, session, seen: Rc::default(), watching: Cell::new(false) };
         keyboard.call("Start", None);
         Some(keyboard)
     }
@@ -1169,21 +1196,45 @@ impl Keyboard {
             .unwrap_or_else(|e| panic!("remote desktop {method}: {e}"));
     }
 
+    /// Count the key and button events that reach `window` (before anything takes them):
+    /// from then on each key and button waits until the window has it.
+    fn watch(&self, window: &gtk::Window) {
+        let events = gtk::EventControllerLegacy::new();
+        events.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let seen = self.seen.clone();
+        events.connect_event(move |_, event| {
+            use gdk::EventType::*;
+            if matches!(event.event_type(), KeyPress | KeyRelease | ButtonPress | ButtonRelease) {
+                seen.set(seen.get() + 1);
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(events);
+        self.watching.set(true);
+    }
+
+    /// Send an event with `method`; once watching, wait until the window has it. (The
+    /// remote desktop takes the calls in order, so the pointer's motions before a button
+    /// are where it is by then.)
+    fn send(&self, method: &str, args: &glib::Variant, counts: bool) {
+        let before = self.seen.get();
+        self.call(method, Some(args));
+        if counts && self.watching.get() {
+            wait_for(method, || self.seen.get() > before);
+        }
+    }
+
     fn key(&self, keysym: u32, down: bool) {
-        self.call("NotifyKeyboardKeysym", Some(&(keysym, down).to_variant()));
-        iterate(30);
+        self.send("NotifyKeyboardKeysym", &(keysym, down).to_variant(), true);
     }
 
     /// A click with the pointer moved from the top left corner of the screen by
     /// `(x, y)`.
     fn click_at(&self, x: f64, y: f64) {
-        self.call("NotifyPointerMotionRelative", Some(&(-5000.0f64, -5000.0f64).to_variant()));
-        iterate(50);
-        self.call("NotifyPointerMotionRelative", Some(&(x, y).to_variant()));
-        iterate(50);
+        self.send("NotifyPointerMotionRelative", &(-5000.0f64, -5000.0f64).to_variant(), false);
+        self.send("NotifyPointerMotionRelative", &(x, y).to_variant(), false);
         for down in [true, false] {
-            self.call("NotifyPointerButton", Some(&(0x110i32, down).to_variant()));
-            iterate(50);
+            self.send("NotifyPointerButton", &(0x110i32, down).to_variant(), true);
         }
     }
 
@@ -1258,15 +1309,22 @@ fn shortcuts_one_by_one() {
     keyboard.click_at(640.0, 760.0);
     entry.grab_focus();
     // The first keys the remote desktop sends may be lost: Shift (which does nothing)
-    // until one arrives; then the window is active.
+    // until one arrives; then the window is active. (One that hasn't come in 50 ms is
+    // taken for lost and sent again: a time to give up on it, not a wait for something
+    // to happen.)
     for _ in 0..20 {
         keyboard.chord(&[], Keyboard::SHIFT);
-        iterate(50);
+        let sent = Instant::now();
+        while !any_key.get() && sent.elapsed() < Duration::from_millis(50) {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if any_key.get() {
             break;
         }
     }
     wait_for("the window to be active", || any_key.get() && window.is_active());
+    keyboard.watch(&window);
     wait_for("the entry to have the focus", || entry.delegate().is_some_and(|d| d.has_focus()));
 
     let items = container.layout_children_items();
@@ -1378,7 +1436,7 @@ fn joined_tabs() {
     assert_eq!(classes(&one), ["linked", "linked-start"]);
     assert_eq!(classes(&three), ["linked", "linked-end"]);
     s.container.select_child(&three);
-    iterate(20);
+    frames(&s.container, 2);
     assert!(one.has_css_class("linked-selected") && three.has_css_class("linked-selected"), "the whole unit lights up");
 
     // Dragging any of them lifts both; over tab 2's middle the unit takes its place.
@@ -1386,12 +1444,12 @@ fn joined_tabs() {
     let gap = s.rect(&three).x - s.rect(&one).x;
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x + 20.0, y));
-    iterate(30);
+    frames(&s.container, 2);
     assert_eq!(s.container.dragged_children(), [one.clone(), three.clone()]);
     assert!(three.has_css_class("dragging"), "the other one is lifted too");
     let w2 = s.rect(&s.tab("2")).w;
     s.container.script_drag_to((x + w2 * 0.8, y));
-    iterate(30);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["0", "2", "1", "3", "4", "5"], "the unit moved as one");
     s.settle_drag();
     let (p1, p3) = (s.container.position_of(&one).unwrap().0, s.container.position_of(&three).unwrap().0);
@@ -1412,12 +1470,12 @@ fn joined_tabs() {
     let (x, y) = centre(&s, &zero);
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x + 20.0, y));
-    iterate(20);
+    frames(&s.container, 2);
     s.container.script_drag_to((x + s.rect(&one).w * 0.9, y));
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles()[..3], ["0", "1", "3"], "short of the unit's middle");
     s.container.script_drag_to((x + s.rect(&one).w * 1.6, y));
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles()[..3], ["1", "3", "0"], "past the unit's middle: after it");
     s.container.script_drag_end(true);
     s.settle();
@@ -1525,7 +1583,7 @@ fn multiple_selection_like_a_browser() {
     let (x, y) = centre(&s, &four);
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x - 20.0, y));
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["0", "2", "3", "1", "4", "5"], "gathered before the dragged tab");
     assert_eq!(s.container.dragged_children(), [one.clone(), four.clone()]);
     s.settle_drag();
@@ -1533,7 +1591,7 @@ fn multiple_selection_like_a_browser() {
     assert!((p4 - p1 - (s.rect(&one).w + 6.0)).abs() < 0.5, "drawn side by side: {p1} {p4}");
     // Over tab 3's middle: the run takes its place.
     s.container.script_drag_to((x - s.rect(&s.tab("3")).w * 0.8, y));
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["0", "2", "1", "4", "3", "5"]);
     // Escape: each back where it was.
     s.container.script_drag_end(false);
@@ -1544,7 +1602,7 @@ fn multiple_selection_like_a_browser() {
     let (x, y) = centre(&s, &s.tab("2"));
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x + 20.0, y));
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.container.dragged_children(), [s.tab("2")]);
     s.container.script_drag_end(false);
     s.settle();
@@ -1568,7 +1626,7 @@ fn multiple_selection_like_a_browser() {
     });
     assert!(s.container.script_drag_begin((x, y)));
     s.container.script_drag_to((x, y + 15.0));
-    iterate(20);
+    frames(&s.container, 2);
     s.container.script_drag_to((x, y + 300.0));
     let titles: Vec<String> = out.borrow().iter().map(|i| i.child().and_downcast::<gtk::Label>().unwrap().label().to_string()).collect();
     assert_eq!(titles, ["0", "5", "4"], "all of them, in order");
@@ -1592,7 +1650,7 @@ fn drop_many_from_outside() {
     assert_eq!(s.titles(), ["0", "1", "a", "b", "2", "3"]);
     s.settle_drag();
     s.container.drop_motion(s.rect(&s.tab("3")).x + 200.0, y);
-    iterate(20);
+    frames(&s.container, 2);
     assert_eq!(s.titles(), ["0", "1", "2", "3", "a", "b"], "as one");
     let kept = s.tabs.finish_drop_many();
     assert_eq!(kept, items);
@@ -1770,10 +1828,10 @@ fn joined_tabs_never_shown_apart() {
         let (x, y) = centre(&s, &first);
         assert!(s.container.script_drag_begin((x, y)));
         s.container.script_drag_to((x + 20.0, y));
-        iterate(20);
+        frames(&s.container, 2);
         let target = s.rect(&s.items()[at]);
         s.container.script_drag_to((target.x + target.w * 0.5, y));
-        iterate(30);
+        frames(&s.container, 2);
         s.container.script_drag_end(true);
     });
     assert!(units_whole(&s));
@@ -1804,9 +1862,16 @@ fn joined_tabs_never_shown_apart() {
     // An app that keeps the order itself and moves the tabs later (a `reorder` handler
     // that answers in its own time, as a relm4 factory does): shown whole meanwhile.
     let container = s.container.clone();
+    // (The app's moves asked for and made.)
+    let (asked, made) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (a, m) = (asked.clone(), made.clone());
     let handler = s.container.connect_reorder(move |_, item, position| {
-        let (container, item) = (container.clone(), item.clone());
-        glib::timeout_add_local_once(Duration::from_millis(50), move || container.move_to(&item, position as usize));
+        let (container, item, m) = (container.clone(), item.clone(), m.clone());
+        a.set(a.get() + 1);
+        glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            container.move_to(&item, position as usize);
+            m.set(m.get() + 1);
+        });
         true
     });
     w.step(&s, "an app that moves later", || {
@@ -1814,7 +1879,7 @@ fn joined_tabs_never_shown_apart() {
         let members = s.tabs.linked_tabs(&link);
         let last = s.items().len() - 1;
         container_move_later(&s.container, &members[0], last);
-        iterate(150);
+        wait_for("the app's moves", || asked.get() > 0 && made.get() == asked.get());
     });
     assert!(units_whole(&s), "{:?}", s.titles());
     s.container.disconnect(handler);
@@ -1916,7 +1981,8 @@ fn joined_tabs_never_shown_apart_with_a_model() {
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
     let before = LOGGED.lock().unwrap().len();
     f();
-    iterate(20);
+    // (What is pending runs: a complaint from an idle callback is counted too.)
+    pending();
     LOGGED.lock().unwrap()[before..].to_vec()
 }
 
