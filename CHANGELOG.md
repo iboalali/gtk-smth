@@ -64,8 +64,24 @@ bumps the patch version.
   its ⋮ menu (and Scale and Picture in its size mode drop-down) and a scripted tour,
   `SMTH_FADE_TOUR`, that checks every frame.
 
+- `TabStripLayout`: signal `tab-group-changed` (`connect_tab_group_changed`), emitted for
+  every tab whose group changed: `set_tab_group`, pinning a grouped tab, joining a tab
+  to tabs of another group, or a selection dragged into or out of a group.
+
 ### Changed
 
+- `TabStripLayout`, multiple selection: a drag of a selected tab takes every selected
+  tab, as Chrome's strip does: pinned and not, from any group, and a group whose tabs
+  are all selected whole, with its header (before, only the selected tabs of the held
+  tab's section and group). They gather beside it and move as one past single tabs
+  (into groups too), and land as Chrome's `MoveSelectedTabsTo` puts them: pinned tabs
+  stay pinned, at the end of the pinned tabs (or where dropped among them), the others
+  where dropped; the tabs not in a group taken whole join the group they are dropped
+  into or leave theirs, by Chrome's rule (the group on both sides, else the one they
+  lean towards by a quarter of a tab, never a collapsed one), drawn with that group's
+  line while dragged. Escape puts everything back; a drag out with a tab that isn't
+  pinned carries all of them. A single tab (or unit of joined tabs) drags as before.
+  Keyboard moves are unchanged.
 - `AnimatedContainer`: focus in a child that hides moves to the next shown child (the
   one before it when going backwards), as `GtkFlowBox` moves it from a cell that hides;
   it went to the first child before.

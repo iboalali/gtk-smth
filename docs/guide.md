@@ -997,7 +997,7 @@ Gotchas:
   `remove_shortcuts`, or set `enabled-shortcuts`. `set_shortcuts(false)` turns them all
   off.
 - `can-drag-out` is a property of the container, not of the layout (it moved in 0.2).
-  A pinned tab is never dragged out.
+  A pinned tab is never dragged out alone (a selection with other tabs takes it along).
 - A tab dropped in from another strip: `TabStripLayout::begin_drop`, `finish_drop`, or
   `finish_drop_with` for a bound model or a relm4 factory; several (joined or selected
   tabs): the `_many` variants.
@@ -1011,7 +1011,11 @@ underline) and moved as one: a drag, a keyboard move, pinning, a group and a dra
 take the whole unit. Each tab keeps its own close button, selection and accessible name.
 With `multiple` selection the strip follows a browser: a click selects only that tab,
 Ctrl+click adds or takes one out, Shift+click selects a range from the anchor. The page
-to show is the `active-tab`'s, and a drag of a selected tab takes all selected tabs:
+to show is the `active-tab`'s, and a drag of a selected tab takes all selected tabs, as
+Chrome's strip does: pinned or not, from any group (a group whose tabs are all selected
+goes whole, with its header). Dropped, the pinned ones go back to the end of the pinned
+tabs and the others land where they were dropped, joining the group they were dropped
+into or leaving theirs; `tab-group-changed` says which tabs changed group:
 
 ```rust
 use gtk::{glib, prelude::*};
@@ -1035,6 +1039,11 @@ pub fn joined_and_selected(strip: &AnimatedContainer, tabs: &TabStripLayout, pag
     tabs.connect_tab_link_changed(|tabs, item| {
         let joined = tabs.tab_link(item).is_some();
         item.update_property(&[gtk::accessible::Property::Description(if joined { "Joined" } else { "" })]);
+    });
+    // Selected tabs dragged into a group (or out of one): keep the app's record.
+    tabs.connect_tab_group_changed(|tabs, item| {
+        let group = tabs.tab_group(item).map(|g| g.title());
+        println!("{:?} is now in {group:?}", item.child().map(|c| c.widget_name()));
     });
 }
 ```

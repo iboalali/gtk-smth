@@ -29,10 +29,21 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       ([findings](findings.md#findings-from-animating-a-stock-list-view-listanimator))
 - [ ] Tab strip: dragging a group header moves the whole group; dragging a tab into or out
       of a group (today a grouped tab drags inside its group, and joins or leaves through
-      the API). Not wanted for now (owner, 2026-12-03); left open
-- [ ] Tab strip, multiple selection: a dragged selection stays in the held tab's section
-      (pinned or not) and group, like a single tab; a browser lets one drag mix pinned and
-      unpinned tabs and join or leave a group with them
+      the API). Not wanted for now (owner, 2026-12-03); left open. A dragged selection
+      of several tabs does join and leave groups since 2026-12-09 (as in Chrome), so a
+      single tab is now the odd one out
+- [ ] Tab strip, multiple selection, keyboard: Ctrl+Shift+Page Up/Down (and Shift+arrows)
+      move the selected tabs of the active tab's section and group together; Chrome's
+      `TabStripModel::MoveTabRelative` moves only the active tab (with its split), and at
+      a group's edge joins or leaves the group first (a TODO there says multiple selection
+      is still to come). Decide whether to follow it (and whether single tabs join and
+      leave groups with the keyboard, see above)
+- [ ] Tab strip, a dragged selection with pinned and other tabs: while it is held it is
+      one block at the pointer with one gap in the strip, and the pinned tabs go back to
+      the pinned tabs when it is dropped; Chrome's model moves them live, so its strip
+      shows a gap among the pinned tabs and one among the others while dragging. Also
+      Chrome reorders only after the pointer moved 16 px since the last reorder; the strip
+      reorders on the middle rule (as for single tabs)
 - [ ] Tab strip, joined tabs: no context menu or "unjoin" gesture of its own (the app
       provides them, as the demo's buttons); a browser has a menu on the tab
 - [ ] `DragReturn::departure_part` has no picture: at reduced motion each of several tabs

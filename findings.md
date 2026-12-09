@@ -2184,6 +2184,39 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     list without a section sorter; the stand-in shares the list's factory; AT-SPI
     positions of the rows after a dropped row looked stale (`3/60` next to the new
     `3/61`), not yet compared with a stock list view; the real pointer only on Wayland.
+- Tab strip, multiple selection: a dragged selection now mixes pinned and other tabs
+  and joins or leaves groups, as in Chrome. Read in Chromium's source (main, December
+  2026): `TabStrip`'s drag context `MaybeStartDrag` (`tab_strip.cc`) drags every
+  selected tab, and the header of every group whose tabs are all selected (the group
+  goes whole); `DraggingTabsSession::MoveAttachedImpl` calls
+  `TabStripModel::MoveSelectedTabsTo(to_index, CalculateGroupForDraggedTabs(to_index))`
+  on every move. `MoveSelectedTabsTo` keeps pinned tabs first: the selected pinned ones
+  go to the index clamped to the pinned tabs, the others to the index plus their count,
+  clamped to start after the pinned tabs (its header's own examples are now unit tests,
+  `a_selection_lands_as_chrome_moves_selected_tabs`). `CalculateGroupForDraggedTabs`:
+  no group when a group header is dragged; pinned tabs never get one; the group on both
+  sides of where the unpinned tabs land (`GetAdjacentTabsAfterSelectedMove`), else the
+  one they lean towards by a quarter of the first one's width, with a buffer that keeps
+  them in their current group, never a collapsed group, and out of the left group at
+  the end of the strip. `TabStripCollection::GetTabsAndCollectionsForMove` keeps fully
+  selected groups and splits (joined tabs) whole; `RevertDrag` puts each tab back with
+  its group. The strip does the same: the selection gathers as one run (the container's
+  run, a `reorder` per child), passes single tabs (into groups; collapsed groups whole,
+  every group whole when whole groups go with it), is drawn in the group it would join,
+  goes past a header into the group it joins (out of a group: before the header) while
+  dragged, and lands through a new hook at the end of the container's drag (pinned tabs
+  back at the end of the pinned tabs). `tab-group-changed` (new) tells the app; bound
+  models follow through `reorder`. `selection_across_sections_and_groups`
+  (`tab_strip.rs`) checks every frame (the run drawn side by side while held, each tab
+  gliding from where it was let go with no step back and none over a third of the way),
+  the final order, pins and groups, Escape, a group taken whole, joining by leaning in
+  (and right to left, which failed before the coordinates were mirrored), joined tabs
+  never apart (`UnitWatch`), a drag out with a pinned tab, and a bound model; the
+  `tabs` tour drags a pinned, a grouped and a plain tab together. Left: the keyboard
+  (Chrome's `MoveTabRelative` moves only the active tab, so there is nothing to copy
+  for a selection; the strip keeps moving the selected tabs of the active tab's section
+  and group), the gaps while a mixed selection is held, and single tabs joining groups
+  by a drag (not wanted for now): see TODO.
 
 ## Findings from flights into and out of a list view
 
