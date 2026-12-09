@@ -270,7 +270,8 @@ header and by the columns.
 A child of an `AnimatedContainer` that the container is moving when a transition starts
 (a reorder, a resize, a child flying in from another container, the gap of one hidden
 or shown) leaves from where it is drawn with its speed, also deeper inside a moving
-child or in a container inside one. Still shown, it is followed on the way; gone with
+child or in a container inside one. The same for a row a `ListAnimator` moves (gliding
+apart, closing a gap, flying in from elsewhere, where it is drawn in flight). Still shown, it is followed on the way; gone with
 the change, it goes on from where its speed puts it. At reduced motion the two ends
 crossfade in place, with no speed.
 

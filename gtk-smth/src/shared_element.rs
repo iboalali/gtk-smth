@@ -964,17 +964,39 @@ impl SharedElement {
             let b = m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
             return Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64));
         }
+        if let Some(r) = self.drawn_elsewhere(layer) {
+            return Some(r);
+        }
         let b = self.compute_bounds(layer)?;
         Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))
     }
 
     /// How fast its box in `layer`'s coordinates moves now (px/s: x, y, width, height) as
-    /// the `AnimatedContainer`s it is in move it (as their child, or deeper inside one,
-    /// through any number of them), and the frame clock's time that is as of (µs).
-    /// `None` when none of them moves it.
+    /// the `AnimatedContainer`s and `ListAnimator`s it is in move it (as their child or
+    /// row, or deeper inside one, through any number of them), and the frame clock's
+    /// time that is as of (µs). `None` when none of them moves it.
     pub(crate) fn motion_in(&self, layer: &TransitionLayer) -> Option<([f64; 4], i64)> {
-        // (On the containers' clocks: a millisecond on their springs and curves.)
-        const AHEAD: f64 = 1e-3;
+        let moving = self.moving_levels(layer)?;
+        let (a, b) = (moving.chain(layer, false)?, moving.chain(layer, true)?);
+        let v = [(b.x - a.x) / AHEAD, (b.y - a.y) / AHEAD, (b.w - a.w) / AHEAD, (b.h - a.h) / AHEAD];
+        Some((v, moving.since))
+    }
+
+    /// Its box in `layer`'s coordinates where it is drawn now, when that isn't where it
+    /// is laid out: in the row of a `ListAnimator` that is flying in (laid out out of
+    /// sight, drawn in flight). `None` otherwise.
+    fn drawn_elsewhere(&self, layer: &TransitionLayer) -> Option<Rect> {
+        let moving = self.moving_levels(layer)?;
+        if !moving.levels.iter().any(|l| l.drawn_apart) {
+            return None;
+        }
+        moving.chain(layer, false)
+    }
+
+    /// The moving items and rows it is in, the innermost first: each with its container
+    /// or list view and where that draws it now and a moment later. `None` when nothing
+    /// moves it.
+    fn moving_levels(&self, layer: &TransitionLayer) -> Option<Moving> {
         if !self.is_placed() {
             return None;
         }
@@ -982,8 +1004,6 @@ impl SharedElement {
             Some(stand_in) => (stand_in.widget.upgrade()?, stand_in.rect),
             None => (self.clone().upcast::<gtk::Widget>(), Rect::new(0.0, 0.0, self.width() as f64, self.height() as f64)),
         };
-        // The moving items it is in, the innermost first: each with its container and
-        // where that draws it now and a moment later.
         let mut levels = Vec::new();
         let mut since = 0;
         let mut w = widget.clone();
@@ -991,7 +1011,19 @@ impl SharedElement {
             if let Some(container) = parent.downcast_ref::<crate::AnimatedContainer>()
                 && let Some((now, later, grows, at)) = container.imp().motion_of(&w, AHEAD)
             {
-                levels.push((w.clone(), parent.clone(), now.to_matrix(), later.to_matrix(), grows));
+                levels.push(Level { item: w.clone(), container: parent.clone(), now: now.to_matrix(), later: later.to_matrix(), grows, row: false, drawn_apart: false });
+                since = since.max(at);
+            } else if (parent.is::<gtk::ListView>() || parent.is::<gtk::GridView>())
+                && let Some(animator) = parent.ancestor(crate::ListAnimator::static_type()).and_downcast::<crate::ListAnimator>()
+                && let Some((now, later, grows, at)) = animator.imp().motion_of(&w, AHEAD)
+            {
+                let now = now.to_matrix();
+                // (Laid out elsewhere than drawn: flying in.)
+                let drawn_apart = w.compute_transform(&parent).is_some_and(|step| {
+                    let (a, b) = (step.to_float(), now.to_float());
+                    a.iter().zip(b.iter()).any(|(a, b)| (a - b).abs() > 0.5)
+                });
+                levels.push(Level { item: w.clone(), container: parent.clone(), now, later: later.to_matrix(), grows, row: true, drawn_apart });
                 since = since.max(at);
             }
             if parent == *layer.upcast_ref::<gtk::Widget>() {
@@ -999,38 +1031,7 @@ impl SharedElement {
             }
             w = parent;
         }
-        if levels.is_empty() {
-            return None;
-        }
-        // From it up to the layer, through every level, with the containers' part of
-        // each level's step as it is at one time or the other (the rest of the step is
-        // the item's own offsets inside its allocation). An item laid out at the size of
-        // its box (the reflowing size modes) is larger or smaller a moment later: what
-        // is in it is taken to grow with it, as the child that fills it does.
-        let chain = |later: bool| -> Option<graphene::Rect> {
-            let mut m = graphene::Matrix::new_identity();
-            let mut from = widget.clone();
-            for (item, container, now, ahead, grows) in &levels {
-                m = m.multiply(&from.compute_transform(item)?);
-                if later {
-                    m = m.multiply(&graphene::Matrix::new_scale(grows.0 as f32, grows.1 as f32, 1.0));
-                }
-                let step = item.compute_transform(container)?;
-                let swapped = step.multiply(&now.inverse()?).multiply(if later { ahead } else { now });
-                m = m.multiply(&swapped);
-                from = container.clone();
-            }
-            m = m.multiply(&from.compute_transform(layer)?);
-            Some(m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)))
-        };
-        let (a, b) = (chain(false)?, chain(true)?);
-        let v = [
-            (b.x() - a.x()) as f64 / AHEAD,
-            (b.y() - a.y()) as f64 / AHEAD,
-            (b.width() - a.width()) as f64 / AHEAD,
-            (b.height() - a.height()) as f64 / AHEAD,
-        ];
-        Some((v, since))
+        (!levels.is_empty()).then_some(Moving { widget, rect: r, levels, since })
     }
 
     /// Its content's drawing as of now (its coordinates) and the size it is laid out at.
@@ -1508,6 +1509,66 @@ pub(crate) fn draws_text(node: &gsk::RenderNode, depth: u32) -> bool {
             down(blend.bottom_child()) || down(blend.top_child())
         }
         _ => false,
+    }
+}
+
+/// How far ahead its speed is measured, on the containers' and lists' clocks: a
+/// millisecond on their springs and curves.
+const AHEAD: f64 = 1e-3;
+
+/// One moving level an element is in: an `AnimatedContainer`'s item or a `ListAnimator`'s
+/// row, where its container (or list view) draws it now and `AHEAD` later (transforms from
+/// the item to the container), and how much the size it is laid out at grows meanwhile.
+struct Level {
+    item: gtk::Widget,
+    container: gtk::Widget,
+    now: graphene::Matrix,
+    later: graphene::Matrix,
+    grows: (f64, f64),
+    /// A list row: its transforms are where it is drawn, whole (a container's item may
+    /// have offsets of its own inside its allocation, kept).
+    row: bool,
+    /// A row laid out elsewhere than it is drawn (flying in).
+    drawn_apart: bool,
+}
+
+/// The moving levels an element (or the widget it stands in for, at `rect` in it) is in,
+/// the innermost first, and the latest frame time of their clocks (µs).
+struct Moving {
+    widget: gtk::Widget,
+    rect: Rect,
+    levels: Vec<Level>,
+    since: i64,
+}
+
+impl Moving {
+    /// Its box in `layer`'s coordinates through every level, now or `AHEAD` later: each
+    /// level's step from its item to its container swapped for where the container draws
+    /// it then (for a container's item, the container's part of the step; the rest is
+    /// the item's own offsets inside its allocation). An item laid out at the size of its
+    /// box (the reflowing size modes) is larger or smaller a moment later: what is in it
+    /// is taken to grow with it, as the child that fills it does.
+    fn chain(&self, layer: &TransitionLayer, later: bool) -> Option<Rect> {
+        let mut m = graphene::Matrix::new_identity();
+        let mut from = self.widget.clone();
+        for level in &self.levels {
+            m = m.multiply(&from.compute_transform(&level.item)?);
+            if later {
+                m = m.multiply(&graphene::Matrix::new_scale(level.grows.0 as f32, level.grows.1 as f32, 1.0));
+            }
+            let then = if later { &level.later } else { &level.now };
+            if level.row {
+                m = m.multiply(then);
+            } else {
+                let step = level.item.compute_transform(&level.container)?;
+                m = m.multiply(&step.multiply(&level.now.inverse()?).multiply(then));
+            }
+            from = level.container.clone();
+        }
+        m = m.multiply(&from.compute_transform(layer)?);
+        let r = self.rect;
+        let b = m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
+        Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))
     }
 }
 

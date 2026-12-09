@@ -2174,6 +2174,64 @@ mod imp {
             })
         }
 
+        /// Where the animator draws `row` (a row widget of its list view) now and `ahead`
+        /// seconds later on its animations, as transforms from the row to the list view;
+        /// how much the size it is laid out at grows meanwhile (width and height, by
+        /// factor: flying in in a `reflow` mode it follows its box); and the frame
+        /// clock's time of the frame now is (µs). A row gliding (making room, closing a
+        /// gap, moving with its item) is laid out where it is drawn; one flying in is
+        /// laid out out of sight and drawn in flight, as the size mode says (unscaled, or
+        /// scaled by the fit in `scale`). `None` when its animations don't move it, or
+        /// the clock doesn't run.
+        pub(crate) fn motion_of(&self, row: &gtk::Widget, ahead: f64) -> Option<(gsk::Transform, gsk::Transform, (f64, f64), i64)> {
+            let since = self.clock.borrow().last_frame()?;
+            let list = self.list.borrow().clone()?;
+            if row.parent().as_ref() != Some(&list) || motion::level(&*self.obj()) == MotionLevel::Off {
+                return None;
+            }
+            let (key, base) = {
+                let bound = self.bound.borrow();
+                let b = bound.values().find(|b| b.widget().as_ref() == Some(row))?;
+                (b.key()?, b.base?)
+            };
+            let now = self.now();
+            let later = now + ahead;
+            let arrivals = self.arrivals.borrow();
+            if let Some(a) = arrivals.iter().find(|a| a.key == key && a.to_row && !a.leaving) {
+                let placed = a.placed?;
+                let scroll = scroll_of(&list);
+                let look = self.flight_look(&list, &a.options);
+                // (Drawn from a picture of the row at the size it was taken at, or from
+                // the row at the size it is laid out at.)
+                let size = a.frozen.as_ref().filter(|_| look.picture && !a.live).map_or((placed.w, placed.h), |f| f.size);
+                let at = |t: f64| {
+                    let r = a.drawn(t, scroll);
+                    let f = look.place_new(size, (r.w, r.h), true);
+                    let tf = gsk::Transform::new().translate(&graphene::Point::new((r.x + f.dx) as f32, (r.y + f.dy) as f32)).scale(f.sx as f32, f.sy as f32);
+                    (tf, r)
+                };
+                let ((now_tf, r0), (later_tf, r1)) = (at(now), at(later));
+                let follows = match look.mode {
+                    SizeMode::ReflowAll => (true, true),
+                    SizeMode::ReflowWidth => (true, false),
+                    _ => (false, false),
+                };
+                let grow = |follows: bool, a: f64, b: f64| if follows && a > 0.5 { b / a } else { 1.0 };
+                return Some((now_tf, later_tf, (grow(follows.0, r0.w, r1.w), grow(follows.1, r0.h, r1.h)), since));
+            }
+            drop(arrivals);
+            let anims = self.anims.borrow();
+            let anim = anims.get(&key)?;
+            if anim.dx.is_settled(now) && anim.dy.is_settled(now) {
+                return None;
+            }
+            let at = |t: f64| {
+                let (dx, dy) = anim.offset(t);
+                gsk::Transform::new().translate(&graphene::Point::new((base.x + dx) as f32, (base.y + dy) as f32))
+            };
+            Some((at(now), at(later), (1.0, 1.0), since))
+        }
+
         /// A list or container flies `item` from here: leave no picture of it, and give
         /// the picture of its row.
         pub(crate) fn hand_over(&self, item: &glib::Object) -> Option<gdk::Paintable> {

@@ -1,22 +1,23 @@
-//! Shared element transitions out of a source that an `AnimatedContainer` is moving right
-//! now (a reorder, a resize, a child flying in from another container, a hide or show):
-//! the flight leaves from where the source is drawn with the source's speed, on springs
-//! and timed curves, for a source that goes away with the change and one that stays
-//! shown, nested deeper in the moving child or in a container inside a moving child,
-//! right to left, in a scrolled container, and a source that goes away mid-flight; at
-//! reduced motion nothing moves (a crossfade in place), with animations off nothing
-//! flies. Each step is judged per refresh interval of the frame's own time (see
-//! `demos/testing.md`). GTK runs on the main thread, so this test has its own `main`
-//! (`harness = false`). Without a display it is skipped.
+//! Shared element transitions out of a source that an `AnimatedContainer` or a
+//! `ListAnimator` is moving right now (a reorder, a resize, a child flying in from
+//! another container, a hide or show; rows gliding apart, closing a gap or flying in, in a
+//! list and a grid view): the flight leaves from where the source is drawn with the
+//! source's speed, on springs and timed curves, for a source that goes away with the
+//! change and one that stays shown, nested deeper in the moving child or in a container
+//! inside a moving child, right to left, in a scrolled container, and a source that goes
+//! away mid-flight; at reduced motion nothing moves (a crossfade in place), with
+//! animations off nothing flies. Each step is judged per refresh interval of the frame's
+//! own time (see `demos/testing.md`). GTK runs on the main thread, so this test has its
+//! own `main` (`harness = false`). Without a display it is skipped.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gtk::{glib, prelude::*};
+use gtk::{gio, glib, graphene, prelude::*};
 use gtk_smth::timed::{Easing, TimedParams};
-use gtk_smth::{AnimatedContainer, ChildLayout, Rect, SharedElement, SharedTransition, SizeMode, TileLayout, TransitionLayer};
+use gtk_smth::{AnimatedContainer, ChildLayout, ListAnimator, Rect, SharedElement, SharedTransition, SizeMode, TileLayout, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -178,11 +179,17 @@ impl Scene {
 
     /// The same after `n` frames; `resized`: the tile's width is changing then too.
     fn open_moving_after(&self, tile: &SharedElement, n: i64, resized: bool, start: impl FnOnce(), what: &str) -> SharedTransition {
+        let t = tile.clone();
+        self.open_drawn(tile, n, resized, start, move |layer| bounds(&t, layer), what)
+    }
+
+    /// The same, with where the tile is drawn told by `drawn` (in the layer).
+    fn open_drawn(&self, tile: &SharedElement, n: i64, resized: bool, start: impl FnOnce(), drawn: impl Fn(&TransitionLayer) -> Rect, what: &str) -> SharedTransition {
         start();
         frames(&self.layer, n);
-        let a = Stamped(bounds(tile, &self.layer), drawn_at(&self.layer));
+        let a = Stamped(drawn(&self.layer), drawn_at(&self.layer));
         frames(&self.layer, 1);
-        let b = Stamped(bounds(tile, &self.layer), drawn_at(&self.layer));
+        let b = Stamped(drawn(&self.layer), drawn_at(&self.layer));
         let pace = step(a, b);
         assert!(largest(pace) > 3.0, "{what}: the tile moves ({a:?} → {b:?})");
         assert!(!resized || pace[2] > 3.0, "{what}: the tile grows ({a:?} → {b:?})");
@@ -381,6 +388,136 @@ fn rtl_and_scrolled() {
     s.window.destroy();
 }
 
+/// A list (or grid) view run by a `ListAnimator` of `n` rows, each a shared element
+/// with its item for a key.
+fn keyed_list(n: usize, grid: bool) -> (ListAnimator, gio::ListStore) {
+    let store = gio::ListStore::new::<gtk::StringObject>();
+    for i in 0..n {
+        store.append(&gtk::StringObject::new(&format!("Row {i}")));
+    }
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let element = SharedElement::unkeyed();
+        element.set_child(Some(swatch((0.1, 0.6, 0.2), 120, 40)));
+        item.set_child(Some(&element));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        item.child().and_downcast::<SharedElement>().unwrap().set_key_item(Some(&item.item().unwrap()));
+    });
+    factory.connect_unbind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().unwrap();
+        item.child().and_downcast::<SharedElement>().unwrap().clear_shared_key();
+    });
+    let selection = gtk::NoSelection::new(Some(store.clone()));
+    let list: gtk::Widget = if grid {
+        let g = gtk::GridView::new(Some(selection), Some(factory));
+        g.set_min_columns(3);
+        g.set_max_columns(3);
+        g.upcast()
+    } else {
+        gtk::ListView::new(Some(selection), Some(factory)).upcast()
+    };
+    let scrolled = gtk::ScrolledWindow::builder().child(&list).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).hexpand(true).build();
+    let animator = ListAnimator::new();
+    animator.set_child(Some(&scrolled));
+    animator.set_list(Some(&list));
+    (animator, store)
+}
+
+/// The shared element of the row showing `item`.
+fn row_element(animator: &ListAnimator, item: &glib::Object) -> SharedElement {
+    animator.row_widget(item).and_then(|w| w.first_child()).and_downcast::<SharedElement>().expect("the row's element")
+}
+
+fn settle_list(s: &Scene, animator: &ListAnimator) {
+    wait_for("settled", || {
+        frames(&s.layer, 1);
+        !animator.is_animating()
+    });
+    frames(&s.layer, 2);
+}
+
+/// Rows a `ListAnimator` moves: gliding apart for one put in above them, closing the gap
+/// of one taken out, in a list view and a grid view, on the animator's spring and a timed
+/// curve; the flight goes on at the row's pace.
+fn list_rows_gliding() {
+    for grid in [false, true] {
+        for timed in [false, true] {
+            let s = Scene::new(gtk::StackTransitionType::None, 0);
+            let (animator, store) = keyed_list(60, grid);
+            if timed {
+                animator.set_timed(Some(TimedParams::new(0.5, Easing::STANDARD)));
+            }
+            s.grid.append(&animator);
+            s.window.present();
+            wait_for("shown", || animator.row_widget(&store.item(0).unwrap()).is_some_and(|w| w.is_mapped()));
+            settle_list(&s, &animator);
+            let what = format!("grid {grid}, timed {timed}");
+            let item = store.item(4).unwrap();
+            let tile = row_element(&animator, &item);
+            let new = gtk::StringObject::new("New row");
+            s.open_moving(&tile, || store.insert(1, &new), &format!("rows gliding apart, {what}"));
+            s.back();
+            settle_list(&s, &animator);
+            let item = store.item(6).unwrap();
+            let tile = row_element(&animator, &item);
+            s.open_moving(&tile, || store.remove(0), &format!("closing a gap, {what}"));
+            s.back();
+            s.window.destroy();
+        }
+    }
+}
+
+/// A row flying into a `ListAnimator`'s list from an `AnimatedContainer` (laid out out of
+/// sight, drawn in flight): the flight leaves from where the row is drawn, with its
+/// speed, in `clip` and `reflow-all`, on a spring and a timed curve.
+fn list_row_flying_in() {
+    for mode in [SizeMode::Clip, SizeMode::ReflowAll] {
+        for timed in [false, true] {
+            let s = Scene::new(gtk::StackTransitionType::None, 0);
+            let row = gtk::Box::builder().spacing(30).homogeneous(true).vexpand(true).build();
+            let cards = gio::ListStore::new::<gtk::StringObject>();
+            for i in 0..3 {
+                cards.append(&gtk::StringObject::new(&format!("Card {i}")));
+            }
+            let container = AnimatedContainer::new();
+            container.set_layout(gtk_smth::ListLayout::new().upcast_ref::<gtk_smth::AnimatedLayoutManager>());
+            container.bind_model(Some(&cards), |_| swatch((0.6, 0.1, 0.1), 200, 90).upcast());
+            let (animator, store) = keyed_list(30, false);
+            animator.set_size_mode(mode);
+            if timed {
+                animator.set_timed(Some(TimedParams::new(0.6, Easing::STANDARD)));
+            }
+            row.append(&container);
+            row.append(&animator);
+            s.grid.append(&row);
+            s.window.present();
+            wait_for("shown", || animator.row_widget(&store.item(0).unwrap()).is_some_and(|w| w.is_mapped()) && container.is_mapped());
+            settle_list(&s, &animator);
+            let what = format!("flying in, {mode:?}, timed {timed}");
+            let item = cards.item(2).unwrap();
+            cards.remove(2);
+            store.insert(2, &item);
+            frames(&s.layer, 4);
+            assert!(animator.arrival_rect(&item).is_some_and(|a| a.1), "{what}: flying to its row");
+            let tile = row_element(&animator, &item);
+            // Where the row is drawn in flight: its box's corner, at the size the row is
+            // laid out at (its own in `clip`, the box's in `reflow-all`).
+            let (a, t) = (animator.clone(), tile.clone());
+            let drawn = move |layer: &TransitionLayer| {
+                let r = a.arrival_rect(&item).expect("flying").0;
+                let p = a.list().unwrap().compute_point(layer, &graphene::Point::new(r.x as f32, r.y as f32)).unwrap();
+                Rect::new(p.x() as f64, p.y() as f64, t.width() as f64, t.height() as f64)
+            };
+            s.open_drawn(&tile, 0, false, || {}, drawn, &what);
+            s.back();
+            s.window.destroy();
+        }
+    }
+}
+
 /// The source stays shown for the stack's crossfade, then goes away mid-flight while
 /// its container still moves it: the flight goes on without a kink.
 fn source_goes_away_mid_flight() {
@@ -493,8 +630,10 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 8] = [
         ("reorder_and_resize", reorder_and_resize),
+        ("list_rows_gliding", list_rows_gliding),
+        ("list_row_flying_in", list_row_flying_in),
         ("scaled_and_nested", scaled_and_nested),
         ("container_in_a_moving_child", container_in_a_moving_child),
         ("shown_and_moved_between_containers", shown_and_moved_between_containers),

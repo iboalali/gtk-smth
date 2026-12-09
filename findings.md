@@ -2556,7 +2556,7 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   These go through the same carry as an interrupted flight. A crossfade (reduced
   motion) carries nothing; with animations off nothing flies. A child that is dragged
   (pinned, or following a dragged child) gives no speed: the pointer moves it, not a
-  curve. Not covered: rows a `ListAnimator` moves (they give their drawn place only).
+  curve. Rows a `ListAnimator` moves: since 2026-12-09, see below.
   - **Test** (`gtk-smth/tests/shared_moving.rs`, new): the flight's first step against
     the tile's step just before it, side by side (x, y, width, height), per refresh
     interval at the frame's own time: a reorder and a resize, on the reorder spring and
@@ -2608,6 +2608,25 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     width's speed) left to right and right to left. Every test fails without the fix
     (−386 px/s against −168 expected into a container at 2; a resize's width at 310
     against 465; the mid-flight departure at rest), passes with it three runs in three.
+
+- **A shared element source in a row a `ListAnimator` moves.** A row gliding (making
+  room for one put in, closing a gap) gave its drawn place but no speed: the flight's
+  first step was 0 after steps of 5.6 px. A row flying in was worse: the animator lays
+  it out 65536 px to the left (out of every clip) and draws it in flight, and the
+  element measured where it was laid out, so the flight left from far off screen.
+
+  The fix: `ListAnimator`'s `motion_of` (as `AnimatedContainer`'s) gives where it draws
+  a row now and a millisecond later, as transforms from the row to the list view: a
+  gliding row at its place plus its offset, one flying in at its box in flight with the
+  size mode's fit (unscaled in `clip` and the `reflow` modes, by the fit in `scale`;
+  in the `reflow` modes its size follows the box). `SharedElement::motion_in` takes
+  these levels as well as containers', nested in either; for a row the transform is
+  the whole step (a container's item keeps its own offsets). An element in a row
+  flying in is measured where it is drawn (`bounds_in`), so it leaves from there.
+  - **Test** (`gtk-smth/tests/shared_moving.rs`): rows gliding apart and closing a gap
+    in a list view and a grid view, on the animator's spring and a timed curve; a row
+    flying in from a container in `clip` and `reflow-all`, on both. Both tests fail
+    without the fix (step 0; a first step of −65329 px). Not tested: `scale`.
 
 ## Findings from flights into and out of a list view
 

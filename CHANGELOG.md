@@ -23,6 +23,10 @@ bumps the patch version.
   shift too; both ways between containers and lists, sent on mid-flight, right to left
   and scrolled. A child still flying into a container from outside its view gave no
   departure (it started at rest when sent on); it does now
+- Shared element transitions: a source in a row that a `ListAnimator` moves (gliding
+  apart, closing a gap) left at rest, and one in a row flying into the list left from
+  where the row is laid out out of sight. Both leave from where the row is drawn now,
+  with its speed, as a source an `AnimatedContainer` moves does
 
 ## 0.5.1 — 2026-12-09
 
