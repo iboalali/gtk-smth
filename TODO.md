@@ -130,10 +130,11 @@ By hand on the ThinkPad (the headless shell has no touchpad or touchscreen):
 
 - [ ] `split`: by eye on the ThinkPad: open, switch while one is open, switch again
       mid-way, close; with `SMTH_SPLIT_TITLE=scale` and `clip` to compare the titles.
-      And ask the app that reported the list and detail pane problems (2026-12-10) to
-      try again: its ~300 ms hold on switching items didn't reproduce here (see the
-      [findings](findings.md#findings-from-a-list-and-a-detail-pane)); if it still
-      holds, its own setup is needed (what its pane is in, how it is rebuilt)
+      The app that reported the list and detail pane problems retried on v0.5.5
+      (2026-12-10): parts above the box, no hold on switching items (its ~300 ms hold is
+      gone, though it never reproduced here, see the
+      [findings](findings.md#findings-from-a-list-and-a-detail-pane)), and the title
+      recipe keeps its title legible
 
 Cost and frames:
 
