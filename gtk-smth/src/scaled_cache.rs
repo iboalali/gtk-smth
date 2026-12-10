@@ -588,6 +588,149 @@ fn replace_shadows(node: &gsk::RenderNode, zoom: u32, pixels: f64) -> Option<gsk
     }
 }
 
+/// Drawings already looked through by [`shadows_on_grid`]: GTK's node (by its address,
+/// held so the address stays its own), the surface's scale and where it was on the
+/// device pixels (the fraction of a pixel, in 1/1024), what to draw instead (`None`:
+/// itself), and the frame it was last asked for in.
+#[derive(Default)]
+struct GridMemo {
+    frame: u64,
+    entries: std::collections::HashMap<GridKey, GridEntry>,
+}
+
+/// A node's address, the surface's scale, and its place between device pixels.
+type GridKey = (usize, u32, i32, i32);
+/// The node, what to draw instead, and the frame it was last asked for in.
+type GridEntry = (gsk::RenderNode, Option<gsk::RenderNode>, u64);
+
+thread_local! {
+    static GRID_MEMO: RefCell<GridMemo> = RefCell::default();
+}
+
+/// `node` (drawn unscaled on a surface of scale `device`, its origin `offset` device
+/// pixels from the surface's) with each run of blurred outset shadows that falls on
+/// whole device pixels drawn from an image of GSK's own drawing of it, rendered once at
+/// the surface's scale and kept (see [`shadow_image`]); `None` when nothing changed.
+/// For a drawing the layer draws whole under a container transform's scrim, with the
+/// Cairo renderer: GSK draws each blurred shadow there in nine parts through a clip of
+/// its rounded outline, in every frame, and a page of cards' shadows was two thirds of
+/// a frame's rendering in `mail`. On whole device pixels the image's pixels are put down
+/// one for one (no filter), so this is GSK's own drawing of the shadow, put down after
+/// it was drawn. Shadows between device pixels are left as they are.
+///
+/// `frame` is the frame clock's frame: what was looked through in this frame or the one
+/// before is found again by GTK's node (a widget that doesn't draw anew keeps its node),
+/// so a page that doesn't change costs a lookup a frame; older entries go.
+pub(crate) fn shadows_on_grid(node: &gsk::RenderNode, device: f64, offset: (f64, f64), frame: i64) -> Option<gsk::RenderNode> {
+    if !SHADOWS.load(Ordering::Relaxed) || device < 1.0 || device.fract() != 0.0 || device > 4.0 {
+        return None;
+    }
+    GRID_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        let frame = frame.max(0) as u64;
+        if frame != m.frame {
+            m.frame = frame;
+            m.entries.retain(|_, e| e.2 + 1 >= frame);
+        }
+        on_grid(&mut m, node, device, offset)
+    })
+}
+
+/// Let go of the drawings [`shadows_on_grid`] keeps (nothing is drawn so any more).
+pub(crate) fn forget_on_grid() {
+    GRID_MEMO.with(|m| m.borrow_mut().entries.clear());
+}
+
+/// One step of [`shadows_on_grid`]: `node` at `offset` device pixels.
+fn on_grid(memo: &mut GridMemo, node: &gsk::RenderNode, device: f64, offset: (f64, f64)) -> Option<gsk::RenderNode> {
+    let phase = |v: f64| ((v - v.floor()) * 1024.0).round() as i32 % 1024;
+    let key = (node.as_ptr() as usize, device as u32, phase(offset.0), phase(offset.1));
+    let frame = memo.frame;
+    if let Some(e) = memo.entries.get_mut(&key) {
+        e.2 = frame;
+        return e.1.clone();
+    }
+    let out = on_grid_new(memo, node, device, offset);
+    // (Leaves are looked at again: cheaper than keeping them.)
+    if matches!(node.node_type(), gsk::RenderNodeType::ContainerNode | gsk::RenderNodeType::TransformNode) {
+        memo.entries.insert(key, (node.clone(), out.clone(), frame));
+    }
+    out
+}
+
+fn on_grid_new(memo: &mut GridMemo, node: &gsk::RenderNode, device: f64, offset: (f64, f64)) -> Option<gsk::RenderNode> {
+    let whole = |v: f64| (v - v.round()).abs() < 1e-3;
+    match node.node_type() {
+        gsk::RenderNodeType::ContainerNode => {
+            let n = node.downcast_ref::<gsk::ContainerNode>()?;
+            let children: Vec<gsk::RenderNode> = (0..n.n_children()).map(|k| n.child(k)).collect();
+            let mut out = Vec::with_capacity(children.len());
+            let mut changed = false;
+            let mut i = 0;
+            while i < children.len() {
+                // (One image a shadow, each put down over what is drawn before it as GSK
+                // does: a run in one image would round its shadows together.)
+                if blurred(&children[i]).is_some() && whole(offset.0) && whole(offset.1) {
+                    match shadow_image(std::slice::from_ref(&children[i]), device as u32, device) {
+                        Some(image) => {
+                            out.push(image);
+                            changed = true;
+                        }
+                        None => out.push(children[i].clone()),
+                    }
+                    i += 1;
+                } else {
+                    match on_grid(memo, &children[i], device, offset) {
+                        Some(c) => {
+                            out.push(c);
+                            changed = true;
+                        }
+                        None => out.push(children[i].clone()),
+                    }
+                    i += 1;
+                }
+            }
+            changed.then(|| gsk::ContainerNode::new(&out).upcast())
+        }
+        gsk::RenderNodeType::OutsetShadowNode => {
+            blurred(node)?;
+            (whole(offset.0) && whole(offset.1)).then_some(())?;
+            shadow_image(std::slice::from_ref(node), device as u32, device)
+        }
+        gsk::RenderNodeType::TransformNode => {
+            let n = node.downcast_ref::<gsk::TransformNode>()?;
+            let t = n.transform();
+            let (dx, dy) = match t.category() {
+                gsk::TransformCategory::Identity => (0.0, 0.0),
+                gsk::TransformCategory::_2dTranslate => {
+                    let (dx, dy) = t.to_translate();
+                    (dx as f64, dy as f64)
+                }
+                _ => return None,
+            };
+            let at = (offset.0 + dx * device, offset.1 + dy * device);
+            Some(gsk::TransformNode::new(on_grid(memo, &n.child(), device, at)?, Some(&t)).upcast())
+        }
+        gsk::RenderNodeType::ClipNode => {
+            let n = node.downcast_ref::<gsk::ClipNode>()?;
+            Some(gsk::ClipNode::new(on_grid(memo, &n.child(), device, offset)?, &n.clip()).upcast())
+        }
+        gsk::RenderNodeType::RoundedClipNode => {
+            let n = node.downcast_ref::<gsk::RoundedClipNode>()?;
+            Some(gsk::RoundedClipNode::new(on_grid(memo, &n.child(), device, offset)?, &n.clip()).upcast())
+        }
+        gsk::RenderNodeType::OpacityNode => {
+            let n = node.downcast_ref::<gsk::OpacityNode>()?;
+            Some(gsk::OpacityNode::new(on_grid(memo, &n.child(), device, offset)?, n.opacity()).upcast())
+        }
+        gsk::RenderNodeType::DebugNode => {
+            let n = node.downcast_ref::<gsk::DebugNode>()?;
+            Some(gsk::DebugNode::new(on_grid(memo, &n.child(), device, offset)?, n.message()).upcast())
+        }
+        _ => None,
+    }
+}
+
 /// The empty pixels kept around each strip of a shadow's image, so that drawing it scaled
 /// blends the pixels next to the strip's edge, not transparent ones.
 const STRIP_PAD: i32 = 2;
@@ -1542,6 +1685,59 @@ mod tests {
                 assert!(ours_mean <= live_mean + 0.5 && ours_max <= 16.0, "big {big} scale {scale}: live {live_mean:.3}, ours {ours_mean:.3}, max {ours_max:.1}");
             }
         }
+    }
+
+    /// A page of cards as a navigation view draws it (each card moved by whole pixels):
+    /// its blurred shadows on whole device pixels from images, at scale 1 and 2, against
+    /// GSK's own drawing of the page; a page between device pixels is left alone; the
+    /// second frame finds the first frame's work by GTK's nodes.
+    #[test]
+    fn shadows_on_grid_look_as_drawn() {
+        let _turn = GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        let cards: Vec<gsk::RenderNode> = (0..6)
+            .map(|k| {
+                let at = graphene::Point::new(12.0 + 230.0 * (k % 3) as f32, 10.0 + 160.0 * (k / 3) as f32);
+                gsk::TransformNode::new(card(190.0, 120.0, k == 4), Some(&gsk::Transform::new().translate(&at))).upcast()
+            })
+            .collect();
+        let page: gsk::RenderNode = gsk::ContainerNode::new(&cards).upcast();
+        let moved: gsk::RenderNode = gsk::TransformNode::new(&page, Some(&gsk::Transform::new().translate(&graphene::Point::new(3.0, 47.0)))).upcast();
+        for device in [1.0f64, 2.0] {
+            let rendered = shadow_counts().0;
+            let lite = shadows_on_grid(&moved, device, (0.0, 0.0), 1).expect("shadows replaced");
+            // One image a shadow of a style: the six cards share three (two blurred
+            // shadows each, and the larger card's third).
+            assert_eq!(shadow_counts().0 - rendered, 3, "device {device}");
+            let draw = |n: &gsk::RenderNode| {
+                let (w, h) = ((900.0 * device) as i32, (420.0 * device) as i32);
+                let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+                surface.set_device_scale(device, device);
+                {
+                    let cr = cairo::Context::new(&surface).unwrap();
+                    cr.set_source_rgb(0.92, 0.92, 0.93);
+                    cr.paint().unwrap();
+                    n.draw(&cr);
+                }
+                surface.flush();
+                surface.data().unwrap().to_vec()
+            };
+            let (a, b) = (draw(&moved), draw(&lite));
+            let max = a.iter().zip(&b).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0);
+            let differ = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+            // GSK's pixels, put down after they were drawn: the same bytes.
+            assert!(max == 0, "device {device}: max {max}, {differ} bytes differ");
+            // The next frame: the same nodes, the same drawing, nothing rendered or rebuilt.
+            let rendered = shadow_counts().0;
+            let again = shadows_on_grid(&moved, device, (0.0, 0.0), 2).expect("shadows replaced");
+            assert_eq!(again.as_ptr(), lite.as_ptr());
+            assert_eq!(shadow_counts().0, rendered);
+            // Between device pixels: left as GSK draws it.
+            assert!(shadows_on_grid(&moved, device, (0.5, 0.0), 2).is_none());
+        }
+        // A page moved by half a unit at scale 2 is on whole device pixels.
+        let half: gsk::RenderNode = gsk::TransformNode::new(&page, Some(&gsk::Transform::new().translate(&graphene::Point::new(0.5, 0.0)))).upcast();
+        assert!(shadows_on_grid(&half, 2.0, (0.0, 0.0), 3).is_some());
+        assert!(shadows_on_grid(&half, 1.0, (0.0, 0.0), 3).is_none());
     }
 
     #[test]

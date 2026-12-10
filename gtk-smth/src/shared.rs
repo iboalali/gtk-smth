@@ -2842,7 +2842,21 @@ fn draw_flights(layer: &TransitionLayer, snapshot: &gtk::Snapshot, window: Optio
         snapshot.push_clip(&upper);
         snapshot.save();
         snapshot.translate(&origin);
-        view.snapshot_child(&page, snapshot);
+        // (With the Cairo renderer, the page's blurred shadows on whole device pixels
+        // from images: GSK draws each of them through a clip of its outline, and under
+        // the scrim the whole page is drawn again in every frame.)
+        let lighter = crate::software::device(layer.upcast_ref()).and_then(|device| {
+            let tmp = gtk::Snapshot::new();
+            view.snapshot_child(&page, &tmp);
+            let node = tmp.to_node()?;
+            let at = |o: f32, d: f64| o as f64 * device.scale + d;
+            let frame = layer.frame_clock().map_or(0, |c| c.frame_counter());
+            Some(crate::scaled_cache::shadows_on_grid(&node, device.scale, (at(origin.x(), device.offset.0), at(origin.y(), device.offset.1)), frame).unwrap_or(node))
+        });
+        match lighter {
+            Some(node) => snapshot.append_node(&node),
+            None => view.snapshot_child(&page, snapshot),
+        }
         snapshot.restore();
         snapshot.pop();
     }
@@ -3201,6 +3215,7 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
         if idle {
             shared.tick = None;
             shared.clock.stopped();
+            crate::scaled_cache::forget_on_grid();
         }
         idle
     };

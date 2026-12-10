@@ -85,7 +85,10 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   turn, a postponed target, a third page mid-flight, right to left, a collapsed split
   view, the self-check, a container transform that opens with the page and, when it is
   the whole page, takes the place of the slide, and what the follower assumes about
-  libadwaita; `demos/tests/shared_nav.rs`), and shared elements in the rows of a
+  libadwaita; `demos/tests/shared_nav.rs`; with the Cairo renderer, the page under a
+  whole-page transform's scrim drawn with its cards' blurred shadows from images, the
+  same bytes as GSK's own drawing, opening and closing;
+  `demos/tests/shared_nav_cairo.rs`), and shared elements in the rows of a
   stock list view and grid view and in an `AnimatedContainer` (back to a row that was
   scrolled, isn't built, was removed or sorted away, or whose widget got another item
   mid-flight, every answer of `resolve`, a `Reveal` scroll done between two frames;

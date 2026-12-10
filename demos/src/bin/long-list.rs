@@ -683,6 +683,7 @@ fn build_ui(app: &adw::Application) {
     let nav = adw::NavigationView::new();
     let layer = TransitionLayer::new();
     gtk_smth_demos::toggles::software_effects_from_env(&layer);
+    gtk_smth_demos::toggles::raster_cache_from_env();
     let demo = Rc::new(Demo {
         layer: layer.clone(),
         nav: nav.clone(),

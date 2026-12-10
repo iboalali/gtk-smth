@@ -8,6 +8,15 @@ bumps the patch version.
 
 ### Fixed
 
+- With the Cairo renderer, a whole-page container transform (the page it opens from
+  drawn whole under the scrim in every frame) draws that page's blurred shadows (its
+  cards' `box-shadow`) from images of GSK's own drawing of them, rendered once and kept,
+  wherever they fall on whole device pixels, instead of GSK drawing each of them in
+  nine parts through a clip of its rounded outline in every frame. The same bytes on
+  screen (checked opening and closing). `mail`: the flight's cost over the plain slide
+  +0.9–2.8 → −0.2–+1.2 ms a frame idle (1.0–1.4 ms less, median), and with every core
+  busy 31.6 → 36.6 frames a second (40.9 without the transform)
+
 - With the Cairo renderer, children scaled while they move (`SizeMode::Scale`) that are
   drawn live (no time between frames to render their texture, content that changes in
   every frame, a child settling near its size or only moved) draw their blurred shadows

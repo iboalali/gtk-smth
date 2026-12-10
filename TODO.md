@@ -123,16 +123,35 @@ Cost and frames:
       of 2026-12-10
 - [ ] `long-list` with the whole row as the container: within the GPU budget on the
       ThinkPad (+0.16 ms median against 0.3, 2026-12-07), over it only in pascal's
-      headless session (+0.45–0.59 ms, 2026-12-06), where about 0.3 ms is the renderer
-      drawing the list page under the scrim. Next idea, if any: a `GskRenderNode` cache
-      upstream. See the design's "after phase 5"
+      headless session (+0.45–0.59 ms, 2026-12-06; again 2026-12-10: −0.01–+0.92,
+      median +0.51–0.56, four rounds), where about 0.3 ms is the renderer drawing the
+      list page under the scrim. The Cairo change of 2026-12-10 (shadows under the scrim
+      from images) doesn't apply to a GPU renderer. Next idea, if any: a
+      `GskRenderNode` cache upstream. See the design's "after phase 5" and the
+      [findings](findings.md#findings-from-the-frames-of-whole-page-container-transforms-with-cairo)
 - [ ] With Cairo, a whole-page container transform (`mail`, `long-list`'s row, `springs`)
-      is over the budget idle (about +1.0–1.8 ms on the ThinkPad, 2026-12-07) and a miss with every core busy (33–40 frames a second against 45–52),
-      even with `TransitionLayer:software-effects`. Next step if wanted: draw what is under
-      the scrim from a picture (see Deferred)
+      is over the budget idle (about +1.0–1.8 ms on the ThinkPad, 2026-12-07) and a miss
+      with every core busy, even with `TransitionLayer:software-effects`. 2026-12-10:
+      the page under the scrim draws its cards' blurred shadows from images (the same
+      bytes), the most of `mail`'s cost: on pascal `mail` +0.9–2.8 → −0.2–+1.2 ms
+      (median +2.0 → +0.6) idle, busy 31.6 → 36.6 frames a second against 40.9 without.
+      Left (pascal, Cairo, a frame): the two pictures drawn scaled, 0.4–1.0 ms (GSK
+      copies a texture whole into a new Cairo surface in every frame it draws it:
+      0.1–0.4 ms, then the scaled composite: 0.3–0.6), the box's own shadow in the full
+      look blurred again in every frame (0.42 ms in `long-list`, 0.14 in `mail`; its
+      geometry is new in every frame), and in `springs` the canvas's Cairo drawing
+      replayed under the scrim. Busy, `springs` 37–38 against 53–55, `long-list` 41–51
+      against 57: there the transform's frames cost twice their idle CPU, the slide's
+      1.2 times. Next step if wanted: draw what is under the scrim from a picture (see
+      Deferred). See the
+      [findings](findings.md#findings-from-the-frames-of-whole-page-container-transforms-with-cairo)
 - [ ] With Cairo and every core busy the row as a container is still below the frame rate
-      without it (42–48 against 47–58): the scaled page picture, the scrim and the opacity
-      group
+      without it (41–51 against 57, 2026-12-10): the scaled page picture (GSK's copy of
+      the texture 0.38 ms a frame idle, its scaled composite 0.57) and the box's shadow
+      (0.42). Not the scrim (0.03 ms) nor the opacity groups (0.36 ms, as much as the
+      slide's own). The copy is GSK's (`gdk_texture_download_surface` in every
+      `gsk_texture_node_draw`); a Cairo node of a kept surface doesn't copy but isn't the
+      same pixels scaled (it is replayed through an image of its own)
 - [ ] With Cairo, libadwaita's floating dialog alone costs ~43 ms a frame at 900 × 700 (22
       frames a second on screen; 6 with every core busy). The flight adds nothing there;
       look at where the dialog's frame goes and whether upstream wants to hear of it
@@ -166,9 +185,10 @@ Behaviour:
       change, so the renderer stops drawing the whole window again every frame. This is
       the one fix behind the remaining budget misses: whole-page transforms with Cairo
       (`mail`, `long-list`'s row, `springs`), and `long-list`'s row on GPU in pascal's
-      headless session. On Cairo the scrim makes the shadows below redraw every frame
-      (`mail`: OutsetShadowNode 1.18 ms, 2026-12-07); drawing the pictures directly as
-      Cairo surfaces was tried and is not faster. Deferred
+      headless session. On Cairo the scrim makes the page below redraw every frame
+      (`mail`: OutsetShadowNode 1.18 ms, 2026-12-07; its blurred shadows come from images
+      since 2026-12-10); drawing the pictures directly as Cairo surfaces was tried and
+      is not faster. Deferred
       by the owner on 2026-12-06; measure on real hardware first (a picture taken once
       cost 2.8–10 ms in the headless session, more than it saved there)
 - [ ] Let GTK know (a note, no merge request, written by hand like the Pango note): the

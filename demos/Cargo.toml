@@ -34,6 +34,10 @@ name = "shared_nav"
 harness = false
 
 [[test]]
+name = "shared_nav_cairo"
+harness = false
+
+[[test]]
 name = "shared_nav_lists"
 harness = false
 

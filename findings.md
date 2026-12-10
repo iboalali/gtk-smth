@@ -3677,3 +3677,137 @@ blurred and 4 unblurred shadows live; moving and scaled with no time between fra
 text drawn live and its blurred shadows from images (none live), and with the images
 off live again; over an opaque page its pixels differ from the live drawing by at most 6
 (measured 3–4), mean below 0.05; settled, live again.
+
+## Findings from the frames of whole-page container transforms with Cairo
+
+On 2026-12-10, three open items: a whole-page container transform (`mail`, `long-list`'s
+row, `springs`) over the budget with Cairo idle and a miss with every core busy,
+`long-list`'s row with Cairo and every core busy below the slide's frame rate (the
+scaled page picture, the scrim and the opacity group were suspected), and `long-list`'s
+row over the GPU budget in pascal's headless session.
+
+**Method.** On pascal (the 2017 quad-core i7, eight threads, powersave governor), all
+inside `demos/scripts/headless.sh`. Where a frame goes: a sampling profiler preloaded into
+the demo (`SIGPROF` every 0.5 ms of the main thread's CPU, a backtrace each; `perf` is
+not allowed here). GTK and cairo have no debug symbols for this build (the debuginfod
+server has none), so GSK's node draw functions were named at run time from the node
+classes' vtables (`GskRenderNodeClass.draw` of each node type) and other addresses
+mapped to their function's start through `.eh_frame`; pixman, glib and Pango have
+symbols. GSK's sources of 4.22.4 (`gskoutsetshadownode.c`, `gskcairoshadow.c`,
+`gsktexturenode.c`, `gskcaironode.c`, `gdktexture.c`) explained what was seen. Numbers
+are ms of CPU a frame of the frames the page is on its way in (the demos' own meter),
+"with" the difference to the same navigation without shared elements in the same round.
+Before/after: the build this started from (27fd3ce) and this one side by side, in
+interleaved rounds (the order reversed every other round), 8 s each: Cairo idle twice
+five rounds, GPU idle four rounds, Cairo with a busy loop on every core (killed after
+each run) twice three rounds. The machine had other load at times (another session's
+build and a virus scanner: a 1-minute load of 4.4–4.7 at the start of two of the sets),
+so the rounds spread; compare within one table.
+
+**Where a Cairo frame went** (before; per frame of the flight):
+
+| | rendering | blurred outset shadows | textures (the pictures) | the layer's snapshot |
+|---|---|---|---|---|
+| `mail`, with | 3.65 ms | 2.40 (66 %) | 0.36 | 0.64 |
+| `mail`, without | 3.09 | 1.90 (62 %) | – | 0.15 |
+| `long-list`'s row, with | 4.07 | 0.2 | 0.89 | 0.68 |
+| `long-list`, without | 3.98 | below 0.1 | 0.07 | 0.05 |
+| `springs`, with | 4.6 | 0.9 (as without) | 0.55 | 0.7 |
+
+- **`mail`: the cards' shadows.** Under the scrim the layer draws the whole list page
+  in every frame (the backdrop), and each libadwaita card has two blurred shadows.
+  GSK draws a blurred outset shadow with Cairo under a clip of its rounded outline cut
+  out of its bounds (an even-odd path, antialiased), in nine parts each clipped again by
+  the region not drawn yet: four corners from masks it keeps, four sides blurred in
+  every frame, and the rest filled (most of it clipped away). Each part is composited
+  through a mask cairo makes of that clip, so even on the pixel grid, with the corners'
+  masks kept, a card's shadows cost that in every frame.
+- **The pictures.** `gsk_texture_node_draw` makes a new Cairo surface for the texture
+  and copies the texture into it (`gdk_texture_download_surface`) in every frame it
+  draws it, then composites it scaled (pixman's bilinear path, from three quarters of
+  its size up; smaller from the picture's smaller copies): `long-list`'s page picture
+  0.38 ms a frame for the copy and 0.57 for the composite, `springs` 0.12 and 0.52,
+  `mail` 0.11 and 0.28.
+- **The box's own shadow** (the full look, `software.rs`): a small shadow of the same
+  geometry drawn by GSK and put together in every frame, 0.42 ms a frame in
+  `long-list` and 0.14 in `mail`, most of the layer's snapshot. Its corners' places
+  between pixels, its radius and strength are new in every frame, so nothing repeats to
+  keep (the lighter look, `SharedEffects::Light`, keeps them).
+- **Not the scrim** (one colour, 0.03 ms) **nor the opacity groups** (0.36 ms a frame
+  in `long-list`'s row, as much as the slide's own, 0.40).
+- **The view's own part.** The view still draws the lower page left of the sliding
+  upper page, as a slide does: those shadows are GSK's, as without the transform.
+
+**What changed.** `scaled_cache::shadows_on_grid`: the page the layer draws under a
+whole-page transform's scrim (Cairo, the layer on whole device pixels of any whole
+scale) has each blurred outset shadow that falls on whole device pixels (followed
+through translations, clips, opacity) drawn from an image of GSK's own drawing of it,
+rendered once at the surface's scale in the eight pieces around its outline of the
+scaled children's images (27fd3ce) and kept in the same cache, keyed by what the shadow
+is: cards of one size and style share them. On whole device pixels an image's pixels
+are put down one for one (filled by pixel centres, no filter), and with one image a
+shadow each is composited over what is below it as GSK composites the shadow itself:
+the same bytes (a run of shadows in one image, as for scaled children, rounds them
+together: up to 2 of 255 off, 9,000 bytes of a page). Shadows between device pixels
+are left to GSK. What was looked through is kept by GTK's node (a page that doesn't
+draw anew keeps its nodes) for this frame and the one before, so an unchanged page
+costs a lookup a frame (0.02 ms measured), and let go when the layer comes to rest.
+`SMTH_SCALED_SHADOWS=0` turns it off, to compare.
+
+**Numbers, idle** (five rounds each; difference to the slide, min–max (median)):
+
+| Cairo | without | before | after | after − before |
+|---|---|---|---|---|
+| `mail` | 6.96–8.16 (7.32) | +0.94–2.80 (2.01) | −0.16–+1.18 (0.64) | −2.16–−1.10 (−1.40) |
+| `long-list`'s row | 6.07–6.75 (6.53) | −0.94–+0.44 (−0.15) | +0.03–0.80 (0.21) | 0.00–0.97 (0.53) |
+| `springs` | 6.04–7.16 (6.59) | +0.09–1.05 (0.27) | −0.41–+0.88 (0.48) | −0.51–+0.29 (0.02) |
+
+The first set of five rounds: `mail` −2.48–−0.45 (−1.01) after − before, `long-list`
+−0.57–+0.45 (−0.19), `springs` −0.08–+0.35 (0.20): `long-list` and `springs` (no
+blurred shadows under their scrim) unchanged within the spread. Every case 59–60
+frames a second on screen idle.
+
+GPU (four rounds; nothing changed there): `long-list`'s row without 1.79–2.22 ms,
+before −0.01–+0.81 (0.51), after +0.22–0.92 (0.56); `mail` +0.27–0.55 (0.34) and
++0.05–0.37 (0.21); `springs` +0.11–0.54 (0.35) and +0.16–0.54 (0.32). `long-list`'s
+row is over 0.3 here as on 2026-12-06 (within it on the ThinkPad).
+
+**Every core busy** (three rounds each; frames a second on screen, median):
+
+| Cairo | without | before | after |
+|---|---|---|---|
+| `mail` | 40.9 (38.3–41.3) | 31.6 (31.2–36.2) | 36.6 (35.4–37.2) |
+| `long-list`'s row | 56.6 (56.6–56.7) | 45.0 (43.3–49.3) | 42.0 (41.0–43.7) |
+| `springs` | 53.4 (53.2–53.4) | 37.3 (34.8–38.9) | 37.7 (37.1–37.7) |
+
+CPU over the slide: `mail` +5.42–6.87 (6.24) → +3.37–3.81 (3.49) ms. The first set:
+`mail` 33.8 → 37.3 (45.2 without), `long-list` 48.1 → 48.8 (57.4), `springs` 40.2 →
+38.2 (55.2). With every core busy the transform's frames cost about twice their idle
+CPU (`springs` 7.0 → 13.4 ms, every node type alike), the slide's 1.2 times (6.6 →
+7.7); the transform's frames then miss more refreshes (`springs` 61 frames drawn, 31
+missed, against 88 and 13), so the fixed work of each navigation weighs on fewer frames.
+
+**Tried and dropped.** The pictures drawn from a kept Cairo surface (a Cairo node of
+the picture, kept from frame to frame) to save GSK's copy: cairo replays it through an
+image of its own, which is faster than the copy (a page: 1.3–1.7 ms against 1.6–2.0
+with pycairo) but not the same pixels when scaled (up to 10–41 of 255 at the edges and
+between, 400–900 bytes of a 300 × 200 picture); at scale 1 it is. Not done: the copy is
+GSK's (`gdk_texture_download_surface` in every `gsk_texture_node_draw`), a note for GTK
+at most. The box's own shadow kept from frame to frame in the full look: nothing in it
+repeats during a flight.
+
+**The deferred picture of what is under the scrim** (TODO, deferred by the owner on
+2026-12-06): its reasons hold. Taking it cost 2.8–10 ms in this session and has to be
+done on every navigation; it would save drawing the page under the scrim (in `mail` now
+mostly text and fills, its shadows coming from images; in `springs` the canvas's own
+Cairo drawing), and it needs real hardware to judge. Not done.
+
+**Tests.** `scaled_cache.rs` `shadows_on_grid_look_as_drawn`: a page of cards on whole
+device pixels at scale 1 and 2, the same bytes as GSK's drawing, one image a shadow of
+a style, the next frame found by GTK's nodes (nothing rendered or rebuilt), left alone
+between device pixels. `demos/tests/shared_nav_cairo.rs` (Cairo renderer, a real
+`AdwNavigationView`, a list of libadwaita cards, a whole-page transform): in each frame
+in the middle of opening and closing the layer's drawing is the same bytes with the
+images as with GSK drawing every shadow, and the cards' two shadows are rendered into
+images in one frame, never again (it fails with the shadows of a card in one image:
+10,884 bytes differ).

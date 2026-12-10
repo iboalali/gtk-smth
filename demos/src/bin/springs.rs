@@ -735,6 +735,7 @@ fn build(app: &adw::Application) {
     let shared = std::env::var("SMTH_SPRINGS_SHARED").map_or(true, |v| v != "0");
     let layer = TransitionLayer::new();
     gtk_smth_demos::toggles::software_effects_from_env(&layer);
+    gtk_smth_demos::toggles::raster_cache_from_env();
 
     // (A group, not the drawing area's generic role, which can't have a name.)
     let area = gtk::DrawingArea::builder().hexpand(true).vexpand(true).focusable(true).accessible_role(gtk::AccessibleRole::Group).build();
