@@ -4,7 +4,10 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.3 — 2026-12-10
+
+With a GPU renderer, children scaled while they move no longer make a long frame when
+many need a texture at once. Nothing breaks code written for 0.5.2.
 
 ### Fixed
 
