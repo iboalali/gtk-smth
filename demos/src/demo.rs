@@ -2738,9 +2738,11 @@ fn run_bench(
             Host::Prototype(grid) => {
                 let (hits, renders) = grid.raster_cache_counts();
                 let (kept, rendered, live) = grid.scaled_cache_counts();
+                let (ahead, ahead_us, put_off) = gtk_smth::__private::scaled_cache_ahead();
                 format!(
-                    " · snapshot {:.2} ms/frame · cached moving children drawn {hits}, rendered {renders} · scaled children from a texture {kept}, rendered {rendered}, live {live}",
-                    grid.avg_snapshot_ms()
+                    " · snapshot {:.2} ms/frame · cached moving children drawn {hits}, rendered {renders} · scaled children from a texture {kept}, rendered {rendered}, live {live} · between frames (Cairo): {ahead} rendered in {:.1} ms, put off {put_off} times",
+                    grid.avg_snapshot_ms(),
+                    ahead_us as f64 / 1000.0
                 )
             }
             Host::Libadwaita(_) => String::new(),
@@ -2749,6 +2751,7 @@ fn run_bench(
         println!("tiles={} {}{snapshot}", d.tiles.borrow().len(), st.summary());
         println!("{}", st.phases_summary());
         println!("{}", st.presented_summary());
+        println!("{}", s.tail_summary());
         if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
             let snapshot = gtk::Snapshot::new();
             gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot, window.width() as f64, window.height() as f64);

@@ -1548,7 +1548,8 @@ animator's child.
 **It is slow with software rendering (Cairo).**
 
 - Text re-wrapping every frame is usually the cost. Use `SizeMode::Scale` for
-  text-heavy children (drawn from a texture while scaled), or ship the Pango fork.
+  text-heavy children (drawn from a texture while scaled, rendered between frames when
+  they leave time for it), or ship the Pango fork.
 - Whole-page container transforms cost about 1 ms a frame more with Cairo, because the
   scrim and shadow make the renderer draw the whole window. `SharedEffects::Light` helps
   a little. The [performance section](shared-elements.md#performance) has the measured

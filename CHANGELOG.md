@@ -28,15 +28,22 @@ bumps the patch version.
   flying into a `ListAnimator`'s list) is drawn from a texture of its drawing instead of
   live: GTK's renderers rasterized every glyph again at each new scale. The texture is
   rendered at a few fixed zooms and again in the frame the child draws anew (with the
-  Cairo renderer, once the new drawing holds still for a frame), so what changes inside
+  Cairo renderer, drawn live then and rendered between frames), so what changes inside
   shows at once; settled, the child is drawn live and as sharp as before. On the way its
   text is a little softer than drawn at that scale, as a layer scaled on other platforms.
   CPU a frame on the GPU: the board's backlog in `scale` 4.2 → 2.7 ms (`clip` 2.4),
-  `expensive` 16.0 → 6.1, `tiles-prototype` 9.3 → 4.7; with Cairo `expensive` 21.3 →
-  15.0. `move-as-picture` is for content that may be frozen on the way
+  `expensive` 16.0 → 6.1, `tiles-prototype` 9.3 → 4.7. `move-as-picture` is for
+  content that may be frozen on the way
 
 ### Fixed
 
+- With the Cairo renderer, a child scaled while it moves (`SizeMode::Scale`) made frames
+  late when its texture was rendered (`tiles-prototype` in `scale`: 99th percentile
+  frame 103–165 ms and up to 345, against 37–45 drawn live). Its texture is now never
+  rendered inside a frame: the child is drawn live, and the texture rendered after the
+  frame, in bands, only as far as the time before the next frame allows; the next zoom
+  is rendered ahead. Frames that leave no time draw it live, as without the cache.
+  With a GPU renderer nothing changed
 - Shared element transitions: `Resolve::Reveal` (and `ScrollTo`) made a frame of the pop
   late: the list view bound and laid out the rows of its new place (about two hundred)
   in the pop's second frame, 22–26 ms on a slow machine, 45–62 in a grid. Following a

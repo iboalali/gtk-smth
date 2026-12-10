@@ -53,7 +53,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   and lists, mid-flight, a resize, right to left, scrolled;
   `gtk-smth/tests/scaled_moves.rs`), children scaled while they move drawn from a
   texture of their drawing, close to the live drawing, new content in the frame it comes,
-  live at rest, with the GPU and the Cairo renderer (`gtk-smth/tests/scaled_text.rs`),
+  live at rest, with the GPU and the Cairo renderer (with Cairo rendered between frames
+  only, never without the time for it; `gtk-smth/tests/scaled_text.rs`),
   a child's
   content crossfading while it moves (`content-fade` in each size and fade mode, new
   content twice while it moves as a picture, a resize mid-crossfade, `crossfade_content`

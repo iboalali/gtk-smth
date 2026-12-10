@@ -51,13 +51,20 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 From [moving children](findings.md#findings-from-moving-children):
 
-- [ ] With the Cairo renderer, a child scaled while it moves (`scale`) whose content
-      changes in every frame is still drawn live, its glyphs drawn again at every scale
-      (22 ms a frame in `expensive` with `SMTH_TICK=1`): a texture costs about as much
-      as drawing it once there. On the GPU it is drawn from a texture rendered for each
-      new drawing (9.5 against 16 ms). And a texture rendered with Cairo makes its frame
-      longer (a few more frames dropped in `tiles-prototype`'s `scale`). See
-      [findings](findings.md#findings-from-drawing-scaled-children-from-textures)
+- [ ] With the Cairo renderer, a child scaled while it moves (`scale`) is drawn from a
+      texture only when the frames leave time to render it between them (the board's
+      rows); where they don't (`tiles-prototype`, `expensive`), and for content that
+      changes in every frame (22 ms a frame in `expensive` with `SMTH_TICK=1`), it is
+      drawn live with its glyphs drawn again at every scale, as without the cache. A
+      render costs about as much as drawing the child (a card's shadows are blurred
+      whole for any band of it), and inside a frame it makes that frame late. See
+      [findings](findings.md#findings-from-rendering-scaled-children-between-frames-with-cairo)
+- [ ] On the GPU, `tiles-prototype` in `scale` has a longer tail with the scaled
+      children's textures than drawn live (99th percentile 60 against 37 ms, longest
+      85 against 44): the frames where many cards render a texture at once at a new
+      zoom. Fewer or as many frames dropped; spreading those renders as with Cairo
+      could cut it
+      ([findings](findings.md#findings-from-rendering-scaled-children-between-frames-with-cairo))
 
 For the owner to check by hand, a real session and a real mouse
 ([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)):

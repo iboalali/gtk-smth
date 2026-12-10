@@ -3152,3 +3152,117 @@ new-content check. `list_sizes.rs`'s `scale` checks that a row flying in is draw
 texture while scaled, a new one in the frame its label changes, live at a scale of 1.
 The `board` tour (also with a model, right to left, reduced motion, timed, Cairo) and
 `tiles-prototype`'s fade and hide tours pass.
+
+## Findings from rendering scaled children between frames with Cairo
+
+On 2026-12-10, the open item left by the scaled-children textures (above): with the Cairo
+renderer, rendering a texture made its frame longer, and `tiles-prototype` in `scale`
+dropped more frames with the cache than without it.
+
+**Measuring the tail.** The demos' frame stats now print the tail of the frame times
+(median, 95th and 99th percentile, longest, frames longer than a refresh; wall clock from
+the update phase to the end of painting, and the CPU at the same points). Three cases in
+`scale` (`tiles-prototype` `SMTH_SEED=7 SMTH_BENCH=6`, the board's backlog
+`SMTH_BACKLOG_BENCH=12`, `expensive` `SMTH_BENCH=6`, and `expensive` with `SMTH_TICK=1`),
+the GPU (Vulkan, Intel) and Cairo, with the cache (the build before, 9231f64), without it
+(`SMTH_SCALED_CACHE=0`), and this change, in 3 interleaved rounds (the order reversed
+every other round, a wait for a load average below 2 before each run). Before, with Cairo
+the cache's renders were spikes: in `tiles-prototype` 34 cards start moving at once, and
+in the next frame each one that held still rendered its texture inside the frame (up to
+345 ms); in `expensive` a document's texture took 50–100 ms.
+
+**Where the time goes.** Timed one by one, a Cairo render costs 7–110 ns a pixel, and
+one band of a card costs 3–15 ms whatever its height: GSK's Cairo drawing of an outset
+shadow blurs the whole shadow for any clip, and a card has three. Text is drawn whole
+per text node, clipped or not, so a band is drawn from the node culled to it (the
+nodes outside left out). The frame clock's frame time is not when the next frame starts:
+the next frame's drawing starts 14–16 ms before the drawn frame's predicted presentation
+time, with light frames and heavy ones (the next frame starts about a refresh after
+the frame time with light frames, and right at it with heavy ones). In
+`tiles-prototype` with Cairo the frames are full: the moment after a frame comes 1–2 ms
+before the next one starts.
+
+**The fix** (`scaled_cache.rs`). With Cairo a texture is never rendered inside a frame.
+The child is drawn live, as without the cache, and its texture is rendered in an idle
+after the frame, in bands of rows, only while the predicted cost fits before the next
+frame (its predicted start, less 2 ms). The cost is predicted on the high side from what
+earlier bands cost: per pixel of the band, and per child per pixel of the whole texture
+(the part drawn whole, like the shadows), as high marks that come down slowly. A texture
+not done goes on after the next frame. It is rendered at the zoom for the scale it will
+be at when done (the frames it takes, from the costs and the time between frames seen).
+One not done after 8 frames is dropped and that child is drawn live for 32 frames
+before another is started, so a large child in full frames wastes little; the next zoom
+is rendered ahead while one is drawn, so crossing a step needs no live frame. A drawing that changed before
+its texture was drawn twice in a row is only rendered once it held still a frame. The
+look rules stay: new content shows in the frame it comes (live), and the child is live
+once it settles. With a GPU renderer nothing changed.
+
+Tried and dropped: a whole texture per idle (no bands): the cards' textures took longer
+than the time between frames, so none was ever done; bands without culling: each band
+cost as much as the whole card; a guess of the next frame from the frame clock's beat:
+wrong by a refresh with light frames, and the test's own checks between frames made it
+render into the next frame; an average of the costs: shadows' costs vary 3x with the
+card's size and GSK's shadow cache, so averages ran over by up to 25 ms; not starting a
+texture the costs said would take more than 8 frames: after slow frames the measured
+time between frames stayed near nothing, as nothing ran to measure it again.
+
+**Numbers** (ms; dropped frames and frames over 16.7 ms a run, the three rounds; p95,
+p99 and longest frame the range over the rounds, CPU a frame the median; Cairo and the GPU
+measured in separate sets of rounds, the GPU before the last change to the Cairo path):
+
+| | | dropped | over 16.7 | p95 | p99 | max | CPU a frame |
+|---|---|---|---|---|---|---|---|
+| `tiles-prototype`, Cairo | before | 78, 77, 81 | 61, 58, 61 | 36–37 | 101–129 | 256–262 | 14.4 |
+| | no cache | 67, 63, 61 | 114, 109, 111 | 33–34 | 36–37 | 43–45 | 14.5 |
+| | after | 63, 63, 63 | 103, 116, 112 | 33–34 | 35–38 | 45–46 | 14.4 |
+| `expensive`, Cairo | before | 60, 62, 61 | 42, 39, 41 | 50–51 | 103–106 | 112–114 | 12.6 |
+| | no cache | 67, 61, 63 | 92, 92, 90 | 29–31 | 63–65 | 66–69 | 17.2 |
+| | after | 63, 71, 59 | 90, 89, 93 | 28–31 | 62–65 | 63–75 | 17.1 |
+| `expensive`, `SMTH_TICK=1`, Cairo | before | 69, 73, 66 | 87, 89, 93 | 29–31 | 63–68 | 67–69 | 17.7 |
+| | no cache | 67, 65, 70 | 90, 91, 88 | 29–30 | 64–66 | 64–67 | 17.5 |
+| | after | 68, 72, 69 | 90, 91, 88 | 30 | 64–67 | 65–68 | 17.9 |
+| board backlog, Cairo | before | 0, 0, 0 | 6, 8, 6 | 11–12 | 18 | 18–19 | 5.6 |
+| | no cache | 0, 0, 1 | 7, 8, 8 | 12 | 18 | 18–19 | 5.8 |
+| | after | 2, 1, 0 | 8, 6, 7 | 11–12 | 18 | 19 | 5.5 |
+| `tiles-prototype`, GPU | before | 29, 36, 38 | 22, 23, 27 | 20–29 | 59–61 | 64–85 | 6.0 |
+| | no cache | 37, 35, 34 | 30, 27, 22 | 18–19 | 33–38 | 44 | 9.0 |
+| | after | 42, 36, 37 | 30, 28, 27 | 22–27 | 61–62 | 83–89 | 5.9 |
+| `expensive`, GPU | before | 33, 37, 44 | 25, 29, 37 | 22–25 | 52–57 | 64–69 | 5.9 |
+| | no cache | 59, 59, 60 | 41, 43, 37 | 32–41 | 83–93 | 89–147 | 13.4 |
+| | after | 40, 41, 37 | 31, 33, 29 | 22–25 | 60–62 | 66–68 | 5.9 |
+| board backlog, GPU | before | 1, 0, 1 | 0, 0, 0 | 5 | 6 | 7–9 | 3.0 |
+| | no cache | 1, 0, 0 | 0, 0, 0 | 6 | 9 | 11 | 4.6 |
+| | after | 0, 0, 0 | 0, 0, 0 | 5 | 6 | 8–10 | 3.1 |
+
+(`expensive` with `SMTH_TICK=1` on the GPU: before 25–30 dropped, no cache 57–62,
+after 25–30.)
+
+- With Cairo the cache no longer drops more frames than drawing live (as many within
+  the rounds' spread: 189 against 191 in `tiles-prototype`'s three runs, 193 against 191
+  in `expensive`'s), and its tail is that of drawing live (the 99th percentile in
+  `tiles-prototype` 35–38 ms, was 101–129). The CPU a frame is that of drawing live
+  too: in `tiles-prototype` and `expensive` the frames leave next to no time to render
+  a texture between them (1–6 textures in a run, 0–2 in `expensive`, and 10–40 ms of
+  bands a run spent on textures dropped unfinished), so the children are drawn live.
+  The board's rows are drawn from textures (26 rendered between frames a run, 3 ms in
+  all, about 200 frames from them). The gain the cache had in `expensive` with Cairo
+  (CPU 17.2 → 12.6) came with frames of 110 ms; it is given up.
+- Content that changes in every frame (`SMTH_TICK=1`) is drawn live with Cairo, as
+  before and as without the cache: a texture for each new drawing costs more than drawing
+  it, and the frames leave no time.
+- On the GPU nothing changed (the same as before, within the rounds' spread). Its tail
+  in `tiles-prototype` is longer with the cache than without it (99th percentile 60
+  against 37 ms, the frames where many textures are rendered at once, at a new zoom),
+  though fewer frames were dropped in `expensive` and as many in `tiles-prototype`.
+
+**Tests** (`gtk-smth/tests/scaled_text.rs`): with Cairo every frame on the way draws each
+card from a texture or live, close to the live drawing (on the GPU from textures in every
+frame, none rendered between frames); `cairo_textures_between_frames`: with nothing
+checked between the frames (the checks take the time the textures are rendered in), the
+cards are drawn from textures, live in the frame new content comes, from textures of it
+after, every texture rendered between frames; `no_render_without_time`: with frames that
+sleep until a millisecond before the next frame's start, nothing is rendered, the renders
+are put off and the cards drawn live, and textures come again once there is time. A unit
+test checks the culling of a band. Six runs of the Cairo tests in a row pass. The
+`board` tour (also with a model, right to left, reduced motion, timed, Cairo) and
+`tiles-prototype`'s fade and hide tours (plain and Cairo) pass.

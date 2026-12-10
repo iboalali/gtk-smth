@@ -373,6 +373,13 @@ pub mod __private {
         crate::scaled_cache::set_on(on);
     }
 
+    /// With the Cairo renderer: textures of scaled children rendered between frames, the
+    /// time spent on them (µs), and renders put off because they didn't fit before the
+    /// next frame, since the start (this thread).
+    pub fn scaled_cache_ahead() -> (u64, u64, u64) {
+        crate::scaled_cache::ahead_counts()
+    }
+
     /// Turns drawing shared element flights the cheaper way with software rendering
     /// off (or on again): the container transform's shadow put together from a small
     /// one. The same pixels either way; for measuring and comparing.

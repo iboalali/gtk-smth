@@ -1113,8 +1113,10 @@ fn backlog_bench(app: &adw::Application, board: &Rc<Board>, seconds: u64) {
             println!("backlog {mode}, fade {:?}: {} · {} moves in", a8.content_fade(), st.summary(), moved.get());
             println!("{}", st.phases_summary());
             println!("{}", st.presented_summary());
+            println!("{}", s.tail_summary());
             let (kept, rendered, live) = a8.scaled_cache_counts();
-            println!("scaled rows: {kept} drawn from a texture kept, {rendered} rendered, {live} live");
+            let (ahead, ahead_us, put_off) = gtk_smth::__private::scaled_cache_ahead();
+            println!("scaled rows: {kept} drawn from a texture kept, {rendered} rendered, {live} live · between frames (Cairo): {ahead} rendered in {:.1} ms, put off {put_off} times", ahead_us as f64 / 1000.0);
             a.quit();
         });
     });

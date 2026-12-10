@@ -154,9 +154,11 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   and scales it into its box (`scale-fit`, `scale-xalign`, `scale-yalign`), per container or
   per item. While it is scaled it is drawn from a texture of its drawing (live text
   would have every glyph rasterized again at each scale), rendered again in the frame
-  the drawing changes, and live again once it settles: as a layer on other platforms,
-  its text is a little softer on the way and sharp at rest. `move-as-picture` draws it
-  from a texture taken once (new content shows when it settles, or crossfades in).
+  the drawing changes (with the Cairo renderer drawn live then, and rendered between
+  frames when there is time before the next), and live again once it settles: as a
+  layer on other platforms, its text is a little softer on the way and sharp at rest.
+  `move-as-picture` draws it from a texture taken once (new content shows when it
+  settles, or crossfades in).
 - **Content that changes while a child moves** (`content-fade`, per container or per
   item; off by default): its old look fades into the new one over the move instead of
   jumping, like Compose's `sharedBounds` with its enter and exit fades. The modes are the

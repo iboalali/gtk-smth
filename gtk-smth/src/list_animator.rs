@@ -1360,6 +1360,7 @@ mod imp {
                         self.scaled_counts.set(match used {
                             scaled_cache::Use::Kept => (kept + 1, rendered, live),
                             scaled_cache::Use::Rendered => (kept, rendered + 1, live),
+                            scaled_cache::Use::Ahead => (kept + 1, rendered + 1, live),
                             scaled_cache::Use::Live => (kept, rendered, live + 1),
                         });
                     }
@@ -4126,7 +4127,8 @@ impl ListAnimator {
     }
 
     /// Rows flying in scaled (`scale`) drawn from a texture kept, textures rendered for
-    /// them, and drawn live, since the animator was made.
+    /// them (in the frame, or with Cairo between frames, counted when first drawn), and
+    /// drawn live, since the animator was made.
     #[doc(hidden)]
     pub fn scaled_cache_counts(&self) -> (u64, u64, u64) {
         self.imp().scaled_counts.get()

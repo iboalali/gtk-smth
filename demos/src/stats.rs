@@ -255,6 +255,8 @@ pub struct FrameStats {
     /// Render nodes the meter keeps for [`render_profile`](crate::render_profile).
     samples: Rc<NodeSamples>,
     log: RefCell<Option<FrameLog>>,
+    /// Wall-clock and CPU time of each measured frame (µs), for the tail.
+    times: RefCell<Vec<(u64, u64)>>,
 }
 
 /// Every `every`th frame's render nodes, up to `limit`; off while `every` is 0.
@@ -281,6 +283,7 @@ impl FrameStats {
             snapshot_us: Rc::default(),
             samples: Rc::default(),
             log: RefCell::default(),
+            times: RefCell::default(),
         });
         let active = Rc::new(active);
         let weak = Rc::downgrade(&this);
@@ -358,9 +361,11 @@ impl FrameStats {
                 }
                 if let Some(marks) = marks.filter(|m| m.active) {
                     let mut s = this.stats.get();
+                    let (wall, cpu) = (marks.start.elapsed().as_micros() as u64, thread_cpu_us().saturating_sub(marks.cpu_start));
+                    this.times.borrow_mut().push((wall, cpu));
                     s.frames += 1;
-                    s.work_us += marks.start.elapsed().as_micros() as u64;
-                    s.cpu_us += thread_cpu_us().saturating_sub(marks.cpu_start);
+                    s.work_us += wall;
+                    s.cpu_us += cpu;
                     s.snapshot_us += this.snapshot_us.take();
                     this.stats.set(s);
                     this.pending.borrow_mut().push_back((this.burst.get(), clock.frame_counter()));
@@ -441,7 +446,27 @@ impl FrameStats {
         self.stats.get()
     }
 
+    /// The tail of the frames' times: wall clock (start of the update phase to the end
+    /// of painting) at the median, 95th and 99th percentile and the longest, the frames
+    /// longer than a refresh (16.7 ms), and the CPU time at the same points.
+    pub fn tail_summary(&self) -> String {
+        let times = self.times.borrow();
+        let at = |mut v: Vec<u64>| {
+            v.sort_unstable();
+            let p = |q: f64| v.get(((v.len() as f64 - 1.0) * q).round() as usize).map_or(0.0, |&t| t as f64 / 1000.0);
+            (p(0.5), p(0.95), p(0.99), p(1.0))
+        };
+        let wall = at(times.iter().map(|t| t.0).collect());
+        let cpu = at(times.iter().map(|t| t.1).collect());
+        let long = times.iter().filter(|t| t.0 > 16_667).count();
+        format!(
+            "frame ms: p50 {:.2} · p95 {:.2} · p99 {:.2} · max {:.2} · {long} over 16.7 · cpu p50 {:.2} · p95 {:.2} · p99 {:.2} · max {:.2}",
+            wall.0, wall.1, wall.2, wall.3, cpu.0, cpu.1, cpu.2, cpu.3
+        )
+    }
+
     pub fn reset(&self) {
+        self.times.borrow_mut().clear();
         self.stats.set(Stats::default());
         self.pending.borrow_mut().clear();
         self.presented.set(PresentedFrames::default());

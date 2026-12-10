@@ -3341,6 +3341,7 @@ mod imp {
             self.scaled_counts.set(match used {
                 scaled_cache::Use::Kept => (kept + 1, rendered, live),
                 scaled_cache::Use::Rendered => (kept, rendered + 1, live),
+                scaled_cache::Use::Ahead => (kept + 1, rendered + 1, live),
                 scaled_cache::Use::Live => (kept, rendered, live + 1),
             });
             match image {
@@ -6924,8 +6925,9 @@ impl AnimatedContainer {
         self.imp().raster_counts.get()
     }
 
-    /// Scaled moving children drawn from a texture kept, textures rendered for them, and
-    /// scaled children drawn live, since the container was made.
+    /// Scaled moving children drawn from a texture kept, textures rendered for them (in
+    /// the frame, or with Cairo between frames, counted when first drawn), and scaled
+    /// children drawn live, since the container was made.
     #[doc(hidden)]
     pub fn scaled_cache_counts(&self) -> (u64, u64, u64) {
         self.imp().scaled_counts.get()

@@ -1,9 +1,11 @@
 //! Children scaled while they move (`SizeMode::Scale`) are drawn from a texture of their
 //! drawing, not live: their text isn't drawn again at every new scale. Checked with the
 //! GPU renderer and again with the Cairo renderer (the test runs itself once more with
-//! `GSK_RENDERER=cairo`): drawn from a texture on the way, close to the live drawing on
+//! `GSK_RENDERER=cairo`): drawn from a texture on the way (with Cairo once there was time
+//! to render it), close to the live drawing on
 //! the pixels, new content shown in the frame it comes (rendered anew), live and the same
-//! as the stock drawing once settled, and the switch that turns it off. GTK runs on the
+//! as the stock drawing once settled, and the switch that turns it off; with Cairo the
+//! textures rendered between frames only, never when that would delay the next frame. GTK runs on the
 //! main thread, so this test has its own `main` (`harness = false`). Without a display it
 //! is skipped.
 
@@ -186,9 +188,10 @@ fn drawn_from_textures_and_live_at_rest() {
     assert!(text_at_rest >= 4 * 7, "the cards' text drawn live at rest: {text_at_rest}");
     assert_eq!(bands, 4, "each card's band is a picture of its own");
     let before = c.scaled_cache_counts();
+    let ahead = gtk_smth::__private::scaled_cache_ahead();
     tiles(c).set_columns(3);
     wait_for("moving", || c.is_animating());
-    let mut checked = 0;
+    let (mut checked, mut textured) = (0, 0);
     let mut n = 0;
     while c.is_animating() {
         frames(c, 1);
@@ -201,12 +204,14 @@ fn drawn_from_textures_and_live_at_rest() {
         }
         let node = drawn(c);
         let (text, pictures) = counts(&node);
-        // With the Cairo renderer a drawing is rendered once it held still for a frame.
-        if cairo() && n == 1 {
-            continue;
+        // With the Cairo renderer a card is drawn live until its texture is rendered
+        // between frames, as far as the time before the next frame allows.
+        if text == 0 {
+            textured += 1;
+        } else {
+            assert!(cairo(), "frame {n}: no text drawn live while scaled");
         }
-        assert_eq!(text, 0, "frame {n}: no text drawn live while scaled");
-        assert_eq!(pictures, 4, "frame {n}: each card from one texture (its band in it)");
+        assert_eq!(pictures, 4, "frame {n}: each card from one texture (its band in it), or live");
         let live = drawn_again(c, false);
         assert!(counts(&live).0 >= 4 * 7, "frame {n}: the switch draws them live");
         for w in &g.cards {
@@ -219,8 +224,14 @@ fn drawn_from_textures_and_live_at_rest() {
         checked += 1;
     }
     assert!(checked >= 3, "checked frames on the way: {checked}");
+    // (With Cairo, whether there was time depends on these checks: see
+    // `cairo_textures_between_frames`.)
+    assert!(cairo() || textured == checked, "frames drawn from textures: {textured} of {checked}");
     let after = c.scaled_cache_counts();
-    assert!(after.0 > before.0 && after.1 > before.1, "textures rendered and kept: {before:?} → {after:?}");
+    if !cairo() {
+        assert!(after.0 > before.0 && after.1 > before.1, "textures rendered and kept: {before:?} → {after:?}");
+        assert_eq!(gtk_smth::__private::scaled_cache_ahead().0, ahead.0, "GPU: rendered in the frame that needs them");
+    }
     // At most a texture per zoom step and card on the way (not one a frame).
     assert!(after.1 - before.1 <= 4 * 4, "few textures: {}", after.1 - before.1);
     frames(c, 2);
@@ -272,10 +283,101 @@ fn new_content_shows_that_frame() {
         }
         let r = band_box(c);
         assert!(red_pixels(&pixels(c, &drawn(c), &r)) * 2 > (r.width() * r.height()) as usize, "frame {k} after: red");
-        assert_eq!(counts(&drawn(c)).0, 0, "frame {k} after: from textures again");
+        // (With Cairo from a texture again once there was time to render it: see
+        // `cairo_textures_between_frames`.)
+        assert!(cairo() || counts(&drawn(c)).0 == 0, "frame {k} after: from textures again");
     }
     wait_for("settled", || !c.is_animating());
     g.colours[1].set(BLUE);
+    g.window.destroy();
+}
+
+/// With the Cairo renderer the cards are drawn from textures rendered between frames
+/// (none inside a frame), and from new ones after new content. Nothing is checked between
+/// the frames here, as the checks would take the time the textures are rendered in.
+fn cairo_textures_between_frames() {
+    if !cairo() {
+        return;
+    }
+    let g = grid();
+    let c = &g.c;
+    let before = c.scaled_cache_counts();
+    let ahead = gtk_smth::__private::scaled_cache_ahead();
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    frames(c, 5);
+    let mid = c.scaled_cache_counts();
+    assert!(mid.0 > before.0, "drawn from textures: {before:?} → {mid:?}");
+    // New content: live in its frame (red), then textures of it.
+    g.colours[1].set(RED);
+    g.bands[1].queue_draw();
+    frames(c, 1);
+    let changed = c.scaled_cache_counts();
+    assert!(changed.2 > mid.2, "drawn live in that frame: {mid:?} → {changed:?}");
+    wait_for("settled", || {
+        c.queue_draw();
+        !c.is_animating()
+    });
+    let after = c.scaled_cache_counts();
+    assert!(after.0 > changed.0, "from textures again: {changed:?} → {after:?}");
+    // Every texture drawn was rendered between frames.
+    let rendered = gtk_smth::__private::scaled_cache_ahead().0 - ahead.0;
+    assert!(rendered >= after.1 - before.1, "rendered between frames: {rendered} of {}", after.1 - before.1);
+    g.colours[1].set(BLUE);
+    g.window.destroy();
+}
+
+/// With the Cairo renderer a texture is rendered after a frame only when it fits before
+/// the next one: with frames that leave no time (each sleeps until just before it is
+/// expected on screen), the cards are drawn live all the way, no texture rendered, the renders put
+/// off; and drawn from textures again once there is time.
+fn no_render_without_time() {
+    if !cairo() {
+        return;
+    }
+    let g = grid();
+    let c = &g.c;
+    let clock = c.frame_clock().expect("realized");
+    let slow = clock.connect_after_paint(|clock| {
+        // The next frame starts about a refresh before this one is on screen: leave a
+        // millisecond before that.
+        let time = clock.frame_time();
+        let (interval, _) = clock.refresh_info(time);
+        let interval = if interval > 0 { interval } else { 16_667 };
+        let until = match clock.current_timings().map(|t| t.predicted_presentation_time()) {
+            Some(p) if p > 0 => p - interval,
+            _ => time,
+        } - 1000;
+        while glib::monotonic_time() < until {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    });
+    let before = c.scaled_cache_counts();
+    let ahead = gtk_smth::__private::scaled_cache_ahead();
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    let mut n = 0;
+    while c.is_animating() && n < 20 {
+        frames(c, 1);
+        n += 1;
+        assert!(counts(&drawn(c)).0 >= 4 * 7, "frame {n}: drawn live, no time for a texture");
+    }
+    let now = gtk_smth::__private::scaled_cache_ahead();
+    assert_eq!(now.0, ahead.0, "no texture rendered");
+    assert!(now.2 > ahead.2, "renders put off: {ahead:?} → {now:?}");
+    assert_eq!(c.scaled_cache_counts().1, before.1, "none drawn");
+    clock.disconnect(slow);
+    // Time again: from textures (nothing checked between the frames).
+    wait_for("settled", || !c.is_animating());
+    let before = c.scaled_cache_counts();
+    tiles(c).set_columns(2);
+    wait_for("moving", || c.is_animating());
+    wait_for("settled", || {
+        c.queue_draw();
+        !c.is_animating()
+    });
+    let after = c.scaled_cache_counts();
+    assert!(after.0 > before.0, "from textures once there is time: {before:?} → {after:?}");
     g.window.destroy();
 }
 
@@ -319,9 +421,11 @@ fn main() {
         glib::log_writer_default(level, fields)
     });
     let renderer = if cairo() { "cairo" } else { "default" };
-    let tests: [(&str, fn()); 3] = [
+    let tests: [(&str, fn()); 5] = [
         ("drawn_from_textures_and_live_at_rest", drawn_from_textures_and_live_at_rest),
         ("new_content_shows_that_frame", new_content_shows_that_frame),
+        ("cairo_textures_between_frames", cairo_textures_between_frames),
+        ("no_render_without_time", no_render_without_time),
         ("off_switch", off_switch),
     ];
     for (name, test) in tests {
