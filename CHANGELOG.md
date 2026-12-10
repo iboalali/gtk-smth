@@ -4,7 +4,14 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.4 — 2026-12-10
+
+Cheaper frames: scaled children and the page under a container transform draw their
+blurred shadows from images with Cairo, and on the GPU a child whose content changes size
+is drawn live in that frame. A way back to a list with `Resolve::Reveal` lays the list out
+ahead of time, so swipes and pops no longer wait for it. Escape ends a drag to reorder
+wherever the focus is. Nothing breaks code written for 0.5.3; `resolve` may now be asked
+before the way back starts (see Changed).
 
 ### Changed
 
