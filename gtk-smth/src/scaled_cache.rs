@@ -39,6 +39,13 @@
 //! no cache. A drawing that changed before its texture was used is only rendered once it
 //! held still for a frame after that.
 //!
+//! Drawn live with Cairo (there, near scale 1 while it settles, or only moved), a card's
+//! blurred shadows cost the most: off the pixel grid pixman draws each side of a shadow
+//! at a cost of about its length times its area. So they are drawn from images instead,
+//! rendered once at a whole number of device pixels per pixel, kept for all children of
+//! the same size and style, and as close to the exact shadow as GSK's own drawing (see
+//! [`lighten`]). Text drawn live is still drawn at every new scale.
+//!
 //! When the child settles it is drawn live again, as sharp as at rest. As with a layer
 //! on other platforms (a view's hardware layer on Android, a layer's contents in Core
 //! Animation), the text in flight is the texture scaled, not hinted again at each size;
@@ -173,6 +180,9 @@ struct State {
     /// The frame clock's frame its drawing last came with a new size in (GPU): drawn live
     /// then, and left out of the renders inside that frame.
     resized_in: Option<i64>,
+    /// The drawing last drawn live with its blurred shadows from images (Cairo): its key,
+    /// the zoom of the images, and that drawing (`None`: no shadow to draw so).
+    lite: Option<(gsk::RenderNode, u32, Option<gsk::RenderNode>)>,
 }
 
 /// A child's drawing in its last frame, for a GPU batch made in another child's turn.
@@ -213,9 +223,30 @@ pub(crate) enum Use {
 impl ScaledCache {
     /// Forget the texture (the child settled or went), and the renders waiting for it.
     pub(crate) fn clear(&mut self) {
-        let whole_us = self.state.borrow().whole_us;
+        let (whole_us, lite) = {
+            let mut st = self.state.borrow_mut();
+            (st.whole_us, st.lite.take())
+        };
         *self = ScaledCache::default();
-        self.state.borrow_mut().whole_us = whole_us;
+        let mut st = self.state.borrow_mut();
+        st.whole_us = whole_us;
+        st.lite = lite;
+    }
+
+    /// What to draw for a child drawn live while it moves, scaled `scale` times (as drawn
+    /// on the surface) though within a hair of 1 (a spring settling): with the Cairo
+    /// renderer its drawing with its blurred shadows from images (see [`lighten`]: off the
+    /// pixel grid GSK draws them the slow way even unscaled); `None`: draw it as it is.
+    pub(crate) fn live(&mut self, widget: &gtk::Widget, key: &gsk::RenderNode, node: &gsk::RenderNode, scale: (f64, f64)) -> Option<gsk::RenderNode> {
+        if !ON.load(Ordering::Relaxed) {
+            return None;
+        }
+        let native = widget.native()?;
+        if !native.renderer()?.is::<gsk::CairoRenderer>() {
+            return None;
+        }
+        let device = native.surface().map_or(1.0, |s| s.scale());
+        lighten(&mut self.state.borrow_mut(), key, node, scale.0.max(scale.1), device)
     }
 
     /// The texture to draw instead of `node` (the child's drawing this frame, in its
@@ -256,7 +287,8 @@ impl ScaledCache {
         st.seen = None;
         if unscaled(scale) {
             st.kept.clear();
-            return (None, Use::Live);
+            drop(st);
+            return (self.live(widget, key, node, scale), Use::Live);
         }
         // Textures of an older drawing go; one rendered ahead and never drawn was wasted.
         if st.kept.iter().any(|k| k.key.as_ptr() != key.as_ptr() && !k.used) {
@@ -310,14 +342,20 @@ impl ScaledCache {
                 && next <= MAX_ZOOM * 1.0001
                 && !st.kept.iter().any(|k| k.zoom == next)
             {
+                let device = widget.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
+                let lite = lighten(&mut st, key, node, s, device);
                 drop(st);
-                queue(&self.state, widget, key, node, next, covers, need);
+                queue(&self.state, widget, key, lite.as_ref().unwrap_or(node), next, covers, need);
             }
             return (Some(image), if first { Use::Ahead } else { Use::Kept });
         }
         if cairo {
-            // Drawn live in this frame; rendered after it. A drawing that changes in every
-            // frame would waste that render: after a few, only once it held still.
+            // Drawn live in this frame (its blurred shadows from images: see [`lighten`]);
+            // rendered after it. A drawing that changes in every frame would waste that
+            // render: after a few, only once it held still.
+            let device = widget.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
+            let lite = lighten(&mut st, key, node, s, device);
+            let node = lite.as_ref().unwrap_or(node);
             if held || st.wasted < WASTED_LIMIT {
                 // At the zoom for where the scale will be once the render is done.
                 let area = device_box(widget, zoom_for(s).unwrap_or(1.0), covers).map_or(0.0, |(_, _, w, h, _)| w as f64 * h as f64);
@@ -325,7 +363,7 @@ impl ScaledCache {
                 // Not for a while after a render that wasn't done in time.
                 if st.resting > 0 {
                     st.resting -= 1;
-                    return (None, Use::Live);
+                    return (lite, Use::Live);
                 }
                 let zoom = zoom_for(s + step * frames).or_else(|| zoom_for(s));
                 drop(st);
@@ -333,7 +371,7 @@ impl ScaledCache {
                     queue(&self.state, widget, key, node, zoom, covers, need);
                 }
             }
-            return (None, Use::Live);
+            return (lite, Use::Live);
         }
         // GPU: rendered between frames (see [`gpu_between_frames`]), as a render inside a
         // frame makes it longer by the time GTK waits for the GPU. Inside the frame only
@@ -369,6 +407,296 @@ impl ScaledCache {
         gpu_count_put_off(widget);
         (None, Use::Live)
     }
+}
+
+/// Whether a scaled child's blurred shadows are drawn from images with Cairo (see
+/// [`lighten`]); off only for measuring.
+static SHADOWS: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_shadows(on: bool) {
+    SHADOWS.store(on, Ordering::Relaxed);
+}
+
+thread_local! {
+    /// Runs of blurred shadows rendered into images, and frames a child was drawn with
+    /// its shadows from them (Cairo).
+    static SHADOW_COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Runs of blurred shadows of scaled children rendered into images, and the times a child
+/// was drawn with its shadows from them, since the start (Cairo, this thread).
+pub(crate) fn shadow_counts() -> (u64, u64) {
+    SHADOW_COUNTS.with(Cell::get)
+}
+
+/// What tells two outset shadows apart: the outline (bounds and corners), the colour, the
+/// offset, the spread and the blur.
+type ShadowKey = [f32; 20];
+
+fn shadow_key(n: &gsk::OutsetShadowNode) -> ShadowKey {
+    let o = n.outline();
+    let (b, c, k) = (o.bounds(), o.corner(), n.color());
+    [
+        b.x(), b.y(), b.width(), b.height(),
+        c[0].width(), c[0].height(), c[1].width(), c[1].height(), c[2].width(), c[2].height(), c[3].width(), c[3].height(),
+        k.red(), k.green(), k.blue(), k.alpha(),
+        n.dx(), n.dy(), n.spread(), n.blur_radius(),
+    ]
+}
+
+/// A run of blurred shadows drawn into images at a zoom (Cairo).
+struct ShadowImage {
+    key: Vec<ShadowKey>,
+    zoom: u32,
+    image: gsk::RenderNode,
+    /// Its pixels' bytes.
+    bytes: usize,
+    /// When it was last asked for (a count of the times any was).
+    used: u64,
+}
+
+/// The shadow images kept, shared by all scaled children of this thread: children of the
+/// same size and style share them, and a child that moves again finds them.
+#[derive(Default)]
+struct ShadowImages {
+    images: Vec<ShadowImage>,
+    clock: u64,
+}
+
+/// At most this many shadow images are kept, of at most this many bytes in all (the least
+/// recently used go first).
+const SHADOW_IMAGES: usize = 256;
+const SHADOW_BYTES: usize = 32 << 20;
+
+thread_local! {
+    static SHADOW_IMAGES_KEPT: RefCell<ShadowImages> = RefCell::default();
+}
+
+/// `node` (the drawing of `key`) with its blurred outset shadows drawn from images, for a
+/// child drawn `scale` times as large on a surface of scale `device`, with the Cairo
+/// renderer; `None` when it has none.
+///
+/// GSK draws a blurred outset shadow with Cairo as four corners and four sides, each side
+/// a mask one pixel thick repeated along it. Under a transform that scales (a child drawn
+/// scaled) that mask is placed off the pixel grid, and pixman then fetches every pixel of
+/// it with a loop that steps back over the mask's length one repeat at a time: a side
+/// costs about its length times its area (in `tiles-prototype` half of the frame's
+/// rendering, in `expensive` a third). On the pixel grid the same shadow is drawn the
+/// fast way. So each run of the child's blurred shadows next to each other is drawn once
+/// at a whole number of device pixels per pixel (1 up to its scale, the next whole number
+/// above it), kept, and drawn from that image scaled: four strips around the outline (no
+/// shadow is drawn inside it), each filled by pixel centres so the strips neither overlap
+/// nor leave a gap. A blurred shadow scaled differs from one blurred at its scale by a
+/// fraction of its blur; shadows not blurred (a 1 px outline) stay live.
+fn lighten(st: &mut State, key: &gsk::RenderNode, node: &gsk::RenderNode, scale: f64, device: f64) -> Option<gsk::RenderNode> {
+    if !SHADOWS.load(Ordering::Relaxed) {
+        return None;
+    }
+    let pixels = scale * device;
+    let zoom = (pixels - 1e-3).ceil().clamp(1.0, 2.0 * MAX_ZOOM * device.max(1.0)) as u32;
+    if let Some((k, z, lite)) = &st.lite
+        && k.as_ptr() == key.as_ptr()
+        && *z == zoom
+    {
+        let lite = lite.clone();
+        if lite.is_some() {
+            SHADOW_COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+        }
+        return lite;
+    }
+    let lite = replace_shadows(node, zoom, pixels);
+    st.lite = Some((key.clone(), zoom, lite.clone()));
+    if lite.is_some() {
+        SHADOW_COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+    lite
+}
+
+/// A blurred outset shadow GSK draws side by side (see [`lighten`]).
+fn blurred(node: &gsk::RenderNode) -> Option<&gsk::OutsetShadowNode> {
+    let n = node.downcast_ref::<gsk::OutsetShadowNode>()?;
+    // (GSK blurs by half the radius, and not at all up to 1.)
+    (n.blur_radius() / 2.0 > 1.0 && n.color().alpha() > 0.0).then_some(n)
+}
+
+/// `node` with each run of blurred shadows next to each other drawn from an image at
+/// `zoom` device pixels per pixel (drawn at `pixels`); `None` when nothing changed. Only
+/// looks through nodes that don't scale (containers, moves, clips, opacity).
+fn replace_shadows(node: &gsk::RenderNode, zoom: u32, pixels: f64) -> Option<gsk::RenderNode> {
+    match node.node_type() {
+        gsk::RenderNodeType::ContainerNode => {
+            let n = node.downcast_ref::<gsk::ContainerNode>()?;
+            let children: Vec<gsk::RenderNode> = (0..n.n_children()).map(|k| n.child(k)).collect();
+            let mut out = Vec::with_capacity(children.len());
+            let mut changed = false;
+            let mut i = 0;
+            while i < children.len() {
+                if let Some(first) = blurred(&children[i]) {
+                    // (One outline for a run: it is clipped to outside that.)
+                    let outline = &shadow_key(first)[..12];
+                    let run = children[i..].iter().take_while(|c| blurred(c).is_some_and(|n| &shadow_key(n)[..12] == outline)).count();
+                    match shadow_image(&children[i..i + run], zoom, pixels) {
+                        Some(image) => {
+                            out.push(image);
+                            changed = true;
+                        }
+                        None => out.extend_from_slice(&children[i..i + run]),
+                    }
+                    i += run;
+                } else {
+                    match replace_shadows(&children[i], zoom, pixels) {
+                        Some(c) => {
+                            out.push(c);
+                            changed = true;
+                        }
+                        None => out.push(children[i].clone()),
+                    }
+                    i += 1;
+                }
+            }
+            changed.then(|| gsk::ContainerNode::new(&out).upcast())
+        }
+        gsk::RenderNodeType::OutsetShadowNode => {
+            blurred(node)?;
+            shadow_image(std::slice::from_ref(node), zoom, pixels)
+        }
+        gsk::RenderNodeType::TransformNode => {
+            let n = node.downcast_ref::<gsk::TransformNode>()?;
+            let t = n.transform();
+            if !matches!(t.category(), gsk::TransformCategory::Identity | gsk::TransformCategory::_2dTranslate) {
+                return None;
+            }
+            Some(gsk::TransformNode::new(replace_shadows(&n.child(), zoom, pixels)?, Some(&t)).upcast())
+        }
+        gsk::RenderNodeType::ClipNode => {
+            let n = node.downcast_ref::<gsk::ClipNode>()?;
+            Some(gsk::ClipNode::new(replace_shadows(&n.child(), zoom, pixels)?, &n.clip()).upcast())
+        }
+        gsk::RenderNodeType::RoundedClipNode => {
+            let n = node.downcast_ref::<gsk::RoundedClipNode>()?;
+            Some(gsk::RoundedClipNode::new(replace_shadows(&n.child(), zoom, pixels)?, &n.clip()).upcast())
+        }
+        gsk::RenderNodeType::OpacityNode => {
+            let n = node.downcast_ref::<gsk::OpacityNode>()?;
+            Some(gsk::OpacityNode::new(replace_shadows(&n.child(), zoom, pixels)?, n.opacity()).upcast())
+        }
+        gsk::RenderNodeType::DebugNode => {
+            let n = node.downcast_ref::<gsk::DebugNode>()?;
+            Some(gsk::DebugNode::new(replace_shadows(&n.child(), zoom, pixels)?, n.message()).upcast())
+        }
+        _ => None,
+    }
+}
+
+/// The empty pixels kept around each strip of a shadow's image, so that drawing it scaled
+/// blends the pixels next to the strip's edge, not transparent ones.
+const STRIP_PAD: i32 = 2;
+
+/// `run` (blurred outset shadows next to each other) drawn at `zoom` device pixels per
+/// pixel into strips around their outline, as a node to draw instead (see [`lighten`]);
+/// from `cache` when it has it.
+fn shadow_image(run: &[gsk::RenderNode], zoom: u32, pixels: f64) -> Option<gsk::RenderNode> {
+    let shadows: Vec<&gsk::OutsetShadowNode> = run.iter().filter_map(blurred).collect();
+    let key: Vec<ShadowKey> = shadows.iter().map(|n| shadow_key(n)).collect();
+    let found = SHADOW_IMAGES_KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        k.clock += 1;
+        let clock = k.clock;
+        let found = k.images.iter_mut().find(|c| c.zoom == zoom && c.key == key)?;
+        found.used = clock;
+        Some(found.image.clone())
+    });
+    if found.is_some() {
+        return found;
+    }
+    let z = zoom as f32;
+    let bounds = run.iter().skip(1).fold(run[0].bounds(), |b, n| b.union(&n.bounds()));
+    let (x0, y0) = ((bounds.x() * z).floor() as i32, (bounds.y() * z).floor() as i32);
+    let (x1, y1) = (((bounds.x() + bounds.width()) * z).ceil() as i32, ((bounds.y() + bounds.height()) * z).ceil() as i32);
+    if x1 <= x0 || y1 <= y0 || x1 - x0 > 16384 || y1 - y0 > 16384 {
+        return None;
+    }
+    // Inside the outline nothing is drawn (GSK clips the shadow to outside it, and a run
+    // has one outline): pieces around it, in device pixels. The corners as far in as the
+    // rounded corners go, the sides between them only to the outline, each a device
+    // pixel further in for the outline's antialiasing.
+    let o = shadows[0].outline();
+    let (b, c) = (o.bounds(), o.corner());
+    let edge = (1.0 / pixels.max(1e-3)) as f32;
+    let rx = c.iter().map(|s| s.width()).fold(0.0f32, f32::max) + edge;
+    let ry = c.iter().map(|s| s.height()).fold(0.0f32, f32::max) + edge;
+    let inward = |v: f32, lo: bool| -> i32 { (if lo { (v * z).ceil() } else { (v * z).floor() }) as i32 };
+    let (cx0, cx1) = (inward(b.x() + rx, true).clamp(x0, x1), inward(b.x() + b.width() - rx, false).clamp(x0, x1));
+    let (cy0, cy1) = (inward(b.y() + ry, true).clamp(y0, y1), inward(b.y() + b.height() - ry, false).clamp(y0, y1));
+    let (ex0, ex1) = (inward(b.x() + edge, true).clamp(x0, x1), inward(b.x() + b.width() - edge, false).clamp(x0, x1));
+    let (ey0, ey1) = (inward(b.y() + edge, true).clamp(y0, y1), inward(b.y() + b.height() - edge, false).clamp(y0, y1));
+    let strips: Vec<(i32, i32, i32, i32)> = if cx0 < cx1 && cy0 < cy1 && ex0 <= cx0 && cx1 <= ex1 && ey0 <= cy0 && cy1 <= ey1 {
+        vec![
+            // The corners.
+            (x0, y0, cx0, cy0),
+            (cx1, y0, x1, cy0),
+            (x0, cy1, cx0, y1),
+            (cx1, cy1, x1, y1),
+            // The sides.
+            (cx0, y0, cx1, ey0),
+            (cx0, ey1, cx1, y1),
+            (x0, cy0, ex0, cy1),
+            (ex1, cy0, x1, cy1),
+        ]
+    } else {
+        vec![(x0, y0, x1, y1)]
+    };
+    let mut parts: Vec<gsk::RenderNode> = Vec::with_capacity(8);
+    let mut bytes = 0;
+    for (sx0, sy0, sx1, sy1) in strips.into_iter().filter(|(a, b, c, d)| c > a && d > b) {
+        let (px0, py0) = ((sx0 - STRIP_PAD).max(x0), (sy0 - STRIP_PAD).max(y0));
+        let (px1, py1) = ((sx1 + STRIP_PAD).min(x1), (sy1 + STRIP_PAD).min(y1));
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, px1 - px0, py1 - py0).ok()?;
+        bytes += (px1 - px0) as usize * (py1 - py0) as usize * 4;
+        surface.set_device_scale(z as f64, z as f64);
+        surface.set_device_offset(-px0 as f64, -py0 as f64);
+        {
+            let cr = cairo::Context::new(&surface).ok()?;
+            for n in run {
+                n.draw(&cr);
+            }
+        }
+        surface.flush();
+        let rect = graphene::Rect::new(sx0 as f32 / z, sy0 as f32 / z, (sx1 - sx0) as f32 / z, (sy1 - sy0) as f32 / z);
+        // (A Cairo node drawn off the pixel grid loses the pixels along its bounds: they
+        // are a device pixel wider than what it fills.)
+        let margin = (1.5 / pixels.max(1e-3)) as f32;
+        let part = gsk::CairoNode::new(&graphene::Rect::new(rect.x() - margin, rect.y() - margin, rect.width() + 2.0 * margin, rect.height() + 2.0 * margin));
+        let cr = part.draw_context();
+        // Filled by pixel centres: next to each other, the pieces cover each pixel once,
+        // and pixman draws a box of a scaled image its fast way.
+        cr.set_antialias(cairo::Antialias::None);
+        cr.set_source_surface(&surface, 0.0, 0.0).ok()?;
+        cr.rectangle(rect.x() as f64, rect.y() as f64, rect.width() as f64, rect.height() as f64);
+        cr.fill().ok()?;
+        drop(cr);
+        parts.push(part.upcast());
+    }
+    let image: gsk::RenderNode = match parts.len() {
+        0 => return None,
+        1 => parts.pop()?,
+        _ => gsk::ContainerNode::new(&parts).upcast(),
+    };
+    SHADOW_COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    SHADOW_IMAGES_KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        let used = k.clock;
+        k.images.push(ShadowImage { key, zoom, image: image.clone(), bytes, used });
+        // The least recently used go while there are too many.
+        while k.images.len() > SHADOW_IMAGES || k.images.iter().map(|i| i.bytes).sum::<usize>() > SHADOW_BYTES {
+            let Some(oldest) = k.images.iter().enumerate().min_by_key(|(_, i)| i.used).map(|(n, _)| n) else { break };
+            if k.images.len() == 1 {
+                break;
+            }
+            k.images.swap_remove(oldest);
+        }
+    });
+    Some(image)
 }
 
 /// With a GPU renderer, what a frame may spend on rendering textures inside it, in µs
@@ -1074,6 +1402,146 @@ mod tests {
         // Nothing there, and everything in a band over all of it.
         assert!(cull(&all, &graphene::Rect::new(0.0, 80.0, 100.0, 10.0)).is_none());
         assert_eq!(cull(&all, &graphene::Rect::new(0.0, 0.0, 100.0, 200.0)).unwrap().as_ptr(), all.as_ptr());
+    }
+
+    /// A card's drawing with its shadows: libadwaita's card (a 1 px outline, two blurred
+    /// shadows), and a large blurred shadow as on a dragged tile.
+    fn card(w: f32, h: f32, big: bool) -> gsk::RenderNode {
+        let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(0.0, 0.0, w, h), 12.0);
+        let shadow = |dy: f32, blur: f32, spread: f32, alpha: f32| -> gsk::RenderNode {
+            gsk::OutsetShadowNode::new(&outline, &gtk::gdk::RGBA::new(0.0, 0.0, 0.02, alpha), 0.0, dy, spread, blur).upcast()
+        };
+        let mut nodes = vec![];
+        if big {
+            nodes.push(shadow(10.0, 28.0, 0.0, 0.28));
+        }
+        nodes.extend([shadow(2.0, 6.0, 2.0, 0.03), shadow(1.0, 3.0, 1.0, 0.07), shadow(0.0, 0.0, 1.0, 0.03)]);
+        let background: gsk::RenderNode = gsk::ColorNode::new(&gtk::gdk::RGBA::new(1.0, 1.0, 1.0, 1.0), outline.bounds()).upcast();
+        nodes.push(gsk::RoundedClipNode::new(&background, &outline).upcast());
+        let moved: gsk::RenderNode = gsk::TransformNode::new(gsk::ContainerNode::new(&nodes), Some(&gsk::Transform::new().translate(&graphene::Point::new(30.0, 40.0)))).upcast();
+        gsk::ContainerNode::new(&[moved]).upcast()
+    }
+
+    /// `node` drawn `scale` times as large at `(dx, dy)` over a grey page with Cairo, as
+    /// bytes.
+    fn pixels(node: &gsk::RenderNode, scale: f32, dx: f32, dy: f32) -> Vec<u8> {
+        let page: gsk::RenderNode = gsk::ColorNode::new(&gtk::gdk::RGBA::new(0.92, 0.92, 0.93, 1.0), &graphene::Rect::new(0.0, 0.0, 900.0, 700.0)).upcast();
+        let t = gsk::Transform::new().translate(&graphene::Point::new(dx, dy)).scale(scale, scale);
+        let all: gsk::RenderNode = gsk::ContainerNode::new(&[page, gsk::TransformNode::new(node, Some(&t)).upcast()]).upcast();
+        let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 900, 700).unwrap();
+        {
+            let cr = cairo::Context::new(&surface).unwrap();
+            all.draw(&cr);
+        }
+        surface.flush();
+        surface.data().unwrap().to_vec()
+    }
+
+    /// GSK draws shadows with Cairo from a cache of corners kept in a static table without a
+    /// lock: tests that draw shadows take turns.
+    static GSK_SHADOWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The scales checked, and the offsets (off the pixel grid) each is drawn at.
+    const SCALES: [f32; 10] = [0.3, 0.55, 0.74, 0.8, 0.97, 1.0, 1.03, 1.4, 1.9, 2.6];
+
+    fn lite_at(node: &gsk::RenderNode, scale: f32) -> gsk::RenderNode {
+        let zoom = (scale as f64 - 1e-3).ceil().max(1.0) as u32;
+        replace_shadows(node, zoom, scale as f64).expect("shadows replaced")
+    }
+
+    #[test]
+    fn shadows_from_images_look_as_drawn_live() {
+        let _turn = GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        for big in [false, true] {
+            let node = card(210.0, 130.0, big);
+            for (k, scale) in SCALES.into_iter().enumerate() {
+                let (dx, dy) = (17.0 + 0.37 * k as f32, 23.0 + 0.61 * k as f32);
+                let rendered = shadow_counts().0;
+                let lite = lite_at(&node, scale);
+                // One image: the run of blurred shadows (the 1 px outline stays live), or
+                // none when this scale's zoom was rendered before.
+                assert!(shadow_counts().0 - rendered <= 1);
+                let (a, b) = (pixels(&node, scale, dx, dy), pixels(&lite, scale, dx, dy));
+                let diff: Vec<i32> = a.iter().zip(&b).map(|(x, y)| (*x as i32 - *y as i32).abs()).collect();
+                let max = diff.iter().max().copied().unwrap_or(0);
+                let mean = diff.iter().map(|d| *d as f64).sum::<f64>() / diff.len() as f64;
+                // libadwaita's card within 5 of 255 at a pixel or two of its outline, a
+                // large shadow within 12; next to nothing on average.
+                assert!(max <= if big { 12 } else { 5 } && mean < 0.05, "big {big} scale {scale}: max {max}, mean {mean}");
+                // Again: from the image kept, not drawn again.
+                let rendered = shadow_counts().0;
+                lite_at(&node, scale);
+                assert_eq!(shadow_counts().0, rendered);
+            }
+        }
+    }
+
+    /// The shadows alone drawn scaled live and from images, against the same shadows drawn
+    /// on the pixel grid 8 times as large and averaged over each pixel: as close as live.
+    #[test]
+    fn shadows_from_images_as_close_to_exact_as_live() {
+        let _turn = GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        const R: i32 = 8;
+        for big in [false, true] {
+            let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(0.0, 0.0, 210.0, 130.0), 12.0);
+            let shadow = |dy: f32, blur: f32, spread: f32, alpha: f32| -> gsk::RenderNode {
+                gsk::OutsetShadowNode::new(&outline, &gtk::gdk::RGBA::new(0.0, 0.0, 0.0, alpha), 0.0, dy, spread, blur).upcast()
+            };
+            let mut nodes = vec![];
+            if big {
+                nodes.push(shadow(10.0, 28.0, 0.0, 0.28));
+            }
+            nodes.extend([shadow(2.0, 6.0, 2.0, 0.03), shadow(1.0, 3.0, 1.0, 0.07)]);
+            let node: gsk::RenderNode = gsk::ContainerNode::new(&nodes).upcast();
+            let draw = |n: &gsk::RenderNode, w: i32, h: i32, scale: f64, dx: f64, dy: f64| {
+                let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).unwrap();
+                {
+                    let cr = cairo::Context::new(&surface).unwrap();
+                    cr.translate(dx, dy);
+                    cr.scale(scale, scale);
+                    cr.translate(40.0, 40.0);
+                    n.draw(&cr);
+                }
+                surface.flush();
+                surface.data().unwrap().to_vec()
+            };
+            let (rw, rh) = (300 * R, 220 * R);
+            let exact = draw(&node, rw, rh, R as f64, 0.0, 0.0);
+            let alpha = |x: f64, y: f64| -> f64 {
+                let (x, y) = ((x * R as f64) as i32, (y * R as f64) as i32);
+                if x < 0 || y < 0 || x >= rw || y >= rh { 0.0 } else { exact[((y * rw + x) * 4 + 3) as usize] as f64 }
+            };
+            for (k, scale) in SCALES.into_iter().enumerate() {
+                let (scale, dx, dy) = (scale as f64, 17.0 + 0.37 * k as f64, 23.0 + 0.61 * k as f64);
+                let lite = lite_at(&node, scale as f32);
+                let (live, ours) = (draw(&node, 900, 700, scale, dx, dy), draw(&lite, 900, 700, scale, dx, dy));
+                let (mut live_sum, mut ours_sum, mut ours_max, mut n) = (0.0, 0.0, 0.0f64, 0);
+                for py in dy as i32..((300.0 * scale + dx) as i32).min(699) {
+                    for px in dx as i32..((300.0 * scale + dx) as i32).min(899) {
+                        let i = ((py * 900 + px) * 4 + 3) as usize;
+                        // The exact shadow over this pixel: 4 × 4 samples of it.
+                        let mut sum = 0.0;
+                        for s in 0..16 {
+                            let x = (px as f64 + ((s % 4) as f64 + 0.5) / 4.0 - dx) / scale;
+                            let y = (py as f64 + ((s / 4) as f64 + 0.5) / 4.0 - dy) / scale;
+                            sum += alpha(x, y);
+                        }
+                        let r = sum / 16.0;
+                        if r < 0.5 && live[i] == 0 && ours[i] == 0 {
+                            continue;
+                        }
+                        live_sum += (live[i] as f64 - r).abs();
+                        ours_sum += (ours[i] as f64 - r).abs();
+                        ours_max = ours_max.max((ours[i] as f64 - r).abs());
+                        n += 1;
+                    }
+                }
+                let (live_mean, ours_mean) = (live_sum / n as f64, ours_sum / n as f64);
+                // As close on average (within half of a level), and no pixel far off (the
+                // largest are on the outline's antialiased edge, under the card's own).
+                assert!(ours_mean <= live_mean + 0.5 && ours_max <= 16.0, "big {big} scale {scale}: live {live_mean:.3}, ours {ours_mean:.3}, max {ours_max:.1}");
+            }
+        }
     }
 
     #[test]

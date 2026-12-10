@@ -54,7 +54,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   `gtk-smth/tests/scaled_moves.rs`), children scaled while they move drawn from a
   texture of their drawing, close to the live drawing, new content in the frame it comes
   (live there when it comes with a new size), live at rest, with the GPU and the Cairo
-  renderer (with Cairo rendered between frames only, never without the time for it;
+  renderer (with Cairo rendered between frames only, never without the time for it, and
+  drawn live a card's blurred shadows come from images, as close as drawn live;
   `gtk-smth/tests/scaled_text.rs`),
   a child's
   content crossfading while it moves (`content-fade` in each size and fade mode, new

@@ -3538,3 +3538,142 @@ new line's pixels show, and with no time between frames it is still live in the 
 frame (its new drawing wasn't rendered inside the first one); once there is time again,
 from textures. It fails with the old rule (the card rendered inside the frame) and
 without leaving it out of the other cards' renders (rendered as one of the others).
+
+## Findings from drawing scaled children's shadows from images with Cairo
+
+On 2026-12-10, the open item left by rendering scaled children between frames with Cairo
+(above): where frames leave no time to render a texture (`tiles-prototype`, `expensive`)
+or the content changes in every frame (`expensive` with `SMTH_TICK=1`), a scaled child is
+drawn live, and the whole-child cache does nothing (`tiles-prototype`: 0 frames from a
+texture, about 5,000 drawn live; `expensive`: 0 and 805).
+
+**Method.** `GSK_RENDERER=cairo`, inside `demos/scripts/headless.sh`. Where a frame goes:
+a sampling profiler preloaded into the demo (`SIGPROF` every 0.5 ms of the main thread's
+CPU, a backtrace each), its samples sorted by the first known frame (GTK, GSK, cairo,
+pixman and FreeType have no debug symbols here, so pixman's functions were told apart by
+offset and by disassembling them; `perf` is not allowed on this machine). Before/after: 3
+interleaved rounds (the order reversed every other round), `tiles-prototype`
+`SMTH_SEED=7 SMTH_BENCH=6`, `expensive` `SMTH_BENCH=6`, `expensive` with `SMTH_TICK=1`,
+the board's backlog `SMTH_BACKLOG_BENCH=12`, and `tiles-prototype` sized so that its
+cards sit on whole pixels; three CPU conditions: (A) clock free, (B) a busy loop on
+another core holding the clock up (killed after each run), (C) a 50 % CPU quota on one
+core (`systemd-run --user --scope -p CPUQuota=50%`, `taskset -c 1`). An emulator used
+about half a core throughout (load 3–5), so the numbers compare within one table only.
+Frame times are wall clock from the update phase to the end of painting, judged against
+a 16.7 ms refresh.
+
+**Where a Cairo frame went** (before; share of the samples while rendering):
+
+| | `tiles-prototype` | `expensive` | `SMTH_TICK=1` |
+|---|---|---|---|
+| shadow sides (pixman's repeat loop) | 50.8 % | 37.3 % | 34.1 % |
+| shadow corners | 12.6 % | 3.2 % | – |
+| rest of GSK's shadow drawing | 6.9 % | – | – |
+| text (glyphs drawn at a new scale) | 3.7 % | 27.3 % + 9.2 % FreeType | 30.8 % + 7.7 % FreeType |
+| fills (backgrounds, borders) | 10.6 % | 7.3 % | – |
+
+GSK draws a blurred outset shadow with Cairo as four corners (masks it keeps) and four
+sides, each side a blurred mask one pixel thick drawn with `CAIRO_EXTEND_REPEAT` along
+the side. On the pixel grid pixman draws that the fast way. Off it (a child drawn
+scaled, or moved by a fraction of a pixel) cairo draws it with a bilinear transform, and
+pixman's `REPEAT_NORMAL` fetch brings each coordinate back into the mask with a loop that
+steps back one mask length at a time (`while (x >= w) x -= w`): each pixel costs about
+its distance along the side, so a side costs about its length times its area. A card's
+libadwaita shadows (three, one blurred 1 px outline among them) were half of
+`tiles-prototype`'s rendering. This is GTK's (GSK's Cairo shadow drawing) and pixman's;
+the library can't change either.
+
+Also found: about 1,300 frames a `tiles-prototype` run are cards settling (a spring near
+scale 1, within 0.1 %), drawn live through the same slow path, and a child only moved (a
+fractional translation, the `draw_cached` live path) too.
+
+**What changed.** A child drawn live with Cairo (scaled, settling near scale 1, or only
+moved) has each run of its blurred outset shadows with the same outline drawn from an
+image instead (`scaled_cache.rs`, `lighten`): rendered once at a whole number of device
+pixels per pixel (the next whole number at or above its scale), in eight pieces around
+the outline (four corners as far in as their radii, four sides up to the outline; no
+shadow is drawn inside it), each drawn by GSK into its own surface (two empty texels
+around it, so that the scaled image blends with what is next to it, not transparent
+pixels) and filled by pixel centres (`ANTIALIAS_NONE`, so pieces side by side cover each
+pixel once, and pixman draws a scaled image's box its fast way). The images are kept in
+one cache for the thread (least recently used out, at most 256 images or 32 MB), keyed
+by what the shadows are: cards of the same size and style share them (34 cards starting
+to move at once rendered 34 images with one cache a child, and made that frame longer;
+with the shared cache, one). Unblurred shadows (blur ≤ 2: GSK doesn't blur them, the 1
+px outline) stay live. `SMTH_SCALED_SHADOWS=0` turns it off, to compare.
+
+Cairo quirks met on the way (cairo 1.18): a clip recorded into a Cairo node loses its
+antialiasing when replayed (so GSK's clip of the shadow to outside the outline is drawn
+into the image, not recorded); a Cairo node replayed at a fractional offset loses the
+pixel row and column along its bounds (two nodes side by side leave an empty row at the
+junction; the node's bounds are a device pixel and a half wider than what it fills);
+GSK's corner mask cache is a static hash table with no lock (drawing shadows from two
+test threads at once crashes; the unit tests take a lock).
+
+**Where it goes after** (share of rendering): `tiles-prototype` fills 28 %, generic
+compositing 28 %, the 1 px outline shadow drawn live with its clip 15 %, the shadow
+images 12 %, text 11 %, shadow sides 3 %; `expensive` text 62.5 % (FreeType 16.9 %),
+fills 9.5 %, shadow images 7.1 %; with `SMTH_TICK=1` text 60.6 %.
+
+**Numbers** (3 interleaved rounds; dropped frames each round, frames over 16.7 ms, then
+min–max (median) in ms; CPU and rendering a frame median):
+
+(A) clock free:
+
+| case | | dropped | over 16.7 | median | 95th | 99th | longest | CPU | rendering |
+|---|---|---|---|---|---|---|---|---|---|
+| `tiles-prototype` | before | 96, 75, 79 | 111, 108, 103 | 11.9–14.3 (11.9) | 37.0–42.2 (38.0) | 39.7–47.5 (42.0) | 48.9–61.1 (50.7) | 15.81 | 14.83 |
+| | after | 17, 13, 10 | 53, 44, 38 | 9.5–10.9 (9.6) | 17.8–20.6 (19.5) | 29.3–35.3 (34.7) | 44.0–59.4 (57.0) | 10.28 | 9.01 |
+| `expensive` | before | 89, 76, 84 | 83, 89, 98 | 14.4–16.0 (15.0) | 31.6–37.4 (35.4) | 70.0–81.5 (71.0) | 73.0–97.4 (86.0) | 20.21 | |
+| | after | 28, 17, 21 | 44, 12, 10 | 12.3–14.6 (12.3) | 15.4–20.8 (16.0) | 56.3–68.4 (59.7) | 63.3–73.3 (64.1) | 13.37 | |
+| `SMTH_TICK=1` | before | 93, 77, 85 | 103, 89, 97 | 14.9–16.5 (14.9) | 32.4–38.3 (35.1) | 73.2–81.5 (73.3) | 75.5–94.9 (83.6) | 20.25 | |
+| | after | 24, 20, 20 | 45, 14, 8 | 13.0–14.8 (13.1) | 15.5–19.2 (15.7) | 59.6–66.7 (59.9) | 60.6–76.1 (62.2) | 14.25 | |
+| on whole pixels | before | 60, 46, 41 | 134, 130, 132 | | (26.8) | 30.7–34.6 (32.9) | 34.8–41.3 (34.9) | 15.06 | 10.63 |
+| | after | 50, 19, 22 | 135, 98, 93 | | (23.8) | 26.4–29.3 (27.3) | 32.1–34.6 (34.2) | 12.81 | 4.48 |
+| board | before | 0 | 4–6 | | (11.5) | (17.2) | (18.5) | 4.75 | |
+| | after | 0 | 4–6 | | (11.5) | (16.8) | (18.3) | 4.81 | |
+
+(B) clock held up: `tiles-prototype` dropped 86, 89, 98 → 14, 12, 13; 95th 43.3 → 20.1;
+99th 46.0–59.9 (46.2) → 28.6–32.0 (29.4); longest (62.7) → 39.1–43.2 (40.8); CPU 16.51 →
+10.44. `expensive` dropped 91, 112, 93 → 22, 22, 22; 99th 80.5–88.8 (82.2) → 66.7–67.4
+(67.4); CPU 21.70 → 15.39. `SMTH_TICK=1` dropped 157, 151, 116 → 25, 35, 22; 99th
+83–139 (137.7) → 66.3–68.1 (66.5); CPU 30.95 → 16.35.
+
+(C) 50 % of one core: `tiles-prototype` dropped 185, 191, 182 → 101, 106, 111; 95th 88.6
+→ 63.0; 99th (96.1) → (76.6); longest 117.1 → 99.0; CPU 16.98 → 11.00. `expensive`
+dropped 204, 198, 210 → 161, 173, 174; 99th 188.0 → 175.6; CPU 24.86 → 18.59.
+`SMTH_TICK=1` dropped 201, 212, 216 → 177, 171, 168; 99th 198.8 → 169.1; CPU 26.86 →
+19.00.
+
+With the images off (`SMTH_SCALED_SHADOWS=0`) the numbers are those of before. The board
+(its rows have time between frames and are drawn from textures) is unchanged. The tail
+(99th percentile, longest) is the frames of a layout change: GTK's layout and snapshot,
+and every card's first frame at a new size (the shadow images of a new size rendered
+then).
+
+**How close.** Against the same shadows drawn live by GSK at scales 0.55–2.6 and
+fractional offsets: a libadwaita card's shadows differ by at most 3–5 (of 255), mean
+≤ 0.013; a large shadow (28 px blur) at most 3–12, mean ≤ 0.039. Against the exact
+shadow (drawn on the pixel grid at 8 times the size, 4×4 samples a pixel), the mean
+error is 0.23–0.79 against GSK's own drawing's 0.24–1.60 at the same scale (smaller at
+most scales, slightly larger at 1.9 and 2.6: 0.52 against 0.36); the largest is on the
+outline's edge pixels, under the card's own edge. On the pixel grid at scale 1: at most
+1–2.
+
+**Tried and dropped.** Four antialiased strips around the outline (pixman's generic
+bilinear path for an antialiased fill: half the gain), one cache a child (the frame where
+34 cards start moving rendered 34 images: longest frame 49.7 → 57.0), the outline shrunk
+and the spread grown with a live clip (the clip lost its antialiasing on replay), an
+even-odd fill of the box and the outline (fills the outline's part outside the box too).
+Images of each text node at the texture's zoom (what is left in `expensive`): not done;
+it would make a label's text the texture's scaled text while it moves also where the
+child is now drawn live, and render each new text in its frame.
+
+**Tests.** `scaled_cache.rs`: `shadows_from_images_look_as_drawn_live` (the numbers
+above, and a second draw renders nothing new),
+`shadows_from_images_as_close_to_exact_as_live`. `tests/scaled_text.rs`:
+`shadows_from_images` (Cairo): a card with libadwaita's shadows at rest has its 8
+blurred and 4 unblurred shadows live; moving and scaled with no time between frames, its
+text drawn live and its blurred shadows from images (none live), and with the images
+off live again; over an opaque page its pixels differ from the live drawing by at most 6
+(measured 3–4), mean below 0.05; settled, live again.

@@ -53,14 +53,18 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 From [moving children](findings.md#findings-from-moving-children):
 
-- [ ] With the Cairo renderer, a child scaled while it moves (`scale`) is drawn from a
-      texture only when the frames leave time to render it between them (the board's
-      rows); where they don't (`tiles-prototype`, `expensive`), and for content that
-      changes in every frame (22 ms a frame in `expensive` with `SMTH_TICK=1`), it is
-      drawn live with its glyphs drawn again at every scale, as without the cache. A
-      render costs about as much as drawing the child (a card's shadows are blurred
-      whole for any band of it), and inside a frame it makes that frame late. See
-      [findings](findings.md#findings-from-rendering-scaled-children-between-frames-with-cairo)
+- [ ] With the Cairo renderer, a child scaled while it moves (`scale`) whose frames
+      leave no time to render its texture (`tiles-prototype`, `expensive`), or whose
+      content changes in every frame (`expensive` with `SMTH_TICK=1`), is drawn live:
+      its blurred shadows now come from images (CPU a frame in `tiles-prototype`
+      15.8 → 10.3 ms, frames dropped 75–96 → 10–17; `expensive` 20.2 → 13.4 ms, dropped
+      76–89 → 17–28; with `SMTH_TICK=1` 20.3 → 14.3 ms), but its text is still drawn
+      at every new scale: about 60 % of what's left of `expensive`'s rendering (FreeType
+      loading glyphs 15–17 %). In `tiles-prototype` what's left is fills and compositing,
+      text 11 %, and the unblurred 1 px outline shadow drawn live with its clip (15 %).
+      The tail (99th percentile 29–35 ms, longest 44–59) is the frames of a layout
+      change (GTK's layout and snapshot, every card's first frame). See
+      [findings](findings.md#findings-from-drawing-scaled-childrens-shadows-from-images-with-cairo)
 - [ ] On the GPU, scaled children's textures in a layout change: unseen in
       `tiles-prototype` (its tail is now no longer than drawn live: 99th percentile
       25.7–34.6 against 28.9–32.8 ms, longest 35.7–37.2 against 32.9–42.6), but left in

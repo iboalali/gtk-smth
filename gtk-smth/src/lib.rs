@@ -373,6 +373,20 @@ pub mod __private {
         crate::scaled_cache::set_on(on);
     }
 
+    /// Turns drawing the blurred shadows of children scaled while they move from images
+    /// with the Cairo renderer off (drawn by GSK at every scale) or on again, for
+    /// measuring.
+    pub fn set_scaled_shadows(on: bool) {
+        crate::scaled_cache::set_shadows(on);
+    }
+
+    /// With the Cairo renderer: runs of scaled children's blurred shadows rendered into
+    /// images, and the times a child was drawn with its shadows from them, since the start
+    /// (this thread).
+    pub fn scaled_shadows() -> (u64, u64) {
+        crate::scaled_cache::shadow_counts()
+    }
+
     /// With the Cairo renderer: textures of scaled children rendered between frames, the
     /// time spent on them (µs), and renders put off because they didn't fit before the
     /// next frame, since the start (this thread).

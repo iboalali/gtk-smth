@@ -7,7 +7,9 @@
 //! that turns it off; with Cairo the textures rendered between frames only, never when
 //! that would delay the next frame; with a GPU renderer between frames, several in one
 //! render, and inside a frame only after a few frames without time, and new content that
-//! comes with a new size drawn live in its frame, not rendered inside it. GTK runs on the
+//! comes with a new size drawn live in its frame, not rendered inside it; with Cairo, a
+//! card's blurred shadows drawn from images while it is drawn live scaled, as GSK draws
+//! them on the pixels. GTK runs on the
 //! main thread, so this test has its own `main` (`harness = false`). Without a display it
 //! is skipped.
 
@@ -551,6 +553,94 @@ fn resized_content_live_in_its_frame() {
     g.window.destroy();
 }
 
+/// Outset shadows in `node`: (blurred, not blurred).
+fn shadows(node: &gsk::RenderNode) -> (usize, usize) {
+    match node.node_type() {
+        gsk::RenderNodeType::OutsetShadowNode => {
+            let n = node.downcast_ref::<gsk::OutsetShadowNode>().unwrap();
+            if n.blur_radius() / 2.0 > 1.0 { (1, 0) } else { (0, 1) }
+        }
+        _ => {
+            let children: Vec<gsk::RenderNode> = match node.node_type() {
+                gsk::RenderNodeType::ContainerNode => {
+                    let n = node.downcast_ref::<gsk::ContainerNode>().unwrap();
+                    (0..n.n_children()).map(|k| n.child(k)).collect()
+                }
+                gsk::RenderNodeType::TransformNode => vec![node.downcast_ref::<gsk::TransformNode>().unwrap().child()],
+                gsk::RenderNodeType::OpacityNode => vec![node.downcast_ref::<gsk::OpacityNode>().unwrap().child()],
+                gsk::RenderNodeType::ClipNode => vec![node.downcast_ref::<gsk::ClipNode>().unwrap().child()],
+                gsk::RenderNodeType::RoundedClipNode => vec![node.downcast_ref::<gsk::RoundedClipNode>().unwrap().child()],
+                gsk::RenderNodeType::DebugNode => vec![node.downcast_ref::<gsk::DebugNode>().unwrap().child()],
+                _ => vec![],
+            };
+            children.iter().map(shadows).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+        }
+    }
+}
+
+/// With the Cairo renderer, cards with a card's shadows (two blurred, a 1 px outline)
+/// scaled while they move and drawn live (no time between frames for their textures):
+/// their blurred shadows are drawn from images (GSK draws them the slow way off the pixel
+/// grid), the outline live, and the frame looks as with GSK's own shadows; with the
+/// images turned off, GSK's shadows are back.
+fn shadows_from_images() {
+    if !cairo() {
+        return;
+    }
+    let css = gtk::CssProvider::new();
+    css.load_from_string(
+        ".shadowed { background: white; border-radius: 12px; \
+         box-shadow: 0 0 0 1px rgba(0, 0, 6, 0.03), 0 1px 3px 1px rgba(0, 0, 6, 0.07), 0 2px 6px 2px rgba(0, 0, 6, 0.03); }",
+    );
+    let display = gdk::Display::default().unwrap();
+    gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let g = grid();
+    let c = &g.c;
+    for card in &g.cards {
+        card.add_css_class("shadowed");
+    }
+    frames(c, 3);
+    assert_eq!(shadows(&drawn(c)), (8, 4), "at rest: GSK's shadows, two blurred ones a card");
+    let slow = no_time_between_frames(c);
+    let before = gtk_smth::__private::scaled_shadows();
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    let mut checked = 0;
+    while c.is_animating() && checked < 6 {
+        frames(c, 1);
+        if (scale_of(c, &g.cards[0]) - 1.0).abs() < 0.02 {
+            continue;
+        }
+        let node = drawn(c);
+        let (text, _) = counts(&node);
+        assert!(text >= 4 * 7, "drawn live (no time for textures): {text} texts");
+        assert_eq!(shadows(&node), (0, 4), "the blurred shadows from images, the outline live");
+        // The same moment with GSK's shadows.
+        gtk_smth::__private::set_scaled_shadows(false);
+        let gsk_drawn = drawn_again(c, true);
+        gtk_smth::__private::set_scaled_shadows(true);
+        assert_eq!(shadows(&gsk_drawn), (8, 4), "off: GSK's shadows");
+        // (Over an opaque page: the shadows alone are nearly transparent.)
+        let r = graphene::Rect::new(0.0, 0.0, c.width() as f32, c.height() as f32);
+        let page: gsk::RenderNode = gsk::ColorNode::new(&gdk::RGBA::new(0.95, 0.95, 0.96, 1.0), &graphene::Rect::new(-1000.0, -1000.0, 4000.0, 4000.0)).upcast();
+        let on_page = |n: &gsk::RenderNode| -> gsk::RenderNode { gsk::ContainerNode::new(&[page.clone(), n.clone()]).upcast() };
+        let (a, b) = (pixels(c, &on_page(&node), &r), pixels(c, &on_page(&gsk_drawn), &r));
+        let largest = a.iter().zip(&b).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0);
+        let mean = difference(&a, &b);
+        assert!(largest <= 6 && mean < 0.05, "as GSK draws them: largest {largest}, mean {mean}");
+        checked += 1;
+    }
+    assert!(checked >= 3, "checked {checked} scaled frames");
+    let after = gtk_smth::__private::scaled_shadows();
+    assert!(after.0 > before.0 && after.1 > before.1, "images rendered and drawn: {before:?} → {after:?}");
+    c.frame_clock().unwrap().disconnect(slow);
+    wait_for("settled", || !c.is_animating());
+    frames(c, 2);
+    assert_eq!(shadows(&drawn(c)), (8, 4), "settled: GSK's shadows again");
+    gtk::style_context_remove_provider_for_display(&display, &css);
+    g.window.destroy();
+}
+
 /// Turned off (for measuring), scaled children are drawn live in every frame.
 fn off_switch() {
     let g = grid();
@@ -591,13 +681,14 @@ fn main() {
         glib::log_writer_default(level, fields)
     });
     let renderer = if cairo() { "cairo" } else { "default" };
-    let tests: [(&str, fn()); 7] = [
+    let tests: [(&str, fn()); 8] = [
         ("drawn_from_textures_and_live_at_rest", drawn_from_textures_and_live_at_rest),
         ("new_content_shows_that_frame", new_content_shows_that_frame),
         ("cairo_textures_between_frames", cairo_textures_between_frames),
         ("no_render_without_time", no_render_without_time),
         ("gpu_textures_in_batches", gpu_textures_in_batches),
         ("resized_content_live_in_its_frame", resized_content_live_in_its_frame),
+        ("shadows_from_images", shadows_from_images),
         ("off_switch", off_switch),
     ];
     for (name, test) in tests {

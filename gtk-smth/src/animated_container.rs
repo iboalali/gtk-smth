@@ -3298,8 +3298,18 @@ mod imp {
                         self.raster_counts.set((hits, renders + 1));
                     }
                     None => {
+                        // Live (off the pixel grid: its blurred shadows from images, as
+                        // GSK draws them the slow way there).
+                        match slot.scaled_cache.borrow_mut().live(self.obj().upcast_ref(), &node, &node, (1.0, 1.0)) {
+                            Some(lite) => {
+                                snapshot.save();
+                                snapshot.transform(Some(t));
+                                snapshot.append_node(&lite);
+                                snapshot.restore();
+                            }
+                            None => snapshot.append_node(&drawn),
+                        }
                         *raster = Raster::Seen(node);
-                        snapshot.append_node(&drawn);
                         return true;
                     }
                 }
@@ -3323,9 +3333,13 @@ mod imp {
             let obj = self.obj();
             let (ax, ay) = scaled_cache::scale_of(obj.upcast_ref());
             let scale = (sx * ax, sy * ay);
-            if scaled_cache::unscaled(scale) {
+            let unscaled = scaled_cache::unscaled(scale);
+            if unscaled {
                 slot.scaled_cache.borrow_mut().clear();
-                return false;
+                // Only moved: drawn as any moving child.
+                if t.category() != gsk::TransformCategory::_2dAffine {
+                    return false;
+                }
             }
             // The child's drawing as GTK keeps it, under its allocation transform.
             let own = gtk::Snapshot::new();
@@ -3335,6 +3349,20 @@ mod imp {
                 snapshot.append_node(&drawn);
                 return true;
             };
+            if unscaled {
+                // Scaled within a hair of 1 (settling): live, as sharp as at rest, its
+                // shadows from images with Cairo.
+                match slot.scaled_cache.borrow_mut().live(obj.upcast_ref(), &node, &node, scale) {
+                    Some(lite) => {
+                        snapshot.save();
+                        snapshot.transform(Some(t));
+                        snapshot.append_node(&lite);
+                        snapshot.restore();
+                    }
+                    None => snapshot.append_node(&drawn),
+                }
+                return true;
+            }
             let seen = self.seen_of(slot, t);
             let size = (slot.item.width() as f64, slot.item.height() as f64);
             let (image, used) = slot.scaled_cache.borrow_mut().image(obj.upcast_ref(), &node, &node, scale, size, seen);

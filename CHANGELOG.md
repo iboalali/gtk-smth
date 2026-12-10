@@ -8,6 +8,16 @@ bumps the patch version.
 
 ### Fixed
 
+- With the Cairo renderer, children scaled while they move (`SizeMode::Scale`) that are
+  drawn live (no time between frames to render their texture, content that changes in
+  every frame, a child settling near its size or only moved) draw their blurred shadows
+  (a card's `box-shadow`) from images rendered once and shared by children of the same
+  size and style, instead of blurring them again off the pixel grid in every frame,
+  which pixman does at a cost of about each side's length times its area. They look the
+  same (as close to the exact shadow as GSK's own drawing). `tiles-prototype` in
+  `scale`: CPU 15.8 → 10.3 ms a frame, frames dropped 75–96 → 10–17, 95th percentile
+  37–42 → 18–21 ms; `expensive`: 20.2 → 13.4 ms a frame, dropped 76–89 → 17–28
+
 - With a GPU renderer, a child scaled while it moves (`SizeMode::Scale`) whose new
   content comes with a new size (laid out anew at another size, as in a layout change
   while it moves) is drawn live in that frame and its texture rendered after it, instead
