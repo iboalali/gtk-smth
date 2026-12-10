@@ -430,8 +430,8 @@ The patched Pango is published as a public fork,
   tracks `fork/shape-cache`
 - `.tools/`: meson and ninja (not installed system-wide), ignored through
   `.git/info/exclude` like the `build*/` folders
-- branch `break-cache` (2026-12-10): the change above; merged into `shape-cache` and
-  tagged `shape-cache-2` the same day
+- branch `break-cache` (2026-12-10): the change above; merged into `shape-cache`,
+  tagged `shape-cache-2` and deleted the same day
 - `build/`: release build of the checked-out branch; `build-wt-main/` and
   `build-wt-shape/` are worktrees of upstream `main` (9902da6) and `shape-cache-1`, each
   with its own `build/`, for side-by-side runs
