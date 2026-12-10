@@ -93,7 +93,7 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   (signalled).
 - **Rubber band** (multiple mode): a drag that nothing else claims draws the stock
   `rubberband` CSS node and selects the children it touches when let go (Shift adds, Ctrl
-  toggles, Escape cancels). By area, like `GtkGridView`, because in Masonry and Featured
+  toggles, Escape cancels, wherever the focus is). By area, like `GtkGridView`, because in Masonry and Featured
   the child order doesn't run along the rows (`GtkFlowBox` selects an order range). While
   dragged, the children it would select are `:active` and the container has the
   `rubberband-active` class; past the view's edge it scrolls. It runs in the bubble phase:
@@ -128,8 +128,8 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   class `dragging`, a bigger shadow), it follows the pointer, and when it hovers over another child it takes
   that place through `reorder`, so a relm4 factory, a bound `GListStore` (also under a
   `GtkFilterListModel` or a `GtkSortListModel` without a sorter) or the container moves
-  it. Past the view's edge it scrolls; it mirrors for right to left; Escape puts the
-  child back; the drop settles with the reorder spring. A drag from a gap still draws the
+  it. Past the view's edge it scrolls; it mirrors for right to left; Escape (wherever the
+  keyboard focus is in the window, as for a stock drag) puts the child back; the drop settles with the reorder spring. A drag from a gap still draws the
   rubber band. Touch: a swipe scrolls, a long press then drag reorders (the scrolled
   window gives the drag up after a long press). Drags between containers use GTK's drag
   and drop (`GtkDragSource` / `GtkDropTarget`) with `begin_drop` on the receiving

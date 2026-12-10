@@ -44,7 +44,9 @@
 //! protocol tells them apart: Escape and a release over a window that doesn't take the
 //! drag go through the same code in mutter (no `dnd_drop_performed`, then `cancelled`),
 //! the app gets no pointer or key events during the drag, and the button state after it
-//! isn't sent.
+//! isn't sent. A desktop an app draws as a window (Ubuntu's Desktop Icons NG extension)
+//! isn't "no window": a drop there is a drop on that app's GTK window, and the child flies
+//! back.
 //!
 //! **`NoTarget` over the app's own window on X11.** GDK's X11 drag (4.22) looks for the
 //! window under the pointer only when the pointer moves (`gdk_drag_update` from its motion
@@ -403,6 +405,12 @@ impl DragReturn {
     /// drop targets took as a cancel. Other windows refuse it as before. Compositors
     /// without this (and X11) never ask for it: there a drop on nothing is a `cancel`
     /// with `NoTarget` on X11, and `Error` on Wayland, as without it.
+    ///
+    /// A desktop drawn by an app's window is such a window, not nothing: with Ubuntu's
+    /// Desktop Icons NG extension (`ding@rastersoft.com`, a GTK window under the others)
+    /// a drop on the desktop is a drop on another app's GTK window, and Wayland doesn't
+    /// say which client took it, so the child flies back (as `GtkNotebook`'s detach
+    /// does). The top bar, and the desktop without such an extension, are nothing.
     pub fn with_drop_on_nothing(&self, content: &impl IsA<gdk::ContentProvider>) -> gdk::ContentProvider {
         let nothing: gdk::ContentProvider = glib::Object::new::<on_nothing::OnNothing>().upcast();
         let weak = Rc::downgrade(&self.inner);

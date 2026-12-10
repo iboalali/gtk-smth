@@ -8,6 +8,14 @@ bumps the patch version.
 
 ### Fixed
 
+- Escape cancels a drag to reorder (`reorderable`: a board's card in its own column, a
+  tab in its strip) and ends a rubber band wherever the keyboard focus is in the window,
+  as a stock drag's Escape does, without moving the focus. It only worked while the
+  focus was inside the container, and a click on a child doesn't put it there when
+  nothing is selected, so on the board Escape did nothing until the card left its column.
+  While a drag or band is on, a key controller in the capture phase on the window takes
+  Escape; otherwise Escape goes on to the app as before
+
 - With the Cairo renderer, a whole-page container transform (the page it opens from
   drawn whole under the scrim in every frame) draws that page's blurred shadows (its
   cards' `box-shadow`) from images of GSK's own drawing of them, rendered once and kept,

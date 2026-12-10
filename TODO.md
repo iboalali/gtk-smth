@@ -77,20 +77,29 @@ From [moving children](findings.md#findings-from-moving-children):
       [findings](findings.md#findings-from-the-long-frames-of-scaled-children-on-the-gpu)
 
 For the owner to check by hand, a real session and a real mouse
-([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)):
+([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)).
+Checked by the owner on the ThinkPad on 2026-12-10 (built at `eeeaeb7`):
 
-- [ ] X11 (or Xwayland, `GDK_BACKEND=x11`): drag a card out of a column and press Escape,
-      and drop one on the desktop; no icon should slide back, only the card flies
-- [ ] A touchscreen (board and tabs): drag a card or tab out with a finger; the drag icon
+- [x] X11 (or Xwayland, `GDK_BACKEND=x11`): drag a card out of a column and press Escape,
+      and drop one on the desktop; no icon should slide back, only the card flies.
+      Passed 2026-12-10. (Escape during a drag inside the card's own column did nothing:
+      the container took Escape only with the focus inside it. Fixed since: Escape ends
+      a drag to reorder and a rubber band wherever the focus is in the window)
+- [x] A touchscreen (board and tabs): drag a card or tab out with a finger; the drag icon
       should sit under the finger, a drop into another column or strip should take it, and
-      lifting the finger elsewhere should fly it back
-- [ ] GNOME Wayland, tabs: drop a tab on the desktop or the top bar (a new window), on
-      another app's window and with Escape (it flies back each time); cancel one over a
-      second window of the app (it flies back from there, from outside its window)
-- [ ] Tabs with `SMTH_RTL=1`: drag joined or selected tabs out and press Escape, at full
+      lifting the finger elsewhere should fly it back. Passed 2026-12-10
+- [x] GNOME Wayland, tabs: drop a tab on the top bar (a new window), on another app's
+      window and with Escape (it flies back each time); cancel one over a second window
+      of the app (it flies back from there, from outside its window). Passed 2026-12-10.
+      A drop on the desktop flies back instead of opening a window: Ubuntu's Desktop
+      Icons NG extension (`ding@rastersoft.com`) draws the desktop as a GTK window, so
+      it is a drop on another app's GTK window (Wayland doesn't say which client took
+      it); `GtkNotebook`'s detach does the same. A known limit, in the docs of
+      `with_drop_on_nothing` and drag-and-drop.md; without such an extension the
+      desktop drop opens a window
+- [x] Tabs with `SMTH_RTL=1`: drag joined or selected tabs out and press Escape, at full
       and reduced motion: the drag icon shows them in the strip's order, each flies back
-      (or crossfades) from its part of it. The tour checks the picture's layout and the
-      parts' offsets, not a real drag icon
+      (or crossfades) from its part of it. Passed 2026-12-10
 
 ## Animation features
 
@@ -104,15 +113,20 @@ another. Phases 0–8 of [the design](shared-element-design.md) are built; the u
 By hand on the ThinkPad (the headless shell has no touchpad or touchscreen):
 
 - [ ] `gallery`: the touchpad swipe back (slowly, half way and back, a flick), the
-      touchscreen edge swipe, and the same right to left (`SMTH_RTL=1`)
+      touchscreen edge swipe, and the same right to left (`SMTH_RTL=1`). Deferred by the
+      owner (2026-12-10). Noted then: on the ThinkPad the touchpad back swipe goes right
+      to left, most likely because touchpad natural scrolling is off there (libadwaita's
+      swipe follows the scroll direction); compare with a stock libadwaita app's back
+      swipe when checking
 - [ ] `mail`: touchpad swipe back slowly, half way and back, a flick; the touchscreen edge
       swipe; `SMTH_RTL=1`; opening and going back quickly in turn; `SMTH_MAIL_EXPLICIT=1`;
       and how the turn in the middle looks on Material's motion (it is fast at its start,
-      so a turn early on goes on opening for a moment: about 0.4 of the way in the tour)
+      so a turn early on goes on opening for a moment: about 0.4 of the way in the tour).
+      Deferred by the owner (2026-12-10)
 - [ ] `long-list`: open a row with its arrow, **+1000**, swipe back slowly, half way and
       back, a flick; **Back: scroll to the row**; **Open: row**; the grid; `SMTH_RTL=1`;
       Tab and Enter on a row, Escape back, and where the focus is; a screen reader on the
-      row after the return
+      row after the return. Deferred by the owner (2026-12-10)
 
 Cost and frames:
 

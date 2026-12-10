@@ -1370,6 +1370,26 @@ this round, so not caused by it):
       over the app's own window apart, and the tabs demo puts the tab back there (see
       "The two X11 issues, looked into")
 
+**The owner's hand checks, 2026-12-10** (the ThinkPad, built at `eeeaeb7`; the list is
+in [TODO.md](TODO.md)). Passed: X11 board (a card dragged out and Escape, a drop on the
+desktop: only the card flies back, no icon slides back); a touchscreen on the board and
+the tabs (the icon under the finger, a drop into another column or strip, lifting
+elsewhere flies back); GNOME Wayland tabs (the top bar opens a window; another app's
+window, Escape and a cancel over a second window of the app fly back); tabs with
+`SMTH_RTL=1`, joined and selected tabs out and Escape, full and reduced motion. Found:
+- Escape during a drag inside a card's own column did nothing (on X11 and Wayland): the
+  container's Escape was a key controller on the container, which gets keys only with
+  the focus inside it, and a click on a card with nothing selected doesn't move the focus
+  there. The tab strip's own drag and the rubber band had the same gap. Fixed: while a
+  drag to reorder or a rubber band is on, a capture-phase key controller on the window
+  takes Escape, wherever the focus is (`escape_with_the_focus_outside` in
+  `gtk-smth/tests/tab_strip.rs`, real keys, the focus on an entry).
+- A tab dropped on the desktop flies back on Ubuntu: Desktop Icons NG
+  (`ding@rastersoft.com`) draws the desktop as a GTK window, which takes
+  `application/x-rootwindow-drop` and does nothing, and Wayland doesn't say which client
+  took the drop. `GtkNotebook`'s detach does the same. A known limit (documented);
+  without such an extension the desktop is "nothing" and the drop opens a window.
+
 ## Done: animation features
 
 - [x] Animate removal: a picture of the removed child fades and shrinks away, the

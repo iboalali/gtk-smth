@@ -2,7 +2,8 @@
 //! opening and closing sideways, pinned tabs, drag to reorder (on the row, past groups,
 //! dragged out), groups that collapse, the selection passing on, keyboard moves, smooth
 //! scrolling to the selected tab, accessible roles, right to left, the window-wide shortcuts
-//! one by one (real keys, in the headless session), joined tabs, a browser's multiple
+//! one by one and Escape ending a drag with the focus elsewhere (real keys, in the
+//! headless session), joined tabs, a browser's multiple
 //! selection and its tabs dragged together, several tabs dropped in, several tabs of a
 //! cancelled drag crossfading back at reduced motion. GTK runs on the main thread, so
 //! this test has its own `main` (`harness = false`). Without a display it is skipped; any
@@ -1207,6 +1208,7 @@ impl Keyboard {
     const END: u32 = 0xff57;
     const PAGE_DOWN: u32 = 0xff56;
     const ONE: u32 = 0x31;
+    const ESCAPE: u32 = 0xff1b;
 
     fn new() -> Option<Self> {
         let session = std::env::var("SMTH_TEST_SESSION").ok()?;
@@ -1291,6 +1293,31 @@ impl Keyboard {
         }
     }
 
+    /// Make the maximized `window` active under the remote desktop's keys, with the focus
+    /// on `entry`, and watch it; `any_key` is set by a key controller on the window.
+    fn activate(&self, window: &gtk::Window, entry: &gtk::Entry, any_key: &Cell<bool>) {
+        self.click_at(640.0, 760.0);
+        entry.grab_focus();
+        // The first keys the remote desktop sends may be lost: Shift (which does nothing)
+        // until one arrives; then the window is active. (One that hasn't come in 50 ms is
+        // taken for lost and sent again: a time to give up on it, not a wait for something
+        // to happen.)
+        for _ in 0..20 {
+            self.chord(&[], Self::SHIFT);
+            let sent = Instant::now();
+            while !any_key.get() && sent.elapsed() < Duration::from_millis(50) {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if any_key.get() {
+                break;
+            }
+        }
+        wait_for("the window to be active", || any_key.get() && window.is_active());
+        self.watch(window);
+        wait_for("the entry to have the focus", || entry.delegate().is_some_and(|d| d.has_focus()));
+    }
+
     /// Press the modifiers, tap `keysym`, let go.
     fn chord(&self, modifiers: &[u32], keysym: u32) {
         for &m in modifiers {
@@ -1359,26 +1386,7 @@ fn shortcuts_one_by_one() {
     window.maximize();
     window.present();
     wait_for("the window to show", || window.is_maximized() && container.width() > 0);
-    keyboard.click_at(640.0, 760.0);
-    entry.grab_focus();
-    // The first keys the remote desktop sends may be lost: Shift (which does nothing)
-    // until one arrives; then the window is active. (One that hasn't come in 50 ms is
-    // taken for lost and sent again: a time to give up on it, not a wait for something
-    // to happen.)
-    for _ in 0..20 {
-        keyboard.chord(&[], Keyboard::SHIFT);
-        let sent = Instant::now();
-        while !any_key.get() && sent.elapsed() < Duration::from_millis(50) {
-            glib::MainContext::default().iteration(false);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        if any_key.get() {
-            break;
-        }
-    }
-    wait_for("the window to be active", || any_key.get() && window.is_active());
-    keyboard.watch(&window);
-    wait_for("the entry to have the focus", || entry.delegate().is_some_and(|d| d.has_focus()));
+    keyboard.activate(&window, &entry, &any_key);
 
     let items = container.layout_children_items();
     let selected = || container.selected_children().first().and_then(|s| items.iter().position(|i| i == s));
@@ -1459,6 +1467,117 @@ fn shortcuts_one_by_one() {
     wait_for("one tab", || container.layout_children_items().len() == 1);
     keyboard.chord(&[Keyboard::CONTROL], Keyboard::HOME);
     wait_for("Ctrl+Home to reach the entry with one tab", || entry.position() == 0);
+
+    drop(keyboard);
+    window.destroy();
+}
+
+/// Escape ends the strip's own drag (and a column's, and a rubber band) wherever the
+/// keyboard focus is in the window, as a stock drag's Escape does: here an entry outside
+/// the containers keeps the focus throughout. Without a drag Escape goes on to the
+/// entry and the window; a drag in one container leaves the other alone.
+fn escape_with_the_focus_outside() {
+    let Some(keyboard) = Keyboard::new() else {
+        println!("not in the headless test session: skipping the key presses");
+        return;
+    };
+    let strip = AnimatedContainer::new();
+    strip.set_layout(TabStripLayout::new().upcast_ref::<AnimatedLayoutManager>());
+    strip.set_selection_mode(gtk::SelectionMode::Browse);
+    strip.set_reorderable(true);
+    // A board's column: a list of cards, multiple selection for a rubber band.
+    let column = AnimatedContainer::new();
+    column.set_layout(gtk_smth::ListLayout::new().upcast_ref::<AnimatedLayoutManager>());
+    column.set_reorderable(true);
+    column.set_vexpand(true);
+    for k in 0..4 {
+        strip.append(&gtk::Label::builder().label(k.to_string()).height_request(30).build(), ChildLayout::default());
+        column.append(&gtk::Label::builder().label(format!("card {k}")).height_request(40).build(), ChildLayout::default());
+    }
+    let entry = gtk::Entry::builder().text("some text").build();
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    page.append(&strip);
+    page.append(&column);
+    page.append(&entry);
+    let window = gtk::Window::builder().child(&page).default_width(600).default_height(400).build();
+    let reached = Rc::new(Cell::new(0u32));
+    let any_key = Rc::new(Cell::new(false));
+    let keys = gtk::EventControllerKey::new();
+    let (r, any) = (reached.clone(), any_key.clone());
+    keys.connect_key_pressed(move |_, key, _, _| {
+        any.set(true);
+        if key == gdk::Key::Escape {
+            r.set(r.get() + 1);
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(keys);
+    window.maximize();
+    window.present();
+    wait_for("the window to show", || window.is_maximized() && strip.width() > 0 && column.height() > 0);
+    keyboard.activate(&window, &entry, &any_key);
+    let focused = || entry.delegate().is_some_and(|d| d.has_focus());
+    let escape = || {
+        keyboard.key(Keyboard::ESCAPE, true);
+        keyboard.key(Keyboard::ESCAPE, false);
+    };
+    // Escape that a drag takes: it may stop before the window's own controllers see it
+    // (the press), so only its release is waited for.
+    let escape_taken = || {
+        keyboard.send("NotifyKeyboardKeysym", &(Keyboard::ESCAPE, true).to_variant(), false);
+        keyboard.key(Keyboard::ESCAPE, false);
+    };
+    let tabs = strip.layout_children_items();
+    let cards = column.layout_children_items();
+    let centre = |c: &AnimatedContainer, i: &AnimatedContainerItem| {
+        let (x, y) = c.position_of(i).unwrap();
+        (x + i.width() as f64 / 2.0, y + i.height() as f64 / 2.0)
+    };
+
+    // No drag: Escape reaches the window.
+    escape();
+    wait_for("Escape to reach the window", || reached.get() == 1);
+
+    // The strip's own drag: tab 0 past tab 2, Escape puts it back; the focus stays.
+    let (x, y) = centre(&strip, &tabs[0]);
+    assert!(strip.script_drag_begin((x, y)));
+    strip.script_drag_to((x + 2.5 * tabs[0].width() as f64, y));
+    frames(&strip, 2);
+    assert!(strip.dragged_child().is_some());
+    assert_ne!(strip.layout_children_items(), tabs, "the drag moved the tab");
+    escape_taken();
+    wait_for("Escape to end the strip's drag", || strip.dragged_child().is_none());
+    assert_eq!(strip.layout_children_items(), tabs, "back where it started");
+    assert_eq!(reached.get(), 1, "the drag took Escape");
+    assert!(focused(), "the focus stayed on the entry");
+
+    // A column's drag (as on the board): the strip is left alone.
+    let (x, y) = centre(&column, &cards[0]);
+    assert!(column.script_drag_begin((x, y)));
+    column.script_drag_to((x, y + 2.5 * cards[0].height() as f64));
+    frames(&column, 2);
+    assert_ne!(column.layout_children_items(), cards, "the drag moved the card");
+    escape_taken();
+    wait_for("Escape to end the column's drag", || column.dragged_child().is_none());
+    assert_eq!(column.layout_children_items(), cards);
+    assert_eq!(strip.layout_children_items(), tabs);
+    assert_eq!(reached.get(), 1);
+    assert!(focused());
+
+    // A rubber band in the column: Escape ends it, nothing selected.
+    column.set_selection_mode(gtk::SelectionMode::Multiple);
+    let below = column.position_of(&cards[3]).unwrap().1 + cards[3].height() as f64 + 20.0;
+    column.script_rubberband_begin((5.0, below.min(column.height() as f64 - 2.0)), gdk::ModifierType::empty());
+    column.script_rubberband_to((column.width() as f64 / 2.0, 5.0));
+    assert!(column.rubberband_rect().is_some());
+    escape_taken();
+    wait_for("Escape to end the rubber band", || column.rubberband_rect().is_none());
+    assert!(column.selected_children().is_empty(), "a cancelled band selects nothing");
+    assert_eq!(reached.get(), 1);
+
+    // Nothing on again: Escape goes on to the window.
+    escape();
+    wait_for("Escape to reach the window again", || reached.get() == 2);
 
     drop(keyboard);
     window.destroy();
@@ -2578,7 +2697,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 28] = [
+    let tests: [(&str, fn()); 29] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -2600,6 +2719,7 @@ fn main() {
         ("drag_out_source_side", drag_out_source_side),
         ("shortcut_flags", shortcut_flags),
         ("shortcuts_one_by_one", shortcuts_one_by_one),
+        ("escape_with_the_focus_outside", escape_with_the_focus_outside),
         ("joined_tabs", joined_tabs),
         ("multiple_selection_like_a_browser", multiple_selection_like_a_browser),
         ("drop_many_from_outside", drop_many_from_outside),

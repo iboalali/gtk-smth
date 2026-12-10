@@ -165,6 +165,13 @@ ends in `dnd-finished` instead of `cancel`; other windows still refuse it. Other
 Wayland compositors never ask for it, and there "dropped nowhere" stays a cancel that
 puts the child back (libadwaita's tab bar has the same limit).
 
+The desktop counts as "no window" only when nothing draws it as a window. Ubuntu's
+Desktop Icons NG extension (`ding@rastersoft.com`) draws the desktop's icons in a GTK
+window, so a drop on the desktop there is a drop on another app's GTK window: it takes
+the format and does nothing, Wayland doesn't say which client took it, and the child
+flies back instead of opening a window. `GtkNotebook`'s detach behaves the same. Without
+such an extension (and on the top bar) the desktop drop opens a window.
+
 **Give the drag a content type of your own.** What the drag offers decides who can take
 the child away. A plain string (`ContentProvider::for_value(&"card".to_value())`) is
 offered to every app as `text/plain`, so dropping the card into a text editor or a

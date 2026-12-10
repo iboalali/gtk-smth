@@ -845,7 +845,9 @@ Gotchas:
   `finish_drop_with(|position| store.insert(position, &item))`.
 - A tab dragged onto the desktop to become a window of its own: see
   `DragReturn::with_drop_on_nothing` and the Wayland and X11 details in
-  [drag-and-drop.md](drag-and-drop.md).
+  [drag-and-drop.md](drag-and-drop.md). On GNOME Wayland a desktop drawn by an
+  extension's window (Ubuntu's Desktop Icons NG) counts as another app's window: the
+  tab flies back there, as `GtkNotebook`'s does.
 
 The `board` demo does all of this with bound models too, across windows, and with every
 way a drag can end.

@@ -166,7 +166,7 @@
 //! Enter/Space activate, Ctrl+A / Shift+Ctrl+A select and unselect all. In multiple mode a
 //! drag from anywhere that nothing else claims draws a rubber band (the stock `rubberband`
 //! CSS node); it selects every child it touches when let go (Shift adds, Ctrl toggles,
-//! Escape cancels) and scrolls the view when dragged past its edge. Unlike
+//! Escape cancels, wherever the focus is) and scrolls the view when dragged past its edge. Unlike
 //! `GtkFlowBox`, whose band selects a range in child order, it selects by area, like
 //! `GtkGridView`: in Masonry and Featured the child order doesn't follow the rows. Selected
 //! items get `:selected` and the accessible `selected` state; the container is
@@ -201,7 +201,8 @@
 //! each change goes through `reorder` like keyboard reordering, so a handler, a bound
 //! `GListStore` (also behind `GtkFilterListModel` / `GtkSortListModel` without a sorter) or
 //! the container itself moves it. Past the view's edge it scrolls, it mirrors for right to
-//! left, Escape puts the child back, and a drag from a gap still draws the rubber band. On
+//! left, Escape puts the child back (wherever the keyboard focus is in the window, as for a
+//! stock drag), and a drag from a gap still draws the rubber band. On
 //! a touchscreen the scrolled window's long press starts it (a plain swipe scrolls). With
 //! `can-drag-out` (kept across layout swaps) a drag well past the container (where the
 //! layout says "out") ends in `drag-out`, for the app's drag and drop; another container
@@ -1228,6 +1229,9 @@ mod imp {
         /// Escape ended the rubber band; no new one until the next press.
         pub(super) rubberband_cancelled: Cell<bool>,
         pub(super) drag_gesture: RefCell<Option<gtk::GestureDrag>>,
+        /// The key controller on the root that ends a drag to reorder or a rubber band on
+        /// Escape, while one is on (see `update_escape_watch`).
+        escape_watch: RefCell<Option<(glib::WeakRef<gtk::Widget>, gtk::EventControllerKey)>>,
         pub(super) click_gesture: RefCell<Option<gtk::GestureClick>>,
         /// Selection changes are being collected (model updates): emit once at the end.
         pub(super) batch: Cell<Option<bool>>,
@@ -1357,6 +1361,7 @@ mod imp {
                 sort: RefCell::default(),
                 rubberband_cancelled: Cell::new(false),
                 drag_gesture: RefCell::default(),
+                escape_watch: RefCell::default(),
                 click_gesture: RefCell::default(),
                 batch: Cell::new(None),
                 binding: RefCell::default(),
@@ -1672,23 +1677,8 @@ mod imp {
             self.drag_gesture.replace(Some(drag));
 
             // Escape stops a rubber band, as in GtkFlowBox, and a drag to reorder (which
-            // puts the child back where it started).
-            let keys = gtk::EventControllerKey::new();
-            keys.connect_key_pressed(glib::clone!(#[weak] obj, #[upgrade_or] glib::Propagation::Proceed, move |_, key, _, _| {
-                let imp = obj.imp();
-                if key == gdk::Key::Escape && imp.reorder_drag.borrow().as_ref().is_some_and(|d| d.active) {
-                    imp.rubberband_cancelled.set(true);
-                    imp.reorder_drag_end(false);
-                    return glib::Propagation::Stop;
-                }
-                if key == gdk::Key::Escape && imp.rubberband.borrow().is_some() {
-                    imp.rubberband_cancelled.set(true);
-                    imp.rubberband_end(false);
-                    return glib::Propagation::Stop;
-                }
-                glib::Propagation::Proceed
-            }));
-            obj.add_controller(keys);
+            // puts the child back where it started), wherever the focus is in the window:
+            // see `update_escape_watch`.
         }
 
         fn dispose(&self) {
@@ -1714,6 +1704,7 @@ mod imp {
                 band.widget.unparent();
             }
             self.reorder_drag.take();
+            self.update_escape_watch();
             self.land_flights();
             self.filter.take();
             self.sort.take();
@@ -1805,6 +1796,22 @@ mod imp {
             if snap.watched.is_some() {
                 self.schedule_snap(&mut snap);
             }
+        }
+
+        fn root(&self) {
+            self.parent_root();
+            self.update_escape_watch();
+        }
+
+        fn unroot(&self) {
+            // Off the old window: a drag that goes on with the container is watched on
+            // its new one (`root`).
+            if let Some((on_root, keys)) = self.escape_watch.take()
+                && let Some(on_root) = on_root.upgrade()
+            {
+                on_root.remove_controller(&keys);
+            }
+            self.parent_unroot();
         }
 
         fn unmap(&self) {
@@ -2561,6 +2568,7 @@ mod imp {
         fn leave_drag(&self, item: &AnimatedContainerItem) {
             if self.reorder_drag.borrow().as_ref().is_some_and(|d| &d.item == item) {
                 let drag = self.reorder_drag.take();
+                self.update_escape_watch();
                 self.stop_autoscroll();
                 item.remove_css_class("dragging");
                 for other in drag.into_iter().flat_map(|d| d.run) {
@@ -5095,8 +5103,8 @@ mod imp {
             let widget: gtk::Widget = glib::Object::new::<RubberbandWidget>().upcast();
             widget.set_parent(&*obj);
             obj.add_css_class("rubberband-active");
-            // Focus the child under the start, so Escape reaches the container (GtkFlowBox
-            // does the same; without one, the first child the band touches).
+            // Focus the child under the start (GtkFlowBox does the same; without one, the
+            // first child the band touches). Escape ends the band wherever the focus is.
             if let Some(item) = obj.child_at_pos(x, y) {
                 self.update_cursor(&item);
             }
@@ -5109,6 +5117,7 @@ mod imp {
                 touched: Vec::new(),
                 preview: Vec::new(),
             }));
+            self.update_escape_watch();
         }
 
         pub(super) fn rubberband_update(&self, x: f64, y: f64) {
@@ -5161,6 +5170,7 @@ mod imp {
         /// Let go (`apply`) or cancel the rubber band.
         pub(super) fn rubberband_end(&self, apply: bool) {
             let Some(band) = self.rubberband.take() else { return };
+            self.update_escape_watch();
             let obj = self.obj();
             self.stop_autoscroll();
             for item in &band.preview {
@@ -5801,6 +5811,7 @@ mod imp {
                 (drag.item.clone(), (drag.item_start.0 + dx, drag.item_start.1 + dy), drag.size, started)
             };
             if started {
+                self.update_escape_watch();
                 let drawn = Rect::new(proposed.0, proposed.1, size.0, size.1);
                 self.start_run(&item, ReorderKind::Drag { drawn, pointer: (x, y), last_swap: None });
             }
@@ -5870,11 +5881,57 @@ mod imp {
             true
         }
 
+        /// Escape ends a drag to reorder (the children back where they started) or a
+        /// rubber band wherever the keyboard focus is in the window, as a stock drag's
+        /// Escape does, without moving the focus: while one is on, a key controller in the
+        /// capture phase on the root takes Escape (and only then); it comes off when the
+        /// drag or the band ends. Call after any change to either. (A drag from outside is
+        /// a real drag and ends with its `gdk::Drag`.)
+        fn update_escape_watch(&self) {
+            let obj = self.obj();
+            let on = self.rubberband.borrow().is_some()
+                || self.reorder_drag.borrow().as_ref().is_some_and(|d| d.active && !d.external);
+            let root = if on { obj.root().map(|r| r.upcast::<gtk::Widget>()) } else { None };
+            let mut watch = self.escape_watch.borrow_mut();
+            if let (Some((on_root, _)), Some(root)) = (watch.as_ref(), root.as_ref())
+                && on_root.upgrade().as_ref() == Some(root)
+            {
+                return;
+            }
+            if let Some((on_root, keys)) = watch.take()
+                && let Some(on_root) = on_root.upgrade()
+            {
+                on_root.remove_controller(&keys);
+            }
+            let Some(root) = root else { return };
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let weak = obj.downgrade();
+            keys.connect_key_pressed(move |_, key, _, _| {
+                let Some(obj) = weak.upgrade().filter(|_| key == gdk::Key::Escape) else { return glib::Propagation::Proceed };
+                let imp = obj.imp();
+                if imp.reorder_drag.borrow().as_ref().is_some_and(|d| d.active && !d.external) {
+                    imp.rubberband_cancelled.set(true);
+                    imp.reorder_drag_end(false);
+                    return glib::Propagation::Stop;
+                }
+                if imp.rubberband.borrow().is_some() {
+                    imp.rubberband_cancelled.set(true);
+                    imp.rubberband_end(false);
+                    return glib::Propagation::Stop;
+                }
+                glib::Propagation::Proceed
+            });
+            root.add_controller(keys.clone());
+            watch.replace((root.downgrade(), keys));
+        }
+
         /// Let go (`drop`) or cancel (Escape: back to where they started, through
         /// `reorder`) a drag to reorder. The children settle into their places with the
         /// reorder spring.
         pub(super) fn reorder_drag_end(&self, drop: bool) {
             let Some(drag) = self.reorder_drag.take() else { return };
+            self.update_escape_watch();
             if !drag.active {
                 return;
             }
