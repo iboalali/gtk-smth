@@ -61,14 +61,16 @@ From [moving children](findings.md#findings-from-moving-children):
       render costs about as much as drawing the child (a card's shadows are blurred
       whole for any band of it), and inside a frame it makes that frame late. See
       [findings](findings.md#findings-from-rendering-scaled-children-between-frames-with-cairo)
-- [ ] On the GPU, `tiles-prototype` in `scale` still has a longer tail with the scaled
-      children's textures than drawn live (99th percentile 37–41 against 28–35 ms,
-      longest 50–62 against 36–47; was 44–54 and 66–85), though it drops half as many
-      frames (28–33 against 56–64). The long frames are layout changes where every card
-      starts moving at once (drawn live, as without the cache), and in some a texture
-      rendered inside the frame for new content (a GPU render waits for the GPU: 2–15
-      ms). See
-      [findings](findings.md#findings-from-batching-scaled-childrens-gpu-textures)
+- [ ] On the GPU, scaled children's textures in a layout change: unseen in
+      `tiles-prototype` (its tail is now no longer than drawn live: 99th percentile
+      25.7–34.6 against 28.9–32.8 ms, longest 35.7–37.2 against 32.9–42.6), but left in
+      the library: a child drawn anew at the same size in a layout change is still
+      rendered inside that frame, and a render inside a frame takes the children not
+      drawn yet from their last frame's drawing (stale after a layout change). (What is
+      left of those frames is GTK's layout and snapshot, GSK drawing the cards live in
+      their first frame, and the CPU's clock: after light frames a change more often
+      starts at 0.9 GHz, where GTK's part takes 2.5 times as long.) See
+      [findings](findings.md#findings-from-the-long-frames-of-scaled-children-on-the-gpu)
 
 For the owner to check by hand, a real session and a real mouse
 ([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)):

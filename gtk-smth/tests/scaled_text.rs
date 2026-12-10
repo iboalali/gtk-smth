@@ -6,9 +6,10 @@
 //! (rendered anew), live and the same as the stock drawing once settled, and the switch
 //! that turns it off; with Cairo the textures rendered between frames only, never when
 //! that would delay the next frame; with a GPU renderer between frames, several in one
-//! render, and inside a frame only after a few frames without time. GTK runs on the main
-//! thread, so this test has its own `main` (`harness = false`). Without a display it is
-//! skipped.
+//! render, and inside a frame only after a few frames without time, and new content that
+//! comes with a new size drawn live in its frame, not rendered inside it. GTK runs on the
+//! main thread, so this test has its own `main` (`harness = false`). Without a display it
+//! is skipped.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -469,6 +470,87 @@ fn gpu_textures_in_batches() {
     g.window.destroy();
 }
 
+/// With a GPU renderer, new content that comes with a new size (the card laid out anew,
+/// as when a layout change gives it another size while it moves) is drawn live in the
+/// frame it comes, even after a calm frame, not rendered into a texture inside that
+/// frame: that frame is one where the children that start moving are drawn live too, and
+/// a render inside it (GTK waits for the GPU) only makes it longer. Its texture is
+/// rendered after that frame. New content of the same size is still rendered inside its
+/// frame (see `gpu_textures_in_batches`).
+fn resized_content_live_in_its_frame() {
+    if cairo() {
+        return;
+    }
+    let g = grid();
+    let c = &g.c;
+    let w = &g.cards[1];
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    // A calm frame: every card from a texture at its zoom, none waiting (a frame after one
+    // where children waited draws new content live anyway).
+    let mut n = 0;
+    loop {
+        let waited = gtk_smth::__private::scaled_cache_gpu().2;
+        frames(c, 1);
+        n += 1;
+        assert!(n < 60 && c.is_animating() && (scale_of(c, w) - 1.0).abs() > 0.05, "a calm frame while it moves");
+        if counts(&drawn(c)).0 == 0 && gtk_smth::__private::scaled_cache_gpu().2 == waited {
+            break;
+        }
+    }
+    // No time between frames from now on (nothing rendered after a frame), and room in
+    // the frame for every card's texture: the others, drawn anew at their size, are
+    // rendered in the frame; the card with the new size is drawn live.
+    let slow = no_time_between_frames(c);
+    gtk_smth::__private::set_scaled_cache_gpu_budget(Some(100_000.0));
+    // (The renders after the calm frame done first: an idle below theirs.)
+    let done = Rc::new(Cell::new(false));
+    let d = done.clone();
+    glib::idle_add_local_full(glib::Priority::LOW, move || {
+        d.set(true);
+        glib::ControlFlow::Break
+    });
+    wait_for("the renders after the calm frame", || done.get());
+    let line = gtk::Label::builder().label("A line added while it moves, so the card is taller").xalign(0.0).wrap(true).build();
+    w.downcast_ref::<gtk::Box>().unwrap().append(&line);
+    let before = c.scaled_cache_counts();
+    // (The next frame, without queueing a draw after it: [`drawn`] is then that frame's
+    // drawing, not one made for the check.)
+    let clock = c.frame_clock().expect("realized");
+    let next = clock.frame_counter() + 1;
+    wait_for("the next frame", || clock.frame_counter() >= next);
+    assert!((scale_of(c, w) - 1.0).abs() > 0.02, "still scaled");
+    let node = drawn(c);
+    let after = c.scaled_cache_counts();
+    // (The card's title, six lines and the new one: eight texts drawn live.)
+    let text = counts(&node).0;
+    assert!(after.2 > before.2 && text >= 8, "drawn live in that frame: {text} texts, {before:?} → {after:?}");
+    // The new line shows in that frame: dark pixels of text where it is.
+    let r = line.compute_bounds(c).unwrap();
+    let dark = pixels(c, &node, &r).chunks(4).filter(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) < 300 && p[3] > 200).count();
+    assert!(dark > 20, "the new line drawn in the frame it came: {dark} dark pixels");
+    // Its new drawing wasn't rendered inside that frame (with the others' textures): with
+    // no time between frames it is still live in the next one.
+    let next = clock.frame_counter() + 1;
+    wait_for("the frame after", || clock.frame_counter() >= next);
+    if (scale_of(c, w) - 1.0).abs() > 0.02 {
+        let text = counts(&drawn(c)).0;
+        assert!(text >= 8, "not rendered inside the frame it came: live in the next ({text} texts)");
+    }
+    c.frame_clock().unwrap().disconnect(slow);
+    gtk_smth::__private::set_scaled_cache_gpu_budget(None);
+    // With time between frames again: the cards go on from textures.
+    let before = c.scaled_cache_counts();
+    tiles(c).set_columns(2);
+    wait_for("moving", || c.is_animating());
+    wait_for("settled", || {
+        c.queue_draw();
+        !c.is_animating()
+    });
+    assert!(c.scaled_cache_counts().0 > before.0, "from textures again");
+    g.window.destroy();
+}
+
 /// Turned off (for measuring), scaled children are drawn live in every frame.
 fn off_switch() {
     let g = grid();
@@ -509,12 +591,13 @@ fn main() {
         glib::log_writer_default(level, fields)
     });
     let renderer = if cairo() { "cairo" } else { "default" };
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 7] = [
         ("drawn_from_textures_and_live_at_rest", drawn_from_textures_and_live_at_rest),
         ("new_content_shows_that_frame", new_content_shows_that_frame),
         ("cairo_textures_between_frames", cairo_textures_between_frames),
         ("no_render_without_time", no_render_without_time),
         ("gpu_textures_in_batches", gpu_textures_in_batches),
+        ("resized_content_live_in_its_frame", resized_content_live_in_its_frame),
         ("off_switch", off_switch),
     ];
     for (name, test) in tests {

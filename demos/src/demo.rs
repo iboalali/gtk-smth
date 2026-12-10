@@ -2694,9 +2694,17 @@ fn run_fade_tour(
     tour.start();
 }
 
+thread_local! {
+    /// The change the benchmark made last, for `SMTH_FRAME_LOG` (taken by the next frame).
+    static BENCH_OP: Rc<RefCell<String>> = Rc::default();
+}
+
 /// `SMTH_BENCH=<seconds>`: add 20 tiles, then every 120 ms shuffle, change the column
 /// count or resize a random tile (so most changes land mid-animation), print the stats
 /// and quit. `SMTH_CAPTURE=<dir>` also saves a few mid-animation frames as PNGs.
+/// `SMTH_FRAME_LOG=1` prints the long frames and those right after each change, by
+/// phase, with the change, the CPU's clock when it was made and how the scaled children
+/// were drawn (`SMTH_FRAME_LOG=all`: every frame).
 fn run_bench(
     app: &adw::Application,
     window: &adw::ApplicationWindow,
@@ -2711,12 +2719,37 @@ fn run_bench(
     glib::timeout_add_local_once(Duration::from_millis(500), glib::clone!(#[weak] window, #[weak] columns, #[weak] layout, move || {
         (0..20).for_each(|_| d.add_random_tile());
         s.reset();
-        if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
-            s.sample_nodes(25, 8);
+        if std::env::var_os("SMTH_FRAME_LOG").is_some()
+            && let Host::Prototype(grid) = &d.host
+        {
+            // Each frame: the change made just before it (with the CPU's clock then), and
+            // how the scaled children were drawn in it.
+            let grid = grid.clone();
+            let last = Cell::new(((0u64, 0u64, 0u64), (0u64, 0u64, 0u64)));
+            let op = BENCH_OP.with(|o| o.clone());
+            s.log_frames(move || {
+                let now = (grid.scaled_cache_counts(), gtk_smth::__private::scaled_cache_gpu());
+                let (a, b) = last.replace(now);
+                Some(format!(
+                    "{} scaled: kept {} rendered {} live {} · GPU renders {} textures {} waited {}",
+                    op.replace(String::new()),
+                    now.0.0 - a.0, now.0.1 - a.1, now.0.2 - a.2,
+                    now.1.0 - b.0, now.1.1 - b.1, now.1.2 - b.2,
+                ))
+            });
         }
         glib::timeout_add_local(Duration::from_millis(120), move || {
             let n = step.get();
             step.set(n + 1);
+            if std::env::var_os("SMTH_FRAME_LOG").is_some() {
+                // (The clock of the CPU this runs on: the frame after a change costs about
+                // three times as much at 0.9 GHz as at 2.8.)
+                // SAFETY: no arguments; returns the CPU this thread runs on.
+                let cpu = unsafe { libc::sched_getcpu() };
+                let khz = std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+                let what = ["shuffle", "width", "height", if (n / 4).is_multiple_of(2) { "columns" } else { "layout" }][(n % 4) as usize];
+                BENCH_OP.with(|o| o.replace(format!("#{n} {what} at {} MHz", khz / 1000)));
+            }
             match n % 4 {
                 0 => d.shuffle(),
                 1 => d.toggle_width(&d.random_tile().expect("tiles")),
@@ -2753,6 +2786,21 @@ fn run_bench(
         println!("{}", st.phases_summary());
         println!("{}", st.presented_summary());
         println!("{}", s.tail_summary());
+        // `SMTH_FRAME_LOG`: the frames longer than a refresh and those right after a
+        // change (`all`: every frame), split by phase (CPU ms; render is paint less
+        // snapshot).
+        let log = s.take_log();
+        let all = std::env::var("SMTH_FRAME_LOG").is_ok_and(|v| v == "all");
+        for (i, f) in log.iter().enumerate() {
+            if all || f.wall_us > 16_667 || f.label.starts_with('#') {
+                let since = if i == 0 { 0.0 } else { (f.frame_time - log[i - 1].frame_time) as f64 / 1000.0 };
+                println!(
+                    "frame {i:4} +{since:5.1} ms · wall {:6.2} · update {:5.2} layout {:5.2} snapshot {:5.2} render {:6.2} · {}",
+                    f.wall_us as f64 / 1000.0, f.update_us as f64 / 1000.0, f.layout_us as f64 / 1000.0,
+                    f.snapshot_us as f64 / 1000.0, f.paint_us.saturating_sub(f.snapshot_us) as f64 / 1000.0, f.label
+                );
+            }
+        }
         if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
             let snapshot = gtk::Snapshot::new();
             gtk::WidgetPaintable::new(Some(&window)).snapshot(&snapshot, window.width() as f64, window.height() as f64);

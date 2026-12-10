@@ -52,9 +52,10 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   on screen when a child is sent between places drawn at different scales (containers
   and lists, mid-flight, a resize, right to left, scrolled;
   `gtk-smth/tests/scaled_moves.rs`), children scaled while they move drawn from a
-  texture of their drawing, close to the live drawing, new content in the frame it comes,
-  live at rest, with the GPU and the Cairo renderer (with Cairo rendered between frames
-  only, never without the time for it; `gtk-smth/tests/scaled_text.rs`),
+  texture of their drawing, close to the live drawing, new content in the frame it comes
+  (live there when it comes with a new size), live at rest, with the GPU and the Cairo
+  renderer (with Cairo rendered between frames only, never without the time for it;
+  `gtk-smth/tests/scaled_text.rs`),
   a child's
   content crossfading while it moves (`content-fade` in each size and fade mode, new
   content twice while it moves as a picture, a resize mid-crossfade, `crossfade_content`
@@ -138,6 +139,10 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
 - The display is 60 Hz. The frame stats count frames drawn and, separately, frames
   presented (the rate on screen and the refreshes without a new frame); the CPU time per
   frame is split by phase. `SMTH_RENDER_PROFILE=1` splits Cairo rendering by node type.
+  `tiles-prototype`'s `SMTH_FRAME_LOG=1` prints the long frames and those after each change
+  of its benchmark by phase, with the CPU's clock at the change (a light run lets the clock
+  drop, and the next heavy frame then costs 2.5 times as much: hold it up with a busy loop
+  on one core to compare the library alone).
 - Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`, `declarative`'s `SMTH_TOUR`, `tiles-prototype`'s `SMTH_HIDE_TOUR` and `SMTH_FADE_TOUR`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
   checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR`, `long-list`'s `SMTH_LIST_TOUR` and `tiles-prototype`'s `SMTH_HIDE_TOUR` and `SMTH_FADE_TOUR` exit with 1

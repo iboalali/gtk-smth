@@ -1354,7 +1354,7 @@ mod imp {
                     (Some(node), Some(key)) if row_drawn && !frozen && look.mode == SizeMode::Scale => {
                         let f = look.place_new(a.picture_size, (r.w, r.h), true);
                         let (ax, ay) = ancestors.get_or_insert_with(|| scaled_cache::scale_of(obj.upcast_ref()));
-                        let (image, used) = a.scaled.image(obj.upcast_ref(), key, node, (f.sx * *ax, f.sy * *ay), None);
+                        let (image, used) = a.scaled.image(obj.upcast_ref(), key, node, (f.sx * *ax, f.sy * *ay), a.picture_size, None);
                         a.scaled_image = image;
                         let (kept, rendered, live) = self.scaled_counts.get();
                         self.scaled_counts.set(match used {

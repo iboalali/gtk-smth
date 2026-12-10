@@ -23,8 +23,10 @@
 //! texture, each child drawn from its part of it; for the scale each will be at in the
 //! next frame, and the next zoom a few frames before the scale gets there. A child with
 //! no texture for its zoom yet is drawn from the one at the zoom next to it, or live.
-//! Inside a frame a texture is rendered only for new content, and for a child that waited
-//! a few frames (with the others that want one, as the frame's budget allows).
+//! Inside a frame a texture is rendered only for new content (but not when it comes with
+//! a new size: drawn live in that frame, a layout change's frame where the children that
+//! start moving are drawn live too), and for a child that waited a few frames (with the
+//! others that want one, as the frame's budget allows).
 //!
 //! With the Cairo renderer a texture costs about as much as drawing the child live, or
 //! more (a card's shadows are blurred whole for any part of it), and rendered inside a
@@ -166,6 +168,11 @@ struct State {
     waiting: u32,
     /// Its drawing in its last frame was the one of the frame before.
     held: bool,
+    /// The size it was laid out at in its last frame.
+    size: Option<(f64, f64)>,
+    /// The frame clock's frame its drawing last came with a new size in (GPU): drawn live
+    /// then, and left out of the renders inside that frame.
+    resized_in: Option<i64>,
 }
 
 /// A child's drawing in its last frame, for a GPU batch made in another child's turn.
@@ -214,8 +221,9 @@ impl ScaledCache {
     /// The texture to draw instead of `node` (the child's drawing this frame, in its
     /// coordinates; `key` is GTK's node inside it, the same while the child doesn't draw
     /// anew), drawn `scale` times as large on the surface (in logical pixels): the one
-    /// kept, or a new one. `seen` is what can be seen of the child on its way (its
-    /// coordinates); the texture covers that. `None`: draw it live.
+    /// kept, or a new one. `size` is the size the child is laid out at. `seen` is what can
+    /// be seen of the child on its way (its coordinates); the texture covers that.
+    /// `None`: draw it live.
     ///
     /// With a GPU renderer textures are rendered after the frame in batches (see
     /// [`gpu_between_frames`]), and inside it for new content or after waiting (see
@@ -230,6 +238,7 @@ impl ScaledCache {
         key: &gsk::RenderNode,
         node: &gsk::RenderNode,
         scale: (f64, f64),
+        size: (f64, f64),
         seen: Option<graphene::Rect>,
     ) -> (Option<gsk::RenderNode>, Use) {
         if !ON.load(Ordering::Relaxed) {
@@ -237,6 +246,8 @@ impl ScaledCache {
         }
         let mut st = self.state.borrow_mut();
         let held = st.last.as_ref().is_some_and(|l| l.as_ptr() == key.as_ptr());
+        // A new drawing at another size: the child was laid out anew.
+        let resized = !held && st.size.replace(size).is_some_and(|l| l != size);
         st.last = Some(key.clone());
         st.held = held;
         let s = scale.0.max(scale.1);
@@ -271,6 +282,9 @@ impl ScaledCache {
         if !cairo {
             // For the renders between frames and the batches (see [`gpu_batch`]).
             let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
+            if resized {
+                st.resized_in = Some(frame);
+            }
             st.seen = Some(Seen { widget: widget.downgrade(), key: key.clone(), node: node.clone(), covers, frame });
             if !std::mem::replace(&mut st.listed, true) {
                 GPU.with(|g| g.states.borrow_mut().push(Rc::downgrade(&self.state)));
@@ -325,9 +339,13 @@ impl ScaledCache {
         // frame makes it longer by the time GTK waits for the GPU. Inside the frame only
         // for new content (shown from a texture in the frame it comes; live, as shown,
         // in a frame after one where children waited) and for a child that waited
-        // [`WAIT_FRAMES`] for one, with what the frame's budget leaves.
+        // [`WAIT_FRAMES`] for one, with what the frame's budget leaves. New content that
+        // comes with a new size (the child laid out anew: a layout change that gives it
+        // another size while it moves) is drawn live in its frame, its texture rendered
+        // after it: that is a frame where the children that start moving are drawn live
+        // anyway, and a render inside it (2–9 ms there) only made it longer.
         let Some(zoom) = zoom_for(s) else { return (None, Use::Live) };
-        if (changed && gpu_calm(widget)) || st.waiting >= WAIT_FRAMES {
+        if (changed && !resized && gpu_calm(widget)) || st.waiting >= WAIT_FRAMES {
             let item = Item { key: key.clone(), node: node.clone(), zoom, covers };
             drop(st);
             if let Some(image) = gpu_batch(&self.state, widget, &renderer, item) {
@@ -497,7 +515,8 @@ struct Item {
 /// The textures the GPU children want (but `except`'s), drawn with `renderer`: for the
 /// scale each will be at in its next frame when it has none for it (`false` first), and
 /// the next zoom when its scale gets there within [`AHEAD_FRAMES`] (`true`); with their
-/// pixels. Only children drawn in the last frame or this one.
+/// pixels. Only children drawn in the last frame or this one; inside a frame (`except`
+/// given), not those whose drawing came with a new size in it.
 fn wanted(g: &Gpu, except: Option<&Rc<RefCell<State>>>, renderer: &gsk::Renderer) -> Vec<(bool, f64, Weak<RefCell<State>>, Item)> {
     let mut out = Vec::new();
     g.states.borrow_mut().retain(|w| w.strong_count() > 0);
@@ -514,6 +533,11 @@ fn wanted(g: &Gpu, except: Option<&Rc<RefCell<State>>>, renderer: &gsk::Renderer
         let Some(w) = seen.widget.upgrade() else { continue };
         let Some(clock) = w.frame_clock() else { continue };
         if seen.frame < clock.frame_counter() - 1 || w.native().and_then(|n| n.renderer()).is_none_or(|r| r != *renderer) {
+            continue;
+        }
+        // Inside a frame, not one whose drawing came with a new size in it (it is drawn
+        // live there and rendered after it).
+        if except.is_some() && o.resized_in == Some(clock.frame_counter()) {
             continue;
         }
         let key = &seen.key;

@@ -3405,3 +3405,136 @@ Details, profile and tables in
   frame, whole frames 0.24 / 0.7 / 0.9 ms, the latter two inside the spread between
   rounds. The text is now a small part of the frame.
 
+
+## Findings from the long frames of scaled children on the GPU
+
+On 2026-12-10, the item left open in
+[batching scaled children's GPU textures](#findings-from-batching-scaled-childrens-gpu-textures):
+on the GPU, `tiles-prototype` in `scale` had a longer tail with the scaled children's
+textures than drawn live (99th percentile 37–41 against 28–35 ms).
+
+**Method.** `tiles-prototype`'s benchmark got a frame log (`SMTH_FRAME_LOG=1`; `all` for
+every frame): each frame's CPU time by phase (update, layout, snapshot, render: paint
+less snapshot), the change the benchmark made just before it, the clock of the CPU it ran
+on when the change was made (`scaling_cur_freq`), and how the scaled children were drawn in
+it (from a texture, rendered, live; GPU renders and textures). While measuring, a timer
+around GTK's own `snapshot_child` of each scaled child and around each GPU render (wall
+and thread CPU time) split the snapshot further (not kept). This machine's headless
+session (Intel GPU, Vulkan; i7-7700HQ, `intel_pstate`, `powersave` with
+`balance_performance`), `SMTH_SEED=7 SMTH_BENCH=6 SMTH_SIZE_MODE=scale`, 5 interleaved
+rounds (order reversed every other round, a wait for a load average below 3.5 before each
+run; an emulator of the owner's ran in the background throughout).
+
+**What the long frames are.** Every frame over two refreshes, with the textures or live,
+is the frame right after a column count or layout change, where all 34 cards are laid out
+anew and start moving at once. Such a frame at 2.6–2.8 GHz (medians): GTK's layout
+1.5–2.5 ms, GTK's own snapshot of the 34 cards 8–10 ms (each card's labels laid out at
+the new width: it about halves with the Pango fork), GSK drawing 34 cards live at a scale
+that isn't 1 (glyphs rasterized for that scale) 12–20 ms: 22–31 ms, two refreshes. What
+the library does in it besides is 0.2–0.8 ms, plus, with the textures, a texture rendered
+inside the frame for a card that got new content while it moved: in 23 of the 60 column
+and layout changes of 5 runs (5.3 ms median, up to 11.5). That card's new content came
+with a new size (it was laid out anew at another size); a GPU render inside a frame cost
+1.3–8.7 ms there (CPU 0.7–7.3 of it) and bought nothing, as the other 33 cards are drawn
+live in that frame anyway.
+
+**The CPU's clock.** The same frame costs 34–38 ms when it starts with the CPU at
+0.9–1.1 GHz: GTK's layout and snapshot take about 2.5 times as long (layout 4, snapshot
+19–21 ms; the GSK part, partly on the GPU, barely changes). With the textures the frames
+between the changes take 2–3 ms, so `intel_pstate` brings the clock down to 0.9 GHz
+between them; drawn live they take 9–24 ms and keep it at 2.6–2.8 GHz. In the rounds
+below, 13 of 39 such frames started below 1.8 GHz with the textures (17 of 40 before),
+8 of 46 drawn live. With one core kept busy by a loop (it holds all cores' clock up: they
+share it on this CPU; trap-killed after each run), all but one came at 2.6–2.8 GHz.
+
+**The change** (`scaled_cache.rs`). New content that comes with a new size (the child is
+laid out at another size than in its last frame: the container's child or the list's
+row, its size passed in by both) is drawn live in the frame it comes, as it is shown, not
+rendered into a texture inside that frame, and it is left out of the renders inside that
+frame that other children's new content starts (it would be rendered there from its new
+drawing as one of the others). Its texture is
+rendered after the frame, between frames, as the others'. New content of the same size
+(a hover, a focus ring, a bar that moves: `expensive` with `SMTH_TICK=1`) is still
+rendered inside its frame as before. Nothing looks different: the new content shows in
+the frame it comes (live), from a texture once rendered, live once settled.
+
+**Numbers.** Before is 57ea588's `scaled_cache.rs`, after this change, live is after with
+`SMTH_SCALED_CACHE=0`; the same demo build otherwise. Per run; the range over the 5
+rounds (median). The frames after a change: those where at least 30 cards started moving,
+their wall time and how many refreshes they took.
+
+| | | dropped | over 16.7 | p95 | p99 | max | CPU a frame |
+|---|---|---|---|---|---|---|---|
+| clock free | before | 26–34 (28) | 17–24 (19) | 16.4–20.3 (17.7) | 31.1–36.5 (34.3) | 41.3–52.2 (42.9) | 5.81 |
+| | after | 28–32 (31) | 20–26 (24) | 18.5–21.1 (18.8) | 25.7–34.6 (27.2) | 35.7–37.2 (36.5) | 5.83 |
+| | live | 59–70 (64) | 49–61 (58) | 25.1–25.7 (25.2) | 28.9–32.8 (30.7) | 32.9–42.6 (37.4) | 10.52 |
+| clock held | before | 36–50 (47) | 30–47 (38) | 20.1–23.9 (22.3) | 30.1–42.6 (34.0) | 42.0–77.4 (44.2) | 7.13 |
+| | after | 30–48 (40) | 26–40 (35) | 19.1–22.9 (20.8) | 27.6–36.1 (32.2) | 35.0–41.9 (40.0) | 6.73 |
+| | live | 82–91 (88) | 83–95 (86) | 29.4–31.4 (30.3) | 33.2–37.3 (36.3) | 38.1–50.1 (42.7) | 12.57 |
+
+| frames after a change | | median | mean | 2 refreshes | 3 or more | at < 1.8 GHz | at ≥ 1.8 GHz |
+|---|---|---|---|---|---|---|---|
+| clock free | before | 29.0 | 30.8 | 25 | 15 | 17 of 40: 38.2 | 24.8 |
+| | after | 25.7 | 26.9 | 30 | 9 | 13 of 39: 34.6 | 24.3 |
+| | live | 26.2 | 26.7 | 37 | 5 (4 in 1) | 8 of 46: 33.6 | 25.7 |
+| clock held | before | 29.1 | 30.9 | 30 | 12 | 1 of 42 | 28.9 |
+| | after | 26.9 | 28.5 | 31 | 9 | – | 26.9 |
+| | live | 30.2 | 30.7 | 37 | 11 | – | 30.2 |
+
+(Wall ms; "at < 1.8 GHz" is how many and their median wall time.) An earlier set of the
+same rounds, with the change telling a new size by the drawing's bounds (see below),
+gave the same picture: clock free p99 29.2–35.3 / 27.7–38.1 / 29.3–32.9 (before / after
+/ live), longest 43.0–50.1 / 36.4–44.5 / 35.8–44.7; clock held p99 31.1–49.0 / 28.1–32.7
+/ 33.7–36.6.
+
+- With the clock free, the textures' tail is now no longer than drawing live: 99th
+  percentile 25.7–34.6 (27.2) against 28.9–32.8 (30.7), the longest frame 35.7–37.2
+  against 32.9–42.6 (was 31.1–36.5 and 41.3–52.2), and it drops half as many frames (31
+  against 64). The frames after a change: 25.7 ms median (was 29.0, live 26.2), 9 of 39
+  over two refreshes (was 15 of 40, live 5 of 46).
+- With the clock held: 99th percentile 27.6–36.1 (32.2) against 33.2–37.3 (36.3) live
+  (was 30.1–42.6), longest 35.0–41.9 against 38.1–50.1 (was 42.0–77.4).
+- At the same clock a frame after a change costs about what it costs drawn live (34.6
+  against 33.6 below 1.8 GHz, 24.3 against 25.7 above); with the textures it more often
+  starts at a low clock (13 of 39 against 8 of 46), as the frames before it are light.
+  That is the CPU's power management (`intel_pstate`), not GTK or the library; keeping
+  the clock up would mean spending CPU for nothing, which the library won't do.
+- Renders inside the frame after a column or layout change went from 23 in 60 changes
+  to 1 (clock free; 19 → 2 with it held; counted with the measuring build, the rule
+  without leaving the card out of the others' renders yet).
+- What is left of those frames is GTK's and GSK's: the cards laid out anew (layout and
+  snapshot, about half of the snapshot Pango's line breaking and shaping, see
+  [the shaping cache](shaping-cache.md)) and 34 cards drawn live at a new scale in the
+  first frame of their move (they have no texture of their new drawing yet; drawing them
+  from a texture would mean rendering one inside that frame).
+- `expensive` (3 rounds): 99th percentile 69.9–75.9 (71.8) before, 65.6–71.4 (71.0)
+  after, 85.0–103.3 live; longest 85.2–161.7 / 78.3–83.9 / 107.7–222.1; CPU a frame 6.9 /
+  6.9 / 17.8. With `SMTH_TICK=1`: 73.1–82.8 (77.1) / 70.0–78.8 (76.5) / 90.4–155.3; CPU
+  12.8 / 12.2 / 19.3. Unchanged (its documents' new content is of the same size).
+
+The size is the child's laid-out size, not its drawing's bounds: those are the ink of
+what it draws (a row that is a bare label has other bounds when its text changes at the
+same size, `list_sizes.rs`'s `scale`), and content of the same size that changes in every
+frame would have lost its render inside the frame.
+
+Tried first: drawing every new content live in its frame (not only one of a new size)
+and rendering it between frames: the same for `tiles-prototype` in 3 rounds (99th
+percentile 27.5–37.7 against 27.6–38.3), but content that changes in every frame would be
+drawn live in every frame again (`expensive` with `SMTH_TICK=1`: 19.3 ms of CPU a frame
+live against 12.2 from textures).
+
+Still open: a child drawn anew at the same size in a frame where others change size (a
+sibling whose drawing GTK made again in a layout change) is still rendered inside the
+frame like any new content of the same size; and a render inside a frame started by one
+child takes the others not drawn yet in that frame from their drawing of the frame
+before, which a layout change may have made stale (rendered for nothing). Neither showed
+in `tiles-prototype` (1 render in 39 frames after a change).
+
+**Tests** (`gtk-smth/tests/scaled_text.rs`): `resized_content_live_in_its_frame`: after a
+calm frame (every card from a texture at its zoom, none waiting), with no time between
+frames and room in the frame for every card's texture, a line added to a card while it
+moves (it gets taller): in that frame the card is drawn live with its eight texts, the
+new line's pixels show, and with no time between frames it is still live in the next
+frame (its new drawing wasn't rendered inside the first one); once there is time again,
+from textures. It fails with the old rule (the card rendered inside the frame) and
+without leaving it out of the other cards' renders (rendered as one of the others).

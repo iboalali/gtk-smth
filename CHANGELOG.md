@@ -4,6 +4,19 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- With a GPU renderer, a child scaled while it moves (`SizeMode::Scale`) whose new
+  content comes with a new size (laid out anew at another size, as in a layout change
+  while it moves) is drawn live in that frame and its texture rendered after it, instead
+  of rendered into a texture inside that frame: that frame is one where the children
+  that start moving are drawn live anyway, and the render (2–9 ms) only made it longer.
+  The new content still shows in the frame it comes. `tiles-prototype` in `scale`: 99th
+  percentile 31–37 → 26–35 ms (drawn live 29–33), longest frame 41–52 → 36–37 (live
+  33–43), the frames after a layout change 29.0 → 25.7 ms (median)
+
 ## 0.5.3 — 2026-12-10
 
 With a GPU renderer, children scaled while they move no longer make a long frame when

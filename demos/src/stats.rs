@@ -195,6 +195,8 @@ pub struct FrameRecord {
     pub update_us: u64,
     pub layout_us: u64,
     pub paint_us: u64,
+    /// CPU time building render nodes (part of `paint_us`), with a meter.
+    pub snapshot_us: u64,
     /// Wall-clock time from the start of the update phase to the end of painting.
     pub wall_us: u64,
 }
@@ -357,7 +359,7 @@ impl FrameStats {
                 {
                     let [update_us, layout_us, paint_us] = marks.phases;
                     let wall_us = marks.start.elapsed().as_micros() as u64;
-                    frames.push(FrameRecord { label, frame_time: marks.frame_time, update_us, layout_us, paint_us, wall_us });
+                    frames.push(FrameRecord { label, frame_time: marks.frame_time, update_us, layout_us, paint_us, snapshot_us: this.snapshot_us.get(), wall_us });
                 }
                 if let Some(marks) = marks.filter(|m| m.active) {
                     let mut s = this.stats.get();
