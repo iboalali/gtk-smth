@@ -4,7 +4,7 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.5 — 2026-12-10
 
 Shared elements between a list and a detail pane: the parts of a container transform
 (a title, a picture inside a row that opens) are drawn above its box, and an element
