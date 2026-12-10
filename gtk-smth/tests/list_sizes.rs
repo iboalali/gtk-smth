@@ -350,13 +350,34 @@ fn scale(s: &Scene) {
     assert_eq!(s.list.scale_fit(), ScaleFit::FillWidth);
     let (card, from) = card_into_list(s, 1);
     let mut larger = 0;
+    let mut counts = s.list.scaled_cache_counts();
+    let mut changed_at = None;
     fly(s, &card, |f| {
         let row = f.row.as_ref().expect("its row");
+        // Scaled, it is drawn from a texture of the row's drawing (its text isn't drawn
+        // again at every scale); new content is a new texture in the frame it comes; at
+        // a scale of 1 it is live.
+        let sx = f.drawn.rect.w / f.base.w;
+        let now = s.list.scaled_cache_counts();
+        if (sx - 1.0).abs() > 0.01 {
+            assert!(f.drawn.texture, "frame {}: from a texture at {sx}", f.n);
+            if changed_at == Some(f.n - 1) {
+                assert_eq!(now.1, counts.1 + 1, "frame {}: the new content rendered in the frame it came", f.n);
+            }
+            if changed_at.is_none() && f.n >= 2 {
+                assert_eq!(now.1, counts.1, "frame {}: the texture kept", f.n);
+                row_label(s, &card).set_label("new content on the way");
+                changed_at = Some(f.n);
+            }
+        }
+        if (sx - 1.0).abs() < 1e-4 {
+            assert!(!f.drawn.texture, "frame {}: live at a scale of 1", f.n);
+        }
+        counts = now;
         // Laid out once, at its row's size; scaled to the box's width.
         assert_eq!(f.drawn.content, (f.base.w, f.base.h), "frame {}", f.n);
         let m = margins(s);
         assert_eq!((row.width() as f64 + m.0, row.height() as f64 + m.1), (f.base.w, f.base.h), "frame {}: not laid out again", f.n);
-        let sx = f.drawn.rect.w / f.base.w;
         assert!((f.drawn.scale.0 - sx).abs() < 1e-6 && (f.drawn.scale.1 - sx).abs() < 1e-6, "frame {}: fill width: {:?}, {sx}", f.n, f.drawn.scale);
         if sx > 1.05 {
             larger += 1;
@@ -364,6 +385,7 @@ fn scale(s: &Scene) {
         }
     });
     assert!(larger > 2, "scaled up from the card's width {from:?} on the way");
+    assert!(changed_at.is_some(), "new content on the way");
     settle(s);
     put_back(s);
 

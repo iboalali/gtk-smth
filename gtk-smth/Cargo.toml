@@ -82,3 +82,7 @@ harness = false
 [[test]]
 name = "list_sizes"
 harness = false
+
+[[test]]
+name = "scaled_text"
+harness = false

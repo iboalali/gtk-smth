@@ -51,12 +51,13 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 From [moving children](findings.md#findings-from-moving-children):
 
-- [ ] A live child scaled with much text costs rendering (the glyphs are drawn again at
-      every scale); `move-as-picture` avoids it, but with `content-fade` content that
-      keeps changing while it moves is drawn live from its second change on, with that
-      cost (new content as a picture crossfades in since 2026-12-08). The same for a row
-      flying into a list in `scale`: +80 % CPU a frame over `clip` in the board's backlog,
-      +3 % as a picture
+- [ ] With the Cairo renderer, a child scaled while it moves (`scale`) whose content
+      changes in every frame is still drawn live, its glyphs drawn again at every scale
+      (22 ms a frame in `expensive` with `SMTH_TICK=1`): a texture costs about as much
+      as drawing it once there. On the GPU it is drawn from a texture rendered for each
+      new drawing (9.5 against 16 ms). And a texture rendered with Cairo makes its frame
+      longer (a few more frames dropped in `tiles-prototype`'s `scale`). See
+      [findings](findings.md#findings-from-drawing-scaled-children-from-textures)
 
 For the owner to check by hand, a real session and a real mouse
 ([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)):

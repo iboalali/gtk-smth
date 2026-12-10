@@ -901,7 +901,9 @@ in the demo, also with `SMTH_BOARD_MODEL`, `SMTH_RTL`, `SMTH_REDUCED_MOTION` and
   whose content may be frozen while they move (what changes inside shows when they
   settle); otherwise a live `Scale` keeps input, focus, accessibility and the child's own
   animations working mid-move. The docs of `SizeMode::Scale` and `move-as-picture` say
-  so.
+  so. (Since 2026-12-10 a scaled child is drawn from a texture of its
+  drawing that is rendered again when it changes, so the text costs no more there; see
+  "Findings from drawing scaled children from textures".)
 - The breaking change (`SizeMode` has a new variant, `Scale`) is accepted for the next
   minor release (0.2).
 
@@ -3052,3 +3054,101 @@ ms per frame, median (min–max), 9 rounds:
   and the meter; not measured apart); the library alone, under the old demo, was +0.08
   and not resolved. A week of library work for at most ~0.1–0.2 ms a frame here. On Cairo HEAD is 2–3 ms
   faster (0 of 9 rounds slower), from the software rendering work since.
+
+## Findings from drawing scaled children from textures
+
+On 2026-12-10, the open item "a live child scaled with much text costs rendering". A
+child moving in `scale` (an `AnimatedContainer`'s, or a row flying into a list) is now
+drawn from a texture of its own drawing while it is scaled, rendered again when the
+drawing changes, and live once it settles.
+
+**Where the cost was.** Sampled with gdb in the headless shell (`perf` is blocked; the
+process let itself be traced with `prctl(PR_SET_PTRACER)` from an `LD_PRELOAD`, nothing
+changed on the system; GTK 4.22.4 has no debug symbols on Ubuntu's debuginfod, so the
+samples are split by library and by the functions that have symbols). `expensive` in
+`scale`, 150 samples each:
+- GPU (Vulkan): 78 of 150 samples busy, 77 of them in `gsk_renderer_render`, 35 of those
+  in glyph work: FreeType loading and hinting glyphs (`FT_Load_Glyph`, the autohinter)
+  under Cairo's and Pango's glyph extents. GSK's glyph cache is keyed by the exact scale
+  (`gsk_gpu_cached_glyph_lookup`: font, glyph, subpixel position, `scale`; the scale is
+  the largest of the two axes of the transform), and a new scale reloads the font at it
+  (`gsk_reload_font`), so every glyph misses in every frame of a scale animation, is
+  rasterized again and uploaded. The rest of the render samples are GTK and the Vulkan
+  driver drawing them. In `clip`, 5 of 150 busy.
+- Cairo: 122 of 150 busy, 55 in `cairo_show_glyphs` (21 of them in FreeType loading
+  glyphs: a new scaled font for each new matrix), 24 in pixman compositing.
+- Transform nodes of any kind don't help on the GPU: a 3D or unknown transform still
+  takes the scale out of the transform for the glyphs. GSK caches nothing across frames
+  but textures (by `GdkTexture`) and glyphs; no render node cache.
+
+**The fix** (`scaled_cache.rs`). GTK keeps a widget's render node until it draws again,
+so that node is the key. The child's drawing is rendered into a texture at a zoom from a
+few fixed steps (powers of 4/3, at least as large as the scale it is drawn at, with 2 %
+of room both ways so a spring settling near a step doesn't render it again), so it is
+always drawn at between three quarters of its size and its size: sharp, and on Cairo
+with the cheap bilinear filter, not the convolution below three quarters. Its glyphs
+are drawn at the same zoom every time, so they come from the cache from the second
+flight on. A new node is rendered in the frame it shows (GPU), so content changes show
+at once; with the Cairo renderer a texture costs about as much as drawing the child once,
+so a new drawing is drawn live in its frame and rendered once it holds still (as the
+moving children's images there), and only what is seen (no margin). With a GPU renderer
+a margin of a quarter around what is seen, so a long document moving in view isn't
+rendered again every few frames. Once the scale is within 0.1 % of 1 and when it settles,
+the child is drawn live: as sharp as at rest, the same pixels as before (checked). With
+Cairo the texture is an image surface in a Cairo node, as for the moving children's
+images (a texture node would be copied on every draw).
+
+Tried and dropped, `expensive` with a bar drawn anew in every frame (`SMTH_TICK=1`), one
+run each: on the GPU, drawing live when the drawing changed in two frames in a row
+(11.2 ms a frame) against a texture for every new drawing (9.1; live 15.5): the texture
+wins even then, as its glyphs are cached. On Cairo a texture for every new drawing cost
+42 ms against 22 live, and rendering on the first sight of a drawing with a margin made
+the first frames of a move long (four documents rendered in one frame); held-still only
+and no margin is as fast as live then and faster otherwise.
+
+**The look.** On the way the text is the texture scaled, not hinted again at each scale:
+a little softer. Against drawing the same frame live, the mean difference over a card of
+text is 2–9 of 255 a channel (no offset: no shift of a pixel brings it closer; it is the
+glyphs' hinting at the texture's zoom). That is what a layer scaled on other platforms
+does: Android's hardware layers (`View.setLayerType`, `ViewPropertyAnimator.withLayer`,
+recommended for scale animations) and Core Animation's layers draw their contents as a
+bitmap under the transform and draw anew when the animation ends. So it is the
+documented behaviour, not an option; `move-as-picture` stays for content that may be
+frozen while it moves. At rest it is drawn live, so it is as sharp as before.
+
+**Numbers.** This machine's headless session (Intel GPU, Vulkan), 3 interleaved rounds
+(the order reversed every other round, a wait for a load average below 2 before each
+run; one run of the first round's GPU `expensive` had another process beside it, 26 ms:
+the medians leave it out). Before is the commit before (2be2b09), built the same way. CPU
+ms per frame, median (the three rounds):
+
+| | GPU before | GPU after | Cairo before | Cairo after |
+|---|---|---|---|---|
+| `board` backlog, `scale` (`SMTH_BACKLOG_BENCH=12`) | 4.16 (3.40, 4.16, 4.34) | 2.71 (1.95, 2.82, 2.71) | 5.40 (5.40, 5.45, 5.31) | 5.23 (5.00, 5.23, 5.32) |
+| the same, `clip` / `scale` as picture | | 2.38 / 2.29 | | 4.94 / 5.60 |
+| `expensive`, `scale` (`SMTH_BENCH=6`) | 16.03 (26.1, 16.03, 15.06) | 6.05 (7.55, 6.05, 5.92) | 21.32 (21.24, 21.67, 21.32) | 14.98 (14.98, 14.93, 15.04) |
+| `expensive`, `scale`, a bar drawn anew every frame (`SMTH_TICK=1`; before: `SMTH_SCALED_CACHE=0`) | 15.96 | 9.50 (16.34, 9.50, 8.97) | 21.86 | 22.01 (22.01, 21.89, 22.12) |
+| `tiles-prototype`, `scale` (`SMTH_SEED=7 SMTH_BENCH=6`) | 9.32 (8.32, 9.48, 9.32) | 4.73 (4.71, 4.73, 4.92) | 17.95 (17.95, 17.59, 18.23) | 16.34 (16.92, 16.34, 15.81) |
+
+- On the GPU `scale` in the board's backlog is now +14 % over `clip` (was +75 %), and
+  `expensive` and `tiles-prototype` take less than half the CPU a frame; frames
+  dropped in `expensive` 39–45 against 71–74 a run.
+- On Cairo it helps where children hold still on the way (`expensive` −30 %); the board's
+  rows are small (−3 %). In `tiles-prototype` the CPU a frame is lower but a few more
+  frames were dropped (99–112 against 94–101 a run): a texture rendered with Cairo makes
+  that frame longer. Content that changes in every frame is drawn live as before.
+- The benches print how many frames were drawn from a texture kept, how many textures
+  were rendered and how many drawn live (`expensive` on the GPU: about 480 kept, 44
+  rendered in 270 frames for four documents and a card; most of the live ones are
+  documents out of view, which cost nothing to draw).
+
+**Tests** (`gtk-smth/tests/scaled_text.rs`, run with the GPU renderer and again with
+Cairo): drawn from one texture per card on the way (no text node), within 12 of 255 a
+channel of the same frame drawn live, few textures (not one a frame), new content shown
+in the frame it comes (a new texture, or live with Cairo) and from textures again after,
+settled the same pixels and nodes as drawn live, the switch for measuring
+(`__private::set_scaled_cache`). Mutating the key (a new drawing not seen) fails the
+new-content check. `list_sizes.rs`'s `scale` checks that a row flying in is drawn from a
+texture while scaled, a new one in the frame its label changes, live at a scale of 1.
+The `board` tour (also with a model, right to left, reduced motion, timed, Cairo) and
+`tiles-prototype`'s fade and hide tours pass.

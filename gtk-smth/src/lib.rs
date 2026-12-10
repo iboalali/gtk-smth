@@ -220,6 +220,7 @@ mod list_animator_model;
 pub mod motion;
 mod pane_layout;
 mod runs;
+mod scaled_cache;
 mod picture;
 #[cfg(feature = "relm4")]
 mod relm4_support;
@@ -343,6 +344,9 @@ pub mod __private {
         pub row: bool,
         /// Drawn from a texture taken once (`move-as-picture`).
         pub picture: bool,
+        /// Drawn live and scaled from a texture of the row's drawing this frame, taken
+        /// again when the drawing changes (`scale` without `move-as-picture`).
+        pub texture: bool,
         /// The opacities of the old look and the new one (`(0, 1)`: no crossfade).
         pub opacities: (f64, f64),
         /// The size of the old look, and its scale in the box, in a crossfade.
@@ -359,6 +363,14 @@ pub mod __private {
     /// again) in every [`AnimatedContainer`](crate::AnimatedContainer), for measuring.
     pub fn set_raster_cache(on: bool) {
         crate::animated_container::set_raster_cache(on);
+    }
+
+    /// Turns drawing children scaled while they move (`SizeMode::Scale`, in an
+    /// [`AnimatedContainer`](crate::AnimatedContainer) or flying into a
+    /// [`ListAnimator`](crate::ListAnimator)'s list) from a texture of their drawing off
+    /// (live in every frame) or on again, for measuring.
+    pub fn set_scaled_cache(on: bool) {
+        crate::scaled_cache::set_on(on);
     }
 
     /// Turns drawing shared element flights the cheaper way with software rendering

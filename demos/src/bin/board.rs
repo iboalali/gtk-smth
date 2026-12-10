@@ -1053,6 +1053,7 @@ fn new_board(app: &adw::Application, cards: usize) -> Rc<Board> {
 
 fn build(app: &adw::Application) {
     gtk_smth_demos::toggles::reduced_motion_from_env();
+    gtk_smth_demos::toggles::raster_cache_from_env();
     if std::env::var_os("SMTH_RTL").is_some() {
         gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
     }
@@ -1112,6 +1113,8 @@ fn backlog_bench(app: &adw::Application, board: &Rc<Board>, seconds: u64) {
             println!("backlog {mode}, fade {:?}: {} · {} moves in", a8.content_fade(), st.summary(), moved.get());
             println!("{}", st.phases_summary());
             println!("{}", st.presented_summary());
+            let (kept, rendered, live) = a8.scaled_cache_counts();
+            println!("scaled rows: {kept} drawn from a texture kept, {rendered} rendered, {live} live");
             a.quit();
         });
     });

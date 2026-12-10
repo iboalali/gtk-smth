@@ -152,7 +152,11 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   view run by a `ListAnimator` (below).
 - **Expensive children.** `size-mode` `scale` lays a moving child out once at its final size
   and scales it into its box (`scale-fit`, `scale-xalign`, `scale-yalign`), per container or
-  per item; `move-as-picture` draws it as a texture while it moves.
+  per item. While it is scaled it is drawn from a texture of its drawing (live text
+  would have every glyph rasterized again at each scale), rendered again in the frame
+  the drawing changes, and live again once it settles: as a layer on other platforms,
+  its text is a little softer on the way and sharp at rest. `move-as-picture` draws it
+  from a texture taken once (new content shows when it settles, or crossfades in).
 - **Content that changes while a child moves** (`content-fade`, per container or per
   item; off by default): its old look fades into the new one over the move instead of
   jumping, like Compose's `sharedBounds` with its enter and exit fades. The modes are the
@@ -171,7 +175,8 @@ What it does like a stock GTK container (compare `GtkFlowBox`, `GtkGrid`):
   - with `move-as-picture`, new content while the child moves (GTK draws it anew): its
     picture fades into a new one. Changed again in the middle of that crossfade, it fades
     from what is drawn into the live child, which it stays until it settles (content that
-    keeps changing, like a spinner, would need a new picture every frame);
+    keeps changing, like a spinner, would need a new picture every frame; in `scale` the
+    live child is drawn from a texture rendered again for each new drawing);
   - `crossfade_content(child)`, for content that changes at a moment the container can't
     see: at rest, or a card that switches to another look at a width while it reflows
     (it may call it from its own `size_allocate`; the frame that first draws the new look
@@ -410,8 +415,9 @@ Android's `ItemAnimator` does for a `RecyclerView`:
     away mid-flight, it is at its own size again.
   - `scale`: laid out once at the row's size and fitted into the box (`scale-fit`,
     `FillWidth` by default; `scale-xalign` 0.5, mirrored right to left; `scale-yalign`
-    0, the top), cut to the box where it sticks out. Live text scaled costs rendering
-    (the glyphs are drawn again at each scale): with `move-as-picture` (in `scale` and
+    0, the top), cut to the box where it sticks out. Scaled, the row is drawn from a
+    texture of its drawing, rendered again in the frame it changes (as a container's
+    child in `scale`), and live once it lands. With `move-as-picture` (in `scale` and
     `clip`) the row is drawn from a texture of it taken the first time it is drawn in
     flight. What changes in the row on the way shows when it lands, or with
     `content-fade` crossfades into a new texture (changed again in the middle of that:

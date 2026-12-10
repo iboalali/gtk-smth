@@ -2737,7 +2737,11 @@ fn run_bench(
         let snapshot = match &d.host {
             Host::Prototype(grid) => {
                 let (hits, renders) = grid.raster_cache_counts();
-                format!(" · snapshot {:.2} ms/frame · cached moving children drawn {hits}, rendered {renders}", grid.avg_snapshot_ms())
+                let (kept, rendered, live) = grid.scaled_cache_counts();
+                format!(
+                    " · snapshot {:.2} ms/frame · cached moving children drawn {hits}, rendered {renders} · scaled children from a texture {kept}, rendered {rendered}, live {live}",
+                    grid.avg_snapshot_ms()
+                )
             }
             Host::Libadwaita(_) => String::new(),
         };

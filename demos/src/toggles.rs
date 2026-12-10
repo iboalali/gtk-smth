@@ -20,7 +20,9 @@
 //! lighter way with software rendering ([`software_effects_from_env`]).
 //!
 //! `SMTH_RASTER_CACHE=0` draws moving children live with software rendering instead of
-//! from cached images ([`raster_cache_from_env`]), for measuring.
+//! from cached images, and `SMTH_SCALED_CACHE=0` draws children scaled while they move
+//! (`scale`) live instead of from a texture of their drawing ([`raster_cache_from_env`]),
+//! for measuring.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -66,10 +68,14 @@ pub fn timed_from_env() -> Option<TimedParams> {
 }
 
 /// `SMTH_RASTER_CACHE=0`: with software rendering, draw moving children live every frame
-/// instead of from an image of their drawing.
+/// instead of from an image of their drawing. `SMTH_SCALED_CACHE=0`: draw children scaled
+/// while they move live every frame.
 pub fn raster_cache_from_env() {
     if std::env::var("SMTH_RASTER_CACHE").is_ok_and(|v| v == "0") {
         gtk_smth::__private::set_raster_cache(false);
+    }
+    if std::env::var("SMTH_SCALED_CACHE").is_ok_and(|v| v == "0") {
+        gtk_smth::__private::set_scaled_cache(false);
     }
 }
 

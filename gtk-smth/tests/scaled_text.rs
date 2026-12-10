@@ -1,0 +1,340 @@
+//! Children scaled while they move (`SizeMode::Scale`) are drawn from a texture of their
+//! drawing, not live: their text isn't drawn again at every new scale. Checked with the
+//! GPU renderer and again with the Cairo renderer (the test runs itself once more with
+//! `GSK_RENDERER=cairo`): drawn from a texture on the way, close to the live drawing on
+//! the pixels, new content shown in the frame it comes (rendered anew), live and the same
+//! as the stock drawing once settled, and the switch that turns it off. GTK runs on the
+//! main thread, so this test has its own `main` (`harness = false`). Without a display it
+//! is skipped.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use gtk::{gdk, glib, graphene, gsk, prelude::*};
+use gtk_smth::{AnimatedContainer, ChildLayout, SizeMode, TileLayout};
+
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        glib::MainContext::default().iteration(false);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(start.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+    }
+}
+
+/// Run until `widget`'s frame clock has drawn `n` more frames.
+fn frames(widget: &impl IsA<gtk::Widget>, n: i64) {
+    let clock = widget.frame_clock().expect("realized");
+    let start = clock.frame_counter();
+    wait_for("frames", || {
+        widget.as_ref().queue_draw();
+        clock.frame_counter() >= start + n
+    });
+}
+
+fn tiles(c: &AnimatedContainer) -> TileLayout {
+    c.layout().downcast().expect("a tile layout")
+}
+
+fn animations() -> bool {
+    gtk::Settings::default().unwrap().is_gtk_enable_animations()
+}
+
+fn cairo() -> bool {
+    std::env::var("GSK_RENDERER").is_ok_and(|r| r == "cairo")
+}
+
+const BLUE: (f64, f64, f64) = (0.1, 0.2, 0.9);
+const RED: (f64, f64, f64) = (0.9, 0.1, 0.1);
+
+/// A card with much text and a band of a colour the test changes (new content).
+fn card(k: usize, colour: &Rc<Cell<(f64, f64, f64)>>) -> (gtk::Widget, gtk::DrawingArea) {
+    let card = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).css_classes(["card"]).build();
+    let band = gtk::DrawingArea::builder().content_height(16).build();
+    let c = colour.clone();
+    band.set_draw_func(move |_, cr, w, h| {
+        let (r, g, b) = c.get();
+        cr.set_source_rgb(r, g, b);
+        cr.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = cr.fill();
+    });
+    card.append(&band);
+    card.append(&gtk::Label::builder().label(format!("Card {k}")).xalign(0.0).css_classes(["title-3"]).build());
+    for line in 0..6 {
+        let text = format!("Line {line} of card {k}: some words that wrap inside the card as text does");
+        card.append(&gtk::Label::builder().label(text).xalign(0.0).wrap(true).build());
+    }
+    (card.upcast(), band)
+}
+
+struct Grid {
+    window: gtk::Window,
+    c: AnimatedContainer,
+    cards: Vec<gtk::Widget>,
+    bands: Vec<gtk::DrawingArea>,
+    colours: Vec<Rc<Cell<(f64, f64, f64)>>>,
+}
+
+/// A window with a 2-column grid of four cards of text in the `scale` size mode, settled.
+fn grid() -> Grid {
+    let c = AnimatedContainer::new();
+    tiles(&c).set_columns(2);
+    c.set_size_mode(SizeMode::Scale);
+    let colours: Vec<_> = (0..4).map(|_| Rc::new(Cell::new(BLUE))).collect();
+    let (cards, bands): (Vec<_>, Vec<_>) = colours.iter().enumerate().map(|(k, colour)| card(k, colour)).unzip();
+    for w in &cards {
+        c.append(w, ChildLayout::default());
+    }
+    let window = gtk::Window::builder().child(&c).default_width(700).default_height(600).build();
+    window.present();
+    wait_for("settled", || c.width() > 0 && c.is_mapped() && !c.is_animating());
+    frames(&c, 2);
+    Grid { window, c, cards, bands, colours }
+}
+
+/// The container's drawing in the last frame (GTK keeps it until it draws again), in its
+/// parent's coordinates.
+fn drawn(c: &AnimatedContainer) -> gsk::RenderNode {
+    let snapshot = gtk::Snapshot::new();
+    c.parent().expect("in a window").snapshot_child(c, &snapshot);
+    snapshot.to_node().expect("drawn")
+}
+
+/// The container drawn again now, at the same moment of its animation (the frame time is
+/// the same), with textures for scaled children or live.
+fn drawn_again(c: &AnimatedContainer, textures: bool) -> gsk::RenderNode {
+    gtk_smth::__private::set_scaled_cache(textures);
+    c.queue_draw();
+    let node = drawn(c);
+    gtk_smth::__private::set_scaled_cache(true);
+    node
+}
+
+/// `node` (the container's drawing, see [`drawn`]) rendered over `r` (the container's
+/// coordinates): RGBA bytes.
+fn pixels(c: &AnimatedContainer, node: &gsk::RenderNode, r: &graphene::Rect) -> Vec<u8> {
+    let renderer = c.native().unwrap().renderer().unwrap();
+    let o = c.compute_point(&c.parent().unwrap(), &graphene::Point::zero()).unwrap();
+    let r = graphene::Rect::new((r.x() + o.x()).floor(), (r.y() + o.y()).floor(), r.width().ceil(), r.height().ceil());
+    let texture = renderer.render_texture(node, Some(&r));
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8);
+    downloader.download_bytes().0.to_vec()
+}
+
+/// The mean difference per channel of two pictures of the same box (0 to 255).
+fn difference(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
+}
+
+/// How many pixels are mostly red.
+fn red_pixels(p: &[u8]) -> usize {
+    p.chunks(4).filter(|px| px[0] > 150 && px[1] < 90 && px[2] < 90).count()
+}
+
+/// Text nodes and pictures (textures, or images in Cairo nodes) in `node`.
+fn count(node: &gsk::RenderNode, text: &mut usize, pictures: &mut usize) {
+    let children: Vec<gsk::RenderNode> = match node.node_type() {
+        gsk::RenderNodeType::TextNode => {
+            *text += 1;
+            vec![]
+        }
+        gsk::RenderNodeType::TextureNode | gsk::RenderNodeType::TextureScaleNode | gsk::RenderNodeType::CairoNode => {
+            *pictures += 1;
+            vec![]
+        }
+        gsk::RenderNodeType::ContainerNode => {
+            let n = node.downcast_ref::<gsk::ContainerNode>().unwrap();
+            (0..n.n_children()).map(|k| n.child(k)).collect()
+        }
+        gsk::RenderNodeType::TransformNode => vec![node.downcast_ref::<gsk::TransformNode>().unwrap().child()],
+        gsk::RenderNodeType::OpacityNode => vec![node.downcast_ref::<gsk::OpacityNode>().unwrap().child()],
+        gsk::RenderNodeType::ClipNode => vec![node.downcast_ref::<gsk::ClipNode>().unwrap().child()],
+        gsk::RenderNodeType::RoundedClipNode => vec![node.downcast_ref::<gsk::RoundedClipNode>().unwrap().child()],
+        gsk::RenderNodeType::DebugNode => vec![node.downcast_ref::<gsk::DebugNode>().unwrap().child()],
+        _ => vec![],
+    };
+    for child in children {
+        count(&child, text, pictures);
+    }
+}
+
+fn counts(node: &gsk::RenderNode) -> (usize, usize) {
+    let (mut text, mut pictures) = (0, 0);
+    count(node, &mut text, &mut pictures);
+    (text, pictures)
+}
+
+/// How much larger than its own size `w` is drawn now (its box over its allocation).
+fn scale_of(c: &AnimatedContainer, w: &gtk::Widget) -> f64 {
+    let b = w.compute_bounds(c).expect("placed");
+    b.width() as f64 / w.width().max(1) as f64
+}
+
+/// While the cards move scaled, each frame is drawn from textures (no text drawn live)
+/// and is close to drawing them live at the same moment; once settled, they are drawn
+/// live again, the same as with the textures turned off (as sharp as at rest).
+fn drawn_from_textures_and_live_at_rest() {
+    let g = grid();
+    let c = &g.c;
+    let (text_at_rest, bands) = counts(&drawn(c));
+    assert!(text_at_rest >= 4 * 7, "the cards' text drawn live at rest: {text_at_rest}");
+    assert_eq!(bands, 4, "each card's band is a picture of its own");
+    let before = c.scaled_cache_counts();
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    let mut checked = 0;
+    let mut n = 0;
+    while c.is_animating() {
+        frames(c, 1);
+        n += 1;
+        assert!(n < 300, "settles");
+        // Only the frames where every card is clearly scaled (near the end it is drawn
+        // live: at a scale of 1 that is as cheap).
+        if !g.cards.iter().all(|w| (scale_of(c, w) - 1.0).abs() > 0.02) {
+            continue;
+        }
+        let node = drawn(c);
+        let (text, pictures) = counts(&node);
+        // With the Cairo renderer a drawing is rendered once it held still for a frame.
+        if cairo() && n == 1 {
+            continue;
+        }
+        assert_eq!(text, 0, "frame {n}: no text drawn live while scaled");
+        assert_eq!(pictures, 4, "frame {n}: each card from one texture (its band in it)");
+        let live = drawn_again(c, false);
+        assert!(counts(&live).0 >= 4 * 7, "frame {n}: the switch draws them live");
+        for w in &g.cards {
+            let r = w.compute_bounds(c).unwrap();
+            let d = difference(&pixels(c, &node, &r), &pixels(c, &live, &r));
+            // (The glyphs are hinted at the texture's zoom, not at this scale: a little
+            // softer, 2–9 a channel on these cards of text.)
+            assert!(d < 12.0, "frame {n}: close to the live drawing: {d:.2} at {:.3}", scale_of(c, w));
+        }
+        checked += 1;
+    }
+    assert!(checked >= 3, "checked frames on the way: {checked}");
+    let after = c.scaled_cache_counts();
+    assert!(after.0 > before.0 && after.1 > before.1, "textures rendered and kept: {before:?} → {after:?}");
+    // At most a texture per zoom step and card on the way (not one a frame).
+    assert!(after.1 - before.1 <= 4 * 4, "few textures: {}", after.1 - before.1);
+    frames(c, 2);
+    let node = drawn(c);
+    let stock = drawn_again(c, false);
+    let (text, pictures) = counts(&node);
+    assert!(text >= 4 * 7, "settled: the text drawn live again");
+    assert_eq!((text, pictures), counts(&stock), "settled: drawn as with the textures off");
+    assert_eq!(pictures, 4, "settled: no texture, the bands only");
+    let r = graphene::Rect::new(0.0, 0.0, c.width() as f32, c.height() as f32);
+    assert_eq!(difference(&pixels(c, &node, &r), &pixels(c, &stock, &r)), 0.0, "settled: the same pixels as drawn live");
+    g.window.destroy();
+}
+
+/// New content in a card while it moves scaled shows in the frame it comes (a new
+/// texture, or live with the Cairo renderer for that frame), in every frame after it, and
+/// the card goes on from a texture.
+fn new_content_shows_that_frame() {
+    let g = grid();
+    let c = &g.c;
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    frames(c, 3);
+    assert!(c.is_animating(), "still moving");
+    let w = &g.cards[1];
+    let band = &g.bands[1];
+    let band_box = |c: &AnimatedContainer| band.compute_bounds(c).unwrap();
+    assert_eq!(red_pixels(&pixels(c, &drawn(c), &band_box(c))), 0, "blue before");
+    let before = c.scaled_cache_counts();
+    g.colours[1].set(RED);
+    band.queue_draw();
+    frames(c, 1);
+    assert!((scale_of(c, w) - 1.0).abs() > 0.02, "still scaled");
+    let r = band_box(c);
+    let red = red_pixels(&pixels(c, &drawn(c), &r));
+    let area = (r.width() * r.height()) as usize;
+    assert!(red * 2 > area, "the new content in the frame it came: {red} of {area} pixels red");
+    let after = c.scaled_cache_counts();
+    if cairo() {
+        assert!(after.2 > before.2, "drawn live in that frame: {before:?} → {after:?}");
+    } else {
+        assert!(after.1 > before.1, "a new texture in that frame: {before:?} → {after:?}");
+    }
+    // The frames after it: still red, from a texture again.
+    for k in 0..3 {
+        frames(c, 1);
+        if !c.is_animating() || (scale_of(c, w) - 1.0).abs() < 0.02 {
+            break;
+        }
+        let r = band_box(c);
+        assert!(red_pixels(&pixels(c, &drawn(c), &r)) * 2 > (r.width() * r.height()) as usize, "frame {k} after: red");
+        assert_eq!(counts(&drawn(c)).0, 0, "frame {k} after: from textures again");
+    }
+    wait_for("settled", || !c.is_animating());
+    g.colours[1].set(BLUE);
+    g.window.destroy();
+}
+
+/// Turned off (for measuring), scaled children are drawn live in every frame.
+fn off_switch() {
+    let g = grid();
+    let c = &g.c;
+    gtk_smth::__private::set_scaled_cache(false);
+    let before = c.scaled_cache_counts();
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    frames(c, 3);
+    assert!(counts(&drawn(c)).0 >= 4 * 7, "live text while scaled");
+    wait_for("settled", || !c.is_animating());
+    let after = c.scaled_cache_counts();
+    assert_eq!((after.0, after.1), (before.0, before.1), "no texture");
+    gtk_smth::__private::set_scaled_cache(true);
+    g.window.destroy();
+}
+
+fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {
+    LOGGED.lock().unwrap().clear();
+    f();
+    std::mem::take(&mut *LOGGED.lock().unwrap())
+}
+
+fn main() {
+    if gtk::init().is_err() {
+        println!("no display: skipping the scaled text tests");
+        return;
+    }
+    if !animations() {
+        println!("animations are off: skipping the scaled text tests");
+        return;
+    }
+    glib::log_set_writer_func(|level, fields| {
+        if matches!(level, glib::LogLevel::Warning | glib::LogLevel::Critical) {
+            let field = |key: &str| fields.iter().find(|f| f.key() == key).and_then(|f| f.value_str()).unwrap_or_default().to_string();
+            LOGGED.lock().unwrap().push(format!("{}: {}", field("GLIB_DOMAIN"), field("MESSAGE")));
+        }
+        glib::log_writer_default(level, fields)
+    });
+    let renderer = if cairo() { "cairo" } else { "default" };
+    let tests: [(&str, fn()); 3] = [
+        ("drawn_from_textures_and_live_at_rest", drawn_from_textures_and_live_at_rest),
+        ("new_content_shows_that_frame", new_content_shows_that_frame),
+        ("off_switch", off_switch),
+    ];
+    for (name, test) in tests {
+        let complaints = gtk_complaints(test);
+        assert!(complaints.is_empty(), "{name} ({renderer}): GTK complained: {complaints:?}");
+        println!("test {name} ({renderer} renderer) ... ok");
+    }
+    // Once more with the Cairo renderer (it is picked once per process).
+    if !cairo() {
+        let status = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .env("GSK_RENDERER", "cairo")
+            .status()
+            .expect("run with the Cairo renderer");
+        assert!(status.success(), "the tests with the Cairo renderer failed");
+    }
+}

@@ -86,14 +86,18 @@
 //!   and accessibility see where it is drawn, and GTK neither measures nor lays it out
 //!   again while it moves (the text never re-wraps mid-flight). For children whose layout
 //!   is expensive: a long document, markdown rendered into many labels, a big grid. A
-//!   child can have its own mode (the item's `size-mode`, `scale-fit`).
+//!   child can have its own mode (the item's `size-mode`, `scale-fit`). While it is
+//!   scaled it is drawn from a texture of its drawing, rendered again in the frame the
+//!   drawing changes (GTK's renderers would rasterize every glyph again at each new
+//!   scale), and live again once it settles: as a layer on other platforms, its text
+//!   is a little softer on the way and sharp at rest.
 //!
 //! `move-as-picture` (container or item): a child moving in the `Scale` or `Clip` mode is
 //! drawn as a texture, rendered once from its drawing in the frame its move starts (not
 //! `GtkWidgetPaintable`'s, which lags a frame and is empty at opacity 0), only the part that
-//! can be seen on the way, sharp at the largest scale it is drawn at. Scaling a live child
-//! with much text costs rendering every frame (glyphs are drawn again at each new scale);
-//! a texture is one image. The child stays in the tree for input and accessibility; what
+//! can be seen on the way, sharp at the largest scale it is drawn at, for children too
+//! expensive to render even once per change, or whose content may be frozen while they
+//! move. The child stays in the tree for input and accessibility; what
 //! changes inside it while it moves shows only when it settles, unless `content-fade` is
 //! set: then new content crossfades from the picture to a new one (and to the live child
 //! if it changes again during that crossfade).
@@ -226,6 +230,7 @@ use crate::content_fade::ContentFade;
 use crate::fit::{Fitted, ScaleFit};
 use crate::flight::{BoxChannels, TransformChannels};
 use crate::picture::{self, Picture};
+use crate::scaled_cache::{self, ScaledCache};
 use crate::departure::Departure;
 use crate::transition_layer::TransitionLayer;
 use crate::motion::{AnimationClock, Curve, EasingPreset, MotionLevel};
@@ -275,11 +280,20 @@ pub enum SizeMode {
     /// What sticks out of the box (`FillWidth` with another aspect ratio, `Cover`) is
     /// clipped to it. The child sits at the top of its box by default (`scale-yalign` 0),
     /// so text reads from its first line. It stays live (input, focus, accessibility and
-    /// its own animations keep working); `Scale` doesn't imply `move-as-picture`. Turn
-    /// that on as well for text-heavy children (scaling much text live costs rendering:
-    /// the glyphs are drawn again at every scale) or children whose content may be frozen
-    /// while they move (a texture taken once; what changes inside shows when it settles,
-    /// or crossfades in with `content-fade`, see [`ContentFade`](crate::ContentFade)).
+    /// its own animations keep working); `Scale` doesn't imply `move-as-picture`.
+    ///
+    /// While it is scaled it is drawn from a texture of its drawing, not live: GTK's
+    /// renderers keep glyphs for the exact scale they are drawn at, so live text would be
+    /// rasterized again in every frame. The texture is rendered at a few fixed zooms
+    /// (drawn at between three quarters of its size and its size) and again in the frame
+    /// the child draws anew, so what changes inside shows at once (with the Cairo renderer
+    /// a new drawing is drawn live for that frame and rendered when it holds still). Once
+    /// settled the child is drawn live, as sharp as at rest; on the way its text is a
+    /// little softer than drawn at that scale, as a layer scaled on other platforms (a
+    /// view's hardware layer on Android, a layer's contents in Core Animation).
+    /// `move-as-picture` is for children whose content may be frozen while they move (a
+    /// texture taken once; what changes inside shows when it settles, or crossfades in
+    /// with `content-fade`, see [`ContentFade`](crate::ContentFade)).
     Scale,
 }
 
@@ -374,6 +388,9 @@ struct Slot {
     /// With software rendering: an image of its drawing while it moves (see
     /// `draw_cached`).
     raster: RefCell<Raster>,
+    /// While it is drawn live and scaled (`scale`, moving): a texture of its drawing (see
+    /// `draw_scaled`).
+    scaled_cache: RefCell<ScaledCache>,
     /// Its allocated size is not animating any more (it may still move): only then is a
     /// texture of it worth rendering.
     size_steady: bool,
@@ -516,6 +533,7 @@ impl Slot {
             picture_mode: false,
             picture: RefCell::new(None),
             raster: RefCell::new(Raster::None),
+            scaled_cache: RefCell::default(),
             size_steady: true,
             arrival: None,
             arrival_picture: None,
@@ -1127,7 +1145,7 @@ mod imp {
         /// A moving child (in the `scale` or `clip` size mode) is drawn as a texture,
         /// rendered once when it starts to move, instead of its live drawing: for children
         /// too expensive even to draw every frame (hundreds of labels with software
-        /// rendering, much text scaled), whose content may be frozen while they move. The
+        /// rendering), whose content may be frozen while they move. The
         /// child stays in place for input and accessibility; what changes inside it while
         /// it moves shows when it settles, or crossfades into a new picture with
         /// `content-fade`. Off by default, also with `scale`.
@@ -1278,6 +1296,9 @@ mod imp {
         pub(super) software: Cell<Option<(f64, f64, f64)>>,
         /// Moving children drawn from a cached image, and images rendered.
         pub(super) raster_counts: Cell<(u64, u64)>,
+        /// Scaled children drawn from a texture kept, textures rendered for that, and
+        /// scaled children drawn live (`draw_scaled`).
+        pub(super) scaled_counts: Cell<(u64, u64, u64)>,
         /// `arrive_with` / `insert_from`: the departure for the next child that joins, and
         /// the child that took it.
         pub(super) arriving: RefCell<Option<Departure>>,
@@ -1370,6 +1391,7 @@ mod imp {
                 snapshot_us: Cell::new((0, 0)),
                 software: Cell::new(None),
                 raster_counts: Cell::new((0, 0)),
+                scaled_counts: Cell::new((0, 0, 0)),
                 arriving: RefCell::default(),
                 arrived: RefCell::default(),
                 flight_layer: RefCell::default(),
@@ -3182,6 +3204,14 @@ mod imp {
                 }
             }
             if !slot.settled
+                && slot.scaled.is_some()
+                && let Some(t) = &slot.alloc_transform
+                && self.draw_scaled(slot, t, snapshot)
+            {
+                self.keep_drawing(slot);
+                return;
+            }
+            if !slot.settled
                 && let Some(origin) = self.software.get()
                 && self.draw_cached(slot, origin, snapshot)
             {
@@ -3282,6 +3312,46 @@ mod imp {
             snapshot.restore();
             let (hits, renders) = self.raster_counts.get();
             self.raster_counts.set((hits + 1, renders));
+            true
+        }
+
+        /// Draw a child that is scaled while it moves (`scale`) from a texture of its
+        /// drawing, rendered again when the drawing changes (see [`ScaledCache`]). Returns
+        /// false to draw it as usual (live).
+        fn draw_scaled(&self, slot: &Slot, t: &gsk::Transform, snapshot: &gtk::Snapshot) -> bool {
+            let Some((sx, sy)) = scaled_cache::affine(t) else { return false };
+            let obj = self.obj();
+            let (ax, ay) = scaled_cache::scale_of(obj.upcast_ref());
+            let scale = (sx * ax, sy * ay);
+            if scaled_cache::unscaled(scale) {
+                slot.scaled_cache.borrow_mut().clear();
+                return false;
+            }
+            // The child's drawing as GTK keeps it, under its allocation transform.
+            let own = gtk::Snapshot::new();
+            obj.snapshot_child(&slot.item, &own);
+            let Some(drawn) = own.to_node() else { return true };
+            let Some(node) = own_drawing(&drawn, t) else {
+                snapshot.append_node(&drawn);
+                return true;
+            };
+            let seen = self.seen_of(slot, t);
+            let (image, used) = slot.scaled_cache.borrow_mut().image(obj.upcast_ref(), &node, &node, scale, seen);
+            let (kept, rendered, live) = self.scaled_counts.get();
+            self.scaled_counts.set(match used {
+                scaled_cache::Use::Kept => (kept + 1, rendered, live),
+                scaled_cache::Use::Rendered => (kept, rendered + 1, live),
+                scaled_cache::Use::Live => (kept, rendered, live + 1),
+            });
+            match image {
+                Some(image) => {
+                    snapshot.save();
+                    snapshot.transform(Some(t));
+                    snapshot.append_node(&image);
+                    snapshot.restore();
+                }
+                None => snapshot.append_node(&drawn),
+            }
             true
         }
 
@@ -3976,6 +4046,9 @@ mod imp {
                 }
                 if slot.settled {
                     slot.raster.take();
+                }
+                if scaled.is_none() {
+                    slot.scaled_cache.borrow_mut().clear();
                 }
                 slot.size_steady = slot.settled || mode == SizeMode::Clip || slot.geo.size_settled(now);
                 slot.follows_size = match mode {
@@ -6849,6 +6922,13 @@ impl AnimatedContainer {
     #[doc(hidden)]
     pub fn raster_cache_counts(&self) -> (u64, u64) {
         self.imp().raster_counts.get()
+    }
+
+    /// Scaled moving children drawn from a texture kept, textures rendered for them, and
+    /// scaled children drawn live, since the container was made.
+    #[doc(hidden)]
+    pub fn scaled_cache_counts(&self) -> (u64, u64, u64) {
+        self.imp().scaled_counts.get()
     }
 
     /// Average time (ms) per animated frame spent snapshotting the children.

@@ -22,6 +22,19 @@ bumps the patch version.
   header and between two sections. The default, `Join`, joins the section before as
   before
 
+### Changed
+
+- A child scaled while it moves (`SizeMode::Scale`, in an `AnimatedContainer` or a row
+  flying into a `ListAnimator`'s list) is drawn from a texture of its drawing instead of
+  live: GTK's renderers rasterized every glyph again at each new scale. The texture is
+  rendered at a few fixed zooms and again in the frame the child draws anew (with the
+  Cairo renderer, once the new drawing holds still for a frame), so what changes inside
+  shows at once; settled, the child is drawn live and as sharp as before. On the way its
+  text is a little softer than drawn at that scale, as a layer scaled on other platforms.
+  CPU a frame on the GPU: the board's backlog in `scale` 4.2 → 2.7 ms (`clip` 2.4),
+  `expensive` 16.0 → 6.1, `tiles-prototype` 9.3 → 4.7; with Cairo `expensive` 21.3 →
+  15.0. `move-as-picture` is for content that may be frozen on the way
+
 ### Fixed
 
 - Shared element transitions: `Resolve::Reveal` (and `ScrollTo`) made a frame of the pop

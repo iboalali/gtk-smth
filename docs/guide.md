@@ -669,7 +669,7 @@ pub fn list_moves(backlog: &ListAnimator, items: &gio::ListStore, cards: &gio::L
       // Laid out once at the row's size and scaled from the card's width...
       backlog.set_size_mode(SizeMode::Scale);
       backlog.set_scale_fit(ScaleFit::FillWidth);
-      // ...from a texture of the row (rows with much text).
+      // ...from one texture of the row, new content shown when it lands.
       backlog.set_move_as_picture(true);
       // The card's look fades into the row's on the way.
       backlog.set_content_fade(ContentFade::Cross);
@@ -1547,8 +1547,8 @@ animator's child.
 
 **It is slow with software rendering (Cairo).**
 
-- Text re-wrapping every frame is usually the cost. Use `SizeMode::Scale` or
-  `move-as-picture` for text-heavy children, or ship the Pango fork.
+- Text re-wrapping every frame is usually the cost. Use `SizeMode::Scale` for
+  text-heavy children (drawn from a texture while scaled), or ship the Pango fork.
 - Whole-page container transforms cost about 1 ms a frame more with Cairo, because the
   scrim and shadow make the renderer draw the whole window. `SharedEffects::Light` helps
   a little. The [performance section](shared-elements.md#performance) has the measured

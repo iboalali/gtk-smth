@@ -47,6 +47,7 @@ use crate::flight::BoxChannels;
 use crate::layout_manager::Rect;
 use crate::list_animator_model::{Change, Join, ListAnimatorModel};
 use crate::resolve::edge_place;
+use crate::scaled_cache::{self, ScaledCache};
 use crate::transition_layer::TransitionLayer;
 use crate::motion::{self, AnimationClock, Curve, EasingPreset, MotionLevel, Preset};
 use crate::spring::SpringParams;
@@ -424,6 +425,10 @@ struct Arrival {
     /// `move-as-picture` given up: its row's content changed again in the middle of a
     /// crossfade to new content; drawn live until it lands.
     live: bool,
+    /// Drawn live and scaled (`scale`): a texture of its row's drawing, rendered again
+    /// when the drawing changes, and the one to draw this frame (`None`: live).
+    scaled: ScaledCache,
+    scaled_image: Option<gsk::RenderNode>,
     /// What was drawn in the last frame (for tests and the demos' checks).
     seen: Option<crate::__private::ArrivalDrawn>,
     /// Where its row is laid out while it flies (put aside; list coordinates): its whole
@@ -692,11 +697,16 @@ fn draw_arrival(target: &gtk::Snapshot, a: &Arrival, bounds: (f64, f64), row_dra
         Some(f) => Some((f.texture.clone(), f.size)),
         None => a.picture.clone().map(|p| (p, a.picture_size)),
     };
+    // Scaled live: the texture of the row's drawing (`ScaledCache`).
+    let texture = a.scaled_image.as_ref().filter(|_| frozen.is_none() && row_drawn);
     let new_fitted = new.as_ref().map_or(AS_IT_IS, |(_, size)| look.place_new(*size, bounds, row_drawn));
     let old_fitted = a.look.as_ref().map(|l| look.place_old(l.old.size, bounds, l.fitted));
     let draw_new = |target: &gtk::Snapshot| {
         if let Some((paintable, size)) = &new {
-            draw_fitted(target, bounds, *size, new_fitted, new_opacity, |t| paintable.snapshot(t, size.0, size.1));
+            draw_fitted(target, bounds, *size, new_fitted, new_opacity, |t| match texture {
+                Some(image) => t.append_node(image),
+                None => paintable.snapshot(t, size.0, size.1),
+            });
         }
     };
     let draw_old = |target: &gtk::Snapshot| {
@@ -718,6 +728,7 @@ fn draw_arrival(target: &gtk::Snapshot, a: &Arrival, bounds: (f64, f64), row_dra
         offset: (new_fitted.dx, new_fitted.dy),
         row: row_drawn,
         picture: frozen.is_some(),
+        texture: texture.is_some(),
         opacities: (old_opacity, if new.is_some() { new_opacity } else { 0.0 }),
         old: a.look.as_ref().zip(old_fitted).map(|(l, f)| (l.old.size, (f.sx, f.sy))),
     }
@@ -984,6 +995,9 @@ mod imp {
         pub(super) landing: Cell<Option<(u32, Option<DropSection>)>>,
         pub(super) incoming: RefCell<Vec<Incoming>>,
         pub(super) arrivals: RefCell<Vec<Arrival>>,
+        /// Rows flying in scaled, drawn from a texture kept, textures rendered for them,
+        /// and drawn live (`ScaledCache`).
+        pub(super) scaled_counts: Cell<(u64, u64, u64)>,
         /// Items taken out here that fly on elsewhere: no picture of them is left.
         pub(super) flown: RefCell<Vec<glib::WeakRef<glib::Object>>>,
         /// The layer the flights are drawn in.
@@ -1045,6 +1059,7 @@ mod imp {
                 landing: Cell::new(None),
                 incoming: RefCell::default(),
                 arrivals: RefCell::default(),
+                scaled_counts: Cell::new((0, 0, 0)),
                 flown: RefCell::default(),
                 flight_layer: RefCell::default(),
                 size_mode: Cell::new(SizeMode::Clip),
@@ -1299,12 +1314,14 @@ mod imp {
             let (ox, oy) = (origin.x() as f64, origin.y() as f64);
             let seen = Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64);
             let rows = self.arrival_rows(&list, &arrivals.iter().map(|a| a.key).collect());
+            let mut ancestors = None;
             for a in arrivals.iter_mut() {
                 let look = self.flight_look(&list, &a.options);
                 let opacity = fade(a.shown.value(now));
                 let r = shift(a.drawn(now, scroll), (ox, oy));
                 // The row as the list view would draw it, from its own drawing.
                 let mut own_drawing = None;
+                let mut own_node = None;
                 if a.to_row
                     && let Some(row) = rows.get(&a.key)
                     && let Some(placed) = a.placed
@@ -1321,6 +1338,7 @@ mod imp {
                         a.picture = again.to_paintable(Some(&size));
                         a.picture_size = (placed.w, placed.h);
                         own_drawing = Some(innermost(&node));
+                        own_node = Some(node);
                     }
                 }
                 let row_drawn = a.to_row && !a.leaving && own_drawing.is_some();
@@ -1328,6 +1346,24 @@ mod imp {
                     self.update_frozen(a, own_drawing.as_ref(), &look, &list, (r.w, r.h), now);
                 } else if !row_drawn || a.live {
                     a.frozen = None;
+                }
+                // Scaled live: from a texture of its drawing while that is the same.
+                a.scaled_image = None;
+                let frozen = row_drawn && look.picture && !a.live && a.frozen.is_some();
+                match (&own_node, &own_drawing) {
+                    (Some(node), Some(key)) if row_drawn && !frozen && look.mode == SizeMode::Scale => {
+                        let f = look.place_new(a.picture_size, (r.w, r.h), true);
+                        let (ax, ay) = ancestors.get_or_insert_with(|| scaled_cache::scale_of(obj.upcast_ref()));
+                        let (image, used) = a.scaled.image(obj.upcast_ref(), key, node, (f.sx * *ax, f.sy * *ay), None);
+                        a.scaled_image = image;
+                        let (kept, rendered, live) = self.scaled_counts.get();
+                        self.scaled_counts.set(match used {
+                            scaled_cache::Use::Kept => (kept + 1, rendered, live),
+                            scaled_cache::Use::Rendered => (kept, rendered + 1, live),
+                            scaled_cache::Use::Live => (kept, rendered, live + 1),
+                        });
+                    }
+                    _ => a.scaled.clear(),
                 }
                 if (a.picture.is_none() && a.look.is_none()) || opacity <= 0.0 {
                     a.seen = None;
@@ -2693,6 +2729,8 @@ mod imp {
                             look: None,
                             frozen: None,
                             live: false,
+                            scaled: ScaledCache::default(),
+                            scaled_image: None,
                             seen: None,
                             placed: None,
                             options: ArrivalOptions::default(),
@@ -2746,6 +2784,8 @@ mod imp {
                     look,
                     frozen: None,
                     live: false,
+                    scaled: ScaledCache::default(),
+                    scaled_image: None,
                     seen: None,
                     placed: None,
                     options,
@@ -3648,10 +3688,12 @@ impl ListAnimator {
     /// A row flying in with [`SizeMode::Scale`] or [`SizeMode::Clip`] is drawn from a
     /// texture of it, taken once from its drawing the first time it is drawn in flight,
     /// instead of its live drawing (the `move-as-picture` property, off by default), as
-    /// in a container: for rows expensive to draw, much text scaled. What changes in the
-    /// row on the way shows when it lands, or with `content-fade` crossfades into a new
-    /// texture (and, changed again in the middle of that, into the live row). Ignored in
-    /// the `reflow` modes, which lay the row out anew in every frame.
+    /// in a container: for rows whose content may be frozen on the way. What changes in
+    /// the row on the way shows when it lands, or with `content-fade` crossfades into a
+    /// new texture (and, changed again in the middle of that, into the live row). Ignored
+    /// in the `reflow` modes, which lay the row out anew in every frame. Without it, a
+    /// row scaled in flight is drawn from a texture of its drawing too, but one rendered
+    /// again in the frame the row draws anew (see [`SizeMode::Scale`]).
     pub fn set_move_as_picture(&self, picture: bool) {
         self.set_property("move-as-picture", picture);
     }
@@ -4081,6 +4123,13 @@ impl ListAnimator {
     /// The factory of the animator's own for headers of a stand-in, if set.
     pub fn stand_in_header_factory(&self) -> Option<gtk::ListItemFactory> {
         self.imp().stand_in_header_factory.borrow().clone()
+    }
+
+    /// Rows flying in scaled (`scale`) drawn from a texture kept, textures rendered for
+    /// them, and drawn live, since the animator was made.
+    #[doc(hidden)]
+    pub fn scaled_cache_counts(&self) -> (u64, u64, u64) {
+        self.imp().scaled_counts.get()
     }
 
     /// For tests: what was drawn of `item` flying in, in the last frame.

@@ -20,7 +20,9 @@
 //! `SMTH_BENCH=<seconds>` switches the columns every 700 ms for that long, prints the
 //! frame stats and the layouts per frame, and quits; `SMTH_SIZE_MODE=exact|text|clip|scale|picture`
 //! picks the mode (default exact), `SMTH_LABELS=<n>` the labels per document (default
-//! 150). `SMTH_CAPTURE=<dir>` saves a frame mid-animation.
+//! 150). `SMTH_CAPTURE=<dir>` saves a frame mid-animation. `SMTH_TICK=<n>` puts a bar at
+//! the top of each document that is drawn anew every `n` frames (content that keeps
+//! changing while it moves; no layout).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -106,8 +108,11 @@ impl Counted {
 
 /// A long document: a title and `n` wrapped paragraphs, each its own label (as a markdown
 /// view would make them), some bold, some lists.
-fn document(title: &str, n: usize, seed: &mut u64) -> Counted {
+fn document(title: &str, n: usize, seed: &mut u64, bar: Option<&gtk::DrawingArea>) -> Counted {
     let body = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(4).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
+    if let Some(bar) = bar {
+        body.append(bar);
+    }
     body.append(&gtk::Label::builder().label(title).xalign(0.0).css_classes(["title-3"]).wrap(true).build());
     for k in 0..n {
         let mut words = Vec::new();
@@ -210,7 +215,31 @@ fn build(app: &adw::Application) {
     }
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let titles = ["Release notes", "Field guide", "Meeting minutes", "Reading list"];
-    let docs: Vec<Counted> = titles.iter().map(|t| document(t, n_labels, &mut seed)).collect();
+    // `SMTH_TICK`: a bar in each document, drawn anew every `tick` frames.
+    let tick: Option<i64> = std::env::var("SMTH_TICK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0);
+    let bars: Vec<gtk::DrawingArea> = titles
+        .iter()
+        .filter(|_| tick.is_some())
+        .map(|_| {
+            let bar = gtk::DrawingArea::builder().content_height(6).hexpand(true).build();
+            bar.set_draw_func(|area, cr, w, h| {
+                let t = area.frame_clock().map_or(0, |c| c.frame_counter()) % 60;
+                cr.set_source_rgb(0.21, 0.52, 0.89);
+                cr.rectangle(0.0, 0.0, w as f64 * (t + 1) as f64 / 60.0, h as f64);
+                let _ = cr.fill();
+            });
+            bar
+        })
+        .collect();
+    let docs: Vec<Counted> = titles.iter().enumerate().map(|(k, t)| document(t, n_labels, &mut seed, bars.get(k))).collect();
+    if let Some(n) = tick {
+        container.add_tick_callback(move |_, clock| {
+            if clock.frame_counter() % n == 0 {
+                bars.iter().for_each(|b| b.queue_draw());
+            }
+            glib::ControlFlow::Continue
+        });
+    }
     for d in &docs {
         container.append(d, ChildLayout::default());
     }
@@ -311,6 +340,8 @@ fn bench(app: &adw::Application, window: &adw::ApplicationWindow, page: &Rc<Page
             );
             println!("{}", st.phases_summary());
             println!("{}", st.presented_summary());
+            let (kept, rendered, live) = p.container.scaled_cache_counts();
+            println!("scaled children: {kept} drawn from a texture kept, {rendered} rendered, {live} live");
             a.quit();
         });
     });
