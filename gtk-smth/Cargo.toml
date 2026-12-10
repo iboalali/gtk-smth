@@ -86,3 +86,7 @@ harness = false
 [[test]]
 name = "scaled_text"
 harness = false
+
+[[test]]
+name = "shared_split"
+harness = false

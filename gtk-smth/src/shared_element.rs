@@ -1051,6 +1051,27 @@ impl SharedElement {
         Some(Content { node: snapshot.to_node()?, size: (self.width() as f64, self.height() as f64), raster: None })
     }
 
+    /// Its content's drawing as [`record`](Self::record) has it, but with nothing drawn
+    /// where `parts` (elements in it) are: what it looks like with its parts in flight.
+    /// The parts draw as before afterwards. (`None` for one that stands in for a box.)
+    pub(crate) fn record_without(&self, parts: &[SharedElement]) -> Option<Content> {
+        if self.imp().stand_in.borrow().is_some() {
+            return None;
+        }
+        // (Only the ones that draw themselves now; they are drawn again in the next frame.)
+        let parts: Vec<&SharedElement> = parts.iter().filter(|p| p.imp().stand_in.borrow().is_none() && !p.imp().hidden.get()).collect();
+        for part in &parts {
+            part.imp().hidden.set(true);
+            part.queue_draw();
+        }
+        let content = self.record();
+        for part in &parts {
+            part.imp().hidden.set(false);
+            part.queue_draw();
+        }
+        content
+    }
+
     /// Whether `node` (its content's drawing now) is what it was when this was last
     /// asked, a frame ago: content that is drawn again every frame isn't worth a picture.
     pub(crate) fn steady(&self, node: &gsk::RenderNode) -> bool {

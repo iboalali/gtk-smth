@@ -138,6 +138,11 @@ struct Capture {
     /// How fast the `AnimatedContainer`s it is in moved it, and as of when (see
     /// [`End::motion`]).
     motion: Option<([f64; 4], i64)>,
+    /// Its content with holes where the other elements captured in it were (its parts),
+    /// and their keys: what it is drawn with once it is gone, if they fly too, as a
+    /// source that is still shown is drawn with holes where its parts flew from. (By
+    /// key: a part may be gone by then, as in a pane built again for another item.)
+    holed: Option<(Content, Vec<SharedKey>)>,
 }
 
 /// A key that was in flight when the transition began: where it was drawn, how fast it
@@ -1609,10 +1614,13 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
         let shared = layer.imp().shared.borrow();
         let wanted = |key: &SharedKey| keys.as_ref().is_none_or(|k| k.contains(key));
         let mut captured = Vec::new();
+        let all: Vec<SharedElement> = shared.elements.keys().filter(|k| wanted(k)).flat_map(|key| shared.elements(key)).collect();
         for key in shared.elements.keys().filter(|k| wanted(k)) {
             for element in shared.elements(key) {
                 if let Some(rect) = element.bounds_in(layer) {
                     let content = element.record();
+                    let parts: Vec<SharedElement> = all.iter().filter(|e| *e != &element && e.is_under(&element)).cloned().collect();
+                    let holed = (!parts.is_empty()).then(|| element.record_without(&parts)).flatten().map(|c| (c, parts.iter().filter_map(|e| e.shared_key()).collect()));
                     let policy = element.picture();
                     let picture = content.as_ref().filter(|_| policy != SharedPicture::Never).and_then(|c| element.warm_picture(c));
                     captured.push(Capture {
@@ -1626,6 +1634,7 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
                         container: element.container_look(),
                         radius: element.radius(),
                         motion: element.motion_in(layer),
+                        holed,
                     });
                 }
             }
@@ -1687,12 +1696,17 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
     let interrupted = imp.interrupted.take();
     let asked = imp.asked.borrow().clone();
     let mut keys: Vec<SharedKey> = Vec::new();
-    for key in captured.iter().map(|c| &c.key).chain(interrupted.iter().map(|i| &i.key)).chain(asked.iter().flatten()) {
+    // (In the order the app named them, if it did: the order the flights are drawn in,
+    // see [`parts_of`].)
+    for key in asked.iter().flatten().chain(captured.iter().map(|c| &c.key)).chain(interrupted.iter().map(|i| &i.key)) {
         if !keys.contains(key) {
             keys.push(key.clone());
         }
     }
     let mut flying = Vec::new();
+    // (Sources captured with holes where their parts were: which look they fly with is
+    // known once every key has its flight.)
+    let mut holed: Vec<(SharedKey, Content, Vec<SharedKey>)> = Vec::new();
     for key in keys {
         let there: Vec<SharedElement> = shared.elements(&key);
         let before: Vec<&Capture> = captured.iter().filter(|c| c.key == key).collect();
@@ -1745,10 +1759,16 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                     None => (None, None),
                 },
             };
+            if let Some((content, parts)) = capture.and_then(|c| c.holed.clone()) {
+                holed.push((key.clone(), content, parts));
+            }
             let source = capture.map(|c| {
                 // Still shown (a stack's own transition keeps the old page mapped):
-                // measured on. What was captured is its content from then on otherwise.
-                let live = c.element.upgrade().is_some_and(|e| e.is_placed());
+                // measured on. What was captured is its content from then on otherwise,
+                // and so it is for an element that has another key by now (a pane that
+                // shows another item: it leaves the old key as it was at the start, and
+                // what it shows now is the new key's).
+                let live = c.element.upgrade().is_some_and(|e| e.is_placed() && e.shared_key().as_ref() == Some(&key));
                 End {
                     element: c.element.clone(),
                     rect: c.rect,
@@ -1798,6 +1818,18 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
         flight.hold();
         shared.flights.push(flight);
         flying.push(key);
+    }
+    // A source that is gone (or has another key by now) and whose parts all fly too is
+    // drawn with holes where they were, as one still shown is: they are drawn on their
+    // own way, not twice. (A part that doesn't fly stays in its picture.)
+    for (key, content, parts) in holed {
+        if !parts.iter().all(|part| shared.flights.iter().any(|f| &f.key == part && &f.transition == transition)) {
+            continue;
+        }
+        if let Some(flight) = shared.flights.iter_mut().find(|f| f.key == key && &f.transition == transition) {
+            flight.source.content = Some(content);
+            flight.source.picture = None;
+        }
     }
     imp.keys.replace(flying);
     imp.phase.set(Phase::Running);
@@ -3091,47 +3123,173 @@ fn draw_flights(layer: &TransitionLayer, snapshot: &gtk::Snapshot, window: Optio
     let grid = crate::software::grid(layer.upcast_ref());
     let device = crate::software::device(layer.upcast_ref());
     let software = Software { grid, device, light: device.is_some() && imp.software_effects.get() == crate::SharedEffects::Light };
-    for flight in flights.iter_mut() {
-        let Some((rect, _)) = flight.drawn else { continue };
-        if flight.in_dialog() != window.is_some() {
-            continue;
+    let drawn: Vec<usize> = (0..flights.len()).filter(|&n| flights[n].drawn.is_some() && flights[n].in_dialog() == window.is_some()).collect();
+    let parents = parts_of(flights, &drawn);
+    let roots = in_drawing_order(flights, drawn.iter().copied().filter(|&n| parents[n].is_none()).collect());
+    let mut draw = Draw { snapshot, flights, pictures, layer, bounds: &bounds, layer_rect, rise, now, software, window: window.is_some(), parents: &parents };
+    for n in roots {
+        draw.one(n);
+    }
+    snapshot.pop();
+}
+
+/// Which container transform each flight is a part of, if any (by index into
+/// `flights`; only the flights in `drawn` are looked at): the innermost flight that
+/// draws a box (its ends in `Bounds` mode) whose ends hold the flight's ends, the source
+/// in its source and the target in its target. A part is drawn right after its
+/// container, above its box and cut off by it (Compose's `ParentClip`), so a row that
+/// opens into a page never covers the title and the picture that fly inside it, in
+/// whatever order the flights began; flights that aren't parts of one another are drawn
+/// as [`in_drawing_order`] says, each with its parts. By the boxes, not by the widgets:
+/// an end that is gone (a pane built again for another item) was where it was
+/// captured.
+fn parts_of(flights: &[Flight], drawn: &[usize]) -> Vec<Option<usize>> {
+    let holds = |outer: Rect, inner: Rect| {
+        const SLACK: f64 = 0.5;
+        inner.x >= outer.x - SLACK && inner.y >= outer.y - SLACK && inner.x + inner.w <= outer.x + outer.w + SLACK && inner.y + inner.h <= outer.y + outer.h + SLACK
+    };
+    let is_box = |f: &Flight| f.container.is_some() || f.source.container.is_some() || f.target.as_ref().is_some_and(|t| t.container.is_some());
+    let size = |f: &Flight| f.source.rect.w * f.source.rect.h + f.target.as_ref().map_or(0.0, |t| t.rect.w * t.rect.h);
+    let mut parents = vec![None; flights.len()];
+    for &n in drawn {
+        let part = &flights[n];
+        let inside = |c: &Flight| {
+            holds(c.source.rect, part.source.rect)
+                && match (&c.target, &part.target) {
+                    (Some(a), Some(b)) => holds(a.rect, b.rect),
+                    (None, None) => true,
+                    _ => false,
+                }
+        };
+        // (Two boxes that hold each other, the same ends: the one that began first is
+        // the container.)
+        let held = |c: &Flight| {
+            holds(part.source.rect, c.source.rect)
+                && match (&part.target, &c.target) {
+                    (Some(a), Some(b)) => holds(a.rect, b.rect),
+                    _ => true,
+                }
+        };
+        parents[n] = drawn
+            .iter()
+            .copied()
+            .filter(|&m| m != n && is_box(&flights[m]) && inside(&flights[m]))
+            .filter(|&m| m < n || !is_box(part) || !held(&flights[m]))
+            .min_by(|&a, &b| size(&flights[a]).total_cmp(&size(&flights[b])).then(a.cmp(&b)));
+    }
+    // (Never a loop, however the boxes lie within half a pixel of each other: a flight
+    // whose containers lead back to it is drawn in its own place.)
+    for n in 0..parents.len() {
+        let mut seen = vec![n];
+        let mut at = parents[n];
+        while let Some(m) = at {
+            if seen.contains(&m) {
+                parents[n] = None;
+                break;
+            }
+            seen.push(m);
+            at = parents[m];
         }
+    }
+    parents
+}
+
+/// Flights that aren't parts of one another (`order`: by index into `flights`, in the
+/// order they began) in the order they are drawn: as they began, but for container
+/// transforms, where one that opens (towards its larger end) comes above one that
+/// closes, wherever they are in the order: the screen that comes is drawn above the one
+/// that goes, as a pane that closes into its row while another row opens into the pane.
+/// The others keep their places.
+fn in_drawing_order(flights: &[Flight], mut order: Vec<usize>) -> Vec<usize> {
+    let boxed = |f: &Flight| f.stage == Stage::Flying && !f.crossfade && f.container.is_some() && f.target.is_some();
+    let slots: Vec<usize> = (0..order.len()).filter(|&i| boxed(&flights[order[i]])).collect();
+    let mut boxes: Vec<usize> = slots.iter().map(|&i| order[i]).collect();
+    boxes.sort_by_key(|&n| flights[n].content_from_target);
+    for (slot, n) in slots.into_iter().zip(boxes) {
+        order[slot] = n;
+    }
+    order
+}
+
+/// What [`draw_flights`] draws with, for one flight and the parts in it.
+struct Draw<'a> {
+    snapshot: &'a gtk::Snapshot,
+    flights: &'a mut Vec<Flight>,
+    pictures: &'a mut Pictures,
+    layer: &'a TransitionLayer,
+    bounds: &'a graphene::Rect,
+    layer_rect: Rect,
+    rise: f64,
+    now: f64,
+    software: Software,
+    /// For the window's hook (above the dialogs).
+    window: bool,
+    /// What each flight is a part of ([`parts_of`]).
+    parents: &'a [Option<usize>],
+}
+
+impl Draw<'_> {
+    /// Flight `n`, then the parts in it, above its box and cut off by it.
+    fn one(&mut self, n: usize) {
+        let snapshot = self.snapshot;
+        let flight = &mut self.flights[n];
+        let Some((rect, _)) = flight.drawn else { return };
         // One that has nothing to fly to any more goes on, a little larger and fainter
         // in every frame, until it is gone (it stays out of sight then: its source has
         // a hole until the transition is over).
         let gone = match (flight.lost, flight.stage) {
-            (Some(since), _) | (None, Stage::Fading(since)) => Some(((now - since) / LOST_FADE).clamp(0.0, 1.0)),
+            (Some(since), _) | (None, Stage::Fading(since)) => Some(((self.now - since) / LOST_FADE).clamp(0.0, 1.0)),
             _ => None,
         };
-        if gone == Some(1.0) {
-            continue;
-        }
-        let rect = gone.map_or(rect, |gone| {
-            let more = rise * gone;
-            Rect::new(rect.x - rect.w * more / 2.0, rect.y - rect.h * more / 2.0, rect.w * (1.0 + more), rect.h * (1.0 + more))
-        });
-        let clip = flight.clip(layer_rect);
-        let look = flight.container.filter(|_| flight.stage == Stage::Flying && !flight.crossfade && flight.target.is_some());
-        if let Some(gone) = gone {
-            snapshot.push_opacity(1.0 - gone);
-        }
-        if let Some(look) = look {
-            // (A dialog dims the window itself: no scrim of the transform's above it.)
-            draw_container(snapshot, flight, &look, rect, &bounds, clip, pictures, layer, software, gone.is_none(), window.is_none());
-        } else {
-            if let Some(clip) = clip {
-                snapshot.push_clip(&to_graphene(clip));
+        let mut outline = None;
+        let clip = flight.clip(self.layer_rect);
+        if gone != Some(1.0) {
+            let rect = gone.map_or(rect, |gone| {
+                let more = self.rise * gone;
+                Rect::new(rect.x - rect.w * more / 2.0, rect.y - rect.h * more / 2.0, rect.w * (1.0 + more), rect.h * (1.0 + more))
+            });
+            let look = flight.container.filter(|_| flight.stage == Stage::Flying && !flight.crossfade && flight.target.is_some());
+            if let Some(gone) = gone {
+                snapshot.push_opacity(1.0 - gone);
             }
-            draw_plain(snapshot, flight, rect, pictures, layer, grid);
+            if let Some(look) = look {
+                // (A dialog dims the window itself: no scrim of the transform's above it.)
+                outline = draw_container(snapshot, flight, &look, rect, self.bounds, clip, self.pictures, self.layer, self.software, gone.is_none(), !self.window);
+            } else {
+                if let Some(clip) = clip {
+                    snapshot.push_clip(&to_graphene(clip));
+                }
+                draw_plain(snapshot, flight, rect, self.pictures, self.layer, self.software.grid);
+                if clip.is_some() {
+                    snapshot.pop();
+                }
+            }
+            if gone.is_some() {
+                snapshot.pop();
+            }
+        }
+        let parts = in_drawing_order(self.flights, (0..self.parents.len()).filter(|&m| self.parents[m] == Some(n)).collect());
+        if parts.is_empty() {
+            return;
+        }
+        // (Cut off where the box is drawn as a box; else only drawn above it.)
+        let cut = outline.map(|outline| (outline, clip));
+        if let Some((outline, clip)) = &cut {
+            if let Some(clip) = clip {
+                snapshot.push_clip(&to_graphene(*clip));
+            }
+            snapshot.push_rounded_clip(outline);
+        }
+        for m in parts {
+            self.one(m);
+        }
+        if let Some((_, clip)) = &cut {
+            snapshot.pop();
             if clip.is_some() {
                 snapshot.pop();
             }
         }
-        if gone.is_some() {
-            snapshot.pop();
-        }
     }
-    snapshot.pop();
 }
 
 /// One flight that isn't a container transform: held at its source, crossfading in
@@ -3276,11 +3434,11 @@ fn draw_container(
     software: Software,
     opaque: bool,
     scrim: bool,
-) {
+) -> Option<gsk::RoundedRect> {
     let grid = software.grid;
     let opens = flight.content_from_target;
     let openness = flight.openness(flight.mix_now()).clamp(0.0, 1.0);
-    let Flight { source, target: Some(target), frozen, looked, .. } = flight else { return };
+    let Flight { source, target: Some(target), frozen, looked, .. } = flight else { return None };
     let [frozen_source, frozen_target] = frozen;
     let [looked_source, looked_target] = looked;
     let (closed, open) = if opens {
@@ -3301,7 +3459,7 @@ fn draw_container(
         append_scrim(snapshot, &scrim, layer_bounds, inside);
     }
     if rect.w <= 0.0 || rect.h <= 0.0 {
-        return;
+        return None;
     }
     // (The scrim is over everything; the box is cut off where its ends are.)
     if let Some(clip) = clip {
@@ -3386,6 +3544,7 @@ fn draw_container(
     let [closed_drawn, open_drawn] = drawn;
     let target_drawn = if opens { open_drawn } else { closed_drawn };
     flight.last_content = target_drawn.zip(flight.target.as_ref().map(|t| t.spec));
+    Some(outline)
 }
 
 /// Once per frame while anything shared is going on: time moves, what has landed is
