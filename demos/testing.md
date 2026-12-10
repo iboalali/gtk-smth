@@ -103,15 +103,24 @@ a cancel with Escape, a drop on the header bar and one outside the window, and a
 over the backlog (the gap opens, follows, closes over the header bar, opens again) and
 dropped there, each checked (`checks: N ok, M failed`, exit status 1 on a failure); with
 `a11y` it prints a column's and the backlog's AT-SPI children while a drag hovers over
-them. It also runs on X11, in a headless shell
-started without `--no-x11` (`headless.sh` is Wayland only). The scripts move
-the pointer of the session they run in, so they run in the test session only and refuse
-to start anywhere else (they look for `SMTH_TEST_SESSION`, which `headless.sh` sets to
-its own display):
+them. It also runs on X11: `headless.sh -x` runs Xwayland in the shell and starts the
+command with its display and `GDK_BACKEND=x11`, so the board is an X11 client and the
+pointer reaches it through Xwayland (an X11 drag, the drop into the backlog's list view
+included). The scripts move the pointer of the session they run in, so they run in the
+test session only and refuse to start anywhere else (they look for `SMTH_TEST_SESSION`,
+which `headless.sh` sets to its own display):
 
 ```bash
 demos/scripts/headless.sh demos/scripts/drive-board.py target/release/board captures/real
+demos/scripts/headless.sh -x demos/scripts/drive-board.py target/release/board captures/x11
 ```
+
+On X11 `drive-board.py` (with `a11y` too), `drive-dialog.py` (both kinds of dialog) and
+`check-springs-a11y.py` pass. The swipe scripts (`drive-gallery.py`, `drive-mail.py`,
+`drive-springs.py`, `drive-long-list.py`) can't run there: they swipe with a finger
+scroll, which Xwayland hands on as a mouse wheel's scrolling (X11 has no scroll source),
+and libadwaita takes a swipe from a touchpad only (every device Xwayland gives GTK is a
+pointer).
 
 [scripts/drive-dialog.py](scripts/drive-dialog.py) closes the gallery's details dialog
 with real input through the headless shell's remote desktop: Escape, a click on its

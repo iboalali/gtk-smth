@@ -51,9 +51,6 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 
 From [moving children](findings.md#findings-from-moving-children):
 
-- [ ] A list view's drop under a real pointer is checked on Wayland only
-      (`drive-board.py`); X11 needs a headless shell with Xwayland, which `headless.sh`
-      doesn't start
 - [ ] A live child scaled with much text costs rendering (the glyphs are drawn again at
       every scale); `move-as-picture` avoids it, but with `content-fade` content that
       keeps changing while it moves is drawn live from its second change on, with that

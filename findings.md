@@ -2223,6 +2223,17 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     list without a section sorter; the stand-in shares the list's factory; AT-SPI
     positions of the rows after a dropped row looked stale (`3/60` next to the new
     `3/61`), not yet compared with a stock list view; the real pointer only on Wayland.
+  - **X11** (2026-12-10): `headless.sh -x` runs Xwayland in the headless shell and starts
+    the command with its display and `GDK_BACKEND=x11`. `drive-board.py` there: 6 of 6
+    in 3 runs, the drop into the backlog's list view included (the gap opens, follows,
+    closes over the header bar, opens again, the drop is taken); with `a11y` the
+    backlog's AT-SPI rows as on Wayland. `drive-dialog.py` (both dialogs) and
+    `check-springs-a11y.py` pass too. The swipe scripts can't run on X11: their finger
+    scroll reaches GTK as the core pointer's wheel scrolling (source mouse, wheel units;
+    on Wayland "Wayland Finger Scrolling", a touchpad), and libadwaita swipes on a
+    touchpad only. No library change. Mutter leaves its X sockets, lock files and
+    authority file behind when it is stopped; `headless.sh` removes the ones its shell
+    made.
 - Tab strip, multiple selection: a dragged selection now mixes pinned and other tabs
   and joins or leaves groups, as in Chrome. Read in Chromium's source (main, December
   2026): `TabStrip`'s drag context `MaybeStartDrag` (`tab_strip.cc`) drags every
@@ -2832,6 +2843,10 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     position, `drop_section`, the list model's sections and the bound headers. The API
     is new, so it doesn't build without the change; with the header rule left out it
     fails ("past b's header's middle: the section").
+- A list view's drop under a real pointer on X11: `headless.sh -x` runs Xwayland in the
+  headless shell, and `drive-board.py` passes there, the drop into the backlog
+  included ([the findings](#findings-from-moving-children)). The swipe scripts can't
+  run on X11 (no touchpad scrolling through Xwayland).
 
 ## Findings from flights into and out of a list view
 

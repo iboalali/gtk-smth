@@ -9,7 +9,8 @@
 # drag (it started, and ended as it should), then `checks: N ok, M failed` (exit status 1
 # if one failed); with `a11y` it holds a drag over a column and prints that column's
 # AT-SPI children (names and positions) before, while the drop's stand-in holds the gap,
-# and after the drop, then the same over the backlog's list view. It runs on Wayland and on X11 (Xwayland, `GDK_BACKEND=x11`).
+# and after the drop, then the same over the backlog's list view. It runs on Wayland and on
+# X11 (Xwayland, `GDK_BACKEND=x11`: `headless.sh -x`).
 #
 # It moves like a hand: keys are held for a moment, and the pointer keeps moving a little
 # before it lets go. On X11 GDK's drag looks for the window under the pointer only when
