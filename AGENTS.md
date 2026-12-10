@@ -92,7 +92,13 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   stock list view and grid view and in an `AnimatedContainer` (back to a row that was
   scrolled, isn't built, was removed or sorted away, or whose widget got another item
   mid-flight, every answer of `resolve`, a `Reveal` scroll done between two frames;
-  `gtk-smth/tests/shared_lists.rs`), out of a
+  `gtk-smth/tests/shared_lists.rs`), between a list and a detail pane in a
+  `GtkPaned` (parts drawn above the container transform they are inside and cut off
+  by its box, whatever order they began in; an opening box above a closing one; the
+  pane the source of its old key and the target of its new one in one transition,
+  nothing held back, the closing pane drawn from what it showed at the click with
+  holes where its parts flew from; a title flown as a container transform of its
+  own at a legible scale; `gtk-smth/tests/shared_split.rs`), out of a
   source an `AnimatedContainer` or a `ListAnimator` is moving (with its speed: a
   reorder, a resize, a hide or show, a child flying in, rows gliding or flying in,
   nested, right to left, scrolled, gone mid-flight, reduced motion and off; `gtk-smth/tests/shared_moving.rs`), in the
@@ -147,9 +153,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   of its benchmark by phase, with the CPU's clock at the change (a light run lets the clock
   drop, and the next heavy frame then costs 2.5 times as much: hold it up with a busy loop
   on one core to compare the library alone).
-- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`, `declarative`'s `SMTH_TOUR`, `tiles-prototype`'s `SMTH_HIDE_TOUR` and `SMTH_FADE_TOUR`) use
+- Scripted tours (`SMTH_BOARD`, `SMTH_TABS`, `SMTH_GALLERY`, `SMTH_MAIL`, `SMTH_SPLIT`, `SMTH_FEATURES`, `SMTH_DEMO`, `SMTH_LIST_TOUR`, `SMTH_COLUMNS_TOUR`, `SMTH_SPRINGS_TOUR`, `SMTH_GALLERY_DIALOG`, `declarative`'s `SMTH_TOUR`, `tiles-prototype`'s `SMTH_HIDE_TOUR` and `SMTH_FADE_TOUR`) use
   `gtk_smth_demos::tour`: a check waits for its condition, never a fixed time. Keep new
-  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR`, `long-list`'s `SMTH_LIST_TOUR` and `tiles-prototype`'s `SMTH_HIDE_TOUR` and `SMTH_FADE_TOUR` exit with 1
+  checks that way. They end with `checks: N ok, M failed`; `board`, `tabs`, `gallery`, `mail`, `split`, `columns`, `springs`' `SMTH_SPRINGS_TOUR`, `declarative`'s `SMTH_TOUR`, `long-list`'s `SMTH_LIST_TOUR` and `tiles-prototype`'s `SMTH_HIDE_TOUR` and `SMTH_FADE_TOUR` exit with 1
   on a failure. The tours have no real pointer; `demos/scripts/drive-board.py` drives the
   board with the headless shell's remote desktop pointer (a real `gdk::Drag`, see
   `demos/testing.md`), and `demos/scripts/drive-gallery.py` swipes the gallery's

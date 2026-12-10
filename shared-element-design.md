@@ -456,8 +456,12 @@ existing tests guard it.
   ways (adding a child to libadwaita's private dialog host, a full-window popover surface)
   were rejected as fragile or as costing a second surface.
 - **Other windows**: no flight; a fade at both ends.
-- **Z-order**: flights above all content, in start order; a dialog flight above the
-  dialog. Bars that should stay above flights (a header bar) are a later option
+- **Z-order**: flights above all content, in start order (the order the keys were
+  named in `begin_transition_for`); a dialog flight above the dialog. A flight whose
+  ends lie in a container transform's ends is that transform's part: drawn right after
+  it, cut off by its box (Compose's `ParentClip`). Among container transforms, one that
+  opens is drawn above one that closes. (Added after 0.5.4; see findings, "a list and
+  a detail pane".) Bars that should stay above flights (a header bar) are a later option
   (Compose's `renderInSharedTransitionScopeOverlay`).
 
 ## Accessibility and reduced motion

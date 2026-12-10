@@ -3940,3 +3940,103 @@ in the middle of opening and closing the layer's drawing is the same bytes with 
 images as with GSK drawing every shadow, and the cards' two shadows are rendered into
 images in one frame, never again (it fails with the shadows of a card in one image:
 10,884 bytes differ).
+
+## Findings from a list and a detail pane
+
+2026-12-10, after 0.5.4. An app on 0.5.3 with a list and a detail pane reported three
+problems. Its setup: rows of an `AnimatedContainer`, each a `SharedElement` in `Bounds`
+mode keyed `row:<id>` (no scrim, `FadeMode::Through`); a detail pane on the right of a
+`GtkPaned`, one unkeyed `Bounds` element that takes the key `row:<id>` of the item it
+shows; `Element`-mode parts in both (`key:<id>`, `title:<id>`, `status:<id>`,
+`type:<id>`). A click begins a transition for the keys of the old and the new item
+(300 ms, cubic Bézier 0.65, 0, 0.35, 1), rekeys the pane and builds it again. The same
+setup is now the `split` demo and `gtk-smth/tests/shared_split.rs`.
+
+**The parts under their box.** `draw_flights` drew the flights in the order of the
+`flights` vector, which within one transition was the order of the registry's
+`HashMap` of keys: different from run to run. When a row's box came after its parts,
+it covered them (opaque contents), and their places in both ends were holes (the parts
+are hidden in place while they fly): the title and the picture were gone for the whole
+flight. `parts_are_drawn_above_their_container` failed in about half the runs before
+the fix; with the parts' transition begun before the box's (two transitions resolved in
+that order, `parts_begun_first_are_still_above`) in every run.
+
+The rule now (`parts_of`, `in_drawing_order`): a flight is a part of the innermost
+flight in `Bounds` mode whose source box holds its source box and whose target box
+holds its target box (by the boxes, to half a pixel, so ends that are gone count, as a
+pane built again; two boxes that hold each other: the earlier is the container; no
+loops). A part is drawn right after its container, above the box and its contents, and
+cut off by the box's rounded outline and the box's own cut (scrolled windows). That is
+Compose's: a `sharedElement` inside a `sharedBounds` is drawn above it in the overlay
+and clipped by it (`clipInOverlayDuringTransition`, `ParentClip` by default). Material's
+container transform draws its parts as part of the container too. Flights that aren't
+parts of one another keep their order, which is now the order the keys were named in
+`begin_transition_for` (then the captured ones, then the ones taken over), not the
+hash map's; among container transforms one that opens (towards its larger end) is drawn
+above one that closes: when the pane closes into the old row while the new row opens
+into the pane, the screen that comes is above the one that goes (the item that
+opens is the one looked at; the one that closes goes back under the list's level).
+Before that last rule,
+the closing pane covered the opening row's parts in about half the runs of the switch.
+Checked on the pixels (the green part inside the box is green in every frame of the way,
+opening and switching; with the box on a faster curve than its part, nothing of the part
+shows outside the box mid-way and all of it inside) and in the render nodes (the part's
+drawing after the box's contents).
+
+**One element, two keys.** The report: switching items, nothing moved for about
+300 ms (the `postpone-timeout`), the old pane's last picture stayed frozen, then both
+boxes ran; the guess was that the pane was hidden in place as the source of the old key,
+so the new key's targets in it counted as not shown. The code doesn't do that:
+`Flight::hold` and `release` only touch an element that still has the flight's key, so
+the pane, rekeyed before the first frame, is never hidden for the old key, and the
+targets' readiness (`is_placed` and the key) doesn't look at an element above them. The
+same setup here, with the pane's header built again or kept and rekeyed, with and
+without a picture of the pane, opening, switching and switching back mid-way: every
+flight is on its way from the first frame and the transition takes its 0.3 s (the
+`split` tour: 18–19 frames, none held; the test bounds it at 0.56 s). The hold didn't
+reproduce; the TODO asks the app to try again with this version.
+
+What was wrong instead: the pane as the source of the old key was `live` (it was placed
+when the transition resolved), so the flight's first frames recorded it again, and that
+is the new item's content. With a picture of the pane taken at rest before the click
+(`picture` `auto` once one was taken) the picture was drawn and it looked right; without
+one (`never`, or `auto` before the first picture) the box closing into the old row
+showed the new item. `switch_items` with `SharedPicture::Never` failed in every run
+(0 pixels of the old item's colour in the closing box, all of the new one's). Fixed in
+`resolve`: a captured source is live only while its element still has the key.
+
+Seen on the demo's frames after that: the closing pane, drawn from what it showed at the
+click, had its parts in it (the number, the title, the status), and the same parts
+flew from there on their own, so they showed twice. A source that is still shown is
+recorded with holes where its parts are (they are hidden in place while they fly); one
+captured at the click wasn't. `begin` now records an element that has other captured
+elements in it a second time with those hidden (`SharedElement::record_without`: their
+`hidden` set, recorded, set back, so they draw again in the next frame), and `resolve`
+gives the flight that look when every one of those keys flies in the transition (by
+key: the pane's old parts are gone by then). Checked by counting the parts' pixels on
+the whole screen in every frame of the switch: no more than the two flights and the
+other rows' parts at rest (it failed without the change: 1735 red pixels of the
+statuses where 1332 can be). Its cost: one more recording of that element's subtree at
+the click, not in a frame of the flight.
+
+**Text that wraps differently at its two ends.** One content (the larger end's) scaled
+into the box: the pane's two wrapped lines at the row's width start at 0.43 of their
+size in the test (dashes in the app, whose pane is wider); `FillHeight` or `Contain`
+don't fix two lines into one line's height; `Clip` keeps the size and cuts the text.
+What the API has already fits: the title in `Bounds` mode with no scrim and no shadow,
+both looks scaled by height (`FitMode::Height`), fading through over the whole way
+(`ProgressRange::FULL`): each look is drawn at 0.75 of its size or more while it shows
+(`text_flies_legibly` reads the scale of every text node of the flight). That is
+Material's fade through and what Compose does for text with `sharedBounds` and a fade.
+No new option: the recipe is in the guide ("Text that wraps differently at its two
+ends") and in the demo (`SMTH_SPLIT_TITLE=bounds`, the default; `scale` and `clip` to
+compare). Around 35 % of the way neither look shows for a moment, as in any fade
+through.
+
+**Tests.** `gtk-smth/tests/shared_split.rs`: `parts_are_drawn_above_their_container`,
+`parts_begun_first_are_still_above` (also the cut by the box),
+`one_element_leaves_one_key_and_takes_another` (three ways: no picture, a picture, the
+header kept and rekeyed; nothing waits, both boxes move at once, the closing pane shows
+the old item, every part drawn once, back in place after), `text_flies_legibly`. Each
+of the first three failed on 0.5.4's `shared.rs` (three runs each) and passes with the
+changes; the parts drawn twice failed with only the holed look switched off.

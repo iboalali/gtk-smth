@@ -32,6 +32,7 @@ More here:
 | `expensive` | Long documents in a grid, moved Exact, reflowed, clipped, scaled or as pictures, with the CPU time per frame shown. |
 | `gallery` | Shared elements: a photo grid and a detail page in an `AdwNavigationView`, with swipe back, slow photos and a details dialog. `SMTH_GALLERY_STACK=1` uses a `GtkStack` and lets the photo be dragged down to close. |
 | `mail` | Container transforms: a mail row or the Compose button opens into a page. `SMTH_MAIL_EXPLICIT=1` runs it without a navigation view. |
+| `split` | A list and a detail pane side by side: a row opens into the pane with its parts flying to the pane's header, and another row while one is open closes the pane into its row as the new one opens. |
 | `long-list` | 5000 rows in a stock `GtkListView` or `GtkGridView`, animated by `ListAnimator`; rows open into pages and fly back to where their row is now. |
 | `columns` | Shared elements in a sortable `GtkColumnView` of 3000 files. |
 | `springs` | Springs on a cairo canvas (boxes that open into pages through `register_bounds`, a springy zoom) and a page plotting every easing curve. |

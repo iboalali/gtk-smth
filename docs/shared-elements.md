@@ -17,7 +17,7 @@ a GObject property, so a `.ui` file or Blueprint can say all of it).
 - How-tos: [a navigation view](#following-an-adwnavigationview) ·
   [your own transition](#your-own-transition-a-stack-a-revealer-a-panel) ·
   [container transform](#container-transform-a-row-that-opens-into-a-page) ·
-  [lists](#in-lists) · [canvases](#on-a-canvas) · [dialogs](#into-and-out-of-dialogs) ·
+  [a list and a detail pane](#a-list-and-a-detail-pane) · [lists](#in-lists) · [canvases](#on-a-canvas) · [dialogs](#into-and-out-of-dialogs) ·
   [relm4](#relm4) · [`.ui` files](#ui-files-and-blueprint)
 - [Motion levels](#motion-levels) · [Text and pictures](#text-and-pictures) ·
   [Software rendering](#software-rendering)
@@ -224,6 +224,58 @@ navigation view, a transform that is the whole page takes the place of the view'
 `ContainerTransform::material_curve()` is Material's motion (300 ms on the emphasized
 curve); the screen that opens has to be drawn above the one it opens from (an overlay,
 not a stack page that replaces it) for the list to be seen under the scrim.
+
+## A list and a detail pane
+
+Rows beside a pane that shows the item clicked (a `GtkPaned`, a split view that isn't
+collapsed): each row is a container transform keyed by its item, the pane is one
+element that takes the key of the item it shows, and the parts of an item (its title, a
+picture, a status) are elements of their own inside both, flying from the row to the
+pane's header while the row grows into the pane. With an item open, a click on another
+row does both at once: the pane closes into the old item's row as the new row opens
+into it (the `split` demo).
+
+```rust
+use gtk_smth::{ContainerTransform, FadeMode, SharedElement, SharedMode};
+use gtk_smth::timed::{Easing, TimedParams};
+
+let look = ContainerTransform::default().with_fade(FadeMode::Through).with_scrim(None);
+// Each row: row:<id>, with key:<id>, title:<id>, status:<id> elements inside.
+let row = SharedElement::new(format!("row:{id}"));
+row.set_mode(SharedMode::Bounds);
+row.set_container(look);
+// The pane: unkeyed until it shows an item.
+let pane = SharedElement::unkeyed();
+pane.set_mode(SharedMode::Bounds);
+pane.set_container(look);
+
+// A click on the row of `new`:
+let mut keys = keys_of(new);                    // row:new, key:new, title:new, …
+if let Some(old) = shown { keys.extend(keys_of(old)); }
+let t = layer.begin_transition_for(keys);
+t.set_curve(TimedParams::new(0.3, Easing::CubicBezier(0.65, 0.0, 0.35, 1.0)));
+pane.set_shared_key(Some(format!("row:{new}")));  // the pane takes the new key…
+build_pane_for(new);                              // …and is built again for the item
+```
+
+- **One element, two keys.** An element whose key changes between
+  `begin_transition_for` and the next frame is the source of its old key, drawn from
+  what it showed at the click, and the target of its new key, drawn live. Nothing
+  waits for it.
+- **Parts above their box.** A flight whose two ends lie in the two ends of a container
+  transform (its source in the box's source, its target in the box's target) is a part
+  of it: it is drawn right after the box, above it, and cut off by the box's rounded
+  outline (as Compose cuts a shared element off by the `sharedBounds` it is in). This
+  holds in whatever order the transitions or keys began. The parts' places in both
+  ends are holes, also in the picture of an end that is gone (the pane built again
+  for another item): it is captured once more at the click without its parts.
+- **Order otherwise.** Flights that aren't parts of one another are drawn in the order
+  their keys were named in `begin_transition_for` (or began), but a container transform
+  that opens (towards its larger end) is drawn above one that closes: the screen that
+  comes is above the one that goes.
+
+For the titles, which are one ellipsized line in a row and wrap in the pane, see
+[text that wraps differently](#text-that-wraps-differently-at-its-two-ends).
 
 ## In lists
 
@@ -479,6 +531,43 @@ property (`SharedPicture`) chooses:
 
 The first picture a renderer ever makes is slow (50–230 ms with GTK's GPU renderers), so
 it is taken while nothing moves.
+
+### Text that wraps differently at its two ends
+
+An element in `Element` mode flies *one* content, the larger end's, laid out once and
+scaled. A title that is one ellipsized line in a row and two wrapped lines in a page is
+then the page's two lines scaled into the row's box: with the default
+(`SharedResize::Scale`, `ScaleFit::FillWidth`) at the row's width they start at a
+fraction of their size (0.43 in `shared_split.rs`, dashes when the page is much wider);
+`ScaleFit::FillHeight` or `Contain` don't help much (the two lines are twice the row's
+height), and `SharedResize::Clip` keeps the size but cuts the text off.
+
+Two looks of one text are what a container transform is for. Put the title element in
+`Bounds` mode with a look that draws no box of its own: both looks are drawn, each scaled
+by height into the moving box, the old one fading out over the first 35 % of the way
+and the new one in over the rest (Material's fade through; Compose's `sharedBounds`
+with a fade does the same):
+
+```rust
+use gtk_smth::{ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, SharedMode};
+
+title.set_mode(SharedMode::Bounds);
+let ranges = ProgressRanges { fade: ProgressRange::FULL, ..ProgressRanges::default() };
+title.set_container(
+    ContainerTransform::default()
+        .with_fade(FadeMode::Through)
+        .with_fit(FitMode::Height)
+        .with_scrim(None)
+        .with_elevation(false)
+        .with_ranges(ranges),
+);
+```
+
+Each look is drawn at 0.75 of its size or more there while it shows (the row's single
+line grows a little on its way out, the page's two lines start at three quarters).
+For the same text laid out the same way at both ends (a title that only grows), keep
+`Element` mode: one content scaled is smoother than a fade. Set it on both ends (the
+look is the larger end's) or at least on the larger one.
 
 ## Software rendering
 

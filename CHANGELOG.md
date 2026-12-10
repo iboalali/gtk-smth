@@ -4,6 +4,39 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+Shared elements between a list and a detail pane: the parts of a container transform
+(a title, a picture inside a row that opens) are drawn above its box, and an element
+that leaves one key and takes another in the same transition (a pane that goes on to
+another item) closes with what it showed and opens with what it shows. Nothing breaks
+code written for 0.5.4. A new demo, `split`.
+
+### Changed
+
+- Flights are drawn in the order their keys were named in `begin_transition_for` (it was
+  the registry's, which changed from run to run), but a flight whose two ends lie in a
+  container transform's two ends is drawn right after that transform, above its box and
+  cut off by its rounded outline (as Compose's `ParentClip`), and a container transform
+  that opens is drawn above one that closes. The layer pairs the parts by their boxes,
+  so it works for ends that are gone by then
+
+### Fixed
+
+- The parts of a container transform could be drawn under its box: in about half the
+  runs a row's title and picture were hidden for the whole flight and their places in
+  both ends were holes. Now always above it
+- An element rekeyed between `begin_transition_for` and the next frame (a detail pane
+  that shows another item) flew its old key with what it shows *now* when it had no
+  picture of itself at the click (`picture` `never`, or `auto` before one was taken):
+  the pane closing into the old row showed the new item. Now it is what was captured
+  at the click, and the element is the target of its new key, drawn live, in the same
+  transition
+- A source that is gone (or has another key) by the time the transition starts was
+  drawn from what it showed at the click, its parts included, while those parts flew
+  on their own: they were drawn twice. It is now captured a second time at the click
+  with holes where its captured parts are, used when they all fly
+
 ## 0.5.4 — 2026-12-10
 
 Cheaper frames: scaled children and the page under a container transform draw their
