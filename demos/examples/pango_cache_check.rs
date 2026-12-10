@@ -12,6 +12,8 @@
 //!   *context*, without telling the layout (it has to notice through the context serial)
 //! - `copy`: `pango_layout_copy` of the re-used layout, and sweeping on the copy
 //! - `fontmap`: `pango_font_map_changed` in between (as when fonts are installed)
+//! - `copy+`: the `layout` and `context` changes together, with a copy of the re-used
+//!   layout checked at every step (`GtkLabel` measures new widths on a copy)
 //!
 //! Run against a Pango build:
 //! `LD_LIBRARY_PATH=…/pango/build/pango cargo run --release --example pango_cache_check`
@@ -162,19 +164,21 @@ enum Scenario {
     Context,
     Copy,
     FontMap,
+    CopyChanges,
 }
 
 /// One sweep per text; returns (checked, differing).
 fn run(label: &gtk::Label, scenario: Scenario) -> (usize, usize) {
     let (mut checked, mut failed) = (0, 0);
-    let layout_changes = matches!(scenario, Scenario::Layout | Scenario::Vertical);
+    let layout_changes = matches!(scenario, Scenario::Layout | Scenario::Vertical | Scenario::CopyChanges);
+    let context_changes = matches!(scenario, Scenario::Context | Scenario::CopyChanges);
     for text in 0..TEXTS.len() {
         let context = label.create_pango_context();
         if scenario == Scenario::Vertical {
             context.set_base_gravity(pango::Gravity::East);
             context.set_gravity_hint(pango::GravityHint::Natural);
         }
-        if scenario == Scenario::Context {
+        if context_changes {
             apply_context(&context, 0);
         }
         let mut reused = pango::Layout::new(&context);
@@ -185,7 +189,7 @@ fn run(label: &gtk::Label, scenario: Scenario) -> (usize, usize) {
         let widths: Vec<i32> = (15..420).step_by(7).chain((15..420).rev().step_by(11)).collect();
         for (k, &w) in widths.iter().enumerate() {
             match scenario {
-                Scenario::Context => apply_context(&context, k),
+                Scenario::Context | Scenario::CopyChanges => apply_context(&context, k),
                 Scenario::FontMap if k % 5 == 3 => context.font_map().expect("font map").changed(),
                 Scenario::Copy if k % 7 == 3 => {
                     let _ = reused.line_count();
@@ -206,7 +210,7 @@ fn run(label: &gtk::Label, scenario: Scenario) -> (usize, usize) {
             apply_settings(&fresh, k, w);
 
             let mut layouts = vec![reused.clone()];
-            if scenario == Scenario::Copy {
+            if matches!(scenario, Scenario::Copy | Scenario::CopyChanges) {
                 layouts.push(reused.copy());
             }
             for l in layouts {
@@ -249,6 +253,7 @@ fn main() {
         ("context", Scenario::Context),
         ("copy", Scenario::Copy),
         ("fontmap", Scenario::FontMap),
+        ("copy+", Scenario::CopyChanges),
     ] {
         let (checked, failed) = run(&label, scenario);
         println!("{name:<9} {checked} layouts checked, {failed} differ");

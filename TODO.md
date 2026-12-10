@@ -10,9 +10,12 @@ Open items only. Finished items and what each round of work found are in
 
 Details and numbers: [shaping-cache.md](shaping-cache.md).
 
-- [ ] Remaining cost: line breaking itself (17–22 µs vs a few µs in `FastLabel`)
-- [ ] Check GtkLabel's own work per new width (measure + allocate is still ~11 µs with the
-      patch); see whether GTK needs a matching change
+- [ ] Decide whether the fork's `break-cache` branch (2026-12-10: re-layout 11 µs instead
+      of 17–22 on the 2017 machine, `GtkLabel` at a new width 25 µs instead of 104) goes
+      into `shape-cache` with a new tag; the fork's README numbers are on that
+      branch
+- [ ] Optional: the extents of every run at the end of a re-layout (~30% of what's left,
+      one font lookup per glyph); the text is now small next to rendering in the demo
 
 ## Match stock widgets
 

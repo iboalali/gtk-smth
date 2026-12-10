@@ -54,7 +54,9 @@ fn main() {
     }
     println!("snapshot append_layout:      {:6.1} µs", t.elapsed().as_micros() as f64 / n as f64);
 
-    // 5. A full label at a new width: measure, allocate, snapshot.
+    // 5. A full label at a new width: measure, allocate. Mostly the first of the ten
+    // sweeps: after it GTK's size request cache answers `measure` and nothing asks for
+    // the layout (pango_breakdown times the warm and cold cases).
     let label = gtk::Label::builder().label(TEXT).wrap(true).wrap_mode(pango::WrapMode::WordChar).max_width_chars(10).build();
     let t = Instant::now();
     for i in 0..n {

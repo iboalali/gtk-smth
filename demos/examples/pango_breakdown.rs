@@ -52,6 +52,50 @@ fn main() {
         let _ = single.line_count();
     });
 
+    // GtkLabel at a new width. GTK's size request cache keeps the measured height for a
+    // range of widths, so during an animation `measure` mostly finds it there ("seen");
+    // a width it hasn't seen yet is measured on a copy of the label's layout ("new":
+    // the first sweep of a fresh label, its width-for-height already measured). Either
+    // way the label's own layout is then laid out at the new width, as its snapshot asks.
+    let label_for = |ellipsize: bool| {
+        let label = gtk::Label::builder()
+            .label(TEXT)
+            .wrap(true)
+            .wrap_mode(pango::WrapMode::WordChar)
+            .max_width_chars(10)
+            .build();
+        if ellipsize {
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.set_lines(2);
+        }
+        label
+    };
+    let step = |label: &gtk::Label, i: u32| {
+        let w = 180 + (i % 200) as i32;
+        let (_, nat, _, _) = label.measure(gtk::Orientation::Vertical, w);
+        label.allocate(w, nat, -1, None);
+        let _ = label.layout().pixel_extents();
+    };
+    for (name, ellipsize) in [("wrapped", false), ("ellipsized", true)] {
+        let label = label_for(ellipsize);
+        for i in 0..400 {
+            step(&label, i);
+        }
+        time(&format!("GtkLabel {name}: width seen before"), n, |i| step(&label, i));
+        let mut spent = std::time::Duration::ZERO;
+        for _ in 0..n / 200 {
+            let label = label_for(ellipsize);
+            let _ = label.measure(gtk::Orientation::Horizontal, -1);
+            label.allocate(400, 100, -1, None);
+            let t = Instant::now();
+            for i in 0..200 {
+                step(&label, i);
+            }
+            spent += t.elapsed();
+        }
+        println!("{:<44} {:6.1} µs", format!("GtkLabel {name}: new width"), spent.as_secs_f64() * 1e6 / (n / 200 * 200) as f64);
+    }
+
     // The stages, by hand.
     let items = pango::itemize(&context, TEXT, 0, TEXT.len() as i32, &attrs, None);
     println!("({} items)", items.len());

@@ -60,8 +60,8 @@ moves.
 | Example | What it does |
 |---|---|
 | [`pango_cost`](examples/pango_cost.rs) | Microseconds for the steps of re-wrapping one card's text at a new width. |
-| [`pango_breakdown`](examples/pango_breakdown.rs) | Splits a re-layout into itemizing, shaping and line breaking. |
-| [`pango_cache_check`](examples/pango_cache_check.rs) | Correctness check for the fork: one layout re-used across 95 widths, compared glyph by glyph with a fresh layout, over 12 scripts and five scenarios. Exits non-zero on any difference. |
+| [`pango_breakdown`](examples/pango_breakdown.rs) | Splits a re-layout into itemizing, shaping and line breaking, and times a `GtkLabel` at a width it has measured before and at a new one. |
+| [`pango_cache_check`](examples/pango_cache_check.rs) | Correctness check for the fork: one layout re-used across 95 widths, compared glyph by glyph with a fresh layout, over 12 scripts and six scenarios (copies of the layout among them). Exits non-zero on any difference. |
 
 They print the Pango version they loaded: the fork reports 1.59.0.
 

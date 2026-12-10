@@ -22,6 +22,12 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [x] Re-measure the low-end setup: the machine was busy, so the bench now counts CPU time
       per frame; the patch saves ~3 ms (20.5 → 17.8 ms), and text is no longer the limit
       there (`FastLabel` doesn't do better)
+- [x] Profile the remaining line breaking cost and keep more of it across widths (fork
+      branch `break-cache`): 16.8 → 11.2 µs wrapped, 21.8 → 11.1 ellipsized on the 2017
+      machine
+- [x] Check `GtkLabel`'s work per new width: it measures a new width on a
+      `pango_layout_copy`, which started without the cache; the copy now keeps it
+      (104 → 25 µs), no GTK change needed
 
 ## Done: match stock widgets
 
@@ -3363,3 +3369,39 @@ take the time it is rendered in), as with Cairo. `list_sizes.rs`'s `scale`: a ro
 in is live in its first frames at most, then from a texture, a new one in the frame its
 label changes. A unit test checks the cost guess (the line, the margin after a slow
 render and how it comes down).
+
+## Findings from the remaining text reflow cost
+
+Details, profile and tables in
+[shaping-cache.md](shaping-cache.md#line-breaking-and-gtklabel-2026-12-10).
+
+- **Where the fork's re-layout still spends its time** (2017 machine, self-sampling
+  profiler, no HarfBuzz shaping left): logical widths of each item (20% wrapped), run
+  extents for `pango_layout_get_size` (22%), counting byte offsets from the item start at
+  every break candidate (9%), glyph boundaries (7%), and for ellipsized text itemizing and
+  shaping "…" at every width (21%). All of it but the extents depends only on the shaped
+  item or the attributes, so it can be kept.
+- **Fork branch `break-cache`** keeps the logical widths and glyph boundaries per cached
+  item and the shaped ellipsis per attribute range, walks byte offsets incrementally, and
+  lets `pango_layout_copy` keep the cache. Pango's tests as before; `pango_cache_check`
+  9120 of 9120 with a new `copy+` scenario (copies under layout and context changes);
+  negative controls fail it (21, 182, 4 differ).
+- **`GtkLabel` per new width**: GTK's size request cache answers `measure` for widths it
+  has seen (up to 64 results, each for a range of widths; cleared only by the label's own
+  `queue_resize`). A width it hasn't seen is measured on a `pango_layout_copy` of the
+  label's layout, which used to start empty and itemize and shape the text again; that
+  made a new width cost 104 µs with `shape-cache-1` (149 on upstream `main`), now 25.
+  The allocation only sets the width; the snapshot's extents query does the re-break.
+  No GTK change is needed.
+- **The old `GtkLabel` benchmark line was misleading**: `pango_cost`'s "measure +
+  allocate" (14.6 / 11 / 3.4 µs in earlier tables) is mostly the first of ten sweeps, as
+  after it the size request cache answers and nothing asks for the layout.
+  `pango_breakdown` now times a width seen before and a new width separately.
+- **A wrapped label's minimum width costs ~1 ms** after each `queue_resize`: without
+  `width-chars` GtkLabel lays the text out at width 0 (one or two characters a line) on
+  every build. Outside animations; noted, not changed.
+- **Demo** (`tiles-prototype`, five interleaved rounds against `shape-cache-1`): the
+  layout phase drops 0.13 ms (GPU), 0.25 (half a core) and 0.60 (a quarter core) per
+  frame, whole frames 0.24 / 0.7 / 0.9 ms, the latter two inside the spread between
+  rounds. The text is now a small part of the frame.
+
