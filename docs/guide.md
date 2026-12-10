@@ -14,7 +14,7 @@ cargo doc -p gtk-smth --features relm4 --open
 ```
 
 Examples use plain Rust first and relm4 second. [`.ui` files](#ui-files) get a short
-section of their own. Every Rust example here compiles against v0.5.1.
+section of their own. Every Rust example here compiles against v0.5.2.
 
 - [What gtk-smth is](#what-gtk-smth-is)
 - [Setup](#setup)
@@ -58,7 +58,7 @@ for GTK 4.14:
 
 ```toml
 [dependencies]
-gtk-smth = { git = "https://github.com/iboalali/gtk-smth", tag = "v0.5.1" }
+gtk-smth = { git = "https://github.com/iboalali/gtk-smth", tag = "v0.5.2" }
 gtk = { package = "gtk4", version = "0.11", features = ["gnome_50"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }
 ```
@@ -67,7 +67,7 @@ With relm4, turn on the library's `relm4` feature as well:
 
 ```toml
 [dependencies]
-gtk-smth = { git = "https://github.com/iboalali/gtk-smth", tag = "v0.5.1", features = ["relm4"] }
+gtk-smth = { git = "https://github.com/iboalali/gtk-smth", tag = "v0.5.2", features = ["relm4"] }
 gtk = { package = "gtk4", version = "0.11", features = ["gnome_50"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_9"] }
 relm4 = { version = "0.11", features = ["gnome_50", "libadwaita", "macros"] }

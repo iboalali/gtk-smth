@@ -4,7 +4,13 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.2 — 2026-12-10
+
+A list's drop gap can follow the pointer over a list the app sorts and pass or open
+sections; children scaled while they move are drawn from textures, without the glyph cost
+of every new scale; shared elements leave moving sources with their speed, and a list
+scrolled by `Resolve::Reveal` is laid out before the pop. Nothing breaks code written for
+0.5.1.
 
 ### Added
 
@@ -37,13 +43,6 @@ bumps the patch version.
 
 ### Fixed
 
-- With the Cairo renderer, a child scaled while it moves (`SizeMode::Scale`) made frames
-  late when its texture was rendered (`tiles-prototype` in `scale`: 99th percentile
-  frame 103–165 ms and up to 345, against 37–45 drawn live). Its texture is now never
-  rendered inside a frame: the child is drawn live, and the texture rendered after the
-  frame, in bands, only as far as the time before the next frame allows; the next zoom
-  is rendered ahead. Frames that leave no time draw it live, as without the cache.
-  With a GPU renderer nothing changed
 - Shared element transitions: `Resolve::Reveal` (and `ScrollTo`) made a frame of the pop
   late: the list view bound and laid out the rows of its new place (about two hundred)
   in the pop's second frame, 22–26 ms on a slow machine, 45–62 in a grid. Following a
