@@ -16,6 +16,16 @@
 //! changes in every frame (a bar moving in a document of text: 9 ms a frame against 15
 //! live, in `expensive` with `SMTH_TICK=1`).
 //!
+//! With a GPU renderer a render costs a few ms whatever its size (GTK waits for the GPU
+//! to finish it), so many children that need a texture at once (cards starting to move
+//! together, or crossing a zoom step together) made one frame long. So the textures are
+//! rendered after the frame, as many as fit before the next one, all in one render: one
+//! texture, each child drawn from its part of it; for the scale each will be at in the
+//! next frame, and the next zoom a few frames before the scale gets there. A child with
+//! no texture for its zoom yet is drawn from the one at the zoom next to it, or live.
+//! Inside a frame a texture is rendered only for new content, and for a child that waited
+//! a few frames (with the others that want one, as the frame's budget allows).
+//!
 //! With the Cairo renderer a texture costs about as much as drawing the child live, or
 //! more (a card's shadows are blurred whole for any part of it), and rendered inside a
 //! frame it made that frame late. So it is never rendered inside a frame: the child is
@@ -132,8 +142,8 @@ struct Kept {
 
 #[derive(Default)]
 struct State {
-    /// The textures of the drawing shown: the one drawn, and with Cairo one at the next
-    /// zoom rendered ahead.
+    /// The textures of the drawing shown: the one drawn, and one at the next zoom
+    /// rendered ahead.
     kept: Vec<Kept>,
     /// The drawing seen in the last frame.
     last: Option<gsk::RenderNode>,
@@ -148,6 +158,24 @@ struct State {
     /// whole texture (µs, Cairo): the nodes that are drawn whole for any part of them,
     /// such as a card's shadows.
     whole_us: Option<f64>,
+    /// What it was drawn from in its last frame, while scaled and seen (GPU).
+    seen: Option<Seen>,
+    /// In the list of children a GPU batch looks at.
+    listed: bool,
+    /// Frames drawn without a texture of its own zoom (GPU).
+    waiting: u32,
+    /// Its drawing in its last frame was the one of the frame before.
+    held: bool,
+}
+
+/// A child's drawing in its last frame, for a GPU batch made in another child's turn.
+struct Seen {
+    widget: glib::WeakRef<gtk::Widget>,
+    key: gsk::RenderNode,
+    node: gsk::RenderNode,
+    covers: graphene::Rect,
+    /// The frame clock's frame it was drawn in.
+    frame: i64,
 }
 
 /// One child's texture while it is drawn scaled (see the module).
@@ -165,8 +193,12 @@ pub(crate) enum Use {
     Kept,
     /// A texture rendered now.
     Rendered,
-    /// Drawn from a texture rendered between frames, for the first time.
+    /// Drawn for the first time from a texture rendered ahead (between frames with Cairo,
+    /// in an earlier frame with a GPU renderer).
     Ahead,
+    /// Drawn from a texture at the zoom next to the one wanted (GPU): no time left in this
+    /// frame to render that one.
+    Near,
     /// Drawn live.
     Live,
 }
@@ -185,11 +217,13 @@ impl ScaledCache {
     /// kept, or a new one. `seen` is what can be seen of the child on its way (its
     /// coordinates); the texture covers that. `None`: draw it live.
     ///
-    /// With a GPU renderer a texture is rendered in the frame that needs it. With the
-    /// Cairo renderer a texture costs about as much as drawing the child live, so it is
-    /// never rendered inside a frame: the child is drawn live, and its texture rendered
-    /// after the frame, if it fits in the time left before the next one (see
-    /// [`run_ahead`]); the next zoom is rendered there too before the scale gets to it.
+    /// With a GPU renderer textures are rendered after the frame in batches (see
+    /// [`gpu_between_frames`]), and inside it for new content or after waiting (see
+    /// [`gpu_batch`]). With the Cairo renderer a texture costs about as much as drawing
+    /// the child live, so it is never rendered inside a frame: the child is drawn live,
+    /// and its texture rendered after the frame, if it fits in the time left before the
+    /// next one (see [`run_ahead`]); the next zoom is rendered there too before the scale
+    /// gets to it.
     pub(crate) fn image(
         &mut self,
         widget: &gtk::Widget,
@@ -204,9 +238,11 @@ impl ScaledCache {
         let mut st = self.state.borrow_mut();
         let held = st.last.as_ref().is_some_and(|l| l.as_ptr() == key.as_ptr());
         st.last = Some(key.clone());
+        st.held = held;
         let s = scale.0.max(scale.1);
         let step = st.last_scale.replace(s).map_or(0.0, |l| s - l);
         st.last_step = step;
+        st.seen = None;
         if unscaled(scale) {
             st.kept.clear();
             return (None, Use::Live);
@@ -215,6 +251,7 @@ impl ScaledCache {
         if st.kept.iter().any(|k| k.key.as_ptr() != key.as_ptr() && !k.used) {
             st.wasted += 1;
         }
+        let changed = st.kept.iter().any(|k| k.key.as_ptr() != key.as_ptr());
         st.kept.retain(|k| k.key.as_ptr() == key.as_ptr());
         let bounds = node.bounds();
         let need = match seen {
@@ -231,11 +268,21 @@ impl ScaledCache {
         let margin = need.width().max(need.height()) * 0.25;
         let wanted = graphene::Rect::new(need.x() - margin, need.y() - margin, need.width() + 2.0 * margin, need.height() + 2.0 * margin);
         let covers = bounds.intersection(&wanted).unwrap_or(need);
+        if !cairo {
+            // For the renders between frames and the batches (see [`gpu_batch`]).
+            let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
+            st.seen = Some(Seen { widget: widget.downgrade(), key: key.clone(), node: node.clone(), covers, frame });
+            if !std::mem::replace(&mut st.listed, true) {
+                GPU.with(|g| g.states.borrow_mut().push(Rc::downgrade(&self.state)));
+            }
+            gpu_schedule();
+        }
         let usable = |k: &Kept| fits(k.zoom, s) && k.covers.contains_rect(&need);
         // The texture drawn last if it still does, else another one that does.
         let found = st.kept.iter().position(|k| k.used && usable(k)).or_else(|| st.kept.iter().position(usable));
         if let Some(i) = found {
             st.wasted = 0;
+            st.waiting = 0;
             let first = !st.kept[i].used;
             st.kept[i].used = true;
             let zoom = st.kept[i].zoom;
@@ -274,16 +321,378 @@ impl ScaledCache {
             }
             return (None, Use::Live);
         }
-        st.kept.clear();
+        // GPU: rendered between frames (see [`gpu_between_frames`]), as a render inside a
+        // frame makes it longer by the time GTK waits for the GPU. Inside the frame only
+        // for new content (shown from a texture in the frame it comes; live, as shown,
+        // in a frame after one where children waited) and for a child that waited
+        // [`WAIT_FRAMES`] for one, with what the frame's budget leaves.
         let Some(zoom) = zoom_for(s) else { return (None, Use::Live) };
-        match render(widget, &renderer, node, zoom, covers) {
-            Some(image) => {
+        if (changed && gpu_calm(widget)) || st.waiting >= WAIT_FRAMES {
+            let item = Item { key: key.clone(), node: node.clone(), zoom, covers };
+            drop(st);
+            if let Some(image) = gpu_batch(&self.state, widget, &renderer, item) {
+                let mut st = self.state.borrow_mut();
+                st.waiting = 0;
+                st.kept.retain(|k| k.zoom != zoom);
                 st.kept.push(Kept { key: key.clone(), image: image.clone(), zoom, covers, used: true });
-                (Some(image), Use::Rendered)
+                return (Some(image), Use::Rendered);
             }
-            None => (None, Use::Live),
+            st = self.state.borrow_mut();
+        }
+        // Until then a texture of this drawing at the zoom next to it, if there is one (a
+        // step too large or too small for a frame or two, while it moves), else live.
+        st.waiting += 1;
+        let near = |k: &Kept| k.covers.contains_rect(&need) && s <= k.zoom * STEP * 1.02 && s >= k.zoom / (STEP * STEP) * 0.98;
+        if let Some(k) = st.kept.iter_mut().filter(|k| near(k)).min_by(|a, b| (a.zoom - s).abs().total_cmp(&(b.zoom - s).abs())) {
+            k.used = true;
+            gpu_count_put_off(widget);
+            return (Some(k.image.clone()), Use::Near);
+        }
+        gpu_count_put_off(widget);
+        (None, Use::Live)
+    }
+}
+
+/// With a GPU renderer, what a frame may spend on rendering textures inside it, in µs
+/// (one render always fits): the children that would take more go on waiting.
+const GPU_BUDGET_US: f64 = 4000.0;
+/// Frames a child is drawn without a texture at its zoom (from the zoom next to it, or
+/// live) before one is rendered inside a frame (GPU).
+const WAIT_FRAMES: u32 = 8;
+/// The fixed cost of a GPU render guessed before one was timed, and the least cost per
+/// pixel planned with, µs.
+const GPU_FIRST_FIXED_US: f64 = 3000.0;
+const GPU_MIN_PER_PIXEL_US: f64 = 0.001;
+/// The most the guess of a GPU render's cost is raised above its line, µs.
+const MAX_MARGIN_US: f64 = 5000.0;
+
+/// A GPU render's cost in µs against its pixels: a straight line fitted to the renders
+/// timed (the older ones counting less), and a margin above it, a high mark of how far
+/// renders went over the line that comes down slowly (a render that costs more than
+/// guessed makes the frame late, one that costs less only waits).
+#[derive(Clone, Copy, Default)]
+struct Fit {
+    /// Decayed sums: weight, pixels, µs, pixels², pixels × µs.
+    n: f64,
+    x: f64,
+    y: f64,
+    xx: f64,
+    xy: f64,
+    margin: f64,
+}
+
+impl Fit {
+    /// The fixed cost and the cost per pixel.
+    fn line(&self) -> (f64, f64) {
+        if self.n == 0.0 {
+            return (GPU_FIRST_FIXED_US, GPU_MIN_PER_PIXEL_US);
+        }
+        let (mx, my) = (self.x / self.n, self.y / self.n);
+        let var = self.xx / self.n - mx * mx;
+        let slope = if var > 1.0 { ((self.xy / self.n - mx * my) / var).max(GPU_MIN_PER_PIXEL_US) } else { GPU_MIN_PER_PIXEL_US };
+        ((my - slope * mx).max(0.0), slope)
+    }
+
+    fn guess(&self, px: f64) -> f64 {
+        let (fixed, per_pixel) = self.line();
+        fixed + per_pixel * px + self.margin
+    }
+
+    /// A render was put off for lack of time: the guess comes down by a tenth (a render
+    /// that cost much more than the next ones, such as the first, would otherwise keep
+    /// every render off, and none would be timed to correct it).
+    fn put_off(&mut self) {
+        self.margin *= 0.9;
+        self.y *= 0.9;
+        self.xy *= 0.9;
+    }
+
+    fn learn(&mut self, px: f64, us: f64) {
+        let (fixed, per_pixel) = self.line();
+        let over = if self.n == 0.0 { 0.0 } else { us - (fixed + per_pixel * px) };
+        self.margin = (self.margin * 0.9).max(over.min(MAX_MARGIN_US));
+        let d = 0.95;
+        self.n = self.n * d + 1.0;
+        self.x = self.x * d + px;
+        self.y = self.y * d + us;
+        self.xx = self.xx * d + px * px;
+        self.xy = self.xy * d + px * us;
+    }
+}
+/// The side of a batch's texture, in pixels, and the empty pixels around each child in it
+/// (so that a texture drawn smaller or larger than its pixels doesn't blend in its
+/// neighbour's edge).
+const ATLAS_SIDE: f32 = 4096.0;
+const ATLAS_GAP: f32 = 2.0;
+
+#[derive(Default)]
+struct Gpu {
+    /// The frame (its frame clock and counter) and the µs spent on renders in it.
+    frame: Cell<(usize, i64)>,
+    spent: Cell<f64>,
+    /// What a render costs, from the ones timed.
+    fit: Cell<Fit>,
+    /// The children drawn from textures with a GPU renderer (dropped as they go).
+    states: RefCell<Vec<Weak<RefCell<State>>>>,
+    /// Renders (batches), textures rendered, and the times a child was drawn another way
+    /// for lack of time in its frame.
+    counts: Cell<(u64, u64, u64)>,
+    /// The budget, changed only by tests.
+    budget: Cell<Option<f64>>,
+    scheduled: Cell<bool>,
+    /// The frame children last waited for a texture in, how many did, and how many did in
+    /// the frame before it.
+    waits: Cell<(i64, u32, u32)>,
+}
+
+thread_local! {
+    static GPU: Gpu = Gpu::default();
+}
+
+/// GPU renders (each a batch of children's textures), textures rendered, and the times a
+/// child was drawn from a texture at another zoom or live for lack of time in its frame
+/// (this thread).
+pub(crate) fn gpu_counts() -> (u64, u64, u64) {
+    GPU.with(|g| g.counts.get())
+}
+
+/// Set the GPU renderer's budget for textures a frame (µs; `None`: the default). Tests.
+pub(crate) fn set_gpu_budget(us: Option<f64>) {
+    GPU.with(|g| g.budget.set(us));
+}
+
+fn gpu_count_put_off(widget: &gtk::Widget) {
+    let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
+    GPU.with(|g| {
+        let (r, t, p) = g.counts.get();
+        g.counts.set((r, t, p + 1));
+        let (f, now, last) = g.waits.get();
+        g.waits.set(if f == frame { (f, now + 1, last) } else { (frame, 1, if f == frame - 1 { now } else { 0 }) });
+    });
+}
+
+/// Whether no child waited for a texture in the frame before this one (GPU): a frame
+/// after one where children were drawn live or from another zoom is likely as heavy, and
+/// a render inside it would make it longer still.
+fn gpu_calm(widget: &gtk::Widget) -> bool {
+    let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
+    GPU.with(|g| {
+        let (f, now, last) = g.waits.get();
+        match frame - f {
+            0 => last == 0,
+            1 => now == 0,
+            _ => true,
+        }
+    })
+}
+
+/// A texture to render: a child's drawing at a zoom over what it covers.
+struct Item {
+    key: gsk::RenderNode,
+    node: gsk::RenderNode,
+    zoom: f64,
+    covers: graphene::Rect,
+}
+
+/// The textures the GPU children want (but `except`'s), drawn with `renderer`: for the
+/// scale each will be at in its next frame when it has none for it (`false` first), and
+/// the next zoom when its scale gets there within [`AHEAD_FRAMES`] (`true`); with their
+/// pixels. Only children drawn in the last frame or this one.
+fn wanted(g: &Gpu, except: Option<&Rc<RefCell<State>>>, renderer: &gsk::Renderer) -> Vec<(bool, f64, Weak<RefCell<State>>, Item)> {
+    let mut out = Vec::new();
+    g.states.borrow_mut().retain(|w| w.strong_count() > 0);
+    for other in g.states.borrow().iter().filter_map(Weak::upgrade) {
+        if except.is_some_and(|e| Rc::ptr_eq(&other, e)) {
+            continue;
+        }
+        let Ok(o) = other.try_borrow() else { continue };
+        let Some(seen) = o.seen.as_ref() else { continue };
+        // A drawing that changes in every frame would waste it (as with Cairo).
+        if !o.held && o.wasted >= WASTED_LIMIT {
+            continue;
+        }
+        let Some(w) = seen.widget.upgrade() else { continue };
+        let Some(clock) = w.frame_clock() else { continue };
+        if seen.frame < clock.frame_counter() - 1 || w.native().and_then(|n| n.renderer()).is_none_or(|r| r != *renderer) {
+            continue;
+        }
+        let key = &seen.key;
+        // Where its scale will be in the next frame it is drawn in.
+        let s1 = o.last_scale.unwrap_or(1.0) + o.last_step;
+        if unscaled((s1, s1)) {
+            continue;
+        }
+        let has = |z: f64| o.kept.iter().any(|k| k.key.as_ptr() == key.as_ptr() && k.zoom == z && k.covers.contains_rect(&seen.covers));
+        let fitting = o.kept.iter().find(|k| k.key.as_ptr() == key.as_ptr() && fits(k.zoom, s1));
+        let (soon, zoom) = match fitting {
+            None => (false, zoom_for(s1)),
+            Some(k) if o.last_step != 0.0 && !fits(k.zoom, s1 + o.last_step * AHEAD_FRAMES) => {
+                let next = if o.last_step > 0.0 { k.zoom * STEP } else { k.zoom / STEP };
+                (true, (next <= MAX_ZOOM * 1.0001).then_some(next))
+            }
+            Some(_) => continue,
+        };
+        let Some(zoom) = zoom.filter(|z| !has(*z)) else { continue };
+        let Some((_, _, bw, bh, _)) = device_box(&w, zoom, seen.covers) else { continue };
+        out.push((soon, bw as f64 * bh as f64, Rc::downgrade(&other), Item { key: key.clone(), node: seen.node.clone(), zoom, covers: seen.covers }));
+    }
+    out.sort_by_key(|o| o.0);
+    out
+}
+
+/// Render `first` (the child of `state`, drawn now) inside the frame with a GPU renderer,
+/// if it fits in what is left of this frame's budget (the first render of a frame always
+/// does), and with it the other children's textures [`wanted`] as far as the budget
+/// allows: a render costs a few ms whatever its size (GTK waits for the GPU to finish
+/// it), so one render holds them all. Returns `first`'s.
+fn gpu_batch(state: &Rc<RefCell<State>>, widget: &gtk::Widget, renderer: &gsk::Renderer, first: Item) -> Option<gsk::RenderNode> {
+    let clock = widget.frame_clock()?;
+    let frame = (clock.as_ptr() as usize, clock.frame_counter());
+    GPU.with(|g| {
+        if g.frame.replace(frame) != frame {
+            g.spent.set(0.0);
+        }
+        let spent = g.spent.get();
+        let budget = g.budget.get().unwrap_or(GPU_BUDGET_US);
+        let fit = g.fit.get();
+        let (_, _, w, h, _) = device_box(widget, first.zoom, first.covers)?;
+        let mut px = w as f64 * h as f64;
+        if spent > 0.0 && spent + fit.guess(px) > budget {
+            return None;
+        }
+        let mut items = vec![(None, first)];
+        for (_, more, owner, item) in wanted(g, Some(state), renderer) {
+            if spent + fit.guess(px + more) <= budget {
+                px += more;
+                items.push((Some(owner), item));
+            }
+        }
+        let took = render_batch(g, widget, renderer, items)?;
+        g.spent.set(spent + took.1.max(1.0));
+        took.0
+    })
+}
+
+/// Schedule [`gpu_between_frames`] after the frame being drawn.
+fn gpu_schedule() {
+    GPU.with(|g| {
+        if !g.scheduled.replace(true) {
+            glib::idle_add_local_full(glib::Priority::DEFAULT_IDLE, || {
+                gpu_between_frames();
+                glib::ControlFlow::Break
+            });
+        }
+    });
+}
+
+/// After a frame, with a GPU renderer: render the textures [`wanted`] in one batch, as
+/// many as fit before the next frame (its predicted start, less [`SPARE_US`]) by what
+/// renders cost so far. What doesn't fit waits for the next time between frames, or
+/// for the frame (see [`WAIT_FRAMES`]).
+fn gpu_between_frames() {
+    GPU.with(|g| {
+        g.scheduled.set(false);
+        let Some(first) = g.states.borrow().iter().filter_map(Weak::upgrade).find_map(|s| {
+            let st = s.try_borrow().ok()?;
+            st.seen.as_ref()?.widget.upgrade()
+        }) else {
+            return;
+        };
+        let Some(renderer) = first.native().and_then(|n| n.renderer()) else { return };
+        let Some(clock) = first.frame_clock() else { return };
+        let all = wanted(g, None, &renderer);
+        if all.is_empty() {
+            return;
+        }
+        let slack = (next_frame_start(&clock) - glib::monotonic_time() - SPARE_US) as f64;
+        let fit = g.fit.get();
+        let mut px = 0.0;
+        let mut items = Vec::new();
+        for (_, more, owner, item) in all {
+            if fit.guess(px + more) <= slack {
+                px += more;
+                items.push((Some(owner), item));
+            }
+        }
+        if items.is_empty() {
+            // Not even one: a guess kept high by a slow render comes down as renders are
+            // put off too, or nothing would be rendered to learn from again.
+            let mut fit = g.fit.get();
+            fit.put_off();
+            g.fit.set(fit);
+            let (r, t, p) = g.counts.get();
+            g.counts.set((r, t, p + 1));
+            return;
+        }
+        render_batch(g, &first, &renderer, items);
+    })
+}
+
+/// Render `items` in one texture with `renderer` (each in its part of it, a shelf at a
+/// time), give each other child its texture, and learn from the time it took. Returns the
+/// texture of the item with no owner (the child drawn now) and the time, µs.
+fn render_batch(g: &Gpu, widget: &gtk::Widget, renderer: &gsk::Renderer, items: Vec<(Option<Weak<RefCell<State>>>, Item)>) -> Option<(Option<gsk::RenderNode>, f64)> {
+    // Shelves of a texture ATLAS_SIDE wide, in the order asked (the first always in).
+    let mut placed = Vec::new();
+    let (mut x, mut y, mut shelf, mut width) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for (owner, item) in items {
+        let Some((x0, y0, w, h, z)) = device_box(widget, item.zoom, item.covers) else { continue };
+        if x > 0.0 && x + w > ATLAS_SIDE {
+            (x, y, shelf) = (0.0, y + shelf + ATLAS_GAP, 0.0);
+        }
+        if y + h > ATLAS_SIDE {
+            continue;
+        }
+        placed.push((owner, item, (x0, y0, w, h, z), (x, y)));
+        x += w + ATLAS_GAP;
+        width = width.max(x - ATLAS_GAP);
+        shelf = shelf.max(h);
+    }
+    if placed.is_empty() {
+        return None;
+    }
+    let height = y + shelf;
+    let snapshot = gtk::Snapshot::new();
+    for (_, item, (x0, y0, w, h, z), (ax, ay)) in &placed {
+        snapshot.save();
+        snapshot.push_clip(&graphene::Rect::new(*ax, *ay, *w, *h));
+        snapshot.translate(&graphene::Point::new(ax - x0, ay - y0));
+        snapshot.scale(*z, *z);
+        snapshot.append_node(&item.node);
+        snapshot.pop();
+        snapshot.restore();
+    }
+    let start = glib::monotonic_time();
+    let texture = renderer.render_texture(snapshot.to_node()?, Some(&graphene::Rect::new(0.0, 0.0, width, height)));
+    let took = (glib::monotonic_time() - start) as f64;
+    let pixels: f64 = placed.iter().map(|(_, _, (_, _, w, h, _), _)| (*w * *h) as f64).sum();
+    let mut fit = g.fit.get();
+    fit.learn(pixels, took);
+    g.fit.set(fit);
+    let (r, t, p) = g.counts.get();
+    g.counts.set((r + 1, t + placed.len() as u64, p));
+    let mut result = None;
+    for (owner, item, (x0, y0, w, h, z), (ax, ay)) in placed {
+        let bounds = graphene::Rect::new(x0 / z, y0 / z, w / z, h / z);
+        let image: gsk::RenderNode = if width == w && height == h {
+            gsk::TextureNode::new(&texture, &bounds).upcast()
+        } else {
+            // The whole texture, placed so that this child's part of it is at its box.
+            let all = graphene::Rect::new((x0 - ax) / z, (y0 - ay) / z, width / z, height / z);
+            gsk::ClipNode::new(gsk::TextureNode::new(&texture, &all), &bounds).upcast()
+        };
+        match owner {
+            None => result = Some(image),
+            Some(o) => {
+                if let Some(o) = o.upgrade() {
+                    let mut o = o.borrow_mut();
+                    o.kept.retain(|k| k.zoom != item.zoom);
+                    o.kept.push(Kept { key: item.key, image, zoom: item.zoom, covers: item.covers, used: false });
+                }
+            }
         }
     }
+    Some((result, took))
 }
 
 /// A texture to render after the frame (Cairo), a band of rows at a time.
@@ -614,44 +1023,6 @@ fn device_box(widget: &gtk::Widget, zoom: f64, covers: graphene::Rect) -> Option
     (w >= 1.0 && h >= 1.0 && w <= MAX_SIDE && h <= MAX_SIDE).then_some((x0, y0, w, h, z))
 }
 
-/// `node` (a widget's drawing, in its coordinates) over `covers`, rendered at `zoom`
-/// times the surface scale with `widget`'s window's renderer, as a node in the widget's
-/// coordinates.
-fn render(widget: &gtk::Widget, renderer: &gsk::Renderer, node: &gsk::RenderNode, zoom: f64, covers: graphene::Rect) -> Option<gsk::RenderNode> {
-    if renderer.is::<gsk::CairoRenderer>() {
-        return render_cairo(widget, node, zoom, covers);
-    }
-    let (x0, y0, w, h, z) = device_box(widget, zoom, covers)?;
-    let bounds = graphene::Rect::new(x0 / z, y0 / z, w / z, h / z);
-    let snapshot = gtk::Snapshot::new();
-    snapshot.scale(z, z);
-    snapshot.append_node(node);
-    let zoomed = snapshot.to_node()?;
-    let texture = renderer.render_texture(zoomed, Some(&graphene::Rect::new(x0, y0, w, h)));
-    Some(gsk::TextureNode::new(&texture, &bounds).upcast())
-}
-
-/// [`render`] for the Cairo renderer: an image surface in a Cairo node, which it paints
-/// as it is (a texture node would be copied into a new surface on every draw).
-fn render_cairo(widget: &gtk::Widget, node: &gsk::RenderNode, zoom: f64, covers: graphene::Rect) -> Option<gsk::RenderNode> {
-    let (x0, y0, w, h, z) = device_box(widget, zoom, covers)?;
-    let bounds = graphene::Rect::new(x0 / z, y0 / z, w / z, h / z);
-    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).ok()?;
-    surface.set_device_scale(z as f64, z as f64);
-    surface.set_device_offset(-x0 as f64, -y0 as f64);
-    {
-        let cr = cairo::Context::new(&surface).ok()?;
-        node.draw(&cr);
-    }
-    surface.flush();
-    let image = gsk::CairoNode::new(&bounds);
-    let cr = image.draw_context();
-    cr.set_source_surface(&surface, 0.0, 0.0).ok()?;
-    cr.paint().ok()?;
-    drop(cr);
-    Some(image.upcast())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,6 +1050,28 @@ mod tests {
         // Nothing there, and everything in a band over all of it.
         assert!(cull(&all, &graphene::Rect::new(0.0, 80.0, 100.0, 10.0)).is_none());
         assert_eq!(cull(&all, &graphene::Rect::new(0.0, 0.0, 100.0, 200.0)).unwrap().as_ptr(), all.as_ptr());
+    }
+
+    #[test]
+    fn a_gpu_render_cost_is_learned_on_the_high_side() {
+        let mut fit = Fit::default();
+        assert_eq!(fit.guess(0.0), GPU_FIRST_FIXED_US);
+        // 2 ms and 8 ns a pixel, two sizes in turn.
+        for k in 0..40 {
+            let px = if k % 2 == 0 { 100_000.0 } else { 1_000_000.0 };
+            fit.learn(px, 2000.0 + 0.008 * px);
+        }
+        let (fixed, per_pixel) = fit.line();
+        assert!((fixed - 2000.0).abs() < 1.0 && (per_pixel - 0.008).abs() < 1e-5, "{fixed} {per_pixel}");
+        // One render that took 5 ms longer: the guesses after it are higher by about that,
+        // and come down again.
+        fit.learn(100_000.0, 7800.0);
+        let high = fit.guess(500_000.0);
+        assert!(high > 2000.0 + 0.008 * 500_000.0 + 4000.0, "{high}");
+        for _ in 0..40 {
+            fit.learn(100_000.0, 2800.0);
+        }
+        assert!(fit.guess(500_000.0) < high - 3000.0);
     }
 
     #[test]

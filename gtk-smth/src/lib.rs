@@ -380,6 +380,20 @@ pub mod __private {
         crate::scaled_cache::ahead_counts()
     }
 
+    /// With a GPU renderer: renders of scaled children's textures (each a batch of
+    /// them), the textures rendered, and the times a child was drawn from the texture at
+    /// the zoom next to its own or live while it waited for one, since the start (this
+    /// thread).
+    pub fn scaled_cache_gpu() -> (u64, u64, u64) {
+        crate::scaled_cache::gpu_counts()
+    }
+
+    /// Sets what a frame may spend on rendering scaled children's textures with a GPU
+    /// renderer, in µs (`None`: the default), for tests.
+    pub fn set_scaled_cache_gpu_budget(us: Option<f64>) {
+        crate::scaled_cache::set_gpu_budget(us);
+    }
+
     /// Turns drawing shared element flights the cheaper way with software rendering
     /// off (or on again): the container transform's shadow put together from a small
     /// one. The same pixels either way; for measuring and comparing.

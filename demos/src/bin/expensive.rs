@@ -343,7 +343,8 @@ fn bench(app: &adw::Application, window: &adw::ApplicationWindow, page: &Rc<Page
             println!("{}", s.tail_summary());
             let (kept, rendered, live) = p.container.scaled_cache_counts();
             let (ahead, ahead_us, put_off) = gtk_smth::__private::scaled_cache_ahead();
-            println!("scaled children: {kept} drawn from a texture kept, {rendered} rendered, {live} live · between frames (Cairo): {ahead} rendered in {:.1} ms, put off {put_off} times", ahead_us as f64 / 1000.0);
+            let (gpu_renders, gpu_textures, gpu_off) = gtk_smth::__private::scaled_cache_gpu();
+            println!("scaled children: {kept} drawn from a texture kept, {rendered} rendered, {live} live · between frames (Cairo): {ahead} rendered in {:.1} ms, put off {put_off} times · GPU: {gpu_textures} textures in {gpu_renders} renders, {gpu_off} times drawn another way waiting for one", ahead_us as f64 / 1000.0);
             a.quit();
         });
     });

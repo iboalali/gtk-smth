@@ -352,20 +352,29 @@ fn scale(s: &Scene) {
     let mut larger = 0;
     let mut counts = s.list.scaled_cache_counts();
     let mut changed_at = None;
+    let mut textured = 0;
     fly(s, &card, |f| {
         let row = f.row.as_ref().expect("its row");
         // Scaled, it is drawn from a texture of the row's drawing (its text isn't drawn
-        // again at every scale); new content is a new texture in the frame it comes; at
-        // a scale of 1 it is live.
+        // again at every scale), live only in its first frames, until the texture is
+        // rendered between frames; new content is a new texture in the frame it comes;
+        // at a scale of 1 it is live.
         let sx = f.drawn.rect.w / f.base.w;
         let now = s.list.scaled_cache_counts();
         if (sx - 1.0).abs() > 0.01 {
-            assert!(f.drawn.texture, "frame {}: from a texture at {sx}", f.n);
-            if changed_at == Some(f.n - 1) {
-                assert_eq!(now.1, counts.1 + 1, "frame {}: the new content rendered in the frame it came", f.n);
+            if f.drawn.texture {
+                textured += 1;
+            } else {
+                assert!(textured == 0 && f.n <= 3, "frame {}: from a texture at {sx}", f.n);
             }
-            if changed_at.is_none() && f.n >= 2 {
-                assert_eq!(now.1, counts.1, "frame {}: the texture kept", f.n);
+            if changed_at == Some(f.n - 1) {
+                assert!(f.drawn.texture, "frame {}: the new content from a texture", f.n);
+                assert!(now.1 > counts.1, "frame {}: the new content rendered in the frame it came", f.n);
+            }
+            if changed_at.is_none() && textured >= 2 {
+                // (A texture of the next zoom, rendered ahead between frames, may be drawn
+                // for the first time here.)
+                assert!(now.1 <= counts.1 + 1, "frame {}: the texture kept", f.n);
                 row_label(s, &card).set_label("new content on the way");
                 changed_at = Some(f.n);
             }

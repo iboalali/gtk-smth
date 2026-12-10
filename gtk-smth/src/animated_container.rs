@@ -3339,7 +3339,7 @@ mod imp {
             let (image, used) = slot.scaled_cache.borrow_mut().image(obj.upcast_ref(), &node, &node, scale, seen);
             let (kept, rendered, live) = self.scaled_counts.get();
             self.scaled_counts.set(match used {
-                scaled_cache::Use::Kept => (kept + 1, rendered, live),
+                scaled_cache::Use::Kept | scaled_cache::Use::Near => (kept + 1, rendered, live),
                 scaled_cache::Use::Rendered => (kept, rendered + 1, live),
                 scaled_cache::Use::Ahead => (kept + 1, rendered + 1, live),
                 scaled_cache::Use::Live => (kept, rendered, live + 1),

@@ -4,6 +4,19 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- With a GPU renderer, children scaled while they move (`SizeMode::Scale`) no longer make
+  a long frame when many need a texture at once (cards starting to move together, or
+  crossing a zoom step together): each texture was rendered in the frame that needed
+  it, and a GPU render costs a few ms whatever its size. The textures are now rendered
+  between frames, as many as fit before the next one, all in one render; a child waits
+  drawn from its texture at the zoom next to its own, or live. New content still shows
+  in the frame it comes. `tiles-prototype` in `scale`: 99th percentile 44–54 → 37–41
+  ms, longest frame 66–85 → 50–62, at the same CPU a frame; `expensive` 69–73 → 59–63
+
 ## 0.5.2 — 2026-12-10
 
 A list's drop gap can follow the pointer over a list the app sorts and pass or open

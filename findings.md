@@ -3266,3 +3266,100 @@ are put off and the cards drawn live, and textures come again once there is time
 test checks the culling of a band. Six runs of the Cairo tests in a row pass. The
 `board` tour (also with a model, right to left, reduced motion, timed, Cairo) and
 `tiles-prototype`'s fade and hide tours (plain and Cairo) pass.
+
+## Findings from batching scaled children's GPU textures
+
+On 2026-12-10, the item left open above: on the GPU, `tiles-prototype` in `scale` had a
+longer tail with the scaled children's textures than drawn live.
+
+**Where the time went.** Each texture was rendered in the frame that needed it, one
+`render_texture` a child. Timed one by one, a GPU render costs 1.5–3 ms whatever its
+size (26 k to 670 k pixels; about 5 ns a pixel on top), and 10–30 ms now and then: GTK
+waits for the GPU to finish it (it returns a dmabuf texture). The very first render of a
+run costs about 26–30 ms. When 34 cards start moving or cross a zoom step together, each
+renders in the same frame: 60–85 ms frames.
+
+**The fix** (`scaled_cache.rs`). With a GPU renderer the textures are rendered after the
+frame, in an idle as with Cairo, all in one render: one texture with each child in its
+part of it (shelves 4096 pixels wide, 2 empty pixels between them), each child drawn
+from its part (a clip over the whole texture; a texture node when it is alone). The
+children that want one: those that will have no texture for the scale they get to in
+their next frame, then those whose scale gets to the next zoom within 3 frames. As many
+as the time before the next frame allows (its predicted start, less 2 ms), by a cost
+guess fitted to the renders timed (a straight line in pixels, the older renders counting
+less, and a margin above it that is a high mark of how far renders went over it). A
+child with no texture for its zoom yet is drawn from its texture at the zoom next to it
+(a step too small or too large for a frame or two), or live. Inside a frame a texture is
+rendered only for new content (shown from a texture in the frame it comes; live, as
+shown, in a frame after one where children waited) and for a child that waited 8 frames
+(the first render of a frame always, others in the same render as a 4 ms budget allows).
+A drawing that changes in every frame is not rendered between frames (as with Cairo).
+The rules stay: new content shows in the frame it comes, live once settled.
+
+Tried and dropped: a budget for renders inside the frame alone (one render each, the
+rest from the next zoom or live): p99 45, as the renders still cost 2–3 ms each; batches
+inside the frame of all that want one: fewer renders (72 against 130 a run) but 10–40 ms
+each; the cost guess as high marks of a fixed part and a part per pixel: noisy renders
+kept it so high that batches held one child; a guess that only comes down when a render
+is timed: after the first render (26 ms) nothing fit between frames again, so nothing
+was rendered and the CPU went back to that of drawing live; the guess now comes down a
+tenth each time a render is put off. More time kept free before the next frame (6 ms)
+and no renders between frames at all (inside a frame after waiting only) changed
+nothing in the tail (99th percentile 39–44 and 44–46), so it is not the renders between
+frames that make it.
+
+**Numbers.** This machine's headless session (Intel GPU, Vulkan), 3 interleaved rounds
+(the order reversed every other round, a wait for a load average below 2 before each
+run). Before is 26df10d; no cache is the same build with `SMTH_SCALED_CACHE=0`. Dropped
+frames and frames over 16.7 ms a run; median, p95, p99 and longest frame the range over
+the rounds (ms); CPU a frame the median.
+
+| | | dropped | over 16.7 | p50 | p95 | p99 | max | CPU a frame |
+|---|---|---|---|---|---|---|---|---|
+| `tiles-prototype` | before | 36, 32, 29 | 25, 30, 22 | 2.4–2.8 | 20–22 | 44–54 | 66–85 | 5.3 |
+| | no cache | 64, 60, 56 | 61, 47, 50 | 9.2–9.3 | 23–24 | 28–35 | 36–47 | 10.5 |
+| | after | 30, 28, 33 | 18, 18, 18 | 3.3–3.9 | 17 | 37–41 | 50–62 | 6.1 |
+| `expensive` | before | 39, 43, 40 | 18, 27, 23 | 1.3–1.7 | 22–25 | 69–73 | 78–85 | 5.9 |
+| | no cache | 82, 81, 81 | 57, 53, 60 | 12.2–12.4 | 44–60 | 86–104 | 93–122 | 16.4 |
+| | after | 40, 47, 40 | 22, 31, 24 | 1.8–1.9 | 23–24 | 59–63 | 65–75 | 6.9 |
+| `expensive`, `SMTH_TICK=1` | before | 37, 32, 33 | 22, 19, 20 | 9.6–9.9 | 20–22 | 69–73 | 76–86 | 9.6 |
+| | no cache | 82, 96, 75 | 57, 76, 54 | 12.4–14.2 | 43–61 | 82–100 | 91–109 | 17.2 |
+| | after | 37, 35, 43 | 22, 20, 23 | 9.0–9.1 | 21–22 | 60–62 | 66–127 | 11.1 |
+| board backlog | before | 0, 0, 3 | 0, 0, 1 | 1.6–2.8 | 4–6 | 5–7 | 9–32 | 2.1 |
+| | no cache | 0, 0, 0 | 0, 0, 0 | 2.1–3.3 | 6–7 | 7–10 | 10–12 | 3.1 |
+| | after | 0, 0, 0 | 0, 0, 0 | 1.5–1.8 | 3–5 | 5–6 | 6–8 | 2.1 |
+
+(`tiles-prototype` `SMTH_SEED=7 SMTH_BENCH=6`, `expensive` `SMTH_BENCH=6`, the board's
+backlog `SMTH_BACKLOG_BENCH=12`, all in `scale`. The first set of rounds, before the
+change, gave the same picture: `tiles-prototype` p99 60–72 with the cache, 29–37
+without; `expensive` 55–61 and 77–97.)
+
+- `tiles-prototype`: the 99th percentile 37–41 ms (was 44–54), the longest frame 50–62
+  (was 66–85), frames over 16.7 ms 18 a run (was 22–30) and dropped frames 28–33 (was
+  29–36), at the CPU of before within 1 ms. Against drawing live it drops half as many
+  frames and has a third as many over 16.7 ms, but its 99th percentile and longest
+  frame are still longer (28–35 and 36–47 live): left open. Its long frames are layout
+  changes where all 34 cards start moving at once, drawn live (they had no texture at
+  rest), as without the cache; in some of them a card with new content (a resized card)
+  renders its texture in the frame too (5–10 ms), as it is drawn before the others show
+  the frame is heavy.
+- `expensive`: the 99th percentile 59–63 (was 69–73, live 86–104) at the same CPU.
+  With `SMTH_TICK=1` the tail is shorter too (60–62 against 69–73) and the CPU a frame
+  1.5 ms higher (11.1 against 9.6, live 17.2): the documents that change in every frame
+  are rendered inside the frame only when the frame before had no child waiting.
+- The board's backlog: the same or a little shorter.
+- The benches print how many textures were rendered in how many renders and how often
+  a child waited for one (`tiles-prototype`: about 180 textures in 50 renders a run,
+  against 257 renders before).
+
+**Tests** (`gtk-smth/tests/scaled_text.rs`): `gpu_textures_in_batches`: between frames
+(nothing checked while the cards move) the textures come in batches (more textures than
+renders) and are drawn; with frames that leave no time between them, the cards are
+drawn live and nothing is rendered while they wait, then all four in one render inside
+a frame, drawn from their parts of it within 12 of 255 a channel of the live drawing,
+and new content then shows in its frame from a new texture. The other checks on the GPU
+accept a card drawn live while it waits for its first texture (the checks between frames
+take the time it is rendered in), as with Cairo. `list_sizes.rs`'s `scale`: a row flying
+in is live in its first frames at most, then from a texture, a new one in the frame its
+label changes. A unit test checks the cost guess (the line, the margin after a slow
+render and how it comes down).

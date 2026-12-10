@@ -59,12 +59,14 @@ From [moving children](findings.md#findings-from-moving-children):
       render costs about as much as drawing the child (a card's shadows are blurred
       whole for any band of it), and inside a frame it makes that frame late. See
       [findings](findings.md#findings-from-rendering-scaled-children-between-frames-with-cairo)
-- [ ] On the GPU, `tiles-prototype` in `scale` has a longer tail with the scaled
-      children's textures than drawn live (99th percentile 60 against 37 ms, longest
-      85 against 44): the frames where many cards render a texture at once at a new
-      zoom. Fewer or as many frames dropped; spreading those renders as with Cairo
-      could cut it
-      ([findings](findings.md#findings-from-rendering-scaled-children-between-frames-with-cairo))
+- [ ] On the GPU, `tiles-prototype` in `scale` still has a longer tail with the scaled
+      children's textures than drawn live (99th percentile 37–41 against 28–35 ms,
+      longest 50–62 against 36–47; was 44–54 and 66–85), though it drops half as many
+      frames (28–33 against 56–64). The long frames are layout changes where every card
+      starts moving at once (drawn live, as without the cache), and in some a texture
+      rendered inside the frame for new content (a GPU render waits for the GPU: 2–15
+      ms). See
+      [findings](findings.md#findings-from-batching-scaled-childrens-gpu-textures)
 
 For the owner to check by hand, a real session and a real mouse
 ([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)):
