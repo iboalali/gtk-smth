@@ -466,17 +466,26 @@ impl TransitionLayer {
     /// returns something else than `Auto` has the say.
     ///
     /// It is asked about every such key, so return `Auto` for the ones that aren't
-    /// yours. Following a navigation view, on a pop it is called when the pop begins,
-    /// before libadwaita starts its animation (from the leaving page's `hiding`, after
-    /// the view has given the focus back): a list that the answer scrolls (`Reveal`,
-    /// `ScrollTo`, or the app's own scroll with `Wait`) is laid out there and then, so
-    /// the pop starts later by that much instead of a frame of it coming late, and the
-    /// element flies into the row from the first frame. Otherwise (a swipe back, an
-    /// app's own transition) it is called from the frame clock's update phase, one
-    /// frame after the transition was first seen, and a list the layer scrolls is
-    /// scrolled between two frames, after one that left time for it: the element
-    /// starts from where it is drawn then. With reduced motion a navigation view
-    /// crossfades its pages, nothing flies and nothing is asked.
+    /// yours. Following a navigation view, a key with an item that the page shown has
+    /// alone, whose item a list view on the page under it has with no row built, is
+    /// asked about ahead of the way back, while the view rests on the page (once it has
+    /// come to rest, and when the page goes on to another item), outside any frame: a
+    /// list that the answer scrolls (`Reveal`, `ScrollTo`, or the app's own scroll with
+    /// `Wait`) is scrolled and laid out there and then, while its page is hidden (the
+    /// app sees it scrolled from then on), so a swipe back or a pop finds the row built
+    /// and the element flies into it from the first frame, with no frame of the way
+    /// back binding or laying out rows. The answer is kept for the first way back from
+    /// the page, which doesn't ask again (but for `Wait`, which is asked again then).
+    /// Otherwise, on a pop it is called when the pop begins, before libadwaita starts
+    /// its animation (from the leaving page's `hiding`, after the view has given the
+    /// focus back): a list that the answer scrolls is laid out there and then, so the
+    /// pop starts later by that much instead of a frame of it coming late. On a swipe
+    /// back that comes too soon for that, and in an app's own transition, it is called
+    /// from the frame clock's update phase, one frame after the transition was first
+    /// seen, and a list the layer scrolls is scrolled between two frames, after one that
+    /// left time for it: the element starts from where it is drawn then. With reduced
+    /// motion a navigation view crossfades its pages, nothing flies and nothing is
+    /// asked.
     ///
     /// ```no_run
     /// # use gtk::prelude::*;

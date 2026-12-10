@@ -2,7 +2,8 @@
 //! without `ListAnimator`) that open into a page of a real `AdwNavigationView` and go
 //! back: the flight follows the page from the row and to it; the way back when the row
 //! has no widget any more (over the list's edge, or the list scrolled to it by
-//! `Resolve::Reveal`), when its item was removed (nothing flies: the page slides as it
+//! `Resolve::Reveal`: ahead of the way back while the page rests, or when the pop
+//! begins), when its item was removed (nothing flies: the page slides as it
 //! does), after the list was filled anew the other way round, and when the list is
 //! scrolled in the middle of the pop (the row widgets are other items' then). Open and
 //! back at once, and open again before that has settled (as one content and as a whole
@@ -586,10 +587,12 @@ fn reveal_scrolls_to_the_row() {
     }
 }
 
-/// On a pop, `Reveal` asks, scrolls the list and lays it out before the view starts its
-/// animation (in the leaving page's `hiding`), not in a frame of the pop: the rows of
-/// the new place are bound and placed at the start of the pop's first frame, the
-/// element flies from that frame on, into its row, and nobody is asked twice.
+/// On a pop right after the page went on to another item (in the same turn of the main
+/// loop: no time at rest to do it ahead), `Reveal` asks, scrolls the list and lays it
+/// out before the view starts its animation (in the leaving page's `hiding`), not in a
+/// frame of the pop: the rows of the new place are bound and placed at the start of the
+/// pop's first frame, the element flies from that frame on, into its row, and nobody
+/// is asked twice.
 fn reveal_lays_out_before_the_pop() {
     for (kind, animate) in [(Kind::List, false), (Kind::Grid, true)] {
         let what = format!("{kind:?}, animator {animate}");
@@ -605,8 +608,6 @@ fn reveal_lays_out_before_the_pop() {
         let item = s.item(5);
         s.opened(&item);
         let other = s.item(1200);
-        s.show(&other);
-        frames(&s.view, 2);
         // Each frame: its counter, and whether the row of the item was there (bound,
         // shown, laid out) at its start.
         let seen: Rc<RefCell<Vec<(i64, bool)>>> = Rc::default();
@@ -630,6 +631,7 @@ fn reveal_lays_out_before_the_pop() {
         });
         let i = in_frame.clone();
         let after = clock.connect_after_paint(move |_| i.set(false));
+        s.show(&other);
         s.view.pop();
         let mut flights = Vec::new();
         s.each_frame(|f, _| flights.push(f));
@@ -648,6 +650,77 @@ fn reveal_lays_out_before_the_pop() {
         assert!(s.scroll() > 1000.0, "{what}");
         assert_eq!(*s.asked.borrow(), [SharedKey::item(&other)], "{what}: asked once");
         wait_for("told", || s.finished.get() == (2, 0));
+        s.window.destroy();
+    }
+}
+
+/// The page goes on to another item and rests: `Reveal` is asked then, outside any
+/// frame, and the list on the page under it, hidden, is scrolled to the row and laid
+/// out at once at the view's size, so the way back (a swipe or a pop) finds the row
+/// built: no row is bound anew in a frame of it, nobody is asked again, and the
+/// element flies into the row from the first frame. Then the same the other way: the
+/// page opened again from the row the list was scrolled to is asked about anew.
+fn reveal_ahead_of_the_way_back() {
+    for (kind, animate) in [(Kind::List, false), (Kind::Grid, true)] {
+        let what = format!("{kind:?}, animator {animate}");
+        let s = Scene::new(Setup { kind, animate, ..Setup::list() });
+        let clock = s.view.frame_clock().expect("realized");
+        let in_frame = Rc::new(Cell::new(false));
+        let asked_in: Rc<RefCell<Vec<bool>>> = Rc::default();
+        let (a, i) = (asked_in.clone(), in_frame.clone());
+        s.layer.connect_resolve(move |_, _| {
+            a.borrow_mut().push(i.get());
+            Resolve::Reveal
+        });
+        let i = in_frame.clone();
+        let before = clock.connect_before_paint(move |_| i.set(true));
+        let i = in_frame.clone();
+        let after = clock.connect_after_paint(move |_| i.set(false));
+        for (round, (from, to)) in [(5, 1200), (1200, 5)].into_iter().enumerate() {
+            let what = format!("{what}, from {from} to {to}");
+            asked_in.borrow_mut().clear();
+            s.asked.borrow_mut().clear();
+            let item = s.item(from);
+            s.opened(&item);
+            assert!(asked_in.borrow().is_empty(), "{what}: nothing to ask while the row is there");
+            let scroll = s.scroll();
+            let other = s.item(to);
+            s.show(&other);
+            let built = || s.rows().into_iter().find(|e| e.key_item().as_ref() == Some(&other));
+            wait_for("the row built on the page under", || built().is_some());
+            assert!(!s.root.is_mapped() && !s.root.is_child_visible(), "{what}: the page under it is hidden");
+            assert_eq!(*asked_in.borrow(), [false], "{what}: asked once, outside any frame");
+            assert!((s.scroll() - scroll).abs() > 1000.0, "{what}: scrolled ahead: {scroll} → {}", s.scroll());
+            assert!(
+                built().is_some_and(|row| row.width() > 0) && (s.root.width(), s.root.height()) == (s.view.width(), s.view.height()),
+                "{what}: laid out at the view's size: {}×{} in {}×{}",
+                s.root.width(),
+                s.root.height(),
+                s.view.width(),
+                s.view.height()
+            );
+            frames(&s.view, 2);
+            // The rows as they are now: none is bound anew on the way back.
+            let rows = || s.rows().into_iter().map(|e| (e.key_item(), e)).collect::<Vec<_>>();
+            let ready = rows();
+            s.view.pop();
+            let mut flights = Vec::new();
+            s.each_frame(|f, _| {
+                assert!(rows() == ready, "{what}: a row bound anew in a frame of the way back");
+                flights.push(f);
+            });
+            assert!(flights.len() >= 5 && flights.iter().all(|f| f.as_ref().is_some_and(|f| !f.to_place && f.target.is_some())), "{what}: into the row in every frame: {flights:?}");
+            let row_rect = bounds(&s.row_of(&other).expect("the row"), &s.view);
+            let target = flights.last().cloned().flatten().and_then(|f| f.target).expect("a target");
+            assert!(close(target, row_rect, 0.5), "{what}: to the row: {target:?} {row_rect:?}");
+            s.settled();
+            assert_eq!(*asked_in.borrow(), [false], "{what}: not asked again");
+            assert_eq!(*s.asked.borrow(), [SharedKey::item(&other)], "{what}: asked once");
+            let told = 2 * (round as u32 + 1);
+            wait_for("told", || s.finished.get() == (told, 0));
+        }
+        clock.disconnect(before);
+        clock.disconnect(after);
         s.window.destroy();
     }
 }
@@ -1121,11 +1194,12 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 13] = [
+    let tests: [(&str, fn()); 14] = [
         ("a_row_opens_and_closes", a_row_opens_and_closes),
         ("back_to_a_row_that_is_not_built", back_to_a_row_that_is_not_built),
         ("reveal_scrolls_to_the_row", reveal_scrolls_to_the_row),
         ("reveal_lays_out_before_the_pop", reveal_lays_out_before_the_pop),
+        ("reveal_ahead_of_the_way_back", reveal_ahead_of_the_way_back),
         ("removed_while_the_page_is_open", removed_while_the_page_is_open),
         ("filled_anew_while_the_page_is_open", filled_anew_while_the_page_is_open),
         ("scrolled_in_the_middle_of_the_way_back", scrolled_in_the_middle_of_the_way_back),

@@ -130,11 +130,14 @@ By hand on the ThinkPad (the headless shell has no touchpad or touchscreen):
 
 Cost and frames:
 
-- [ ] A swipe back with `Resolve::Reveal` still lays out the rows in a frame of the
-      swipe (the page that comes isn't shown when the swipe begins, so it can't be laid
-      out before): a frame after a quiet one, binding between frames. Fine for a list
-      (12–15 ms on pascal), not for a grid (37–42 ms of layout alone). See the findings
-      of 2026-12-10
+- [ ] A grid swipe back still has two late frames of libadwaita's/GTK's own (with or
+      without shared elements, `SMTH_OPEN=off`): its first two frames (21–26 and ~20 ms
+      on pascal with a core busy, mostly the update phase) and the frame it is let go in
+      (22–26 ms, update phase). Not looked into; needs a profiler (`perf` is closed to
+      users here). The `Reveal` frame is gone (see the findings of 2026-12-10, "ahead of
+      the way back")
+- [ ] `Resolve::Reveal` ahead of the way back: re-check on the ThinkPad (the pop's
+      first frame after an idle moment is slower on a slow CPU clock, as stock's is)
 - [ ] `long-list` with the whole row as the container: within the GPU budget on the
       ThinkPad (+0.16 ms median against 0.3, 2026-12-07), over it only in pascal's
       headless session (+0.45–0.59 ms, 2026-12-06; again 2026-12-10: −0.01–+0.92,

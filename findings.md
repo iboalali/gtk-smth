@@ -2946,6 +2946,115 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     `SMTH_OPEN=row`, Cairo and the stock list view; `drive-long-list.py` with
     `SMTH_OPEN_FAR=1 SMTH_RETURN=reveal` passes in the list, right to left, the grid and
     as a container (the swipe takes the frame wait).
+- **`Resolve::Reveal` ahead of the way back: no frame of a swipe lays out rows, and a
+  pop starts at once** (the to-do item "A swipe back with `Resolve::Reveal` still lays
+  out the rows in a frame of the swipe"; pascal's headless session, GPU, 1280×800).
+  - **Method.** `drive-long-list.py` got `SMTH_SWIPES=n` (n full swipes with real
+    simulated fingers, the demo opening a row again after each, 3 and 1003 in turn) and
+    the probe `SMTH_FRAME_LOG=1` (every frame of each swipe by phase, with the rows the
+    factory bound); `SMTH_OPEN=off` gives the same swipes without shared elements. The
+    open bench now goes back 350 ms after the page went on (`SMTH_STEP_GAP`, `0` for
+    the old same-turn case), so a person's pause is in it for both builds. A scratch
+    program timed the pieces by hand (a grid of the demo's cells, 5000 items, scrolled
+    1000 rows on, `scroll_to` and the page's measure and allocate called directly).
+    `perf` is closed to users here (`perf_event_paranoid` 4) and gdb can only attach
+    to its own children, so nothing finer than that.
+  - **Where the grid's frame went** (the frame after a quiet one in which the swipe
+    scrolled the list; 384–385 cells; one core busy so the clock stays up): 52.5–62.4
+    ms (median 56.6), of it layout 42.7–51.7 (GtkGridView measuring and placing the
+    cells), update 5.0–6.0 (the cells' elements registering as they map, the layer
+    pairing the row) and paint ~5. The binding itself (`scroll_to`: 384 cells bound to
+    new items) was between frames: 4–14 ms in the scratch program (205 rows of the
+    list: 2 ms). Measured apart at idle (clock low, so ×1.5–2): the grid page's layout
+    76–81 ms cold, of which measuring the cells' widths alone 68 ms and their heights at
+    the column's width 20 ms (each cell is a header box and a two-line wrapping label:
+    a wrapping label's width is the expensive part); the list's layout 18–22 ms (rows'
+    widths 16, heights 4). All GTK's work for widgets that show new items: what a
+    `scroll_to` of that distance costs with no layer at all. A frame can't hold it, and
+    it can't be split into frames (the list shows the new place once it is laid out).
+  - **Why a swipe couldn't do it before.** libadwaita 1.9.1 (`adw-swipe-tracker.c`,
+    `adw-navigation-view.c`, read for this): a touchpad swipe's `prepare` and
+    `begin-swipe` come from the same scroll event, and `begin_swipe_cb` emits the
+    leaving page's `hiding` *before* it makes the page that comes child-visible; the
+    first frame follows. So there is no moment between "a swipe is coming" and its first
+    frame, and the page isn't shown at `hiding`.
+  - **Built.** The page that comes can be made ready *before* any way back begins:
+    while the view rests on a page (once it has come to rest, and again when the
+    registry changes: the page went on to another item), the layer looks, in an idle of
+    low priority, for keys with an item that the page has alone whose item a list view
+    on the page under it (the previous page of `navigation-stack`, hidden: not mapped,
+    not child-visible) has in its model with no row built (the hidden page's elements
+    aren't registered, so its widgets are walked). It asks `resolve` about them; for
+    `Reveal`, `ScrollTo` or `Wait` it scrolls that list and lays the hidden page out at
+    the view's size (measure and allocate: GTK allocates a child-invisible widget, and
+    the view's own layout later finds it laid out at that size and leaves it). When a
+    swipe or pop then shows the page, the row is built and its element registers on
+    map: the key is on both pages and pairs like a row that was there all along; no row
+    is bound or measured on the way back. The answer is kept for the first way back from
+    the page (so it is still asked once per way back), except `Wait`, which is asked
+    again then (what the app does for it, such as a scroll that takes the focus, is for
+    the page that is shown: `focus_after_the_return` failed until that). A page shown
+    again is asked again. The `hiding` path and the frame wait stay for a way back that
+    comes before the page has rested (a pop in the same turn of the main loop as the
+    change: `reveal_lays_out_before_the_pop` now tests exactly that). What changes for
+    an app: `resolve` is called earlier, at rest, and its list is scrolled while hidden
+    (it sees the new scroll position from then on); nothing changes on screen except
+    that a swipe shows the list at the row from its first frame instead of jumping
+    there a few frames in.
+  - **After**, swipes (three interleaved rounds of four full swipes per build, one core
+    busy; a late frame is one that came more than 25 ms after the one before):
+
+    | `long-list`, swipe back with `Reveal` | before | after |
+    |---|---|---|
+    | grid, the frame that lays out the rows | 52.5–62.4 ms (median 56.6), layout 42.7–51.7 | none: no row bound in any frame of the swipe |
+    | grid, longest frame after the first two | 52.5–62.4 | 21.8–25.6 (the frame it is let go in, libadwaita's) |
+    | grid, late frames per swipe | 4–5 | 2–3 |
+    | list, the frame that lays out the rows | 16.1–17.6, layout 14.2–15.5 | none |
+    | list, longest frame after the first two | 16.1–17.6 | 10.4–12.2 |
+    | list, late frames per swipe | 1–3 | 0–1 |
+
+    (The first swipe of a before-run found the list already scrolled by the swipe that
+    was let go early, and is left out.) The idle machine shows the same: grid 43.8–61.4
+    → nothing, list 14.4–24.0 → nothing. The grid's remaining late frames are
+    libadwaita's own, the same with `SMTH_OPEN=off`: its first two frames (21–26 and
+    ~20 ms with a core busy, 19 and 15–16 ms on the idle machine, mostly the update
+    phase) and the frame the swipe is let go in (22–26 ms with a core busy; 41–45 ms on
+    the idle machine, update phase). Accessibility isn't it (`GTK_A11Y=none` the same);
+    what it is needs a profiler.
+  - **After**, pops (the open bench, back 350 ms after the page went on 1000 rows;
+    three interleaved rounds of six pops per build, one core busy):
+
+    | `long-list`, pop with `Reveal` | `pop()` before | `pop()` after | longest frame before | after | late frames |
+    |---|---|---|---|---|---|
+    | grid | 51.3–71.3 ms (median 57.4) | 1.1–1.3 | 5.2–8.5 | 6.1–9.0 | 0–1 → 0 |
+    | list | 19.6–22.2 (20.6) | 0.6–0.9 | 2.9–4.8 | 3.4–6.0 | 0 → 0 |
+
+    So the pop start delay of the `hiding` approach (17–62 ms in its findings) is gone
+    for grids and lists when the page has rested before the pop; a same-turn pop keeps
+    it. On the idle machine `pop()` went 44.5–84.1 → 1.2–3.1 ms (grid) and 19.7–88.1 →
+    0.6–1.9 (list), but the pop's first frame in the grid is then 17–22 ms instead of
+    5–6: the CPU's clock is low after an idle moment, where before `pop()` had just run
+    50 ms of work that raised it (every phase of the frame is ~3× slower, and so is the
+    next frame). That is the stock pop's cost on a low clock: the same bench without
+    shared elements (`SMTH_OPEN=off`, idle) has first frames up to 15.9–16.9 ms and one
+    late frame in six pops, after the change 9.1–21.4 and 0–1. Worth re-checking on the
+    ThinkPad.
+  - **The cost moved, not removed.** The binding and layout now run in idle time while
+    the page rests: 40–80 ms of the grid's, right after the page goes on to another item
+    (or after a push ends with the row gone). It waits for flights to land and for the
+    view to rest, and runs at a priority below GTK's frames, but an animation of the
+    app's own on the shown page at that moment could lose a frame or two.
+  - **Tests.** `demos/tests/shared_nav_lists.rs` `reveal_ahead_of_the_way_back` (list
+    and grid, there and back again: asked once, outside any frame, while the page rests;
+    the hidden page's list scrolled and laid out at the view's size before any way
+    back; no row bound anew in any frame of the pop; flying into the row in every
+    frame; not asked again; a page shown again asked anew): fails without the change
+    ("timed out waiting for the row built on the page under"). The probe's check for
+    `Reveal` now wants the row as the target in every frame of the swipe, not only the
+    last. `drive-long-list.py` with `SMTH_OPEN_FAR=1 SMTH_RETURN=reveal` passes in the
+    list and the grid (every run above: 24 full swipes and 6 let go early each). In one
+    of seven runs of the whole file `interrupted_once_and_twice` missed by one late
+    frame at its turn (66 ms); it passed in the other six and four times alone.
 - **The two small costs re-checked on an idle machine** (the to-do item "re-check the
   possible ~2 % `tiles-prototype` cost of the curve enum and the possible ~1 % of the
   tab-strip interface hooks"): both noise, +0.03 ms on GPU in 5 of 9 rounds each; see

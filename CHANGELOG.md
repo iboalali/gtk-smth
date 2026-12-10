@@ -6,6 +6,24 @@ bumps the patch version.
 
 ## Unreleased
 
+### Changed
+
+- Following a navigation view, `resolve` is asked ahead of the way back: once the view
+  has come to rest on a page (and again when the page goes on to another item), about a
+  key with an item that the page has alone and whose item a list view on the hidden
+  page under it has with no row built. A list that the answer scrolls (`Reveal`,
+  `ScrollTo`, or the app's own scroll with `Wait`) is scrolled and laid out then, while
+  its page is hidden, so the way back finds the row built. A swipe back no longer lays
+  out rows in one of its frames, and shows the list at the row from its first frame
+  instead of jumping there a few frames in: `long-list`'s grid on a slow machine went
+  from a 52–62 ms frame (4–5 late frames a swipe) to none (2–3 late frames, libadwaita's
+  own); the list from 16–18 ms to none. A pop starts at once instead of after the
+  list's layout: `pop()` 51–71 → 1.1–1.3 ms in the grid, 20–22 → 0.6–0.9 in the list.
+  The answer is kept for the first way back from the page, which doesn't ask again
+  (`Wait` is asked again then). Your code sees the list scrolled from the moment it is
+  asked. A way back that comes before the page has rested (a pop in the same turn of
+  the main loop) works as before
+
 ### Fixed
 
 - Escape cancels a drag to reorder (`reorderable`: a board's card in its own column, a

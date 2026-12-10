@@ -129,6 +129,30 @@ pub(crate) fn lists_under(root: &gtk::Widget) -> Vec<gtk::Widget> {
     found
 }
 
+/// The list views under `root`, a page that is hidden (not mapped): those that are shown
+/// when it is (every widget on the way visible and not hidden by its parent).
+pub(crate) fn lists_in_hidden(root: &gtk::Widget) -> Vec<gtk::Widget> {
+    fn walk(widget: &gtk::Widget, found: &mut Vec<gtk::Widget>, depth: u32) {
+        if is_list(widget) {
+            found.push(widget.clone());
+            return;
+        }
+        if depth == 0 {
+            return;
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            if c.is_visible() && c.is_child_visible() {
+                walk(&c, found, depth - 1);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    walk(root, &mut found, 64);
+    found
+}
+
 fn is_list(widget: &gtk::Widget) -> bool {
     // (A column view's rows are a list view inside it: the column view is the list.)
     widget.is::<gtk::ColumnView>() || ((widget.is::<gtk::ListView>() || widget.is::<gtk::GridView>()) && !widget.parent().is_some_and(|p| p.is::<gtk::ColumnView>()))

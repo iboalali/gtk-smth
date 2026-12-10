@@ -15,7 +15,8 @@
 # edge). The demo checks every frame of both and prints `check swipe: ...` lines; this
 # script checks how each ended. Exit status 1 if anything failed. With SMTH_RTL=1 in the
 # environment the swipe goes the other way; SMTH_OPEN=row swipes a row that opened as a
-# container; SMTH_GRID=1 the grid view.
+# container; SMTH_GRID=1 the grid view. SMTH_SWIPES=n swipes all the way n times (with
+# SMTH_FRAME_LOG=1 the demo prints every frame of each).
 import os, subprocess, sys, threading, time
 import gi
 gi.require_version('Gio', '2.0')
@@ -102,16 +103,21 @@ expect(f'it went part of the way ({furthest:.2f}) and came back', 0.1 < furthest
 time.sleep(0.5)
 
 # All the way: the page pops and the element lands in its row (or leaves over the
-# list's edge).
-mark = len(lines)
-print('driver: swipe all the way', flush=True)
-for _ in range(45):
-    axis(back, FINGER); time.sleep(0.016)
-axis(0.0, FINGER | FINISH)
-done = wait_for('probe: finished', mark)
-expect('swiped all the way: on the list, the transition at its targets',
-       done is not None and 'committed=true' in done and 'on_page=false' in done)
-time.sleep(0.5)
+# list's edge). With SMTH_SWIPES=n, n times (the demo opens a row again after each).
+rounds = max(1, int(os.environ.get('SMTH_SWIPES', '1')))
+for n in range(rounds):
+    if n > 0:
+        expect(f'the demo opened a row again ({n + 1})', wait_for('probe: ready', mark, 30) is not None)
+        time.sleep(0.5)
+    mark = len(lines)
+    print('driver: swipe all the way', flush=True)
+    for _ in range(45):
+        axis(back, FINGER); time.sleep(0.016)
+    axis(0.0, FINGER | FINISH)
+    done = wait_for('probe: finished', mark)
+    expect('swiped all the way: on the list, the transition at its targets',
+           done is not None and 'committed=true' in done and 'on_page=false' in done)
+    time.sleep(0.5)
 proc.kill()
 with cond:
     checks = [l for l in lines if l.startswith('check ')]

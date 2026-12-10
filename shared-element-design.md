@@ -890,6 +890,15 @@ Where what was built differs from the sketch above, and why.
   a frame of it missing the refresh (see the findings of 2026-12-10). On a swipe back
   and in an app's own transition as below, and a scroll the layer does waits for a
   frame that left half its refresh free and is done right after it, between frames.
+  Since 2026-12-10 (later the same day), following a navigation view, the keys with an
+  item that the page at rest has alone, whose item a list on the hidden page under it
+  has with no row built, are asked about ahead of the way back, outside any frame, once
+  the view has come to rest on the page or the page has gone on to another item; a list
+  the answer scrolls is scrolled and laid out then, hidden, so the way back (a swipe
+  too, which libadwaita begins with the event that starts it) finds the row built and
+  pairs it like any other. The answer is kept for the first way back (`Wait` is asked
+  again). The `hiding` and frame-wait paths stay for a way back that comes before the
+  page has rested.
   Before that:
 - **When it was asked.** In the frame clock's update phase, before layout, never from a
   snapshot (a handler scrolls a list), once per key and transition. Following a

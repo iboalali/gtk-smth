@@ -45,12 +45,14 @@
 //!   and prints the CPU time per frame, of the frames in which the page is on its way
 //!   (between 2% and 98% in). `SMTH_OPEN=number|row|off` picks what is shared
 //!   (`off`: the same navigation without shared elements), `SMTH_OPEN_FAR=1` has the
-//!   page go on to the row 1000 further before it goes back (so the way back is over
-//!   the edge, or with `SMTH_RETURN=reveal` to the row the list is scrolled to;
-//!   `SMTH_RETURN=fade` fades). `SMTH_FRAME_LOG=1` also prints every frame of each
+//!   page go on to the row 1000 further 350 ms before it goes back (so the way back is
+//!   over the edge, or with `SMTH_RETURN=reveal` to the row the list is scrolled to;
+//!   `SMTH_RETURN=fade` fades; `SMTH_STEP_GAP=<ms>` another wait, `0` none: in the same
+//!   turn of the main loop). `SMTH_FRAME_LOG=1` also prints every frame of each
 //!   navigation by phase, with the rows bound, and how long each `pop()` took.
 //! - `SMTH_LIST_PROBE=1` is for swiping back with real (simulated) fingers from outside
-//!   (`demos/scripts/drive-long-list.py`).
+//!   (`demos/scripts/drive-long-list.py`); with `SMTH_FRAME_LOG=1` it prints every
+//!   frame of each swipe.
 //! - `SMTH_ANIMATIONS=0` turns GTK's animations off (in this process only).
 //! - `SMTH_TIMED=<ms>[,<easing>]` runs the animator on a timed curve, and
 //!   `SMTH_SLOW_FIRST_FRAME=<ms>` makes the first frame of each animation slow
@@ -1108,6 +1110,7 @@ fn run_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<D
 /// `SMTH_OPEN_BENCH`: open a row and go back, every 700 ms.
 fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, seconds: u64) {
     let far = std::env::var_os("SMTH_OPEN_FAR").is_some();
+    let gap: u64 = std::env::var("SMTH_STEP_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(350);
     let (d, s, a) = (demo.clone(), stats.clone(), app.clone());
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
         s.reset();
@@ -1134,8 +1137,17 @@ fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, s
                     if d2.way_back.get() == WayBack::Reveal {
                         base.set(base.get() + by);
                     }
+                    // (Back a while after the page went on, as a person would: not in
+                    // the same turn of the main loop. `SMTH_STEP_GAP=0`: in the same.)
+                    if gap == 0 {
+                        d2.back();
+                    } else {
+                        let d3 = d2.clone();
+                        glib::timeout_add_local_once(Duration::from_millis(gap), move || d3.back());
+                    }
+                } else {
+                    d2.back();
                 }
-                d2.back();
             } else {
                 d2.open_at(base.get() as u32);
             }
@@ -1608,12 +1620,18 @@ fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
 /// `SMTH_OPEN_FAR=1` the page then goes on to the row 1000 further, which isn't built)
 /// and prints `probe: ready` when that is shown; from then on it checks every
 /// transition the layer follows, frame by frame, and prints how it ended. After a swipe
-/// that went all the way it opens the row again.
+/// that went all the way it opens a row again the same way and prints `probe: ready`
+/// (with `SMTH_RETURN=reveal`, the row the list was scrolled to, and the page goes
+/// back the other way: 1003 and 3 in turn). `SMTH_FRAME_LOG=1` also prints every
+/// frame of each swipe by phase, with the rows bound.
 fn probe(window: &adw::ApplicationWindow, demo: &Rc<Demo>) {
     let far = std::env::var_os("SMTH_OPEN_FAR").is_some();
+    let log = std::env::var_os("SMTH_FRAME_LOG").is_some();
     window.maximize();
     let samples = sampler(window, demo);
     let ready = Rc::new(Cell::new(false));
+    // (The row opened last, and how far the page goes on from it.)
+    let base = Rc::new(Cell::new((3_u32, 1000_i64)));
     let (s, r) = (samples.clone(), ready.clone());
     demo.layer.connect_transition_started(move |_, transition| {
         if r.get() && transition.follows_navigation() {
@@ -1621,51 +1639,124 @@ fn probe(window: &adw::ApplicationWindow, demo: &Rc<Demo>) {
             println!("probe: started");
         }
     });
-    let (d, s, r) = (demo.clone(), samples.clone(), ready.clone());
+    let (d, s, r, b) = (demo.clone(), samples.clone(), ready.clone(), base.clone());
     demo.layer.connect_transition_finished(move |_, transition, committed| {
         if !r.get() || !transition.follows_navigation() {
             return;
         }
-        let samples = s.borrow();
-        let check = |what: &str, ok: bool| println!("check swipe: {what}: {}", if ok { "ok" } else { "FAILED" });
-        let flown = flown(&samples);
-        let busy = samples.iter().filter(|s| s.busy).count();
-        // (To a row that isn't built, the first frame is the page's: the layer asks
-        // where the element goes before the next.)
-        check("it flew in every frame of the swipe", flown.len() >= 5 && flown.len() + 2 >= busy);
-        let in_step = samples.iter().filter_map(|s| Some((s.flight.as_ref()?.progress, s.shown?))).all(|(progress, shown)| (progress - (1.0 - shown)).abs() < 1e-6);
-        check("as far on its way as the page is out, in every frame", in_step);
-        check("no frame without it, none with two", seamless(&samples).is_ok());
-        if far && d.way_back.get() == WayBack::Reveal {
-            check("to the row the list was scrolled to", flown.last().is_some_and(|f| !f.to_place && f.target.is_some()));
-        } else if far {
-            check("to a place over the list's edge, cut off by it", flown.iter().all(|f| f.to_place) && flown.last().is_some_and(|f| f.clip.is_some()));
-        } else {
-            check("to its row", flown.iter().all(|f| !f.to_place && f.target.is_some()));
+        {
+            let samples = s.borrow();
+            let check = |what: &str, ok: bool| println!("check swipe: {what}: {}", if ok { "ok" } else { "FAILED" });
+            let flown = flown(&samples);
+            let busy = samples.iter().filter(|s| s.busy).count();
+            // (To a row that isn't built, the first frame is the page's: the layer asks
+            // where the element goes before the next.)
+            check("it flew in every frame of the swipe", flown.len() >= 5 && flown.len() + 2 >= busy);
+            let in_step = samples.iter().filter_map(|s| Some((s.flight.as_ref()?.progress, s.shown?))).all(|(progress, shown)| (progress - (1.0 - shown)).abs() < 1e-6);
+            check("as far on its way as the page is out, in every frame", in_step);
+            check("no frame without it, none with two", seamless(&samples).is_ok());
+            if far && d.way_back.get() == WayBack::Reveal {
+                // (Scrolled ahead, while the page rested: into the row from the start.)
+                check("to the row the list was scrolled to, from the first frame", !flown.is_empty() && flown.iter().all(|f| !f.to_place && f.target.is_some()));
+            } else if far {
+                check("to a place over the list's edge, cut off by it", flown.iter().all(|f| f.to_place) && flown.last().is_some_and(|f| f.clip.is_some()));
+            } else {
+                check("to its row", flown.iter().all(|f| !f.to_place && f.target.is_some()));
+            }
+            let mut between: Vec<i64> = flown.iter().filter(|f| f.progress > 0.02 && f.progress < 0.98).map(|f| (f.progress * 1000.0) as i64).collect();
+            between.dedup();
+            check("it moved with the page", between.len() >= 5);
+            let furthest = flown.iter().map(|f| f.progress).fold(0.0, f64::max);
+            println!("probe: finished committed={committed} on_page={} frames={} furthest={furthest:.2}", d.on_page(), samples.len());
         }
-        let mut between: Vec<i64> = flown.iter().filter(|f| f.progress > 0.02 && f.progress < 0.98).map(|f| (f.progress * 1000.0) as i64).collect();
-        between.dedup();
-        check("it moved with the page", between.len() >= 5);
-        let furthest = flown.iter().map(|f| f.progress).fold(0.0, f64::max);
-        println!("probe: finished committed={committed} on_page={} frames={} furthest={furthest:.2}", d.on_page(), samples.len());
+        if committed && !d.on_page() {
+            r.set(false);
+            if far && d.way_back.get() == WayBack::Reveal {
+                // (The list was scrolled to the row: open that one, and go back the
+                // other way.)
+                let (at, by) = b.get();
+                b.set(((at as i64 + by) as u32, -by));
+            }
+            let (d, r, b) = (d.clone(), r.clone(), b.clone());
+            glib::timeout_add_local_once(Duration::from_millis(300), move || open_for_probe(&d, far, b.get(), r));
+        }
     });
+    // (Each swipe's frame log when the view is on one page again. With nothing shared
+    // no transition says when a swipe starts and ends: the view does.)
+    let nothing = demo.open_as.get() == OpenAs::Nothing;
+    if log || nothing {
+        let (d, r, b) = (demo.clone(), ready.clone(), base.clone());
+        let busy = Rc::new(Cell::new(false));
+        let furthest = Rc::new(Cell::new(0.0_f64));
+        window.connect_realize(move |window| {
+            let Some(clock) = window.frame_clock() else { return };
+            let (d, r, b) = (d.clone(), r.clone(), b.clone());
+            let (busy, furthest) = (busy.clone(), furthest.clone());
+            clock.connect_after_paint(move |_| {
+                let now = d.pages_busy();
+                if now {
+                    furthest.set(furthest.get().max(1.0 - d.page_shown().unwrap_or(1.0)));
+                }
+                if !r.get() || now == busy.replace(now) {
+                    return;
+                }
+                if nothing && now {
+                    furthest.set(0.0);
+                    println!("probe: started");
+                }
+                if now {
+                    return;
+                }
+                if log && let Some(stats) = d.stats.borrow().as_ref() {
+                    print_frame_log(&stats.take_log());
+                    log_swipe(&d, stats);
+                }
+                if nothing {
+                    println!("probe: finished committed={} on_page={} frames=0 furthest={:.2}", !d.on_page(), d.on_page(), furthest.get());
+                    if !d.on_page() {
+                        r.set(false);
+                        let (d, r, b) = (d.clone(), r.clone(), b.clone());
+                        glib::timeout_add_local_once(Duration::from_millis(300), move || open_for_probe(&d, far, b.get(), r));
+                    }
+                }
+            });
+        });
+    }
     let d = demo.clone();
     glib::timeout_add_local_once(Duration::from_millis(1000), move || {
-        d.open_at(3);
-        let stepped = Cell::new(false);
-        glib::timeout_add_local(Duration::from_millis(20), move || {
-            if d.on_page() && d.calm() {
-                if far && !stepped.replace(true) {
-                    d.step(1000);
-                    return glib::ControlFlow::Continue;
-                }
-                ready.set(true);
-                println!("probe: ready");
-                return glib::ControlFlow::Break;
-            }
-            glib::ControlFlow::Continue
-        });
+        if log && let Some(stats) = d.stats.borrow().as_ref() {
+            log_swipe(&d, stats);
+        }
+        open_for_probe(&d, far, base.get(), ready);
     });
+}
+
+/// Open the row at `at` (with `far`, the page then goes on `by` rows) and print `probe:
+/// ready` once that is shown and nothing moves.
+fn open_for_probe(d: &Rc<Demo>, far: bool, (at, by): (u32, i64), ready: Rc<Cell<bool>>) {
+    d.open_at(at);
+    let stepped = Cell::new(false);
+    let d = d.clone();
+    glib::timeout_add_local(Duration::from_millis(20), move || {
+        if d.on_page() && d.calm() {
+            if far && !stepped.replace(true) {
+                d.step(by);
+                return glib::ControlFlow::Continue;
+            }
+            ready.set(true);
+            BOUND.store(0, std::sync::atomic::Ordering::Relaxed);
+            println!("probe: ready");
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// `SMTH_FRAME_LOG` in the probe: keep every frame in which both pages are mapped.
+fn log_swipe(d: &Rc<Demo>, stats: &FrameStats) {
+    BOUND.store(0, std::sync::atomic::Ordering::Relaxed);
+    let d = d.clone();
+    stats.log_frames(move || d.pages_busy().then(|| format!("swipe {:.3} {:3} rows", d.page_shown().unwrap_or(0.0), BOUND.swap(0, std::sync::atomic::Ordering::Relaxed))));
 }
 
 fn main() -> glib::ExitCode {

@@ -263,13 +263,22 @@ sorted elsewhere. What the `resolve` answers do when the row has no widget:
 | `Widget(w)` / `Bounds(rect)` | Fly to a place that isn't an element. |
 | `Lost` | Nothing to fly to: it stays with its page (navigation), or fades out (`set_fallback`: `RiseAndFade`, `Fade`). |
 
-When it is asked: on a pop of a navigation view, when the pop begins, before libadwaita
-starts its animation. A list that the answer scrolls (`Reveal`, `ScrollTo`, or your own
-scroll with `Wait`) is laid out right then, so the pop starts a little later and none of
-its frames is late, and the element flies into its row from the first frame (as on
-Android, where the return transition waits for the list's layout). On a swipe back and
-in your own transitions it is asked in the transition's second frame, and the layer
-scrolls between two frames, after one with time to spare.
+When it is asked: following a navigation view, ahead of the way back. When the view has
+come to rest on a page (and again when the page goes on to another item), a key the
+page has alone whose item is in a list on the page under it, with no row built, is
+asked about right away, outside any frame. A list that the answer scrolls (`Reveal`,
+`ScrollTo`, or your own scroll with `Wait`) is scrolled and laid out then, while its page
+is hidden (your code sees it scrolled from then on), so a swipe back or a pop finds the
+row built: the element flies into it from the first frame, the pop starts at once, and
+no frame of the way back binds or lays out rows. The answer is kept for the first way
+back from that page, which doesn't ask again; `Wait` is asked again then (what you do
+for it, a scroll that takes the focus for one, is for the page that is shown). If the
+way back comes before the page has rested (a pop in the same turn of the main loop as
+the change), it is asked when the pop begins, before libadwaita starts its animation,
+and the list is laid out right then: the pop starts a little later and none of its
+frames is late (as on Android, where the return transition waits for the list's
+layout). A swipe back in that case, and your own transitions, ask in the transition's
+second frame, and the layer scrolls between two frames, after one with time to spare.
 
 An item removed from the list doesn't fly. A row widget given another item mid-flight
 draws that item at once and the flight goes on to the key's new place. In a column view
@@ -518,12 +527,15 @@ machine: it prints the load average and warns when the machine isn't idle
 - **GPU with every core busy**: `springs` goes over the budget (about +0.4–0.6 ms),
   `columns` now and then; the frame rate holds. **Cairo with every core busy**: `mail` drops to 44 frames a second.
   Same deferred fix.
-- **`Resolve::Reveal`** on a pop: the list is scrolled and laid out before libadwaita
-  starts the pop's animation, so the pop starts later by that much (20–60 ms on a slow
-  machine with a list view's two hundred rows, more in a grid) and its frames are on
-  time. A swipe back can't do that (the page isn't shown yet when it begins): the rows
-  are bound between two frames and laid out in the next one, which is a long frame in
-  a grid.
+- **`Resolve::Reveal`** is done while the page rests, ahead of the way back, so a swipe
+  back or a pop costs nothing for it. A way back that comes before the page has rested
+  (in the same turn of the main loop as the change) does it then: a pop starts later by
+  the list's work (20–60 ms on a slow machine with a list view's two hundred rows, more
+  in a grid); a swipe binds the rows between two frames and lays them out in the next
+  one, which is a long frame in a grid. The work itself (binding and measuring about
+  two hundred rows, or 384 grid cells) is GTK's; doing it ahead moves it into idle time
+  while the page is shown, where it can delay a frame of an animation of the app's own
+  on that page.
 - **libadwaita's own floating dialog with Cairo** costs ~20–43 ms a frame by itself
   (scaling the sheet over the dimmed window); the flight adds nothing measurable.
 - **libadwaita internals**: following the navigation view reads the page's slide (an
