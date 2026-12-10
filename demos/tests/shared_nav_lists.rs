@@ -357,9 +357,14 @@ impl Scene {
         self.hero.set_key_item(Some(item));
     }
 
-    fn open(&self, item: &glib::Object) {
+    /// Open `item`'s page right after a frame, and give that frame's time (a slide's
+    /// first frame is judged from there).
+    fn open(&self, item: &glib::Object) -> i64 {
         self.show(item);
+        frames(&self.view, 1);
+        let start = drawn_at(&self.view);
         self.view.push(&self.detail);
+        start
     }
 
     fn opened(&self, item: &glib::Object) {
@@ -449,9 +454,11 @@ fn a_row_opens_and_closes() {
         let item = s.item(5);
         let row = s.row_of(&item).unwrap();
         let row_rect = s.row_rect(&item);
-        s.open(&item);
+        let start = s.open(&item);
         let mut seen = Vec::new();
+        let mut first = None;
         let n = s.each_frame(|f, shown| {
+            first.get_or_insert(drawn_at(&s.view));
             let f = f.unwrap_or_else(|| panic!("{what}: the row's element flies while the pages slide"));
             // The progress is how much of the page is in, in the same frame.
             assert_eq!(f.key, SharedKey::item(&item), "{what}");
@@ -462,7 +469,10 @@ fn a_row_opens_and_closes() {
             assert!(row.is_hidden_in_place() && s.hero.is_hidden_in_place(), "{what}");
             seen.push(f.rect);
         });
-        assert!(n >= 5 && apart(seen[0], row_rect) < 0.4 * apart(row_rect, s.hero_rect), "{what}: from the row on: {seen:?}");
+        // (Per refresh interval of the first frame's time since the push: one that came
+        // late is as much further on as the time that went by.)
+        let late = ((first.unwrap() - start) as f64 / REFRESH).max(1.0);
+        assert!(n >= 5 && apart(seen[0], row_rect) / late < 0.4 * apart(row_rect, s.hero_rect), "{what}: from the row on: {seen:?}");
         s.settled();
         // And back into the row.
         s.view.pop();

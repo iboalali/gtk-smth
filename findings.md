@@ -2066,6 +2066,29 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     of the way, and two frames after the content was set the mark was still growing
     (48 px against 60). It now waits for the estimate's own width, from the tab's box.
     Under load, alone: at least 7 runs in 40 failed before, none in 40 after.
+  - `shared_nav::turned_around_it_ends_at_the_source` failed once in a full run
+    (2026-12-10, "the page jumped": 0.23 against 0.25): **the test**. It checked that
+    libadwaita's page jumps in at the turn by its step in the frame of the turn, as if
+    that frame came one refresh after the pop. The pop starts from all the way in at
+    the frame before, so a frame of the turn that comes two refreshes late shows the
+    page already 0.3 on its way out again: a step of 0.2–0.24. The check now compares
+    the page with where a pop from all the way in has it after the same time, measured
+    once in a scene of its own (`pop_course`; within 0.01), and pushes again when the
+    two can't be told apart (a pop that late has the page back where it was).
+    `a_container_transform_turned_around` and `libadwaita_behaves_as_assumed` had the
+    same check and use the same one now. A step per refresh interval alone can't see
+    the element follow the page then either (the page's jump and the way back out fall
+    into one late frame), so the turn's frame is also checked against where going on at
+    its speed from the frame before puts it, on the frames' own times (the library
+    gives exactly that). New `a_late_frame_at_the_turn` holds the frame before the turn
+    and the frame of the turn two refreshes late, for an element and a container
+    transform: the old check fails the late turn every time; with the turn's carry
+    switched off every case fails, and with the speed measured on the paced clock the
+    late frame before the turn fails. The first frames of a push or pop (less than
+    40 % of the way) and the steps in `on_to_another_page_mid_flight` and in
+    `shared_nav_lists::a_row_opens_and_closes`' first frame are judged per refresh
+    interval of their own times now too. Under load, alone: no failure in 20 runs of
+    each turn test and `libadwaita_behaves_as_assumed`.
   - Left: the other tests' fixed waits (`iterate(ms)` in `widget.rs`,
     `list_animator.rs`, `tab_strip.rs` and `relm4_tabs.rs`) weren't all changed;
     `demos/testing.md` now says how new frame checks and waits are written.

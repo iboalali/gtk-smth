@@ -1,15 +1,15 @@
 //! Shared element transitions that follow a real `AdwNavigationView`
 //! (`TransitionLayer:navigation-view`): the progress is the page's in every frame (push,
-//! pop, right to left), a transition the view turns around ends at its source, a
-//! postponed target is waited for and caught up with, the view going on to another page
-//! mid-flight, `ride-page`, a container transform (`Bounds` mode) that opens with a
-//! push, closes with a pop and is turned around in between, and takes the place of the
-//! slide when it is the whole page (checked on the pixels), reduced motion and
-//! animations off, keys of the app's own transitions, a collapsed
-//! `AdwNavigationSplitView`, the self-check, and what the follower assumes about
-//! libadwaita. GTK runs on the main thread, so this test has its own `main`
-//! (`harness = false`). Without a display it is skipped; it fails on any GTK warning or
-//! critical.
+//! pop, right to left), a transition the view turns around ends at its source (also
+//! with a frame late before the turn or at it), a postponed target is waited for and
+//! caught up with, the view going on to another page mid-flight, `ride-page`, a
+//! container transform (`Bounds` mode) that opens with a push, closes with a pop and is
+//! turned around in between, and takes the place of the slide when it is the whole page
+//! (checked on the pixels), reduced motion and animations off, keys of the app's own
+//! transitions, a collapsed `AdwNavigationSplitView`, the self-check, and what the
+//! follower assumes about libadwaita. GTK runs on the main thread, so this test has its
+//! own `main` (`harness = false`). Without a display it is skipped; it fails on any GTK
+//! warning or critical.
 //!
 //! A swipe needs a real pointer: `demos/scripts/drive-gallery.py` does that in a
 //! headless shell.
@@ -251,6 +251,19 @@ impl Scene {
         }
     }
 
+    /// Push the detail page (or pop it) right after a frame, and give that frame's time:
+    /// the slide's first frame is judged from there ([`first_step`]).
+    fn go(&self, push: bool) -> i64 {
+        frames(&self.layer, 1);
+        let start = drawn_at(&self.layer);
+        if push {
+            self.view.push(&self.detail);
+        } else {
+            self.view.pop();
+        }
+        start
+    }
+
     fn landed(&self) {
         wait_for("landed", || self.layer.shared_flights().is_empty());
         frames(&self.layer, 2);
@@ -264,6 +277,8 @@ impl Scene {
 fn libadwaita_behaves_as_assumed() {
     assert!(glib::Type::from_name("AdwNavigationView").is_some_and(|t| adw::NavigationView::static_type().is_a(t)));
     assert!(glib::Type::from_name("AdwNavigationPage").is_some_and(|t| adw::NavigationPage::static_type().is_a(t)));
+    // (Measured first, in a scene of its own.)
+    pop_course();
     let s = Scene::new();
     s.layer.set_navigation_view(None::<&gtk::Widget>);
     assert!(s.view.find_property("visible-page").is_some());
@@ -285,14 +300,16 @@ fn libadwaita_behaves_as_assumed() {
 
     // A push: both pages are mapped children, the lower one first; the upper one is the
     // visible page and slides in from the view's width to 0, sideways only.
-    s.view.push(&s.detail);
+    let start = s.go(true);
     let mut offsets = Vec::new();
     let mut shades = Vec::new();
+    let mut first = None;
     loop {
         frames(&s.layer, 1);
         if !s.sliding() {
             break;
         }
+        first.get_or_insert(drawn_at(&s.layer));
         // What the view draws around the slide (a shade over the lower page, a shadow
         // at the upper page's edge) are children of its own that aren't pages, and it
         // says how opaque they are in every frame it lays out: made transparent here,
@@ -312,39 +329,43 @@ fn libadwaita_behaves_as_assumed() {
     }
     assert!(offsets.len() >= 5, "a transition of several frames: {offsets:?}");
     assert!(shades.iter().skip(1).filter(|o| **o > 0.0).count() >= 3, "the view says how opaque its shade is in every frame: {shades:?}");
-    assert!(offsets[0] > 0.6 * width && offsets[0] <= width, "in from the edge: {offsets:?}");
+    assert!(offsets[0] <= width && first_step(1.0 - offsets[0] / width, start, first.unwrap()) < 0.4, "in from the edge: {offsets:?}");
     assert!(offsets.windows(2).all(|w| w[1] <= w[0]), "and on to its place: {offsets:?}");
     assert!(*offsets.last().unwrap() < 0.1 * width);
     assert_eq!(mapped_pages(), ["detail"], "one page when it is over");
     assert_eq!(slide(&s.detail, &s.view), 0.0);
 
     // A pop: the page below is the visible page at once, the popped page slides out.
-    s.view.pop();
+    let start = s.go(false);
     let mut offsets = Vec::new();
+    let mut first = None;
     loop {
         frames(&s.layer, 1);
         if !s.sliding() {
             break;
         }
+        first.get_or_insert(drawn_at(&s.layer));
         assert_eq!(mapped_pages(), ["grid", "detail"]);
         assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("grid"));
         offsets.push(slide(&s.detail, &s.view));
     }
     assert!(offsets.len() >= 5 && offsets.windows(2).all(|w| w[1] >= w[0]), "out to the edge: {offsets:?}");
-    assert!(offsets[0] < 0.4 * width && *offsets.last().unwrap() > 0.9 * width, "{offsets:?}");
+    assert!(first_step(offsets[0] / width, start, first.unwrap()) < 0.4 && *offsets.last().unwrap() > 0.9 * width, "{offsets:?}");
     assert_eq!(mapped_pages(), ["grid"]);
 
     // A pop in the middle of a push: libadwaita finishes the push at once (the page
     // jumps in) and slides out from there. The follower's carry is for this jump; a
     // libadwaita that turns around from where the page is would fail here, and the
     // carry would then have nothing to do.
-    // (On a busy machine a late frame can take the page past the middle in one step:
-    // then it is pushed again, until the pop comes with the page well out.)
+    // (On a busy machine a late frame can take the page past the middle in one step,
+    // or the frame of the turn can come so late that the page is back about where it
+    // was: then it is pushed again, until a turn shows the jump; see `page_jumped`.)
     let mut tries = 0;
     let (offsets, at) = loop {
         tries += 1;
         s.view.push(&s.detail);
         let mut offsets = Vec::new();
+        let mut times = Vec::new();
         let mut popped = None;
         loop {
             frames(&s.layer, 1);
@@ -352,18 +373,21 @@ fn libadwaita_behaves_as_assumed() {
                 break;
             }
             offsets.push(slide(&s.detail, &s.view));
+            times.push(drawn_at(&s.layer));
             if popped.is_none() && offsets.last().is_some_and(|o| *o < 0.6 * width) {
                 s.view.pop();
                 popped = Some(offsets.len());
             }
         }
         let at = popped.expect("popped mid-push");
-        if offsets[at - 1] > 0.3 * width {
-            break (offsets, at);
+        match page_jumped(1.0 - offsets[at - 1] / width, 1.0 - offsets[at] / width, times[at] - times[at - 1]) {
+            Some(jumped) => {
+                assert!(jumped, "the page jumps in before it slides out: {offsets:?} at {times:?}");
+                break (offsets, at);
+            }
+            None => assert!(tries < 5, "a turn that shows the page's jump, in five tries: {offsets:?} at {times:?}"),
         }
-        assert!(tries < 5, "popped with the page well out, in five tries: {offsets:?}");
     };
-    assert!(offsets[at] < 0.2 * width, "the page jumps in before it slides out: {offsets:?}");
     assert!(offsets[at..].windows(2).all(|w| w[1] >= w[0]), "then out to the edge: {offsets:?}");
     assert_eq!(mapped_pages(), ["grid"]);
     s.window.destroy();
@@ -371,9 +395,11 @@ fn libadwaita_behaves_as_assumed() {
 
 fn push_and_pop_follow_the_page() {
     let s = Scene::new();
-    s.view.push(&s.detail);
+    let start = s.go(true);
     let mut seen = Vec::new();
+    let mut first = None;
     let n = s.each_frame(|f, shown| {
+        first.get_or_insert(drawn_at(&s.layer));
         // The progress is how much of the page is in, in the same frame; the element is
         // on the straight line between its two resting places (the page's slide taken
         // out of the hero's place), drawn by the layer.
@@ -384,7 +410,7 @@ fn push_and_pop_follow_the_page() {
         assert!(s.tile.is_hidden_in_place() && s.hero.is_hidden_in_place());
         seen.push(shown);
     });
-    assert!(n >= 5 && seen[0] < 0.4 && seen.windows(2).all(|w| w[1] >= w[0]), "from the first frame on: {seen:?}");
+    assert!(n >= 5 && first_step(seen[0], start, first.unwrap()) < 0.4 && seen.windows(2).all(|w| w[1] >= w[0]), "from the first frame on: {seen:?}");
     assert_eq!(s.layer.shared_flights().len(), 1, "a key on one page only isn't flown");
     {
         let started = s.started.borrow();
@@ -400,15 +426,17 @@ fn push_and_pop_follow_the_page() {
     assert!(s.started.borrow()[0].is_finished());
 
     // And back: the progress is how much of the page is out.
-    s.view.pop();
+    let start = s.go(false);
     let mut seen = Vec::new();
+    let mut first = None;
     let n = s.each_frame(|f, shown| {
+        first.get_or_insert(drawn_at(&s.layer));
         assert!((f.progress - (1.0 - shown)).abs() < 1e-9);
         assert!(close(f.rect, lerp(s.hero_rect, s.tile_rect, 1.0 - shown), 0.01), "{:?} at {shown}", f.rect);
         assert!(close(f.source, s.hero_rect, 0.01) && close(f.target.unwrap(), s.tile_rect, 0.01));
         seen.push(shown);
     });
-    assert!(n >= 5 && seen[0] > 0.6 && seen.windows(2).all(|w| w[1] <= w[0]), "{seen:?}");
+    assert!(n >= 5 && first_step(1.0 - seen[0], start, first.unwrap()) < 0.4 && seen.windows(2).all(|w| w[1] <= w[0]), "{seen:?}");
     s.landed();
     wait_for("told", || s.finished.get() == (2, 0));
     assert_eq!(s.started.borrow().len(), 2);
@@ -427,45 +455,183 @@ fn largest_step(values: &[f64], times: &[i64]) -> f64 {
     values.windows(2).zip(times.windows(2)).map(|(v, t)| (v[1] - v[0]).abs() / ((t[1] - t[0]) as f64 / REFRESH).max(1.0)).fold(0.0, f64::max)
 }
 
-fn turned_around_it_ends_at_the_source() {
-    let s = Scene::new();
-    s.view.push(&s.detail);
-    let popped: Cell<Option<usize>> = Cell::new(None);
-    let mut widths = Vec::new();
-    let mut pages = Vec::new();
-    let mut times = Vec::new();
-    s.each_frame(|f, shown| {
-        times.push(drawn_at(&s.layer));
+/// How far something got in the first frame of a slide (`moved`, a share of the way),
+/// per refresh interval of that frame's time (`time`) since the frame the push or pop
+/// was made after (`start`, see [`Scene::go`]): a first frame that came late is as
+/// much further on as the time that went by.
+fn first_step(moved: f64, start: i64, time: i64) -> f64 {
+    moved / ((time - start) as f64 / REFRESH).max(1.0)
+}
+
+/// A page's course: (µs, how much of the page is in), frame by frame.
+type Course = Rc<Vec<(i64, f64)>>;
+
+/// Where libadwaita's page is in a pop from all the way in, frame by frame: (µs since
+/// the frame before the pop, how much of the page is in), from (0, 1). Measured once, in
+/// a scene of its own.
+fn pop_course() -> Course {
+    thread_local! {
+        static COURSE: RefCell<Option<Course>> = const { RefCell::new(None) };
+    }
+    COURSE.with_borrow_mut(|c| {
+        c.get_or_insert_with(|| {
+            let s = Scene::new();
+            s.view.push(&s.detail);
+            s.each_frame(|_, _| {});
+            s.landed();
+            let start = s.go(false);
+            let mut course = vec![(0, 1.0)];
+            s.each_frame(|_, shown| course.push((drawn_at(&s.layer) - start, shown)));
+            s.landed();
+            s.window.destroy();
+            Rc::new(course)
+        })
+        .clone()
+    })
+}
+
+/// How much of the page is in `dt` µs after the frame before a pop from all the way in
+/// (see [`pop_course`]; between two frames, on the line between them).
+fn course_at(course: &[(i64, f64)], dt: i64) -> f64 {
+    match course.windows(2).find(|w| w[1].0 >= dt) {
+        Some(w) => w[0].1 + (w[1].1 - w[0].1) * (dt - w[0].0) as f64 / (w[1].0 - w[0].0).max(1) as f64,
+        None => course.last().unwrap().1,
+    }
+}
+
+/// Whether the page jumped in when a push was turned around: a pop in the middle of a
+/// push finishes the push first, so in the frame after the turn (`dt` µs after the one
+/// before it, where the page was `before` in) the page is where a pop from all the way
+/// in has it after that time, not on its way back from `before`. `None` if the two
+/// can't be told apart (the frame came so late that the pop took the page back to
+/// about where it was).
+fn page_jumped(before: f64, now: f64, dt: i64) -> Option<bool> {
+    let jumped = course_at(&pop_course(), dt);
+    (jumped > before + 0.15).then(|| (now - jumped).abs() < 0.08)
+}
+
+/// A frame held late around a turn (see [`turn`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Late {
+    No,
+    /// The frame before the turn: the page and the element are two refreshes further on
+    /// when the view turns, and their speed is measured over that frame.
+    Before,
+    /// The frame of the turn: the page jumps in and is on its way out again when it is
+    /// drawn.
+    At,
+}
+
+/// Where `values` would be in the frame of the turn (frame `at`) going on from the frame
+/// before at the speed it had there, both on the frames' own times.
+fn going_on(values: &[f64], times: &[i64], at: usize) -> f64 {
+    let speed = (values[at - 1] - values[at - 2]) / (times[at - 1] - times[at - 2]) as f64;
+    values[at - 1] + speed * (times[at] - times[at - 1]) as f64
+}
+
+/// A push turned around: each frame's flight, how much of the page was in and the
+/// frame's time, and how many frames came before the turn.
+struct Turn {
+    s: Scene,
+    flights: Vec<FlightInfo>,
+    pages: Vec<f64>,
+    times: Vec<i64>,
+    at: usize,
+}
+
+/// Push and turn around with a pop when 40 % of the page is in (with a frame late before
+/// the turn: in the frame after that one). If the frames around the turn don't show
+/// libadwaita's jump ([`page_jumped`]: the frame of the turn came very late), it is
+/// tried again in a new scene.
+fn turn(bounds: bool, late: Late) -> Turn {
+    // (Measured first, in a scene of its own.)
+    pop_course();
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let s = Scene::new();
+        if bounds {
+            s.tile.set_mode(SharedMode::Bounds);
+            s.hero.set_mode(SharedMode::Bounds);
+        }
+        // (Nothing runs until 36 ms after the frame at `time`: the next frame misses
+        // two refreshes.)
+        let hold = |time: i64| std::thread::sleep(Duration::from_micros((time + 36_000 - glib::monotonic_time()).max(0) as u64));
+        s.view.push(&s.detail);
+        let (mut flights, mut pages, mut times) = (Vec::new(), Vec::new(), Vec::new());
+        let (popped, held) = (Cell::new(None), Cell::new(false));
+        s.each_frame(|f, shown| {
+            let time = drawn_at(&s.layer);
+            flights.push(f);
+            pages.push(shown);
+            times.push(time);
+            if popped.get().is_some() {
+                return;
+            }
+            if late == Late::Before && !held.get() {
+                if shown > 0.25 {
+                    hold(time);
+                    held.set(true);
+                }
+            } else if late == Late::Before || shown > 0.4 {
+                s.view.pop();
+                popped.set(Some(pages.len()));
+                if late == Late::At {
+                    hold(time);
+                }
+            }
+        });
+        let at = popped.get().expect("popped mid-push");
+        let gap = |i: usize| times[i] - times[i - 1];
+        match late {
+            Late::No => {}
+            Late::Before => assert!(gap(at - 1) as f64 > 1.5 * REFRESH, "the frame before the turn came late: {times:?}"),
+            Late::At => assert!(gap(at) as f64 > 1.5 * REFRESH, "the frame of the turn came late: {times:?}"),
+        }
+        match page_jumped(pages[at - 1], pages[at], gap(at)) {
+            Some(true) => return Turn { s, flights, pages, times, at },
+            Some(false) => panic!("the page jumped (libadwaita finishes the push first): {pages:?} at {times:?}"),
+            None => assert!(tries < 5, "a turn where the page's jump shows, in five tries: {pages:?} at {times:?}"),
+        }
+        s.landed();
+        s.window.destroy();
+    }
+}
+
+/// The element of a turned push: in step with the page until the turn, then it goes on
+/// from where it was, at about its speed, and turns around to the source.
+fn element_turned_around(late: Late) {
+    let Turn { s, flights, pages, times, at } = turn(false, late);
+    assert_eq!(s.started.borrow().len(), 1, "{late:?}: the view turned its transition around: still the one");
+    for (i, (f, shown)) in flights.iter().zip(&pages).enumerate() {
         // The progress is the page's all the way.
-        assert!((f.progress - shown).abs() < 1e-9);
-        if popped.get().is_none() {
-            assert!(close(f.rect, lerp(s.tile_rect, s.hero_rect, shown), 0.01), "in step with the page until the turn");
+        assert!((f.progress - shown).abs() < 1e-9, "{late:?}, frame {i}");
+        if i < at {
+            assert!(close(f.rect, lerp(s.tile_rect, s.hero_rect, *shown), 0.01), "{late:?}: in step with the page until the turn");
         }
-        widths.push(f.rect.w);
-        pages.push(shown);
-        if popped.get().is_none() && shown > 0.4 {
-            s.view.pop();
-            popped.set(Some(widths.len()));
-        }
-    });
-    let at = popped.get().expect("popped mid-push");
-    assert_eq!(s.started.borrow().len(), 1, "the view turned its transition around: still the one");
-    // libadwaita's page jumps in at the turn; the element doesn't jump with it: it
-    // goes on from where it was, at about its speed, and turns around.
+    }
+    // libadwaita's page jumps in at the turn; the element doesn't jump with it.
+    let widths: Vec<f64> = flights.iter().map(|f| f.rect.w).collect();
     let range = s.hero_rect.w - s.tile_rect.w;
-    assert!(pages[at] - pages[at - 1] > 0.25, "the page jumped (libadwaita finishes the push first): {pages:?}");
     let before = largest_step(&widths[..at], &times[..at]);
     let after = largest_step(&widths[at - 1..], &times[at - 1..]);
-    assert!(after < 1.5 * before + 0.03 * range, "no jump at the turn: steps up to {before:.1} px before, {after:.1} px after: {widths:?} at {times:?}");
-    let turn = largest_step(&widths[at - 1..=at], &times[at - 1..=at]);
-    assert!(turn < 1.5 * before + 0.03 * range, "the frame of the turn: {widths:?} at {times:?}");
+    assert!(after < 1.5 * before + 0.03 * range, "{late:?}: no jump at the turn: steps up to {before:.1} px before, {after:.1} px after: {widths:?} at {times:?}");
+    // In the frame of the turn it is where it was going with the speed it had, on the
+    // frames' own times. (After a late frame a step per refresh interval can't tell
+    // that from following the page: the page has jumped and come back part of the way.)
+    let on = going_on(&widths, &times, at);
+    assert!((widths[at] - on).abs() < 0.03 * range, "{late:?}: the frame of the turn goes on from where it was ({on:.1} px): {widths:?} at {times:?}");
     let largest = widths.iter().cloned().fold(0.0, f64::max);
-    assert!(largest < s.hero_rect.w - 5.0, "it never got to the target: {widths:?}");
-    assert!((widths.last().unwrap() - s.tile_rect.w).abs() < 0.1 * (s.hero_rect.w - s.tile_rect.w), "back near the source at the end: {widths:?}");
+    assert!(largest < s.hero_rect.w - 5.0, "{late:?}: it never got to the target: {widths:?}");
+    assert!((widths.last().unwrap() - s.tile_rect.w).abs() < 0.1 * range, "{late:?}: back near the source at the end: {widths:?}");
     s.landed();
     wait_for("told", || s.finished.get() == (0, 1));
     assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("grid"));
     s.window.destroy();
+}
+
+fn turned_around_it_ends_at_the_source() {
+    element_turned_around(Late::No);
 }
 
 fn a_postponed_target_is_caught_up_with() {
@@ -539,6 +705,7 @@ fn on_to_another_page_mid_flight() {
         last = s.flight();
     }
     let before = last.expect("flying to the detail page");
+    let before_at = drawn_at(&s.layer);
     assert!(before.progress > 0.2 && before.progress < 0.98, "mid-flight: {}", before.progress);
     // The view goes on to the third page: the photo turns towards its place there from
     // where it is drawn. No jump, and nothing is left behind.
@@ -551,15 +718,21 @@ fn on_to_another_page_mid_flight() {
         r
     };
     assert!(close(f.target.unwrap(), third_rect, 0.01), "to the third page's element: {f:?}");
-    let step = (f.rect.w - before.rect.w).abs().max((f.rect.x - before.rect.x).abs());
-    assert!(step < 0.3 * (s.hero_rect.w - s.tile_rect.w), "it carries on from where it was: {:?} then {:?}", before.rect, f.rect);
+    // (Steps per refresh interval of the frames' own times: the pages move on frame
+    // time, and the element with them.)
+    let (ws, xs, ts) = ([before.rect.w, f.rect.w], [before.rect.x, f.rect.x], [before_at, drawn_at(&s.layer)]);
+    let step = largest_step(&ws, &ts).max(largest_step(&xs, &ts));
+    assert!(step < 0.3 * (s.hero_rect.w - s.tile_rect.w), "it carries on from where it was: {:?} then {:?} at {ts:?}", before.rect, f.rect);
     let mut boxes = vec![f.rect];
+    let mut times = vec![ts[1]];
     while let Some(f) = s.flight() {
         boxes.push(f.rect);
+        times.push(drawn_at(&s.layer));
         frames(&s.layer, 1);
     }
-    let largest = boxes.windows(2).map(|w| (w[1].w - w[0].w).abs().max((w[1].x - w[0].x).abs())).fold(0.0, f64::max);
-    assert!(largest < 0.3 * s.view.width() as f64, "no jump on the way: {boxes:?}");
+    let channel = |c: fn(&Rect) -> f64| largest_step(&boxes.iter().map(c).collect::<Vec<_>>(), &times);
+    let largest = channel(|r| r.w).max(channel(|r| r.x));
+    assert!(largest < 0.3 * s.view.width() as f64, "no jump on the way: {boxes:?} at {times:?}");
     assert!(close(*boxes.last().unwrap(), third_rect, 2.0), "it lands on the third page: {:?} vs {third_rect:?}", boxes.last());
     wait_for("the view is done", || !s.detail.is_mapped());
     frames(&s.layer, 2);
@@ -629,27 +802,31 @@ fn a_container_transform_follows_the_page() {
         let look = s.hero.container();
         // A push opens it: as far open as the page is in, in the same frame, in the
         // box the transform has there.
-        s.view.push(&s.detail);
+        let start = s.go(true);
         let mut seen = Vec::new();
+        let mut first = None;
         let n = s.each_frame(|f, shown| {
+            first.get_or_insert(drawn_at(&s.layer));
             assert!(f.bounds && f.stage == "flying", "{f:?}");
             assert!((f.openness - shown).abs() < 1e-9 && (f.progress - shown).abs() < 1e-9, "open {} with {shown} of the page in", f.openness);
             assert!(close(f.rect, look.bounds(s.tile_rect, s.hero_rect, shown), 0.01), "{:?} at {shown}", f.rect);
             assert!(s.tile.is_hidden_in_place() && s.hero.is_hidden_in_place());
             seen.push(shown);
         });
-        assert!(n >= 5 && seen[0] < 0.4 && seen.windows(2).all(|w| w[1] >= w[0]), "rtl {rtl}: {seen:?}");
+        assert!(n >= 5 && first_step(seen[0], start, first.unwrap()) < 0.4 && seen.windows(2).all(|w| w[1] >= w[0]), "rtl {rtl}: {seen:?}");
         s.landed();
         // A pop closes it: the same boxes and the same look, the other way.
-        s.view.pop();
+        let start = s.go(false);
         let mut seen = Vec::new();
+        let mut first = None;
         let n = s.each_frame(|f, shown| {
+            first.get_or_insert(drawn_at(&s.layer));
             assert!(f.bounds, "{f:?}");
             assert!((f.openness - shown).abs() < 1e-9 && (f.progress - (1.0 - shown)).abs() < 1e-9, "open {} with {shown} of the page in", f.openness);
             assert!(close(f.rect, look.bounds(s.tile_rect, s.hero_rect, shown), 0.01), "{:?} at {shown}", f.rect);
             seen.push(shown);
         });
-        assert!(n >= 5 && seen[0] > 0.6 && seen.windows(2).all(|w| w[1] <= w[0]), "rtl {rtl}: {seen:?}");
+        assert!(n >= 5 && first_step(1.0 - seen[0], start, first.unwrap()) < 0.4 && seen.windows(2).all(|w| w[1] <= w[0]), "rtl {rtl}: {seen:?}");
         s.landed();
         wait_for("told", || s.finished.get() == (2, 0));
         s.window.destroy();
@@ -657,41 +834,44 @@ fn a_container_transform_follows_the_page() {
     }
 }
 
-fn a_container_transform_turned_around() {
-    let s = Scene::new();
-    s.tile.set_mode(SharedMode::Bounds);
-    s.hero.set_mode(SharedMode::Bounds);
-    s.view.push(&s.detail);
-    let popped: Cell<Option<usize>> = Cell::new(None);
-    let mut open = Vec::new();
-    let mut pages = Vec::new();
-    let mut times = Vec::new();
-    s.each_frame(|f, shown| {
-        times.push(drawn_at(&s.layer));
-        assert!(f.bounds && (0.0..=1.0).contains(&f.openness), "{f:?}");
-        if popped.get().is_none() {
-            assert!((f.openness - shown).abs() < 1e-9, "in step with the page until the turn");
+/// The container transform of a turned push: as far open as the page is in until the
+/// turn, then it goes on from how far open it was (no flash of the scrim, no content
+/// popping in) and closes again.
+fn container_turned_around(late: Late) {
+    let Turn { s, flights, pages, times, at } = turn(true, late);
+    for (i, (f, shown)) in flights.iter().zip(&pages).enumerate() {
+        assert!(f.bounds && (0.0..=1.0).contains(&f.openness), "{late:?}: {f:?}");
+        if i < at {
+            assert!((f.openness - shown).abs() < 1e-9, "{late:?}: in step with the page until the turn");
         }
-        open.push(f.openness);
-        pages.push(shown);
-        if popped.get().is_none() && shown > 0.4 {
-            s.view.pop();
-            popped.set(Some(open.len()));
-        }
-    });
-    let at = popped.get().expect("popped mid-push");
-    // libadwaita's page jumps in at the turn; the look doesn't jump with it (no flash
-    // of the scrim, no content popping in): it goes on from how far open it was.
-    assert!(pages[at] - pages[at - 1] > 0.25, "the page jumped: {pages:?}");
+    }
+    let open: Vec<f64> = flights.iter().map(|f| f.openness).collect();
     let before = largest_step(&open[..at], &times[..at]);
     let after = largest_step(&open[at - 1..], &times[at - 1..]);
-    assert!(after < 1.5 * before + 0.03, "no jump at the turn: steps up to {before:.3} before, {after:.3} after: {open:?} at {times:?}");
+    assert!(after < 1.5 * before + 0.03, "{late:?}: no jump at the turn: steps up to {before:.3} before, {after:.3} after: {open:?} at {times:?}");
+    let on = going_on(&open, &times, at);
+    assert!((open[at] - on).abs() < 0.03, "{late:?}: the frame of the turn goes on from how far open it was ({on:.3}): {open:?} at {times:?}");
     let widest = open.iter().cloned().fold(0.0, f64::max);
-    assert!(widest < 0.97, "it never opened all the way: {open:?}");
-    assert!(*open.last().unwrap() < 0.1, "closed again at the end: {open:?}");
+    assert!(widest < 0.97, "{late:?}: it never opened all the way: {open:?}");
+    assert!(*open.last().unwrap() < 0.1, "{late:?}: closed again at the end: {open:?}");
     s.landed();
     wait_for("told", || s.finished.get() == (0, 1));
     s.window.destroy();
+}
+
+fn a_container_transform_turned_around() {
+    container_turned_around(Late::No);
+}
+
+/// A frame that comes late around a turn (a busy machine): before it, so the page and
+/// the element are further on when the view turns, and the frame of the turn itself, by
+/// which the page has jumped in and is on its way out again. The element and a
+/// container transform go on from where they were all the same.
+fn a_late_frame_at_the_turn() {
+    for late in [Late::Before, Late::At] {
+        element_turned_around(late);
+        container_turned_around(late);
+    }
 }
 
 fn a_whole_page_transform_takes_the_place_of_the_slide() {
@@ -890,19 +1070,23 @@ fn collapsed_split_view() {
         f.set(if committed { (yes + 1, no) } else { (yes, no + 1) });
     });
     let tile_rect = bounds(&tile, &layer);
+    frames(&layer, 1);
+    let start = drawn_at(&layer);
     split.set_show_content(true);
     let mut seen = Vec::new();
+    let mut first = None;
     loop {
         frames(&layer, 1);
         if !(tile.is_mapped() && hero.is_mapped()) {
             break;
         }
+        first.get_or_insert(drawn_at(&layer));
         let flights = layer.shared_flights();
         assert_eq!(flights.len(), 1, "followed inside the split view");
         assert!(close(flights[0].source, tile_rect, 0.01));
         seen.push(flights[0].progress);
     }
-    assert!(seen.len() >= 5 && seen.windows(2).all(|w| w[1] >= w[0]) && seen[0] < 0.4 && *seen.last().unwrap() > 0.9, "{seen:?}");
+    assert!(seen.len() >= 5 && seen.windows(2).all(|w| w[1] >= w[0]) && first_step(seen[0], start, first.unwrap()) < 0.4 && *seen.last().unwrap() > 0.9, "{seen:?}");
     wait_for("landed", || layer.shared_flights().is_empty());
     wait_for("told", || finished.get() == (1, 0));
     split.set_show_content(false);
@@ -972,7 +1156,7 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 14] = [
+    let tests: [(&str, fn()); 15] = [
         ("libadwaita_behaves_as_assumed", libadwaita_behaves_as_assumed),
         ("push_and_pop_follow_the_page", push_and_pop_follow_the_page),
         ("turned_around_it_ends_at_the_source", turned_around_it_ends_at_the_source),
@@ -982,6 +1166,7 @@ fn main() {
         ("right_to_left", right_to_left),
         ("a_container_transform_follows_the_page", a_container_transform_follows_the_page),
         ("a_container_transform_turned_around", a_container_transform_turned_around),
+        ("a_late_frame_at_the_turn", a_late_frame_at_the_turn),
         ("a_whole_page_transform_takes_the_place_of_the_slide", a_whole_page_transform_takes_the_place_of_the_slide),
         ("the_apps_own_transition_keeps_its_keys", the_apps_own_transition_keeps_its_keys),
         ("a_view_that_does_not_slide", a_view_that_does_not_slide),

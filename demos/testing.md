@@ -208,7 +208,10 @@ read as transparent makes a "not drawn" check pass on nothing. A check against a
 jump compares a step with the steps just before it (as at a turn in
 `shared_nav_lists`' `Scene::steps_at_turn`) rather than with a fixed share of the
 widget's size, which a jump can stay under: make sure it fails with the code that
-prevents the jump switched off.
+prevents the jump switched off. A jump and the way back from it can fall into one late
+frame, where a step per refresh interval looks like going on: the frame of a turn is
+also checked against where going on at its speed puts it at that frame's time
+(`shared_nav`'s `a_late_frame_at_the_turn`).
 
 - **Unit tests**: the layouts, springs, motion, keyboard targets and rubber band; the
   default navigation, transforms (matrix round trip, pivots, mirroring), the `GtkFlowBox`
