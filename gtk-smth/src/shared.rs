@@ -3474,7 +3474,10 @@ fn draw_container(
             // outline in every frame; see `software`.)
             // (Lighter: kept from frame to frame, on whole pixels.)
             let light = software.device.filter(|_| software.light).and_then(|device| crate::software::light_shadow_node(&outline, &color, down, blur, device));
-            if let Some(node) = light {
+            // (Full: put together from references kept from frame to frame, once they
+            // are rendered between frames; until then the small one blurred again.)
+            let kept = light.is_none().then(|| grid.and_then(|scale| crate::software::kept_shadow_node(&outline, &color, down, blur, scale, layer.frame_clock().as_ref()))).flatten();
+            if let Some(node) = light.or(kept) {
                 snapshot.append_node(&node);
             } else if !grid.is_some_and(|scale| crate::software::shadow(snapshot, &outline, &color, down, blur, scale)) {
                 snapshot.append_outset_shadow(&outline, &color, 0.0, down, 0.0, blur);

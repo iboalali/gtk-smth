@@ -23,7 +23,9 @@
 //! from cached images, and `SMTH_SCALED_CACHE=0` draws children scaled while they move
 //! (`scale`) live instead of from a texture of their drawing ([`raster_cache_from_env`]),
 //! for measuring. `SMTH_SCALED_SHADOWS=0` draws their blurred shadows live with Cairo
-//! (GSK's way at every scale) instead of from images.
+//! (GSK's way at every scale) instead of from images (and with it a container
+//! transform's own shadow blurred again in every frame); `SMTH_KEPT_SHADOWS=0` only the
+//! latter ([`kept_shadows_line`] says what was drawn which way).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -71,7 +73,8 @@ pub fn timed_from_env() -> Option<TimedParams> {
 /// `SMTH_RASTER_CACHE=0`: with software rendering, draw moving children live every frame
 /// instead of from an image of their drawing. `SMTH_SCALED_CACHE=0`: draw children scaled
 /// while they move live every frame. `SMTH_SCALED_SHADOWS=0`: with Cairo, draw their
-/// blurred shadows live (not from images).
+/// blurred shadows live (not from images). `SMTH_KEPT_SHADOWS=0`: with Cairo, blur a
+/// container transform's own shadow again in every frame.
 pub fn raster_cache_from_env() {
     if std::env::var("SMTH_RASTER_CACHE").is_ok_and(|v| v == "0") {
         gtk_smth::__private::set_raster_cache(false);
@@ -82,6 +85,18 @@ pub fn raster_cache_from_env() {
     if std::env::var("SMTH_SCALED_SHADOWS").is_ok_and(|v| v == "0") {
         gtk_smth::__private::set_scaled_shadows(false);
     }
+    if std::env::var("SMTH_KEPT_SHADOWS").is_ok_and(|v| v == "0") {
+        gtk_smth::__private::set_kept_box_shadows(false);
+    }
+}
+
+/// With the Cairo renderer, how a container transform's own shadow (the full look) was
+/// drawn: from references kept from frame to frame, how many of those were rendered,
+/// and how often it was blurred again in its frame because one wasn't there yet. `None`
+/// when no shadow was drawn either way.
+pub fn kept_shadows_line() -> Option<String> {
+    let (rendered, kept, waited, us) = gtk_smth::__private::kept_box_shadows();
+    (rendered + kept + waited > 0).then(|| format!("box shadows: {kept} drawn from kept references, {waited} blurred in their frame while references were rendered ({rendered} rendered between frames, {:.1} ms)", us as f64 / 1000.0))
 }
 
 /// How long the first frame of each animation takes (0: as long as it takes).

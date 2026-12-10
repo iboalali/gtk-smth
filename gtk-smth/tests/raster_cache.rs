@@ -277,7 +277,9 @@ fn scrim_parts(window: &gtk::Window, layer: &TransitionLayer) -> usize {
 
 /// A row that opens into a page (a container transform, with its shadow and pictures):
 /// at every point of the way, what the layer draws the cheaper way is what it draws the
-/// plain way, within a pixel (content drawn at its size sits on whole pixels).
+/// plain way, within a pixel (content drawn at its size sits on whole pixels); with the
+/// box's shadow from references kept from frame to frame (once they are rendered),
+/// within 8 steps of that.
 fn flights_same_as_plain() {
     for picture in [SharedPicture::Auto, SharedPicture::Always] {
         // (With an opaque colour of its own the box covers the scrim: it isn't drawn
@@ -327,6 +329,7 @@ fn row_and_page(picture: SharedPicture, color: Option<gdk::RGBA>) -> Option<(gtk
 
 fn flights_same_as_plain_with(picture: SharedPicture, color: Option<gdk::RGBA>) {
     let Some((window, layer, stack)) = row_and_page(picture, color) else { return };
+    let mut kept_drawn = 0;
     let t = layer.begin_transition();
     t.seek(0.0);
     stack.set_visible_child_name("page");
@@ -337,11 +340,20 @@ fn flights_same_as_plain_with(picture: SharedPicture, color: Option<gdk::RGBA>) 
         next_frame(&layer);
         next_frame(&layer);
         assert_eq!(layer.shared_flights().len(), 1, "flying at {progress}");
-        let (cheaper, stride) = render_layer(&window, &layer);
+        // (The box's shadow from kept references once they are rendered between frames:
+        // within a few steps; blurred again in its frame, the same bytes.)
+        let kept_before = gtk_smth::__private::kept_box_shadows().1;
+        let (kept, stride) = render_layer(&window, &layer);
+        kept_drawn += (gtk_smth::__private::kept_box_shadows().1 > kept_before) as usize;
+        gtk_smth::__private::set_kept_box_shadows(false);
+        let (cheaper, _) = render_layer(&window, &layer);
         gtk_smth::__private::set_software_flights(false);
         let (plain, _) = render_layer(&window, &layer);
         gtk_smth::__private::set_software_flights(true);
+        gtk_smth::__private::set_kept_box_shadows(true);
         let pixels = plain.len() / 4;
+        let worst = kept.iter().zip(&cheaper).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+        assert!(worst <= 8, "at {progress} ({picture:?}, {color:?}): the shadow from kept references off by {worst}");
         let raw = cheaper.chunks(4).zip(plain.chunks(4)).filter(|(x, y)| x != y).count();
         let (stale, missing) = (strangers(&cheaper, &plain, stride, 8), strangers(&plain, &cheaper, stride, 8));
         // (`Auto` flies from a picture when it has taken one by then: taken while
@@ -372,6 +384,8 @@ fn flights_same_as_plain_with(picture: SharedPicture, color: Option<gdk::RGBA>) 
             assert_eq!(scrim_parts(&window, &layer), 1, "the scrim over everything");
         }
     }
+    // (Asked for in the first frames with a shadow, rendered between frames.)
+    assert!(kept_drawn >= 3, "({picture:?}, {color:?}) the box's shadow from kept references in {kept_drawn} frames");
     t.finish(true, 0.0);
     wait_for("landed", || layer.shared_flights().is_empty());
     window.destroy();

@@ -80,7 +80,7 @@ const AHEAD_FRAMES: f64 = 3.0;
 const MAX_FRAMES: u32 = 8;
 const REST_FRAMES: u32 = 32;
 /// Time kept free before the next frame when rendering between frames, in µs.
-const SPARE_US: i64 = 2000;
+pub(crate) const SPARE_US: i64 = 2000;
 /// A render's cost on top of its pixels, in µs.
 const FIXED_US: f64 = 150.0;
 /// The least cost per pixel a band is planned with, in µs.
@@ -415,6 +415,11 @@ static SHADOWS: AtomicBool = AtomicBool::new(true);
 
 pub(crate) fn set_shadows(on: bool) {
     SHADOWS.store(on, Ordering::Relaxed);
+}
+
+/// See [`set_shadows`].
+pub(crate) fn shadows_on() -> bool {
+    SHADOWS.load(Ordering::Relaxed)
 }
 
 thread_local! {
@@ -1317,7 +1322,7 @@ fn frames_to_render(area: f64, whole_us: Option<f64>) -> f64 {
 /// refresh before this one's predicted time on screen (measured in the headless shell:
 /// the next frame's drawing starts 14–16 ms before it, light frames or heavy). Without
 /// a prediction, the frame time: the next frame may start any time after it.
-fn next_frame_start(clock: &gdk::FrameClock) -> i64 {
+pub(crate) fn next_frame_start(clock: &gdk::FrameClock) -> i64 {
     let time = clock.frame_time();
     let (interval, _) = clock.refresh_info(time);
     let interval = if interval > 0 { interval } else { 16_667 };
@@ -1580,10 +1585,6 @@ mod tests {
         surface.data().unwrap().to_vec()
     }
 
-    /// GSK draws shadows with Cairo from a cache of corners kept in a static table without a
-    /// lock: tests that draw shadows take turns.
-    static GSK_SHADOWS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// The scales checked, and the offsets (off the pixel grid) each is drawn at.
     const SCALES: [f32; 10] = [0.3, 0.55, 0.74, 0.8, 0.97, 1.0, 1.03, 1.4, 1.9, 2.6];
 
@@ -1594,7 +1595,7 @@ mod tests {
 
     #[test]
     fn shadows_from_images_look_as_drawn_live() {
-        let _turn = GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
         for big in [false, true] {
             let node = card(210.0, 130.0, big);
             for (k, scale) in SCALES.into_iter().enumerate() {
@@ -1623,7 +1624,7 @@ mod tests {
     /// on the pixel grid 8 times as large and averaged over each pixel: as close as live.
     #[test]
     fn shadows_from_images_as_close_to_exact_as_live() {
-        let _turn = GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
         const R: i32 = 8;
         for big in [false, true] {
             let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(0.0, 0.0, 210.0, 130.0), 12.0);
@@ -1693,7 +1694,7 @@ mod tests {
     /// second frame finds the first frame's work by GTK's nodes.
     #[test]
     fn shadows_on_grid_look_as_drawn() {
-        let _turn = GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
         let cards: Vec<gsk::RenderNode> = (0..6)
             .map(|k| {
                 let at = graphene::Point::new(12.0 + 230.0 * (k % 3) as f32, 10.0 + 160.0 * (k / 3) as f32);

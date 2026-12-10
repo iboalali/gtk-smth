@@ -4,6 +4,18 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Changed
+
+- With the Cairo renderer, a container transform's own shadow in the full look is no
+  longer blurred again in every frame of its flight: it is mixed from GSK's own drawings
+  of the shadow, rendered between frames for each corner radius and a few places between
+  device pixels and kept (32 MB at most). Against GSK's live drawing it is up to 6–8 of
+  255 off at the edge of a rounded corner's mask, 0.01 on average, the same on whole
+  units. Until a flight's drawings are there (its first frames), it is drawn as before.
+  `SMTH_KEPT_SHADOWS=0` (and `SMTH_SCALED_SHADOWS=0`) in the demos draws it as before
+
 ## 0.5.5 — 2026-12-10
 
 Shared elements between a list and a detail pane: the parts of a container transform

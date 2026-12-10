@@ -162,19 +162,22 @@ Cost and frames:
       (median +2.0 → +0.6) idle, busy 31.6 → 36.6 frames a second against 40.9 without.
       Left (pascal, Cairo, a frame): the two pictures drawn scaled, 0.4–1.0 ms (GSK
       copies a texture whole into a new Cairo surface in every frame it draws it:
-      0.1–0.4 ms, then the scaled composite: 0.3–0.6), the box's own shadow in the full
-      look blurred again in every frame (0.42 ms in `long-list`, 0.14 in `mail`; its
-      geometry is new in every frame), and in `springs` the canvas's Cairo drawing
-      replayed under the scrim. Busy, `springs` 37–38 against 53–55, `long-list` 41–51
-      against 57: there the transform's frames cost twice their idle CPU, the slide's
+      0.1–0.4 ms, then the scaled composite: 0.3–0.6), and in `springs` the canvas's
+      Cairo drawing replayed under the scrim. The box's own shadow in the full look,
+      blurred again in every frame (0.42 ms in `long-list`, 0.14 in `mail`), is mixed
+      from GSK's drawings kept since 2026-12-10 (up to 6 of 255 off; the layer's
+      snapshot in `long-list`'s row 0.83–0.99 → 0.31–0.46 ms a frame, the benches'
+      spread larger than that; [findings](findings.md#findings-from-keeping-a-container-transforms-own-shadow-with-cairo)).
+      Busy, `springs` 37–38 against 53–55, `long-list` 41–51 against 57: there the transform's frames cost twice their idle CPU, the slide's
       1.2 times. Next step if wanted: draw what is under the scrim from a picture (see
       Deferred). See the
       [findings](findings.md#findings-from-the-frames-of-whole-page-container-transforms-with-cairo)
 - [ ] With Cairo and every core busy the row as a container is still below the frame rate
       without it (41–51 against 57, 2026-12-10): the scaled page picture (GSK's copy of
-      the texture 0.38 ms a frame idle, its scaled composite 0.57) and the box's shadow
-      (0.42). Not the scrim (0.03 ms) nor the opacity groups (0.36 ms, as much as the
-      slide's own). The copy is GSK's (`gdk_texture_download_surface` in every
+      the texture 0.38 ms a frame idle, its scaled composite 0.57); the box's shadow
+      (0.42) is kept since 2026-12-10 (−0.5 ms of snapshot; busy 39.5 → 37.2 frames a
+      second, within the spread of four rounds). Not the scrim (0.03 ms) nor the
+      opacity groups (0.36 ms, as much as the slide's own). The copy is GSK's (`gdk_texture_download_surface` in every
       `gsk_texture_node_draw`); a Cairo node of a kept surface doesn't copy but isn't the
       same pixels scaled (it is replayed through an image of its own)
 - [ ] With Cairo, libadwaita's floating dialog alone costs ~43 ms a frame at 900 × 700 (22

@@ -3923,7 +3923,8 @@ with pycairo) but not the same pixels when scaled (up to 10–41 of 255 at the e
 between, 400–900 bytes of a 300 × 200 picture); at scale 1 it is. Not done: the copy is
 GSK's (`gdk_texture_download_surface` in every `gsk_texture_node_draw`), a note for GTK
 at most. The box's own shadow kept from frame to frame in the full look: nothing in it
-repeats during a flight.
+repeats during a flight (later the same day mixed from drawings kept at fixed fractions
+of a pixel instead: see the next findings).
 
 **The deferred picture of what is under the scrim** (TODO, deferred by the owner on
 2026-12-06): its reasons hold. Taking it cost 2.8–10 ms in this session and has to be
@@ -3940,6 +3941,113 @@ in the middle of opening and closing the layer's drawing is the same bytes with 
 images as with GSK drawing every shadow, and the cards' two shadows are rendered into
 images in one frame, never again (it fails with the shadows of a card in one image:
 10,884 bytes differ).
+
+## Findings from keeping a container transform's own shadow with Cairo
+
+On 2026-12-10, one item left from the frames of whole-page container transforms with
+Cairo: the box's own shadow in the full look was blurred again in every frame (0.42 ms a
+frame in `long-list`'s row, 0.14 in `mail`), because the box's size, its corners'
+places between device pixels and its corner radius change in every frame. The idea: a
+nine-slice of GSK's own drawing, rendered once and kept. It had to look like GSK's
+drawing (no lighter look; that is `SharedEffects::Light`) for corner radii that change
+during the flight, boxes smaller than two corners, edges between device pixels, scales 1
+and 2, and opacity and fades.
+
+**How GSK draws it** (4.22.4, `gskoutsetshadownode.c`, `gskcairoshadow.c`,
+`gskcairoblur.c`). Under an even-odd clip of the outline and its clip box, in nine parts,
+each through the region not drawn yet: four corners from masks GSK keeps by radius, put
+on whole units (`floor` for the left and top ones, `ceil` for the right and bottom ones,
+so a corner jumps a unit when the edge passes a fraction), four sides from a blurred
+strip one pixel long, at the edge's true place, and the rest filled. So the drawing is
+not a function of the edges' places that a few kept drawings could be moved to: how far
+the corner's mask is from the edge depends on the edge's fraction, which corner columns
+are corner and which side on the radius and the fraction. And a quirk of cairo (found
+again with pycairo): `cairo_mask` through a clip of boxes (a radius of 0) counts, on the
+device row a top or bottom edge crosses, only the box drawn last: the pixels beside the
+box get `1 − t` of the shadow there instead of all of it, the one that straddles the
+edge `(1 − t)·h`. `cairo_paint` has no such row.
+
+**What was done** (`software.rs`, `kept_shadow_node`). For each corner radius on a whole
+unit, the shadow drawn by GSK (alpha only) with its edges at fixed fractions of a unit:
+the end of a unit (0 for left and top edges, 1 for right and bottom ones, where GSK's
+`floor` and `ceil` meet) and `1/256, 1/s, …, (s − 1)/s, 255/256`, each edge on its own.
+A frame's shadow is mixed per piece from the two drawings its edges' fractions lie
+between (a corner bilinearly in its two edges, a side in its one) and the two radii its
+radius lies between (linearly). Only the pixels where those drawings differ from the
+first one are mixed (kept as spans per row, each side of the middle); the rest are
+copied from that first one in the frame's colour. The colour is put on as cairo puts a
+colour through a mask (alpha to 16 bits, its top 8, pixman's rounded multiply), and with
+a radius of 0 the row the edge crosses is drawn as cairo draws it. The pieces are cut to
+where the shadow reaches. Drawings not yet there are rendered between frames (an idle
+callback, up to the next frame's start less the scaled children's margin; about 4 ms a
+run when nothing draws) and the frame draws the shadow as before (a small one blurred
+and put together). Kept: at most 32 MB, the least recently used let go. Not for a box
+whose sides are under a unit between the corners' cuts, corners that differ, a
+vertical offset that isn't whole, or a scale that isn't 1, 2 or 4: drawn as before.
+`SMTH_KEPT_SHADOWS=0`, and `SMTH_SCALED_SHADOWS=0` with it, draw as before.
+
+**How close to GSK's live drawing** (the shadow alone over white, every channel; 288
+cases at scales 1 and 2: widths and heights of 30–300 units and corner cuts just over a
+unit, edges at 0, 1/256, 0.1–0.9 and 255/256 of a unit, radii 0, 12, 12 shrinking and
+7.3 plus fractions, alphas 0.18, 0.14 and 0.09, the two shadows of the full look):
+worst 6 of 255 at scale 1 (mean 0.0119 of a level), 6 at scale 2 (mean 0.0072); on whole
+units 0 or 1. The off pixels are at the edge of a rounded corner's mask (GSK's corner
+mask, put on a whole unit, meets the side's profile at a fractional radius) and on the
+4 px shadow; the wide one is at most 5 off. At full alpha (a stress case, not used) up
+to ~50. Whole frames in `raster_cache.rs` (a flight of a container transform, scale 1
+and 2): worst 2–5, at most 833 bytes differ, mean ≤ 0.00075; at progress 0, 0.95 and
+0.999 the same bytes. `shared_nav_cairo.rs` (`AdwNavigationView`, a whole-page
+transform): within 8 of GSK in every frame checked (0 in an instrumented run). The
+light look is up to 16 off; the scaled children's shadow images of 27fd3ce were 3–12.
+
+**Cost** (pascal, release, a frame of two shadows built (snapshot) / drawn by GSK;
+idle machine): scale 1, radius 0, 0.067–0.076 ms against 0.42–0.44 per-frame; scale 1,
+radius 12 → 0, 0.14–0.17 against 0.65–0.68; scale 2, radius 0, 0.16–0.17 against 1.02;
+scale 2, radius 12 → 0, 0.39–0.47 against 1.30. GSK's drawing of the pieces is about
+0.04 ms slower than of the per-frame ones. Drawings: 14 (210 kB) for radius 0 at scale
+1, 418 (20 MB) for radius 12 → 0 at scale 2. In the demos (a bench, 8 s): `long-list`'s
+row 276–277 shadows from kept drawings, 2–3 blurred while they were rendered, 8
+rendered between frames (1.6 ms in all); `mail` 237–247, 28–35, 150–158 (37 ms);
+`springs` 249–253, 16–17, 108 (22.9 ms).
+
+**In the demos** (pascal, Cairo, `bench-all.py`, kept on and off in interleaved rounds,
+the order reversed every other one, 8 s each; CPU a frame of the frames the page is on
+its way, difference to the slide, min–max (median)). The machine had other load at
+the time (an emulator, a JVM and a virus scanner: a 1-minute load of 4–13), so the
+rounds spread wide; compare within a row.
+
+| idle, six rounds | before (kept off) | after (kept on) |
+|---|---|---|
+| `mail` | +0.32–2.13 (+0.52) | +0.11–1.12 (+0.47) |
+| `long-list`'s row | −0.34–+0.63 (+0.34) | +0.07–1.13 (+0.43) |
+| `springs` | −0.21–+2.34 (+0.67) | −0.16–+0.71 (+0.11) |
+
+| every core busy, four rounds | before | after | frames a second, before → after (without) |
+|---|---|---|---|
+| `mail` | +2.43–3.98 (+3.14) | +1.82–3.58 (+3.19) | 27.1 → 26.1 (28–32) |
+| `long-list`'s row | +2.36–5.88 (+3.76) | +3.24–6.36 (+5.13) | 39.5 → 37.2 (52) |
+| `springs` | +5.75–7.21 (+6.62) | +5.24–6.48 (+5.90) | 28.6 → 33.0 (42–44) |
+
+The bench's spread is larger than what changed. In `long-list`'s row, where the change
+is largest, five interleaved runs of the demo's own meter split it: the layer's snapshot
+0.31–0.46 ms a frame after against 0.83–0.99 before (one run 0.89, its drawings still
+being rendered), GSK's rendering 6.12–9.30 either way (the load's spread). So the
+transform's own shadow costs about 0.5 ms a frame less in `long-list`'s row; the rest of
+a whole-page transform's cost (the pictures drawn scaled, the page under the scrim) is
+as it was, and with every core busy those frames still miss.
+
+**Tried and dropped.** A model linear in the edges' places alone (110 of 255 off: GSK's
+corners jump a unit at `ceil`, and the cairo row above); mixing every pixel in floats
+(as slow as blurring again, 0.44–0.6 ms); a reference per frame's exact radius (as many
+drawings as frames).
+
+**Tests.** `software.rs`: `kept_shadows_look_as_drawn_live` (the cases above, against
+GSK's live drawing, within 8 and a mean under 0.02, within 1 on whole units),
+`kept_shadows_wait_and_turn_off` (nothing rendered inside a frame, the drawings used for
+another place in the same brackets, off with the scaled shadows, a box too small drawn
+as before). `raster_cache.rs` and `shared_nav_cairo.rs`: the kept drawing is used in
+their frames and within 8 of the drawing it replaces, which is still checked for the
+same bytes as GSK's.
 
 ## Findings from a list and a detail pane
 

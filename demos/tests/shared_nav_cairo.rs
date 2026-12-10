@@ -2,7 +2,8 @@
 //! Cairo renderer: the page it opens from (a list of libadwaita cards) is drawn whole
 //! under the scrim in every frame, its blurred shadows from images of GSK's own drawing
 //! of them (rendered once and kept), and the layer draws the same bytes as with every
-//! shadow drawn by GSK, opening and closing. GTK runs on the main thread, so this test
+//! shadow drawn by GSK, opening and closing (the box's own shadow, from references kept
+//! from frame to frame once they are rendered, within a few steps). GTK runs on the main thread, so this test
 //! has its own `main` (`harness = false`); it picks the Cairo renderer for its windows.
 //! Without a display it is skipped; it fails on any GTK warning or critical.
 
@@ -92,6 +93,7 @@ fn shadows_from_images_under_the_scrim() {
     frames(&layer, 2);
     let both = || root.is_mapped() && detail.is_mapped();
     let width = view.width() as f64;
+    let kept_frames = Cell::new(0);
     for opening in [true, false] {
         let images = gtk_smth::__private::scaled_shadows().0;
         if opening {
@@ -112,13 +114,22 @@ fn shadows_from_images_under_the_scrim() {
                 continue;
             }
             // In the middle of the way: the same bytes with the shadows from images as
-            // with GSK drawing every shadow.
+            // with GSK drawing every shadow (the box's own shadow blurred in its frame).
+            // With the box's shadow from kept references (once they are rendered
+            // between frames), within a few steps.
+            let kept_before = gtk_smth::__private::kept_box_shadows().1;
+            let kept = layer_bytes(&layer);
+            kept_frames.set(kept_frames.get() + (gtk_smth::__private::kept_box_shadows().1 > kept_before) as usize);
+            gtk_smth::__private::set_kept_box_shadows(false);
             let ours = layer_bytes(&layer);
             gtk_smth::__private::set_scaled_shadows(false);
             let gsks = layer_bytes(&layer);
             gtk_smth::__private::set_scaled_shadows(true);
+            gtk_smth::__private::set_kept_box_shadows(true);
             let differ = ours.iter().zip(&gsks).filter(|(a, b)| a != b).count();
             assert_eq!(differ, 0, "opening {opening}, the page at {edge:.0}: {differ} bytes differ");
+            let worst = kept.iter().zip(&gsks).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(worst <= 8, "opening {opening}, the page at {edge:.0}: the box's shadow from kept references off by {worst}");
             looked.set(looked.get() + 1);
         }
         assert!(looked.get() >= 2, "opening {opening}: frames in the middle were looked at ({})", looked.get());
@@ -134,6 +145,8 @@ fn shadows_from_images_under_the_scrim() {
         wait_for("landed", || layer.shared_flights().is_empty());
         frames(&layer, 2);
     }
+    // (Asked for in the first frames with a shadow, rendered between frames.)
+    assert!(kept_frames.get() >= 2, "the box's shadow from kept references in {} frames looked at", kept_frames.get());
     window.destroy();
 }
 

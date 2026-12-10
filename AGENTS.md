@@ -69,7 +69,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
   (`demos/tests/relm4_moves.rs`), and moving children drawn from cached images with the
   Cairo renderer, live again when they change, and shared element flights drawn the
-  cheaper way with it (`gtk-smth/tests/raster_cache.rs`), and
+  cheaper way with it, their shadow mixed from the renderer's drawings kept from frame
+  to frame (`gtk-smth/tests/raster_cache.rs`; against GSK's live drawing at scales 1 and
+  2, many sizes, radii and places between pixels, in `gtk-smth/src/software.rs`), and
   shared element transitions across a `GtkStack` and a `GtkRevealer` (drawn in the
   source's box in the first frame, the hole at the source, no layout on the way,
   interruption with speed, seeking and cancelling, targets that are late, sizeless or
@@ -87,7 +89,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   the whole page, takes the place of the slide, and what the follower assumes about
   libadwaita; `demos/tests/shared_nav.rs`; with the Cairo renderer, the page under a
   whole-page transform's scrim drawn with its cards' blurred shadows from images, the
-  same bytes as GSK's own drawing, opening and closing;
+  same bytes as GSK's own drawing, opening and closing, and the transform's own shadow
+  mixed from kept drawings within 8 of 255 of it;
   `demos/tests/shared_nav_cairo.rs`), and shared elements in the rows of a
   stock list view and grid view and in an `AnimatedContainer` (back to a row that was
   scrolled, isn't built, was removed or sorted away, or whose widget got another item

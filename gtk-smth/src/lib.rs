@@ -408,6 +408,20 @@ pub mod __private {
         crate::scaled_cache::set_gpu_budget(us);
     }
 
+    /// Turns drawing the full look's box shadow from references kept from frame to frame
+    /// with the Cairo renderer off (blurred again in every frame) or on again, for tests.
+    pub fn set_kept_box_shadows(on: bool) {
+        crate::software::set_kept_on(on);
+    }
+
+    /// With the Cairo renderer: references of container transforms' box shadows
+    /// rendered, the shadows drawn from them, the shadows drawn the per-frame way
+    /// because a reference wasn't there yet, and the time rendering the references took
+    /// (µs, between frames), since the start (this thread).
+    pub fn kept_box_shadows() -> (u64, u64, u64, u64) {
+        crate::software::kept_counts()
+    }
+
     /// Turns drawing shared element flights the cheaper way with software rendering
     /// off (or on again): the container transform's shadow put together from a small
     /// one. The same pixels either way; for measuring and comparing.

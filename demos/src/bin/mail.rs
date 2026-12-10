@@ -563,6 +563,9 @@ fn bench(app: &adw::Application, mail: &Rc<Mail>, stats: &Rc<FrameStats>, second
             );
             println!("{}", st.phases_summary());
             println!("{}", st.presented_summary());
+            if let Some(line) = gtk_smth_demos::toggles::kept_shadows_line() {
+                println!("{line}");
+            }
             if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
                 println!("{}", gtk_smth_demos::render_profile::report(&s.take_samples(), None));
             }
