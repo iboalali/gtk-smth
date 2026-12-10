@@ -1374,13 +1374,16 @@ span:
 ## The Pango fork
 
 [iboalali/pango](https://github.com/iboalali/pango) (branch `shape-cache`, tag
-`shape-cache-1`) is upstream Pango with one change: a `PangoLayout` keeps its shaped text
+`shape-cache-2`) is upstream Pango with one change: a `PangoLayout` keeps its shaped text
 when only its width changes.
 
 **What it speeds up.** Text that re-wraps while its width animates: labels in a card that
 resizes in the default `ReflowAll` size mode, a pane that grows. Re-laying out a
 150-character paragraph at a new width goes from 114–126 µs (Pango 1.57) to 17–21 µs.
-Ellipsized text reuses its glyphs as well. In the tile demo a frame takes 4.3–4.9 ms
+Ellipsized text reuses its glyphs as well. Since `shape-cache-2` it also keeps line
+breaking work across widths and in the copy `GtkLabel` measures on: a `GtkLabel` at a
+new width costs 25 µs instead of 104 with `shape-cache-1` (149 upstream), on a 2017
+laptop. In the tile demo a frame takes 4.3–4.9 ms
 instead of 6.5–7.6 ms. The fork's README has the full numbers.
 
 **What it doesn't speed up.** Text whose content, attributes or font change (that drops
@@ -1400,7 +1403,7 @@ The fork needs GLib ≥ 2.88, HarfBuzz ≥ 11, fontconfig ≥ 2.17, cairo ≥ 1.
 FriBidi ≥ 1.0.6:
 
 ```bash
-git clone --branch shape-cache-1 https://github.com/iboalali/pango.git
+git clone --branch shape-cache-2 https://github.com/iboalali/pango.git
 cd pango
 meson setup build --buildtype=release
 ninja -C build
@@ -1438,8 +1441,8 @@ modules:
     sources:
       - type: git
         url: https://github.com/iboalali/pango.git
-        tag: shape-cache-1
-        commit: a1dda4844121eb6ac63eb875c46bbd68c775ae19
+        tag: shape-cache-2
+        commit: b3243227c935045d3678607afb1c067a4bdadc90
     cleanup:
       - /bin
       - /include

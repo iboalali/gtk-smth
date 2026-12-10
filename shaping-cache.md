@@ -421,17 +421,17 @@ still; otherwise the text cost per frame is now small next to rendering.
 
 The patched Pango is published as a public fork,
 [github.com/iboalali/pango](https://github.com/iboalali/pango) (default branch
-`shape-cache`, tag `shape-cache-1`; its README explains the fork). The working copy is
+`shape-cache`, tag `shape-cache-2`; `shape-cache-1` is the first version; its README explains the fork). The working copy is
 `~/Documents/projects/pango`, a full clone with remotes `origin` (GNOME's GitLab) and
 `fork` (the GitHub fork):
 
 - branch `shape-cache`: upstream `main` at 9902da6, the patch (the same change as
-  [pango-patches/](pango-patches/)) and a README commit explaining the fork; tracks
-  `fork/shape-cache`
+  [pango-patches/](pango-patches/)) and a README commit explaining the fork, and since `shape-cache-2` the change above;
+  tracks `fork/shape-cache`
 - `.tools/`: meson and ninja (not installed system-wide), ignored through
   `.git/info/exclude` like the `build*/` folders
-- branch `break-cache` (2026-12-10): `shape-cache` and the change above; tracks
-  `fork/break-cache`
+- branch `break-cache` (2026-12-10): the change above; merged into `shape-cache` and
+  tagged `shape-cache-2` the same day
 - `build/`: release build of the checked-out branch; `build-wt-main/` and
   `build-wt-shape/` are worktrees of upstream `main` (9902da6) and `shape-cache-1`, each
   with its own `build/`, for side-by-side runs

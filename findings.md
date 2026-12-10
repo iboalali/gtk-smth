@@ -23,7 +23,7 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
       per frame; the patch saves ~3 ms (20.5 → 17.8 ms), and text is no longer the limit
       there (`FastLabel` doesn't do better)
 - [x] Profile the remaining line breaking cost and keep more of it across widths (fork
-      branch `break-cache`): 16.8 → 11.2 µs wrapped, 21.8 → 11.1 ellipsized on the 2017
+      branch `break-cache`, merged as tag `shape-cache-2`): 16.8 → 11.2 µs wrapped, 21.8 → 11.1 ellipsized on the 2017
       machine
 - [x] Check `GtkLabel`'s work per new width: it measures a new width on a
       `pango_layout_copy`, which started without the cache; the copy now keeps it
