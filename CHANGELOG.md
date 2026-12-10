@@ -4,7 +4,9 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.6 — 2026-12-10
+
+Cheaper frames: with the Cairo renderer a container transform's own shadow is no longer blurred again in every frame of its flight, and with a GPU renderer a scaled child is no longer rendered into a texture inside a frame of a layout change or from another child's stale drawing. Nothing breaks code written for 0.5.5.
 
 ### Changed
 
