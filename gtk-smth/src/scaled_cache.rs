@@ -23,10 +23,12 @@
 //! texture, each child drawn from its part of it; for the scale each will be at in the
 //! next frame, and the next zoom a few frames before the scale gets there. A child with
 //! no texture for its zoom yet is drawn from the one at the zoom next to it, or live.
-//! Inside a frame a texture is rendered only for new content (but not when it comes with
-//! a new size: drawn live in that frame, a layout change's frame where the children that
-//! start moving are drawn live too), and for a child that waited a few frames (with the
-//! others that want one, as the frame's budget allows).
+//! Inside a frame a texture is rendered only for new content (but not in a layout change:
+//! new content that comes with a new size, or in a frame where another child does, is
+//! drawn live in that frame, where the children that start moving are drawn live too),
+//! and for a child that waited a few frames (with the others that want one, as the
+//! frame's budget allows, but not those not drawn yet in that frame whose drawing is no
+//! longer the one of their last frame).
 //!
 //! With the Cairo renderer a texture costs about as much as drawing the child live, or
 //! more (a card's shadows are blurred whole for any part of it), and rendered inside a
@@ -176,9 +178,12 @@ struct State {
     /// Its drawing in its last frame was the one of the frame before.
     held: bool,
     /// The size it was laid out at in its last frame.
-    size: Option<(f64, f64)>,
-    /// The frame clock's frame its drawing last came with a new size in (GPU): drawn live
-    /// then, and left out of the renders inside that frame.
+    size: Option<(i32, i32)>,
+    /// The frame clock's frame its new drawing was last drawn live in for a layout change
+    /// (GPU: it came with a new size, or another child's did): left out of the renders
+    /// inside that frame.
+    live_in: Option<i64>,
+    /// The frame clock's frame its drawing last came with a new size in (GPU).
     resized_in: Option<i64>,
     /// The drawing last drawn live with its blurred shadows from images (Cairo): its key,
     /// the zoom of the images, and that drawing (`None`: no shadow to draw so).
@@ -188,6 +193,8 @@ struct State {
 /// A child's drawing in its last frame, for a GPU batch made in another child's turn.
 struct Seen {
     widget: glib::WeakRef<gtk::Widget>,
+    /// The child (its parent draws it).
+    child: glib::WeakRef<gtk::Widget>,
     key: gsk::RenderNode,
     node: gsk::RenderNode,
     covers: graphene::Rect,
@@ -252,8 +259,9 @@ impl ScaledCache {
     /// The texture to draw instead of `node` (the child's drawing this frame, in its
     /// coordinates; `key` is GTK's node inside it, the same while the child doesn't draw
     /// anew), drawn `scale` times as large on the surface (in logical pixels): the one
-    /// kept, or a new one. `size` is the size the child is laid out at. `seen` is what can
-    /// be seen of the child on its way (its coordinates); the texture covers that.
+    /// kept, or a new one. `child` is the widget drawn (`key` is its node; its size is the
+    /// one it is laid out at). `seen` is what can be seen of the child on its way (its
+    /// coordinates); the texture covers that.
     /// `None`: draw it live.
     ///
     /// With a GPU renderer textures are rendered after the frame in batches (see
@@ -266,10 +274,10 @@ impl ScaledCache {
     pub(crate) fn image(
         &mut self,
         widget: &gtk::Widget,
+        child: &gtk::Widget,
         key: &gsk::RenderNode,
         node: &gsk::RenderNode,
         scale: (f64, f64),
-        size: (f64, f64),
         seen: Option<graphene::Rect>,
     ) -> (Option<gsk::RenderNode>, Use) {
         if !ON.load(Ordering::Relaxed) {
@@ -277,6 +285,7 @@ impl ScaledCache {
         }
         let mut st = self.state.borrow_mut();
         let held = st.last.as_ref().is_some_and(|l| l.as_ptr() == key.as_ptr());
+        let size = (child.width(), child.height());
         // A new drawing at another size: the child was laid out anew.
         let resized = !held && st.size.replace(size).is_some_and(|l| l != size);
         st.last = Some(key.clone());
@@ -291,8 +300,10 @@ impl ScaledCache {
             return (self.live(widget, key, node, scale), Use::Live);
         }
         // Textures of an older drawing go; one rendered ahead and never drawn was wasted.
-        if st.kept.iter().any(|k| k.key.as_ptr() != key.as_ptr() && !k.used) {
+        let unused = st.kept.iter().filter(|k| k.key.as_ptr() != key.as_ptr() && !k.used).count();
+        if unused > 0 {
             st.wasted += 1;
+            UNUSED.with(|u| u.set(u.get() + unused as u64));
         }
         let changed = st.kept.iter().any(|k| k.key.as_ptr() != key.as_ptr());
         st.kept.retain(|k| k.key.as_ptr() == key.as_ptr());
@@ -311,13 +322,20 @@ impl ScaledCache {
         let margin = need.width().max(need.height()) * 0.25;
         let wanted = graphene::Rect::new(need.x() - margin, need.y() - margin, need.width() + 2.0 * margin, need.height() + 2.0 * margin);
         let covers = bounds.intersection(&wanted).unwrap_or(need);
+        // New content drawn live in its frame (GPU): it came with a new size, or in a frame
+        // where another child is laid out at a new size (a layout change).
+        let mut relaid = false;
         if !cairo {
             // For the renders between frames and the batches (see [`gpu_batch`]).
             let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
+            relaid = resized || (changed && layout_change(widget, frame));
             if resized {
                 st.resized_in = Some(frame);
             }
-            st.seen = Some(Seen { widget: widget.downgrade(), key: key.clone(), node: node.clone(), covers, frame });
+            if relaid {
+                st.live_in = Some(frame);
+            }
+            st.seen = Some(Seen { widget: widget.downgrade(), child: child.downgrade(), key: key.clone(), node: node.clone(), covers, frame });
             if !std::mem::replace(&mut st.listed, true) {
                 GPU.with(|g| g.states.borrow_mut().push(Rc::downgrade(&self.state)));
             }
@@ -377,13 +395,14 @@ impl ScaledCache {
         // frame makes it longer by the time GTK waits for the GPU. Inside the frame only
         // for new content (shown from a texture in the frame it comes; live, as shown,
         // in a frame after one where children waited) and for a child that waited
-        // [`WAIT_FRAMES`] for one, with what the frame's budget leaves. New content that
-        // comes with a new size (the child laid out anew: a layout change that gives it
-        // another size while it moves) is drawn live in its frame, its texture rendered
-        // after it: that is a frame where the children that start moving are drawn live
-        // anyway, and a render inside it (2–9 ms there) only made it longer.
+        // [`WAIT_FRAMES`] for one, with what the frame's budget leaves. New content in a
+        // layout change (it comes with a new size: the child laid out anew while it moves;
+        // or another child's does in its frame, and it was drawn anew at its own size) is
+        // drawn live in its frame, its texture rendered after it: that is a frame where
+        // the children that start moving are drawn live anyway, and a render inside it
+        // (2–9 ms there) only made it longer.
         let Some(zoom) = zoom_for(s) else { return (None, Use::Live) };
-        if (changed && !resized && gpu_calm(widget)) || st.waiting >= WAIT_FRAMES {
+        if (changed && !relaid && gpu_calm(widget)) || st.waiting >= WAIT_FRAMES {
             let item = Item { key: key.clone(), node: node.clone(), zoom, covers };
             drop(st);
             if let Some(image) = gpu_batch(&self.state, widget, &renderer, item) {
@@ -937,7 +956,54 @@ struct Gpu {
     /// The frame children last waited for a texture in, how many did, and how many did in
     /// the frame before it.
     waits: Cell<(i64, u32, u32)>,
+    /// The last frame (its frame clock and counter) asked whether it is a layout change,
+    /// and the answer (see [`layout_change`]).
+    layout: Cell<(usize, i64, bool)>,
 }
+
+thread_local! {
+    /// Textures dropped without being drawn: their child drew anew first (this thread).
+    static UNUSED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Textures rendered and dropped without being drawn, as their child drew anew before
+/// (this thread).
+pub(crate) fn unused_count() -> u64 {
+    UNUSED.with(Cell::get)
+}
+
+/// Whether `frame` of `widget`'s frame clock is a layout change for the children drawn
+/// with a GPU renderer: one of them (drawn in the last frame or this one) is laid out at
+/// a new size in it, whether it was drawn in it yet or not (the layout is done before
+/// the drawing). Asked once a frame (the layout doesn't change while it is drawn).
+fn layout_change(widget: &gtk::Widget, frame: i64) -> bool {
+    let Some(clock) = widget.frame_clock() else { return false };
+    let id = clock.as_ptr() as usize;
+    GPU.with(|g| {
+        let (c, f, answer) = g.layout.get();
+        if (c, f) == (id, frame) {
+            return answer;
+        }
+        let answer = g.states.borrow().iter().filter_map(Weak::upgrade).any(|other| {
+            // (The child asking is borrowed: it knows its own size.)
+            let Ok(o) = other.try_borrow() else { return false };
+            let Some(seen) = o.seen.as_ref() else { return false };
+            if !seen.widget.upgrade().and_then(|w| w.frame_clock()).is_some_and(|c| c.as_ptr() as usize == id) {
+                return false;
+            }
+            match frame - seen.frame {
+                // Drawn in this frame already: whether it came with a new size.
+                0 => o.resized_in == Some(frame),
+                // Not yet: whether it is laid out at another size than in its last frame.
+                1 => seen.child.upgrade().is_some_and(|c| Some((c.width(), c.height())) != o.size),
+                _ => false,
+            }
+        });
+        g.layout.set((id, frame, answer));
+        answer
+    })
+}
+
 
 thread_local! {
     static GPU: Gpu = Gpu::default();
@@ -992,11 +1058,14 @@ struct Item {
 /// scale each will be at in its next frame when it has none for it (`false` first), and
 /// the next zoom when its scale gets there within [`AHEAD_FRAMES`] (`true`); with their
 /// pixels. Only children drawn in the last frame or this one; inside a frame (`except`
-/// given), not those whose drawing came with a new size in it.
+/// given), not those whose new drawing is drawn live in it for a layout change, nor those
+/// not drawn yet in it that drew anew since their last frame.
 fn wanted(g: &Gpu, except: Option<&Rc<RefCell<State>>>, renderer: &gsk::Renderer) -> Vec<(bool, f64, Weak<RefCell<State>>, Item)> {
     let mut out = Vec::new();
     g.states.borrow_mut().retain(|w| w.strong_count() > 0);
-    for other in g.states.borrow().iter().filter_map(Weak::upgrade) {
+    // (Not borrowed while looking: [`current`] may draw a child, and children of its.)
+    let states: Vec<_> = g.states.borrow().iter().filter_map(Weak::upgrade).collect();
+    for other in states {
         if except.is_some_and(|e| Rc::ptr_eq(&other, e)) {
             continue;
         }
@@ -1011,9 +1080,9 @@ fn wanted(g: &Gpu, except: Option<&Rc<RefCell<State>>>, renderer: &gsk::Renderer
         if seen.frame < clock.frame_counter() - 1 || w.native().and_then(|n| n.renderer()).is_none_or(|r| r != *renderer) {
             continue;
         }
-        // Inside a frame, not one whose drawing came with a new size in it (it is drawn
-        // live there and rendered after it).
-        if except.is_some() && o.resized_in == Some(clock.frame_counter()) {
+        // Inside a frame, not one whose new drawing is drawn live in it for a layout change
+        // (rendered after it).
+        if except.is_some() && o.live_in == Some(clock.frame_counter()) {
             continue;
         }
         let key = &seen.key;
@@ -1034,10 +1103,42 @@ fn wanted(g: &Gpu, except: Option<&Rc<RefCell<State>>>, renderer: &gsk::Renderer
         };
         let Some(zoom) = zoom.filter(|z| !has(*z)) else { continue };
         let Some((_, _, bw, bh, _)) = device_box(&w, zoom, seen.covers) else { continue };
+        // Inside a frame, not one not drawn yet in it whose drawing is no longer the one of
+        // its last frame (it drew anew, as a layout change may make it: rendered for
+        // nothing).
+        if except.is_some() && seen.frame < clock.frame_counter() && !current(seen) {
+            continue;
+        }
         out.push((soon, bw as f64 * bh as f64, Rc::downgrade(&other), Item { key: key.clone(), node: seen.node.clone(), zoom, covers: seen.covers }));
     }
     out.sort_by_key(|o| o.0);
     out
+}
+
+/// Whether `seen` (a child's drawing in its last frame) is still the child's drawing: GTK
+/// keeps a widget's node until it draws anew, and its parent's `snapshot_child` (which
+/// draws it now if it has to: it is drawn later in this frame anyway) gives that node
+/// under the child's transform.
+fn current(seen: &Seen) -> bool {
+    let Some(child) = seen.child.upgrade() else { return false };
+    let Some(parent) = child.parent() else { return false };
+    let snapshot = gtk::Snapshot::new();
+    parent.snapshot_child(&child, &snapshot);
+    let Some(mut node) = snapshot.to_node() else { return false };
+    loop {
+        if node.as_ptr() == seen.key.as_ptr() {
+            return true;
+        }
+        node = if let Some(t) = node.downcast_ref::<gsk::TransformNode>() {
+            t.child()
+        } else if let Some(c) = node.downcast_ref::<gsk::ContainerNode>()
+            && c.n_children() == 1
+        {
+            c.child(0)
+        } else {
+            return false;
+        };
+    }
 }
 
 /// Render `first` (the child of `state`, drawn now) inside the frame with a GPU renderer,

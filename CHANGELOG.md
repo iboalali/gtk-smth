@@ -15,6 +15,20 @@ bumps the patch version.
   255 off at the edge of a rounded corner's mask, 0.01 on average, the same on whole
   units. Until a flight's drawings are there (its first frames), it is drawn as before.
   `SMTH_KEPT_SHADOWS=0` (and `SMTH_SCALED_SHADOWS=0`) in the demos draws it as before
+- With a GPU renderer, a child scaled while it moves (`SizeMode::Scale`) that is drawn
+  anew at its own size in a frame where another scaled child is laid out at a new size
+  (a layout change) is drawn live in that frame and its texture rendered after it, as
+  the resized child is, instead of rendered into a texture inside that frame. It is so
+  whichever of the two is drawn first (the sizes are known after the frame's layout).
+  The new content still shows in the frame it comes
+
+### Fixed
+
+- With a GPU renderer, a texture rendered inside a frame for a scaled child could take
+  another scaled child not drawn yet in that frame from its last frame's drawing, though
+  it had drawn anew (a layout change, new content): a render for nothing, dropped unused.
+  Such a child is now left out of that render (its parent's `snapshot_child` tells
+  whether its drawing is still GTK's node, 1–2 µs). Nothing looked different
 
 ## 0.5.5 — 2026-12-10
 

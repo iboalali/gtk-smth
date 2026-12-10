@@ -402,6 +402,12 @@ pub mod __private {
         crate::scaled_cache::gpu_counts()
     }
 
+    /// Scaled children's textures rendered and dropped without being drawn (their child
+    /// drew anew first), since the start (this thread).
+    pub fn scaled_cache_unused() -> u64 {
+        crate::scaled_cache::unused_count()
+    }
+
     /// Sets what a frame may spend on rendering scaled children's textures with a GPU
     /// renderer, in µs (`None`: the default), for tests.
     pub fn set_scaled_cache_gpu_budget(us: Option<f64>) {

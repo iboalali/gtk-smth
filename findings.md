@@ -3657,7 +3657,8 @@ sibling whose drawing GTK made again in a layout change) is still rendered insid
 frame like any new content of the same size; and a render inside a frame started by one
 child takes the others not drawn yet in that frame from their drawing of the frame
 before, which a layout change may have made stale (rendered for nothing). Neither showed
-in `tiles-prototype` (1 render in 39 frames after a change).
+in `tiles-prototype` (1 render in 39 frames after a change). Both fixed since: see
+[scaled children drawn anew in a layout change](#findings-from-scaled-children-drawn-anew-in-a-layout-change-on-the-gpu).
 
 **Tests** (`gtk-smth/tests/scaled_text.rs`): `resized_content_live_in_its_frame`: after a
 calm frame (every card from a texture at its zoom, none waiting), with no time between
@@ -4148,3 +4149,61 @@ header kept and rekeyed; nothing waits, both boxes move at once, the closing pan
 the old item, every part drawn once, back in place after), `text_flies_legibly`. Each
 of the first three failed on 0.5.4's `shared.rs` (three runs each) and passes with the
 changes; the parts drawn twice failed with only the holed look switched off.
+
+## Findings from scaled children drawn anew in a layout change on the GPU
+
+On 2026-12-10, the two cases left in the library by
+[the long frames of scaled children on the GPU](#findings-from-the-long-frames-of-scaled-children-on-the-gpu)
+(neither showed in `tiles-prototype`): a child drawn anew at its own size in a frame where
+another child is laid out at a new size was still rendered into a texture inside that
+frame, and a render inside a frame took the children not drawn yet in it from their last
+frame's drawing, which a layout change (or new content) may have made stale.
+
+**Tests first** (`gtk-smth/tests/scaled_text.rs`, both failing before the change):
+`same_size_content_live_in_a_layout_change`: four cards in a `MasonryLayout` (each as
+tall as its content: in a grid every card is as tall as the tallest, so one taller card
+resizes them all), moving scaled, after a calm frame, with no time between frames and
+room in the frame for every texture: card 0 (drawn first) gets new content at its size
+and card 3 (drawn last) a line that makes it taller. In that frame nothing is rendered
+(was one render: card 0's texture, and others' with it), card 0's new content shows, and
+every card is within 12 of 255 of GSK's live drawing on the pixels.
+`no_stale_drawing_in_a_frame_render`: the cards wait for textures with no time between
+frames while card 3 (drawn last) draws anew in every frame; in the frame where card 0's
+wait ends in a render inside the frame, no texture is dropped unused (was 1: card 3 from
+its last frame's drawing), and the frame is as close to GSK's live drawing. A hidden
+counter of textures dropped without being drawn (`__private::scaled_cache_unused`) tells
+it.
+
+**The change** (`scaled_cache.rs`). Each scaled child's state also keeps the child widget
+and its size when last drawn. Whether a frame is a layout change is asked once a frame,
+and only when a child's new content comes at its own size: one of the GPU children of
+that frame clock was drawn in this frame with a new size, or, not drawn yet, is now laid
+out at another size than in its last frame (the layout is done before the drawing, so
+the answer doesn't depend on the order the children are drawn in). In a layout change
+such new content is drawn live in its frame and left out of the renders inside it, as
+new content with a new size has been since `eeeaeb7`; its texture is rendered after the
+frame. A render inside a frame leaves out a child not drawn yet in that frame whose
+drawing is no longer the one of its last frame: its parent's `snapshot_child` gives GTK's
+node of the child now (drawing it there if it has to, which it would later in the frame
+anyway), compared with the one kept.
+
+**Numbers.** This machine's headless session (Intel GPU, Vulkan), `tiles-prototype`
+`SMTH_SEED=7 SMTH_BENCH=6 SMTH_SIZE_MODE=scale SMTH_FRAME_LOG=1`, 5 interleaved rounds
+(order reversed every other round), before is `99fa519`, after this change. The owner's
+Android emulator and two Java processes ran throughout (about 2.5 of 8 cores; load
+average 4.7 at the start, 2.4 at the end; no wait for a low load). Range over the rounds
+(median):
+
+| | dropped | over 16.7 | p95 | p99 | max | CPU a frame | frames after a column or layout change (median of medians) |
+|---|---|---|---|---|---|---|---|
+| before | 24–32 (29) | 15–22 (17) | 15.5–18.9 (16.5) | 33.6–36.9 (36.2) | 39.5–44.0 (42.8) | 5.39–5.82 (5.59) | 26.1 |
+| after | 28–35 (30) | 19–25 (21) | 16.8–20.5 (19.3) | 33.1–36.8 (34.3) | 39.0–44.8 (41.3) | 5.45–6.56 (5.91) | 27.4 |
+
+The same within the noise of a loaded machine. With a build that logged each case (not
+kept), 2 runs: no new content of the same size came in `tiles-prototype` (its cards get
+new content only with a layout change, which resizes them), and the check of a child not
+drawn yet ran 77 and 83 times, 1–2 µs each (longest 22; 0.1–0.2 ms in a 6 s run), and
+left out 1 stale drawing in all. `expensive` with `SMTH_TICK=1` (new content of the same
+size in every frame, the case that asks whether a frame is a layout change), 3 rounds:
+CPU a frame 10.70–11.07 before, 10.83–11.03 after; 99th percentile 59.7–61.6 and
+59.8–60.6; textures rendered inside frames 42–44 and 43–44 a run: unchanged.

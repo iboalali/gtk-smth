@@ -1322,6 +1322,7 @@ mod imp {
                 // The row as the list view would draw it, from its own drawing.
                 let mut own_drawing = None;
                 let mut own_node = None;
+                let mut own_row = None;
                 if a.to_row
                     && let Some(row) = rows.get(&a.key)
                     && let Some(placed) = a.placed
@@ -1339,6 +1340,7 @@ mod imp {
                         a.picture_size = (placed.w, placed.h);
                         own_drawing = Some(innermost(&node));
                         own_node = Some(node);
+                        own_row = Some(row.clone());
                     }
                 }
                 let row_drawn = a.to_row && !a.leaving && own_drawing.is_some();
@@ -1350,11 +1352,11 @@ mod imp {
                 // Scaled live: from a texture of its drawing while that is the same.
                 a.scaled_image = None;
                 let frozen = row_drawn && look.picture && !a.live && a.frozen.is_some();
-                match (&own_node, &own_drawing) {
-                    (Some(node), Some(key)) if row_drawn && !frozen && look.mode == SizeMode::Scale => {
+                match (&own_node, &own_drawing, &own_row) {
+                    (Some(node), Some(key), Some(row)) if row_drawn && !frozen && look.mode == SizeMode::Scale => {
                         let f = look.place_new(a.picture_size, (r.w, r.h), true);
                         let (ax, ay) = ancestors.get_or_insert_with(|| scaled_cache::scale_of(obj.upcast_ref()));
-                        let (image, used) = a.scaled.image(obj.upcast_ref(), key, node, (f.sx * *ax, f.sy * *ay), a.picture_size, None);
+                        let (image, used) = a.scaled.image(obj.upcast_ref(), row.upcast_ref(), key, node, (f.sx * *ax, f.sy * *ay), None);
                         a.scaled_image = image;
                         let (kept, rendered, live) = self.scaled_counts.get();
                         self.scaled_counts.set(match used {

@@ -6,8 +6,10 @@
 //! (rendered anew), live and the same as the stock drawing once settled, and the switch
 //! that turns it off; with Cairo the textures rendered between frames only, never when
 //! that would delay the next frame; with a GPU renderer between frames, several in one
-//! render, and inside a frame only after a few frames without time, and new content that
-//! comes with a new size drawn live in its frame, not rendered inside it; with Cairo, a
+//! render, and inside a frame only after a few frames without time, and new content in a
+//! layout change (with a new size, or at its size while another card gets one) drawn
+//! live in its frame, not rendered inside it, and a render inside a frame never from a
+//! card's drawing of the frame before when it drew anew since; with Cairo, a
 //! card's blurred shadows drawn from images while it is drawn live scaled, as GSK draws
 //! them on the pixels. GTK runs on the
 //! main thread, so this test has its own `main` (`harness = false`). Without a display it
@@ -19,7 +21,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtk::{gdk, glib, graphene, gsk, prelude::*};
-use gtk_smth::{AnimatedContainer, ChildLayout, SizeMode, TileLayout};
+use gtk_smth::{AnimatedContainer, AnimatedLayoutManager, ChildLayout, MasonryLayout, SizeMode, TileLayout};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -87,7 +89,15 @@ struct Grid {
 
 /// A window with a 2-column grid of four cards of text in the `scale` size mode, settled.
 fn grid() -> Grid {
+    grid_in(None)
+}
+
+/// [`grid`] with another tile layout (`MasonryLayout`: each card as tall as its content).
+fn grid_in(layout: Option<TileLayout>) -> Grid {
     let c = AnimatedContainer::new();
+    if let Some(layout) = layout {
+        c.set_layout(layout.upcast_ref::<AnimatedLayoutManager>());
+    }
     tiles(&c).set_columns(2);
     c.set_size_mode(SizeMode::Scale);
     let colours: Vec<_> = (0..4).map(|_| Rc::new(Cell::new(BLUE))).collect();
@@ -553,6 +563,141 @@ fn resized_content_live_in_its_frame() {
     g.window.destroy();
 }
 
+/// Run until a calm frame while the cards move (every card from a texture at its zoom,
+/// none waiting: a frame after one where children waited draws new content live anyway),
+/// then take away the time between frames (nothing rendered after a frame) and leave room
+/// in a frame for every card's texture, with the renders after the calm frame done.
+fn calm_then_no_time(g: &Grid) -> glib::SignalHandlerId {
+    let c = &g.c;
+    let mut n = 0;
+    loop {
+        let waited = gtk_smth::__private::scaled_cache_gpu().2;
+        frames(c, 1);
+        n += 1;
+        assert!(n < 60 && c.is_animating() && g.cards.iter().all(|w| (scale_of(c, w) - 1.0).abs() > 0.05), "a calm frame while it moves");
+        if counts(&drawn(c)).0 == 0 && gtk_smth::__private::scaled_cache_gpu().2 == waited {
+            break;
+        }
+    }
+    let slow = no_time_between_frames(c);
+    gtk_smth::__private::set_scaled_cache_gpu_budget(Some(100_000.0));
+    let done = Rc::new(Cell::new(false));
+    let d = done.clone();
+    glib::idle_add_local_full(glib::Priority::LOW, move || {
+        d.set(true);
+        glib::ControlFlow::Break
+    });
+    wait_for("the renders after the calm frame", || done.get());
+    slow
+}
+
+/// With a GPU renderer, a card drawn anew at its own size in a frame where another card
+/// is laid out at a new size (a layout change) is drawn live in that frame, as the
+/// resized one is, not rendered into a texture inside it, though it is drawn before the
+/// resized one; the frame looks as GSK draws it live.
+fn same_size_content_live_in_a_layout_change() {
+    if cairo() {
+        return;
+    }
+    // (Masonry: each card as tall as its own content.)
+    let g = grid_in(Some(MasonryLayout::new().upcast()));
+    let c = &g.c;
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    let slow = calm_then_no_time(&g);
+    // Card 0 (drawn first) gets new content at its size; card 3 (drawn last) a line that
+    // makes it taller.
+    let size0 = (g.cards[0].width(), g.cards[0].height());
+    g.colours[0].set(RED);
+    g.bands[0].queue_draw();
+    let line = gtk::Label::builder().label("A line added while it moves, so the card is taller").xalign(0.0).wrap(true).build();
+    g.cards[3].downcast_ref::<gtk::Box>().unwrap().append(&line);
+    let before = c.scaled_cache_counts();
+    let gpu = gtk_smth::__private::scaled_cache_gpu();
+    let clock = c.frame_clock().expect("realized");
+    let next = clock.frame_counter() + 1;
+    wait_for("the next frame", || clock.frame_counter() >= next);
+    assert!(g.cards.iter().all(|w| (scale_of(c, w) - 1.0).abs() > 0.02), "still scaled");
+    assert_eq!((g.cards[0].width(), g.cards[0].height()), size0, "card 0 kept its size");
+    let node = drawn(c);
+    let after = c.scaled_cache_counts();
+    let now = gtk_smth::__private::scaled_cache_gpu();
+    assert_eq!(now.0, gpu.0, "nothing rendered inside the frame of the layout change: {gpu:?} → {now:?}, {before:?} → {after:?}");
+    assert_eq!(after.1, before.1, "no texture rendered for that frame: {before:?} → {after:?}");
+    // The new content shows in that frame, as drawn live.
+    let r = g.bands[0].compute_bounds(c).unwrap();
+    let red = red_pixels(&pixels(c, &node, &r));
+    assert!(red * 2 > (r.width() * r.height()) as usize, "card 0's new content in the frame it came: {red} red");
+    let live = drawn_again(c, false);
+    for w in &g.cards {
+        let r = w.compute_bounds(c).unwrap();
+        let d = difference(&pixels(c, &node, &r), &pixels(c, &live, &r));
+        assert!(d < 12.0, "close to the live drawing: {d:.2}");
+    }
+    c.frame_clock().unwrap().disconnect(slow);
+    gtk_smth::__private::set_scaled_cache_gpu_budget(None);
+    wait_for("settled", || {
+        c.queue_draw();
+        !c.is_animating()
+    });
+    g.colours[0].set(BLUE);
+    g.window.destroy();
+}
+
+/// With a GPU renderer, a render inside a frame (the cards waited a few frames without
+/// time between frames for their textures) doesn't take a card not drawn yet in that
+/// frame from its last frame's drawing when it is drawn anew in this one: no texture of
+/// that frame is dropped unused; the frame looks as GSK draws it live.
+fn no_stale_drawing_in_a_frame_render() {
+    if cairo() {
+        return;
+    }
+    let g = grid();
+    let c = &g.c;
+    gtk_smth::__private::set_scaled_cache_gpu_budget(Some(100_000.0));
+    let slow = no_time_between_frames(c);
+    tiles(c).set_columns(3);
+    wait_for("moving", || c.is_animating());
+    let mut n = 0;
+    let mut checked = false;
+    while c.is_animating() && n < 20 {
+        // Card 3 (drawn last) is drawn anew in every frame, at its size.
+        g.colours[3].set(if n % 2 == 0 { RED } else { BLUE });
+        g.bands[3].queue_draw();
+        let unused = gtk_smth::__private::scaled_cache_unused();
+        let gpu = gtk_smth::__private::scaled_cache_gpu();
+        frames(c, 1);
+        n += 1;
+        let now = gtk_smth::__private::scaled_cache_gpu();
+        if now.0 == gpu.0 {
+            continue;
+        }
+        if g.cards.iter().any(|w| (scale_of(c, w) - 1.0).abs() < 0.02) {
+            break;
+        }
+        let dropped = gtk_smth::__private::scaled_cache_unused() - unused;
+        assert_eq!(dropped, 0, "frame {n}: no texture rendered in it for a drawing it doesn't show ({gpu:?} → {now:?})");
+        let node = drawn(c);
+        let live = drawn_again(c, false);
+        for w in &g.cards {
+            let r = w.compute_bounds(c).unwrap();
+            let d = difference(&pixels(c, &node, &r), &pixels(c, &live, &r));
+            assert!(d < 12.0, "frame {n}: close to the live drawing: {d:.2}");
+        }
+        checked = true;
+        break;
+    }
+    assert!(checked, "a render inside a frame after waiting");
+    c.frame_clock().unwrap().disconnect(slow);
+    gtk_smth::__private::set_scaled_cache_gpu_budget(None);
+    wait_for("settled", || {
+        c.queue_draw();
+        !c.is_animating()
+    });
+    g.colours[3].set(BLUE);
+    g.window.destroy();
+}
+
 /// Outset shadows in `node`: (blurred, not blurred).
 fn shadows(node: &gsk::RenderNode) -> (usize, usize) {
     match node.node_type() {
@@ -681,13 +826,15 @@ fn main() {
         glib::log_writer_default(level, fields)
     });
     let renderer = if cairo() { "cairo" } else { "default" };
-    let tests: [(&str, fn()); 8] = [
+    let tests: [(&str, fn()); 10] = [
         ("drawn_from_textures_and_live_at_rest", drawn_from_textures_and_live_at_rest),
         ("new_content_shows_that_frame", new_content_shows_that_frame),
         ("cairo_textures_between_frames", cairo_textures_between_frames),
         ("no_render_without_time", no_render_without_time),
         ("gpu_textures_in_batches", gpu_textures_in_batches),
         ("resized_content_live_in_its_frame", resized_content_live_in_its_frame),
+        ("same_size_content_live_in_a_layout_change", same_size_content_live_in_a_layout_change),
+        ("no_stale_drawing_in_a_frame_render", no_stale_drawing_in_a_frame_render),
         ("shadows_from_images", shadows_from_images),
         ("off_switch", off_switch),
     ];

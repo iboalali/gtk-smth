@@ -53,8 +53,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   and lists, mid-flight, a resize, right to left, scrolled;
   `gtk-smth/tests/scaled_moves.rs`), children scaled while they move drawn from a
   texture of their drawing, close to the live drawing, new content in the frame it comes
-  (live there when it comes with a new size), live at rest, with the GPU and the Cairo
-  renderer (with Cairo rendered between frames only, never without the time for it, and
+  (live there in a layout change: it comes with a new size, or another child's does; a
+  render inside a frame never from a child's stale drawing), live at rest, with the GPU
+  and the Cairo renderer (with Cairo rendered between frames only, never without the time for it, and
   drawn live a card's blurred shadows come from images, as close as drawn live;
   `gtk-smth/tests/scaled_text.rs`),
   a child's

@@ -3372,8 +3372,7 @@ mod imp {
                 return true;
             }
             let seen = self.seen_of(slot, t);
-            let size = (slot.item.width() as f64, slot.item.height() as f64);
-            let (image, used) = slot.scaled_cache.borrow_mut().image(obj.upcast_ref(), &node, &node, scale, size, seen);
+            let (image, used) = slot.scaled_cache.borrow_mut().image(obj.upcast_ref(), slot.item.upcast_ref(), &node, &node, scale, seen);
             let (kept, rendered, live) = self.scaled_counts.get();
             self.scaled_counts.set(match used {
                 scaled_cache::Use::Kept | scaled_cache::Use::Near => (kept + 1, rendered, live),

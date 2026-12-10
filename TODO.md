@@ -65,16 +65,6 @@ From [moving children](findings.md#findings-from-moving-children):
       The tail (99th percentile 29–35 ms, longest 44–59) is the frames of a layout
       change (GTK's layout and snapshot, every card's first frame). See
       [findings](findings.md#findings-from-drawing-scaled-childrens-shadows-from-images-with-cairo)
-- [ ] On the GPU, scaled children's textures in a layout change: unseen in
-      `tiles-prototype` (its tail is now no longer than drawn live: 99th percentile
-      25.7–34.6 against 28.9–32.8 ms, longest 35.7–37.2 against 32.9–42.6), but left in
-      the library: a child drawn anew at the same size in a layout change is still
-      rendered inside that frame, and a render inside a frame takes the children not
-      drawn yet from their last frame's drawing (stale after a layout change). (What is
-      left of those frames is GTK's layout and snapshot, GSK drawing the cards live in
-      their first frame, and the CPU's clock: after light frames a change more often
-      starts at 0.9 GHz, where GTK's part takes 2.5 times as long.) See
-      [findings](findings.md#findings-from-the-long-frames-of-scaled-children-on-the-gpu)
 
 For the owner to check by hand, a real session and a real mouse
 ([findings](findings.md#findings-from-drag-cancel-the-containers-drag-out-and-the-stand-in)).
