@@ -179,7 +179,34 @@ struct FrameMarks {
     cpu_start: u64,
     /// CPU time at the end of the last phase seen.
     cpu_mark: u64,
+    /// The frame counts in the stats (else it is only logged).
+    active: bool,
+    /// CPU time of this frame by phase (update, layout, paint).
+    phases: [u64; 3],
+    frame_time: i64,
 }
+
+/// One frame of a frame log ([`FrameStats::log_frames`]): what the log's label said
+/// after it was painted, its time on the frame clock, and its CPU time by phase (µs).
+#[derive(Clone, Debug)]
+pub struct FrameRecord {
+    pub label: String,
+    pub frame_time: i64,
+    pub update_us: u64,
+    pub layout_us: u64,
+    pub paint_us: u64,
+    /// Wall-clock time from the start of the update phase to the end of painting.
+    pub wall_us: u64,
+}
+
+impl FrameRecord {
+    pub fn cpu_us(&self) -> u64 {
+        self.update_us + self.layout_us + self.paint_us
+    }
+}
+
+/// The frames a frame log keeps, and what labels them (`None`: not kept).
+type FrameLog = (Box<dyn Fn() -> Option<String>>, Vec<FrameRecord>);
 
 /// Counts reported frames into the presented-frame stats.
 #[derive(Default, Clone, Copy)]
@@ -227,6 +254,7 @@ pub struct FrameStats {
     snapshot_us: Rc<Cell<u64>>,
     /// Render nodes the meter keeps for [`render_profile`](crate::render_profile).
     samples: Rc<NodeSamples>,
+    log: RefCell<Option<FrameLog>>,
 }
 
 /// Every `every`th frame's render nodes, up to `limit`; off while `every` is 0.
@@ -252,6 +280,7 @@ impl FrameStats {
             presented: Cell::default(),
             snapshot_us: Rc::default(),
             samples: Rc::default(),
+            log: RefCell::default(),
         });
         let active = Rc::new(active);
         let weak = Rc::downgrade(&this);
@@ -260,18 +289,20 @@ impl FrameStats {
             let (w, a) = (weak.clone(), active.clone());
             clock.connect_update(move |clock| {
                 let Some(this) = w.upgrade() else { return };
-                if !a() {
+                let active = a();
+                let cpu = thread_cpu_us();
+                let frame_time = clock.frame_time();
+                let marks = FrameMarks { start: Instant::now(), cpu_start: cpu, cpu_mark: cpu, active, phases: [0; 3], frame_time };
+                if !active {
                     this.last_frame_time.set(None);
-                    this.frame.set(None);
+                    this.frame.set(this.log.borrow().is_some().then_some(marks));
                     return;
                 }
                 if this.last_frame_time.get().is_none() {
                     this.burst.set(this.burst.get() + 1);
                 }
-                let cpu = thread_cpu_us();
-                this.frame.set(Some(FrameMarks { start: Instant::now(), cpu_start: cpu, cpu_mark: cpu }));
+                this.frame.set(Some(marks));
                 this.snapshot_us.set(0);
-                let frame_time = clock.frame_time();
                 let mut s = this.stats.get();
                 if let Some(last) = this.last_frame_time.get() {
                     let dt = (frame_time - last).max(0) as f64;
@@ -287,7 +318,7 @@ impl FrameStats {
             });
             // The phases' own handlers (GTK's tick callbacks, layout, rendering) run
             // before these, which run after every other handler of the signal.
-            for (signal, phase) in [("update", 0), ("layout", 1), ("paint", 2)] {
+            for (signal, phase) in [("update", 0_usize), ("layout", 1), ("paint", 2)] {
                 let w = weak.clone();
                 clock.connect_closure(
                     signal,
@@ -298,7 +329,11 @@ impl FrameStats {
                         let cpu = thread_cpu_us();
                         let spent = cpu.saturating_sub(marks.cpu_mark);
                         marks.cpu_mark = cpu;
+                        marks.phases[phase] += spent;
                         this.frame.set(Some(marks));
+                        if !marks.active {
+                            return;
+                        }
                         let mut s = this.stats.get();
                         match phase {
                             0 => s.update_us += spent,
@@ -312,7 +347,16 @@ impl FrameStats {
             let w = weak.clone();
             clock.connect_after_paint(move |clock| {
                 let Some(this) = w.upgrade() else { return };
-                if let Some(marks) = this.frame.take() {
+                let marks = this.frame.take();
+                if let Some(marks) = marks
+                    && let Some((label, frames)) = &mut *this.log.borrow_mut()
+                    && let Some(label) = label()
+                {
+                    let [update_us, layout_us, paint_us] = marks.phases;
+                    let wall_us = marks.start.elapsed().as_micros() as u64;
+                    frames.push(FrameRecord { label, frame_time: marks.frame_time, update_us, layout_us, paint_us, wall_us });
+                }
+                if let Some(marks) = marks.filter(|m| m.active) {
                     let mut s = this.stats.get();
                     s.frames += 1;
                     s.work_us += marks.start.elapsed().as_micros() as u64;
@@ -379,6 +423,18 @@ impl FrameStats {
     pub fn take_samples(&self) -> Vec<gtk::gsk::RenderNode> {
         self.samples.every.set(0);
         self.samples.nodes.take()
+    }
+
+    /// From now on, keep every frame for which `label` says something, with what it
+    /// says (whether the stats count it or not); [`take_log`](Self::take_log) returns
+    /// them.
+    pub fn log_frames(&self, label: impl Fn() -> Option<String> + 'static) {
+        self.log.replace(Some((Box::new(label), Vec::new())));
+    }
+
+    /// The frames logged so far; stops logging.
+    pub fn take_log(&self) -> Vec<FrameRecord> {
+        self.log.take().map(|(_, frames)| frames).unwrap_or_default()
     }
 
     pub fn get(&self) -> Stats {

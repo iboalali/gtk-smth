@@ -881,8 +881,17 @@ Where what was built differs from the sketch above, and why.
   for a list and position the app knows; both are opt-in. What `Reveal` costs: the list
   view builds about two hundred rows for the new place in one frame, a long one (stock
   cost, the same as calling `scroll_to` without a layer), and the element catches up
-  after it.
-- **When it is asked.** In the frame clock's update phase, before layout, never from a
+  after it. (Since 2026-12-10 that work is done before a pop starts; see the next
+  point.)
+- **When it is asked, since 2026-12-10.** On a pop of a navigation view, in the leaving
+  page's `hiding` (before libadwaita starts its animation and reads its start time;
+  after it has shown the page that comes and given the focus back), and a list scrolled
+  by the answer is laid out there: the pop starts later by the list's work instead of
+  a frame of it missing the refresh (see the findings of 2026-12-10). On a swipe back
+  and in an app's own transition as below, and a scroll the layer does waits for a
+  frame that left half its refresh free and is done right after it, between frames.
+  Before that:
+- **When it was asked.** In the frame clock's update phase, before layout, never from a
   snapshot (a handler scrolls a list), once per key and transition. Following a
   navigation view only on the way back, for keys that the page that leaves has alone
   (the first version asked about every row of the list on every push). The answer

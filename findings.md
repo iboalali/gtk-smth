@@ -2848,6 +2848,75 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   included ([the findings](#findings-from-moving-children)). The swipe scripts can't
   run on X11 (no touchpad scrolling through Xwayland).
 
+- **`Resolve::Reveal` no longer makes a frame of the pop late** (the to-do item
+  "`Resolve::Reveal` makes one long frame (the list view builds its rows)").
+  - **Measured first** (`long-list`, 5000 rows, the page gone on 1000 rows, back with
+    `Reveal`; pascal's headless session, GPU; `SMTH_FRAME_LOG=1` with
+    `SMTH_OPEN_BENCH`, new: every frame of each navigation by phase, with the rows the
+    factory bound). The scroll was done in the update phase of the pop's second frame
+    (the layer asks there). That frame: 22–26 ms against 7.5–13.6 without shared
+    elements, so the next frame came 29–31 ms later, a missed refresh in the middle
+    of the slide, in most pops. In it: `scroll_to` itself binds the 205 rows of the new
+    place (3.5 ms), the layout measures and places them (10.5 ms), rendering them
+    ~1 ms. In the grid 384 cells: 45–62 ms (layout alone 32 ms). The pop's first two
+    frames are libadwaita's heaviest anyway (mapping the page, drawing its text
+    again); from the third on a frame is about 1 ms.
+  - **Elsewhere.** Android postpones the return transition
+    (`postponeEnterTransition`) until the `RecyclerView` has laid out the row to go
+    back to, then starts it: the work delays the start, it doesn't drop frames. iOS
+    lays the destination out (`layoutIfNeeded`, a `scrollToItem` in `viewWillAppear`)
+    in the same run loop turn, before the animation's clock starts.
+  - **Built.** libadwaita (1.9, `switch_page`) shows the page that comes (child-visible,
+    mapped), gives it the focus back and emits the leaving page's `hiding` before it
+    starts its animation, whose start time is read then. The layer watches `hiding` of
+    the view's pages; on the way back it asks `resolve` there about the keys the page
+    that leaves has alone, and for `Reveal`, `ScrollTo` and `Wait` (the app's own
+    scroll) it lays the page out at once (measure and allocate at the view's size,
+    where the view puts the lower page in a pop; the view's layout in the first frame
+    finds it laid out and leaves it). The rows are bound and placed before the first
+    frame, the element pairs with its row in that frame like a row that was built, and
+    the answer is kept for the requests of the first frames, so nobody is asked twice.
+    Not for a swipe (the page that comes isn't shown yet when it begins), a turn, an
+    app's own transition, or a row lost mid-flight: there the scroll waits for a frame
+    that left half its refresh free (at most four frames) and is done right after it,
+    between frames: the rows are bound in the idle rest of that refresh and laid out in
+    the next frame, which has nothing else to do. The focus is libadwaita's as before
+    (it gives it back before `hiding`), and an app that scrolls with
+    `GTK_LIST_SCROLL_FOCUS` in its handler still has the last word.
+  - **After** (two interleaved rounds of five pops each: the longest frame of a pop,
+    and the frames of the ten pops that came more than 1.5 refreshes after the one
+    before):
+
+    | `long-list`, back with `Reveal` | before | after | late frames | `pop()` takes |
+    |---|---|---|---|---|
+    | list | 22–24 ms | 8.3–10.5 | 4 → 0 | 1.4 → 23–27 ms |
+    | list, right to left | 22–27 | 8.3–10.9 | 7 → 0 | 1.4 → 23–26 |
+    | the row as a container | 23–31 | 10–14 | 12 → 2 | 1.4 → 22–25 |
+    | list, Cairo | 15–19 | 8.8–11.6 | 0 → 0 | 1.4 → 17–18 |
+    | grid | 58–62 | 16–20 | 20 → 7 | 2.7 → 60–62 |
+
+    (A few `pop()`s take 50–60 ms: the first of a run, two with Cairo.) The pop starts
+    that much later instead; the frames of the slide keep the refresh. The grid's
+    remaining late frames are its first two, 16–20 ms each: libadwaita drawing the
+    page's text again (GSK rasterizes the glyphs anew: FreeType through Cairo, sampled
+    with gdb), the same without shared elements (`SMTH_OPEN=off`: 25–27 and 15–16 ms);
+    the row as a container's two follow a first frame of 13.6–13.8 ms (6.4–6.6 of it
+    rendering). The scroll after a
+    quiet frame alone (the first step) brought the list to 12–15 ms but left the grid at
+    37–42: its layout is longer than a refresh, so only doing it before the pop works.
+  - **Tests.** `demos/tests/shared_nav_lists.rs` `reveal_lays_out_before_the_pop`
+    (list and grid: asked outside any frame, before the pop's first; the row bound and
+    laid out at the start of that frame; flying in every frame, into the row; asked
+    once): fails without the change ("asked before the pop's first frame") and with
+    the frame wait alone. `gtk-smth/tests/shared_lists.rs`
+    `reveal_scrolls_between_frames` (an app's own transition, list and grid: no frame
+    binds the rows, they are bound between two frames after the frame that asked):
+    fails without the change ("no frame binds the rows"). The `long-list` tour passes
+    in the list, the grid, right to left, with reduced motion, with animations off,
+    `SMTH_OPEN=row`, Cairo and the stock list view; `drive-long-list.py` with
+    `SMTH_OPEN_FAR=1 SMTH_RETURN=reveal` passes in the list, right to left, the grid and
+    as a container (the swipe takes the frame wait).
+
 ## Findings from flights into and out of a list view
 
 Items moving between a stock list view run by `ListAnimator` and an `AnimatedContainer`

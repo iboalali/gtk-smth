@@ -499,6 +499,60 @@ fn reveal_scrolls_to_the_row() {
     }
 }
 
+/// `Reveal` (and `ScrollTo`) in an app's own transition scroll the list between two
+/// frames, right after one that was drawn, not in the update phase of the frame that
+/// asks: the list binds the rows of its new place in `scroll_to` (two hundred and
+/// more), which made that frame miss its refresh; the next frame lays them out with
+/// nothing else to do then.
+fn reveal_scrolls_between_frames() {
+    for kind in [Kind::List, Kind::Grid] {
+        let s = Scene::new(kind, false, SharedMode::Element);
+        let item = s.item(700);
+        s.scroll_to(700);
+        s.opened(&item);
+        s.scroll_to(0);
+        let clock = s.layer.frame_clock().expect("realized");
+        let in_frame = Rc::new(Cell::new(false));
+        let asked_in = Rc::new(Cell::new(None));
+        let (a, c, i) = (asked_in.clone(), clock.clone(), in_frame.clone());
+        s.layer.connect_resolve(move |_, _| {
+            a.set(Some((c.frame_counter(), i.get())));
+            Resolve::Auto
+        });
+        s.answer(&item, Resolve::Reveal);
+        // Each frame: its counter, and the rows bound so far at its start and its end
+        // (before the layer's own handlers of the frame's end).
+        let seen: Rc<RefCell<Vec<(i64, u32, u32)>>> = Rc::default();
+        let (f, b, i) = (seen.clone(), s.binds.clone(), in_frame.clone());
+        let before = clock.connect_before_paint(move |c| {
+            i.set(true);
+            f.borrow_mut().push((c.frame_counter(), b.get(), b.get()));
+        });
+        let (f, b, i) = (seen.clone(), s.binds.clone(), in_frame.clone());
+        let after = clock.connect_after_paint(move |_| {
+            i.set(false);
+            if let Some(last) = f.borrow_mut().last_mut() {
+                last.2 = b.get();
+            }
+        });
+        let t = s.close();
+        wait_for("the row", || s.row_of(&item).is_some());
+        s.landed();
+        clock.disconnect(before);
+        clock.disconnect(after);
+        let seen = seen.borrow();
+        let (asked, asked_inside) = asked_in.get().expect("asked");
+        assert!(asked_inside, "{kind:?}: asked in a frame, as before");
+        let inside = seen.iter().filter(|(_, start, end)| end - start > 50).count();
+        let between = seen.windows(2).position(|w| w[1].1 - w[0].2 > 50);
+        assert_eq!(inside, 0, "{kind:?}: no frame binds the rows: {seen:?}");
+        let between = between.unwrap_or_else(|| panic!("{kind:?}: the rows were bound between two frames: {seen:?}"));
+        assert!(seen[between].0 >= asked, "{kind:?}: after the frame that asked ({asked}): {seen:?}");
+        assert!(t.is_finished() && s.all_in_place() && s.scroll() > 1000.0, "{kind:?}");
+        s.window.destroy();
+    }
+}
+
 fn the_other_answers() {
     // A box.
     let s = Scene::new(Kind::List, false, SharedMode::Element);
@@ -997,11 +1051,12 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 13] = [
         ("rows_open_and_close", rows_open_and_close),
         ("back_to_a_row_that_was_scrolled", back_to_a_row_that_was_scrolled),
         ("back_to_a_row_that_is_not_built", back_to_a_row_that_is_not_built),
         ("reveal_scrolls_to_the_row", reveal_scrolls_to_the_row),
+        ("reveal_scrolls_between_frames", reveal_scrolls_between_frames),
         ("the_other_answers", the_other_answers),
         ("removed_from_the_model", removed_from_the_model),
         ("sorted_while_the_page_is_open", sorted_while_the_page_is_open),

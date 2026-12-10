@@ -263,6 +263,14 @@ sorted elsewhere. What the `resolve` answers do when the row has no widget:
 | `Widget(w)` / `Bounds(rect)` | Fly to a place that isn't an element. |
 | `Lost` | Nothing to fly to: it stays with its page (navigation), or fades out (`set_fallback`: `RiseAndFade`, `Fade`). |
 
+When it is asked: on a pop of a navigation view, when the pop begins, before libadwaita
+starts its animation. A list that the answer scrolls (`Reveal`, `ScrollTo`, or your own
+scroll with `Wait`) is laid out right then, so the pop starts a little later and none of
+its frames is late, and the element flies into its row from the first frame (as on
+Android, where the return transition waits for the list's layout). On a swipe back and
+in your own transitions it is asked in the transition's second frame, and the layer
+scrolls between two frames, after one with time to spare.
+
 An item removed from the list doesn't fly. A row widget given another item mid-flight
 draws that item at once and the flight goes on to the key's new place. In a column view
 an element is a cell's content (a `GtkColumnViewRow` has no child), cut off below the
@@ -510,8 +518,12 @@ machine: it prints the load average and warns when the machine isn't idle
 - **GPU with every core busy**: `springs` goes over the budget (about +0.4–0.6 ms),
   `columns` now and then; the frame rate holds. **Cairo with every core busy**: `mail` drops to 44 frames a second.
   Same deferred fix.
-- **`Resolve::Reveal`** makes one long frame while the list view builds the rows it
-  scrolled to.
+- **`Resolve::Reveal`** on a pop: the list is scrolled and laid out before libadwaita
+  starts the pop's animation, so the pop starts later by that much (20–60 ms on a slow
+  machine with a list view's two hundred rows, more in a grid) and its frames are on
+  time. A swipe back can't do that (the page isn't shown yet when it begins): the rows
+  are bound between two frames and laid out in the next one, which is a long frame in
+  a grid.
 - **libadwaita's own floating dialog with Cairo** costs ~20–43 ms a frame by itself
   (scaling the sheet over the dimmed window); the flight adds nothing measurable.
 - **libadwaita internals**: following the navigation view reads the page's slide (an

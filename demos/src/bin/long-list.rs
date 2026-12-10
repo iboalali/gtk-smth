@@ -47,7 +47,8 @@
 //!   (`off`: the same navigation without shared elements), `SMTH_OPEN_FAR=1` has the
 //!   page go on to the row 1000 further before it goes back (so the way back is over
 //!   the edge, or with `SMTH_RETURN=reveal` to the row the list is scrolled to;
-//!   `SMTH_RETURN=fade` fades).
+//!   `SMTH_RETURN=fade` fades). `SMTH_FRAME_LOG=1` also prints every frame of each
+//!   navigation by phase, with the rows bound, and how long each `pop()` took.
 //! - `SMTH_LIST_PROBE=1` is for swiping back with real (simulated) fingers from outside
 //!   (`demos/scripts/drive-long-list.py`).
 //! - `SMTH_ANIMATIONS=0` turns GTK's animations off (in this process only).
@@ -363,7 +364,9 @@ impl Demo {
 
     fn back(&self) {
         if self.on_page() {
+            let start = std::time::Instant::now();
             self.nav.pop();
+            POP_CALLS.with_borrow_mut(|calls| calls.push(start.elapsed().as_secs_f64() * 1000.0));
         }
     }
 
@@ -607,6 +610,7 @@ fn row_factory(grid: bool, open_as: OpenAs) -> gtk::SignalListItemFactory {
         let item = item.downcast_ref::<gtk::ListItem>().unwrap();
         let object = item.item().and_downcast::<RowObject>().unwrap();
         let row = item.child().unwrap();
+        BOUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         unsafe { row.set_data("row-number", object.number()) };
         let (labels, element) = parts(&row);
         labels[0].set_label(&format!("#{}", object.number()));
@@ -1106,6 +1110,12 @@ fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, s
     let (d, s, a) = (demo.clone(), stats.clone(), app.clone());
     glib::timeout_add_local_once(Duration::from_millis(1500), move || {
         s.reset();
+        if std::env::var_os("SMTH_FRAME_LOG").is_some() {
+            // (Every frame of a navigation: "push" or "pop", how much of the page shows
+            // after it, and how many rows were bound since the frame before.)
+            let d = d.clone();
+            s.log_frames(move || d.pages_busy().then(|| format!("{} {:.3} {:3} rows", if d.on_page() { "push" } else { "pop" }, d.page_shown().unwrap_or(0.0), BOUND.swap(0, std::sync::atomic::Ordering::Relaxed))));
+        }
         if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
             let d = d.clone();
             s.sample_nodes_when(3, 12, move || d.pages_busy() && d.page_shown().is_some_and(|shown| shown > 0.1 && shown < 0.9));
@@ -1148,9 +1158,56 @@ fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, s
             if std::env::var_os("SMTH_RENDER_PROFILE").is_some() {
                 println!("{}", gtk_smth_demos::render_profile::report(&s.take_samples(), None));
             }
+            if std::env::var_os("SMTH_FRAME_LOG").is_some() {
+                print_frame_log(&s.take_log());
+            }
             a.quit();
         });
     });
+}
+
+/// `SMTH_FRAME_LOG`: every frame of each navigation (the time since the frame before,
+/// the CPU time by phase), then the longest frame of each push and pop.
+fn print_frame_log(frames: &[gtk_smth_demos::stats::FrameRecord]) {
+    let calls: Vec<String> = POP_CALLS.with_borrow(|calls| calls.iter().map(|ms| format!("{ms:.1}")).collect());
+    println!("pop() took (ms): {}", calls.join(" "));
+    let mut runs: Vec<Vec<&gtk_smth_demos::stats::FrameRecord>> = Vec::new();
+    for (i, f) in frames.iter().enumerate() {
+        let kind = |f: &gtk_smth_demos::stats::FrameRecord| f.label.split(' ').next().unwrap_or("").to_owned();
+        // (A new navigation: another kind, or more than 0.2 s since the frame before.)
+        let new = i == 0 || kind(&frames[i - 1]) != kind(f) || f.frame_time - frames[i - 1].frame_time > 200_000;
+        if new {
+            runs.push(Vec::new());
+        }
+        runs.last_mut().unwrap().push(f);
+    }
+    let ms = |us: u64| us as f64 / 1000.0;
+    let mut worst: std::collections::BTreeMap<String, Vec<(usize, f64, f64)>> = Default::default();
+    for (n, run) in runs.iter().enumerate() {
+        println!("frame log, navigation {n}:");
+        for (i, f) in run.iter().enumerate() {
+            let since = if i == 0 { 0.0 } else { (f.frame_time - run[i - 1].frame_time) as f64 / 1000.0 };
+            println!(
+                "  {i:2} {:<20} +{since:5.1} ms · cpu {:6.2} (update {:5.2} · layout {:5.2} · paint {:5.2}) · wall {:6.2}",
+                f.label,
+                ms(f.cpu_us()),
+                ms(f.update_us),
+                ms(f.layout_us),
+                ms(f.paint_us),
+                ms(f.wall_us)
+            );
+        }
+        if let Some((i, f)) = run.iter().enumerate().skip(1).max_by_key(|(_, f)| f.cpu_us()) {
+            let kind = f.label.split(' ').next().unwrap_or("").to_owned();
+            worst.entry(kind).or_default().push((i, ms(f.cpu_us()), ms(f.wall_us)));
+        }
+    }
+    for (kind, w) in worst {
+        let mut cpu: Vec<f64> = w.iter().map(|w| w.1).collect();
+        cpu.sort_by(f64::total_cmp);
+        let at: Vec<String> = w.iter().map(|w| format!("{}:{:.1}", w.0, w.1)).collect();
+        println!("longest frame after the first, {kind}: median {:.2} ms cpu, max {:.2} (frame:ms {})", cpu[cpu.len() / 2], cpu[cpu.len() - 1], at.join(" "));
+    }
 }
 
 /// What one painted frame showed of what is open.
@@ -1628,3 +1685,12 @@ fn main() -> glib::ExitCode {
     let code = app.run_with_args::<&str>(&[]);
     if FAILED.get() { glib::ExitCode::FAILURE } else { code }
 }
+
+thread_local! {
+    /// How long each `pop()` took (ms), for `SMTH_FRAME_LOG`: a list scrolled and laid out
+    /// before the pop's animation starts is in it.
+    static POP_CALLS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Rows bound by the row factory, for `SMTH_FRAME_LOG`.
+static BOUND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);

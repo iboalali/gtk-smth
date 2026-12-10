@@ -586,6 +586,72 @@ fn reveal_scrolls_to_the_row() {
     }
 }
 
+/// On a pop, `Reveal` asks, scrolls the list and lays it out before the view starts its
+/// animation (in the leaving page's `hiding`), not in a frame of the pop: the rows of
+/// the new place are bound and placed at the start of the pop's first frame, the
+/// element flies from that frame on, into its row, and nobody is asked twice.
+fn reveal_lays_out_before_the_pop() {
+    for (kind, animate) in [(Kind::List, false), (Kind::Grid, true)] {
+        let what = format!("{kind:?}, animator {animate}");
+        let s = Scene::new(Setup { kind, animate, ..Setup::list() });
+        let clock = s.view.frame_clock().expect("realized");
+        let in_frame = Rc::new(Cell::new(false));
+        let asked_in = Rc::new(Cell::new(None));
+        let (a, c, i) = (asked_in.clone(), clock.clone(), in_frame.clone());
+        s.layer.connect_resolve(move |_, _| {
+            a.set(Some((c.frame_counter(), i.get())));
+            Resolve::Reveal
+        });
+        let item = s.item(5);
+        s.opened(&item);
+        let other = s.item(1200);
+        s.show(&other);
+        frames(&s.view, 2);
+        // Each frame: its counter, and whether the row of the item was there (bound,
+        // shown, laid out) at its start.
+        let seen: Rc<RefCell<Vec<(i64, bool)>>> = Rc::default();
+        let laid_out = {
+            let (list, other) = (s.list.clone(), other.clone());
+            move || {
+                let mut row = list.first_child();
+                while let Some(r) = row {
+                    row = r.next_sibling();
+                    if r.first_child().and_downcast::<SharedElement>().is_some_and(|e| e.key_item().as_ref() == Some(&other) && e.is_mapped() && e.width() > 0) {
+                        return true;
+                    }
+                }
+                false
+            }
+        };
+        let (f, i) = (seen.clone(), in_frame.clone());
+        let before = clock.connect_before_paint(move |c| {
+            i.set(true);
+            f.borrow_mut().push((c.frame_counter(), laid_out()));
+        });
+        let i = in_frame.clone();
+        let after = clock.connect_after_paint(move |_| i.set(false));
+        s.view.pop();
+        let mut flights = Vec::new();
+        s.each_frame(|f, _| flights.push(f));
+        clock.disconnect(before);
+        clock.disconnect(after);
+        let (asked, inside) = asked_in.get().expect("asked");
+        let seen = seen.borrow();
+        assert!(!inside && seen.first().is_some_and(|(n, _)| *n > asked), "{what}: asked before the pop's first frame: {seen:?} (asked after frame {asked})");
+        assert!(seen.first().is_some_and(|(_, there)| *there), "{what}: the row was laid out before the first frame: {seen:?}");
+        assert!(flights.len() >= 5 && flights.iter().all(Option::is_some), "{what}: it flew in every frame: {flights:?}");
+        let row = s.row_of(&other).expect("the list was scrolled to the row");
+        let row_rect = bounds(&row, &s.view);
+        let target = flights.last().cloned().flatten().and_then(|f| f.target).expect("a target");
+        assert!(close(target, row_rect, 0.5), "{what}: to the row: {target:?} {row_rect:?}");
+        s.settled();
+        assert!(s.scroll() > 1000.0, "{what}");
+        assert_eq!(*s.asked.borrow(), [SharedKey::item(&other)], "{what}: asked once");
+        wait_for("told", || s.finished.get() == (2, 0));
+        s.window.destroy();
+    }
+}
+
 fn removed_while_the_page_is_open() {
     let s = Scene::new(Setup { animate: true, ..Setup::list() });
     let item = s.item(5);
@@ -1055,10 +1121,11 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 12] = [
+    let tests: [(&str, fn()); 13] = [
         ("a_row_opens_and_closes", a_row_opens_and_closes),
         ("back_to_a_row_that_is_not_built", back_to_a_row_that_is_not_built),
         ("reveal_scrolls_to_the_row", reveal_scrolls_to_the_row),
+        ("reveal_lays_out_before_the_pop", reveal_lays_out_before_the_pop),
         ("removed_while_the_page_is_open", removed_while_the_page_is_open),
         ("filled_anew_while_the_page_is_open", filled_anew_while_the_page_is_open),
         ("scrolled_in_the_middle_of_the_way_back", scrolled_in_the_middle_of_the_way_back),

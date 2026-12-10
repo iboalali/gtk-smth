@@ -24,6 +24,14 @@ bumps the patch version.
 
 ### Fixed
 
+- Shared element transitions: `Resolve::Reveal` (and `ScrollTo`) made a frame of the pop
+  late: the list view bound and laid out the rows of its new place (about two hundred)
+  in the pop's second frame, 22–26 ms on a slow machine, 45–62 in a grid. Following a
+  navigation view, the layer now asks about such keys when the pop begins (the leaving
+  page's `hiding`, before libadwaita starts its animation) and lays the scrolled list
+  out there, so the pop starts a little later and its frames keep the refresh; the
+  element flies from the first frame. Elsewhere (a swipe, an app's own transition) the
+  scroll is done between two frames, after one that left time for it
 - Shared element transitions: a source that an `AnimatedContainer` is moving when the
   transition starts (a reorder, a resize, a child flying in from another container, the
   gap of a child hidden or shown) left from its drawn place at rest, so the motion had

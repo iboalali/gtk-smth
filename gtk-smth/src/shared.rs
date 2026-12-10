@@ -81,6 +81,10 @@ const TAKE_BUDGET: f64 = 0.0015;
 /// The pause between two pictures taken while nothing moves (ms).
 const WARM_PAUSE: u64 = 30;
 
+/// How many frames a scroll that `Reveal` or `ScrollTo` asked for waits at most for one
+/// that leaves half its refresh free (see [`Scroll`]).
+const SCROLL_HOLD: u32 = 4;
+
 fn lerp(a: Rect, b: Rect, t: f64) -> Rect {
     Rect::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.w + (b.w - a.w) * t, a.h + (b.h - a.h) * t)
 }
@@ -915,6 +919,36 @@ pub(crate) struct Shared {
     /// said to come (until when it is waited for, µs).
     requests: Vec<Request>,
     expecting: Vec<(Request, i64)>,
+    /// Lists to scroll to a key's row, after a frame that leaves time for it.
+    scrolls: Vec<Scroll>,
+    /// While there are: the frame clock's handlers, and when this frame began (µs).
+    scroll_hooks: Option<ScrollHooks>,
+}
+
+/// A list to scroll to a key's row (`Reveal`, `ScrollTo`), and what then.
+///
+/// Scrolling a list view far binds the rows of the new place (about two hundred, in
+/// `scroll_to` itself) and the next layout measures and places them: one frame of the
+/// list's own work, as long as several others. Done in the update phase of the frame
+/// that asked (the second of a navigation, which maps the page and is libadwaita's
+/// busiest after the first) that frame missed its refresh. So the element stays part of
+/// its page, and the list is scrolled right after a frame is drawn that left at least
+/// half its refresh free (or after [`SCROLL_HOLD`] frames): the rows are bound in the
+/// rest of that refresh, between frames, and laid out in the next one, which has
+/// nothing else to do. The flight then starts from where the page drew the element.
+struct Scroll {
+    list: gtk::Widget,
+    position: u32,
+    request: Request,
+    case: Case,
+    /// Frames drawn since it was asked for.
+    frames: u32,
+}
+
+struct ScrollHooks {
+    clock: gdk::FrameClock,
+    handlers: [glib::SignalHandlerId; 2],
+    began: std::rc::Rc<std::cell::Cell<i64>>,
 }
 
 /// The pictures kept for the elements of one layer (each element holds its own; see
@@ -1131,6 +1165,11 @@ pub(crate) struct Nav {
     /// The view's own decorations of a slide that are left out while a container
     /// transform takes its place, and how opaque each was.
     hushed: Vec<(glib::WeakRef<gtk::Widget>, f64)>,
+    /// The view's pages whose `hiding` is watched (see [`nav_hiding`]).
+    watched: Vec<(glib::WeakRef<gtk::Widget>, glib::SignalHandlerId)>,
+    /// What `resolve` said when the pop began, before its first frame, about keys the
+    /// page that leaves has alone, and the page shown next (see [`nav_hiding`]).
+    early: Vec<(SharedKey, Resolve, glib::WeakRef<gtk::Widget>)>,
 }
 
 /// One transition of the navigation view being followed.
@@ -1200,6 +1239,46 @@ impl Nav {
         self.widget.set(widget);
         self.view.set(None);
         self.current.set(None);
+        self.unwatch();
+    }
+
+    /// Watch the `hiding` of every page of `view` (see [`nav_hiding`]).
+    fn watch(&mut self, layer: &TransitionLayer, view: &gtk::Widget) {
+        self.watched.retain(|(page, _)| page.upgrade().is_some());
+        let Some(page_type) = type_named("AdwNavigationPage") else { return };
+        let mut child = view.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            if !c.type_().is_a(page_type) || self.watched.iter().any(|(page, _)| page.upgrade().as_ref() == Some(&c)) {
+                continue;
+            }
+            let handler = c.connect_local(
+                "hiding",
+                false,
+                glib::clone!(
+                    #[weak]
+                    layer,
+                    #[weak]
+                    c,
+                    #[upgrade_or]
+                    None,
+                    move |_| {
+                        nav_hiding(&layer, &c);
+                        None
+                    }
+                ),
+            );
+            self.watched.push((c.downgrade(), handler));
+        }
+    }
+
+    fn unwatch(&mut self) {
+        for (page, handler) in self.watched.drain(..) {
+            if let Some(page) = page.upgrade() {
+                page.disconnect(handler);
+            }
+        }
+        self.early.clear();
     }
 
     pub(crate) fn widget(&self) -> Option<gtk::Widget> {
@@ -1318,7 +1397,7 @@ impl Shared {
     }
 
     fn is_idle(&self) -> bool {
-        self.transitions.is_empty() && self.flights.is_empty()
+        self.transitions.is_empty() && self.flights.is_empty() && self.scrolls.is_empty()
     }
 
     /// Every flight of `transition` goes on from where it is drawn, with its speed (what
@@ -1927,6 +2006,7 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
         }
         return;
     };
+    shared.nav.watch(layer, &view);
     let mut pages = nav_pages(&view);
     if pages.len() < 2 {
         let remaining = pages.pop();
@@ -2032,6 +2112,87 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
     shared.nav.run = Some(run);
 }
 
+/// A page of the followed view begins to leave (libadwaita's `hiding`). In a pop that is
+/// after the view has shown the page that comes (child-visible, mapped) and given the
+/// focus back to it, and before it starts its animation, whose clock starts when it
+/// does. So the keys that the page that leaves has alone are asked about now, not in the
+/// navigation's second frame, and a list that an answer scrolls (`Reveal`, `ScrollTo`,
+/// or the app's own scroll with `Wait`) is laid out now: the rows of its new place are
+/// bound, measured and placed before the pop's first frame, which delays its start by
+/// that much and keeps every frame of it on time (what a postponed return transition is
+/// on Android, and the layout before a transition starts on iOS). The answers are kept
+/// for the requests of the navigation's first frames ([`answer`]), so nobody is asked
+/// twice. Not on the way in, not for a swipe (the page that comes isn't shown yet when
+/// it begins; a scroll waits for a frame then, see [`Scroll`]), not in the middle of a
+/// navigation, and not with reduced motion or animations off (nothing is asked then).
+fn nav_hiding(layer: &TransitionLayer, leaving: &gtk::Widget) {
+    let (view, comes, keys) = {
+        let mut guard = layer.imp().shared.borrow_mut();
+        let shared = &mut *guard;
+        shared.nav.early.clear();
+        if shared.nav.run.is_some() || motion::level(layer) != MotionLevel::Full {
+            return;
+        }
+        let Some(view) = shared.nav.view() else { return };
+        if leaving.parent().as_ref() != Some(&view) {
+            return;
+        }
+        let Some(comes) = view.property::<Option<gtk::Widget>>("visible-page") else { return };
+        // On the way back the page that comes is under the page that leaves (and shown).
+        let under = std::iter::successors(comes.next_sibling(), |w| w.next_sibling()).any(|w| &w == leaving);
+        if &comes == leaving || !under || !comes.is_child_visible() || !comes.is_mapped() {
+            return;
+        }
+        let keys: Vec<SharedKey> = shared
+            .elements
+            .iter()
+            .filter(|(key, list)| {
+                let on = |page: &gtk::Widget| list.iter().filter_map(|e| e.upgrade()).any(|e| e.is_there() && e.is_under(page));
+                !shared.flights.iter().any(|f| &f.key == *key) && on(leaving) && !on(&comes)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        (view, comes, keys)
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let asks = glib::subclass::SignalId::lookup("resolve", TransitionLayer::static_type()).is_some_and(|id| glib::signal::signal_has_handler_pending(layer, id, None, false));
+    let mut scrolled = false;
+    let mut early = Vec::new();
+    for key in keys {
+        let said = if asks { layer.emit_by_name::<Option<Resolve>>("resolve", &[&key]).unwrap_or_default() } else { Resolve::Auto };
+        match &said {
+            Resolve::Reveal => {
+                if let Some(found) = find_key(layer, &key, Some((Some(comes.clone()), Some(view.clone())))) {
+                    scrolled |= resolve::reveal(&found.list, found.position);
+                }
+            }
+            Resolve::ScrollTo { list, position } => scrolled |= resolve::reveal(list, *position),
+            Resolve::Wait => scrolled = true,
+            _ => {}
+        }
+        early.push((key, said, comes.downgrade()));
+    }
+    layer.imp().shared.borrow_mut().nav.early = early;
+    let (width, height) = (view.width(), view.height());
+    if scrolled && width > 0 && height > 0 {
+        // Where the view puts it in the pop (the lower page doesn't move): the view's
+        // layout in the first frame finds it laid out at that size and leaves it.
+        let _ = comes.measure(gtk::Orientation::Vertical, width);
+        let _ = comes.measure(gtk::Orientation::Horizontal, height);
+        comes.allocate(width, height, -1, None);
+    }
+}
+
+/// What `resolve` said about `request`'s key when its pop began ([`nav_hiding`]).
+fn early_answer(layer: &TransitionLayer, request: &Request) -> Option<Resolve> {
+    let mut shared = layer.imp().shared.borrow_mut();
+    let page = request.page.as_ref().and_then(|(page, _)| page.upgrade())?;
+    let at = shared.nav.early.iter().position(|(key, _, comes)| *key == request.key && comes.upgrade().as_ref() == Some(&page))?;
+    Some(shared.nav.early.remove(at).1)
+}
+
 /// Pair the keys that have an element on both pages of `run` and don't fly yet. Keys on
 /// the page that is left only (the row a page was opened from has no widget any more)
 /// are asked about in the next update ([`answer`]).
@@ -2102,6 +2263,7 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &mut NavRun, view
 /// The view shows one page again (`remaining`): the transition is over, at its targets
 /// if that is the page it was heading for.
 fn nav_end(shared: &mut Shared, run: NavRun, remaining: Option<&gtk::Widget>, now: f64) {
+    shared.nav.early.clear();
     let target_page = if run.to_upper { &run.upper } else { &run.lower };
     let committed = remaining == Some(target_page);
     let imp = run.transition.imp();
@@ -2126,6 +2288,7 @@ fn nav_end(shared: &mut Shared, run: NavRun, remaining: Option<&gtk::Widget>, no
 /// themselves, towards the end whose page is still shown (the new run takes over the
 /// keys it shares).
 fn nav_interrupted(shared: &mut Shared, run: NavRun, now: f64) {
+    shared.nav.early.clear();
     let (target_page, source_page) = if run.to_upper { (&run.upper, &run.lower) } else { (&run.lower, &run.upper) };
     let imp = run.transition.imp();
     let progress = run.transition.progress_at(now);
@@ -3193,7 +3356,11 @@ fn answer(layer: &TransitionLayer) {
             continue;
         }
         let Some(case) = case_of(layer, &request) else { continue };
-        let said = if asks && !request.quiet { layer.emit_by_name::<Option<Resolve>>("resolve", &[&request.key]).unwrap_or_default() } else { Resolve::Auto };
+        let said = match early_answer(layer, &request) {
+            Some(said) => said,
+            None if asks && !request.quiet => layer.emit_by_name::<Option<Resolve>>("resolve", &[&request.key]).unwrap_or_default(),
+            None => Resolve::Auto,
+        };
         // (A handler may have changed anything.)
         if case_of(layer, &request) != Some(case) {
             continue;
@@ -3226,8 +3393,14 @@ struct Found {
 
 /// Look for `request`'s item in the list views on the screen its target would be on.
 fn find(layer: &TransitionLayer, request: &Request) -> Option<Found> {
-    let item = request.key.as_item()?;
     let pages = request.page.as_ref().map(|(page, view)| (page.upgrade(), view.upgrade()));
+    find_key(layer, &request.key, pages)
+}
+
+/// Look for `key`'s item in the list views on a page of a navigation view (the page and
+/// the view), or else under the layer.
+fn find_key(layer: &TransitionLayer, key: &SharedKey, pages: Option<(Option<gtk::Widget>, Option<gtk::Widget>)>) -> Option<Found> {
+    let item = key.as_item()?;
     let root = match &pages {
         Some((page, _)) => page.clone()?,
         None => layer.child()?,
@@ -3243,7 +3416,7 @@ fn find(layer: &TransitionLayer, request: &Request) -> Option<Found> {
         shared
             .elements
             .iter()
-            .filter(|(key, _)| key.as_name() == request.key.as_name())
+            .filter(|(k, _)| k.as_name() == key.as_name())
             .filter_map(|(key, list)| Some((resolve::ptr(key.as_item()?), list)))
             .flat_map(|(item, list)| list.iter().filter_map(|e| e.upgrade()).filter(|e| e.is_placed()).map(move |e| (e, item)))
             .collect()
@@ -3289,10 +3462,10 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
         Resolve::Widget(widget) => Some((Rect::default(), Some(widget), None)),
         Resolve::Lost => return lose(layer, &request, case),
         Resolve::Wait => return expect(layer, request, case, until),
-        Resolve::ScrollTo { list, position } if resolve::reveal(&list, position) => return expect(layer, request, case, until),
+        Resolve::ScrollTo { list, position } if resolve::can_reveal(&list, position) => return scroll_later(layer, Scroll { list, position, request, case, frames: 0 }),
         Resolve::Reveal => {
             return match find(layer, &request) {
-                Some(found) if resolve::reveal(&found.list, found.position) => expect(layer, request, case, until),
+                Some(found) if resolve::can_reveal(&found.list, found.position) => scroll_later(layer, Scroll { list: found.list, position: found.position, request, case, frames: 0 }),
                 _ => lose(layer, &request, case),
             };
         }
@@ -3354,6 +3527,90 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
     }
 }
 
+/// Scroll a list to a key's row once a frame leaves time for it (see [`Scroll`]).
+fn scroll_later(layer: &TransitionLayer, scroll: Scroll) {
+    let Some(clock) = layer.frame_clock() else {
+        // (Not drawn: nothing to wait for.)
+        return scroll_now(layer, scroll);
+    };
+    let mut shared = layer.imp().shared.borrow_mut();
+    shared.scrolls.push(scroll);
+    if shared.scroll_hooks.as_ref().is_some_and(|h| h.clock == clock) {
+        return;
+    }
+    if let Some(old) = shared.scroll_hooks.take() {
+        old.disconnect();
+    }
+    // (Asked in a frame that has begun: its frame time is about when.)
+    let began = std::rc::Rc::new(std::cell::Cell::new(clock.frame_time().min(glib::monotonic_time())));
+    let b = began.clone();
+    let before = clock.connect_before_paint(move |_| b.set(glib::monotonic_time()));
+    let after = clock.connect_after_paint(glib::clone!(
+        #[weak]
+        layer,
+        move |clock| scroll_after_frame(&layer, clock)
+    ));
+    shared.scroll_hooks = Some(ScrollHooks { clock, handlers: [before, after], began });
+}
+
+impl ScrollHooks {
+    fn disconnect(self) {
+        for handler in self.handlers {
+            self.clock.disconnect(handler);
+        }
+    }
+}
+
+/// A frame was drawn: scroll the lists that wait, if it left half its refresh free.
+fn scroll_after_frame(layer: &TransitionLayer, clock: &gdk::FrameClock) {
+    let (due, hooks) = {
+        let mut guard = layer.imp().shared.borrow_mut();
+        let shared = &mut *guard;
+        let Some(hooks) = shared.scroll_hooks.as_ref() else { return };
+        let interval = match clock.refresh_info(clock.frame_time()).0 {
+            i if i > 0 => i,
+            _ => 16_667,
+        };
+        let free = hooks.began.get() + interval - glib::monotonic_time();
+        let quiet = 2 * free >= interval;
+        let mut due = Vec::new();
+        for mut scroll in std::mem::take(&mut shared.scrolls) {
+            scroll.frames += 1;
+            if quiet || scroll.frames >= SCROLL_HOLD {
+                due.push(scroll);
+            } else {
+                shared.scrolls.push(scroll);
+            }
+        }
+        let hooks = if shared.scrolls.is_empty() { shared.scroll_hooks.take() } else { None };
+        (due, hooks)
+    };
+    if let Some(hooks) = hooks {
+        hooks.disconnect();
+    } else {
+        // (Another frame to look at.)
+        layer.queue_draw();
+    }
+    for scroll in due {
+        scroll_now(layer, scroll);
+    }
+}
+
+/// Scroll `scroll`'s list now, if its key still has nowhere to go, and expect the row.
+fn scroll_now(layer: &TransitionLayer, scroll: Scroll) {
+    let Scroll { list, position, request, case, .. } = scroll;
+    if request.transition.is_finished() || case_of(layer, &request) != Some(case) {
+        return;
+    }
+    if resolve::reveal(&list, position) {
+        let until = glib::monotonic_time() + layer.imp().postpone_timeout.get() as i64 * 1000;
+        expect(layer, request, case, until);
+    } else {
+        lose(layer, &request, case);
+    }
+    layer.queue_draw();
+}
+
 /// The other end of `request`'s key is on its way (a list was scrolled to it): it is
 /// waited for until `until`.
 fn expect(layer: &TransitionLayer, mut request: Request, case: Case, until: i64) {
@@ -3413,6 +3670,7 @@ pub(crate) fn stop(layer: &TransitionLayer, disposed: bool) {
             }
         }
         if disposed {
+            shared.nav.unwatch();
             for w in shared.dialogs.watched.drain(..) {
                 if let (Some(d), Some(h)) = (w.dialog.upgrade(), w.closed) {
                     d.disconnect(h);
@@ -3421,8 +3679,13 @@ pub(crate) fn stop(layer: &TransitionLayer, disposed: bool) {
         }
         shared.nav.run = None;
         shared.nav.hush(false);
+        shared.nav.early.clear();
         shared.requests.clear();
         shared.expecting.clear();
+        shared.scrolls.clear();
+        if let Some(hooks) = shared.scroll_hooks.take() {
+            hooks.disconnect();
+        }
         shared.pictures.warm.clear();
         shared.pictures.prime.clear();
         let transitions = std::mem::take(&mut shared.transitions);

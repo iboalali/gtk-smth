@@ -98,9 +98,11 @@ By hand on the ThinkPad (the headless shell has no touchpad or touchscreen):
 
 Cost and frames:
 
-- [ ] `Resolve::Reveal` makes one long frame (the list view builds its rows). To look at:
-      scroll a frame before the pop where the app knows it is coming, or have the layer
-      hold the flight at the page until the rows are there
+- [ ] A swipe back with `Resolve::Reveal` still lays out the rows in a frame of the
+      swipe (the page that comes isn't shown when the swipe begins, so it can't be laid
+      out before): a frame after a quiet one, binding between frames. Fine for a list
+      (12–15 ms on pascal), not for a grid (37–42 ms of layout alone). See the findings
+      of 2026-12-10
 - [ ] `long-list` with the whole row as the container: within the GPU budget on the
       ThinkPad (+0.16 ms median against 0.3, 2026-12-07), over it only in pascal's
       headless session (+0.45–0.59 ms, 2026-12-06), where about 0.3 ms is the renderer

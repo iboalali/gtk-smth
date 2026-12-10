@@ -466,10 +466,17 @@ impl TransitionLayer {
     /// returns something else than `Auto` has the say.
     ///
     /// It is asked about every such key, so return `Auto` for the ones that aren't
-    /// yours. It is called from the frame clock's update phase (before the frame is
-    /// laid out), one frame after the transition was first seen: the element starts
-    /// from where it is drawn then. With reduced motion a navigation view crossfades
-    /// its pages, nothing flies and nothing is asked.
+    /// yours. Following a navigation view, on a pop it is called when the pop begins,
+    /// before libadwaita starts its animation (from the leaving page's `hiding`, after
+    /// the view has given the focus back): a list that the answer scrolls (`Reveal`,
+    /// `ScrollTo`, or the app's own scroll with `Wait`) is laid out there and then, so
+    /// the pop starts later by that much instead of a frame of it coming late, and the
+    /// element flies into the row from the first frame. Otherwise (a swipe back, an
+    /// app's own transition) it is called from the frame clock's update phase, one
+    /// frame after the transition was first seen, and a list the layer scrolls is
+    /// scrolled between two frames, after one that left time for it: the element
+    /// starts from where it is drawn then. With reduced motion a navigation view
+    /// crossfades its pages, nothing flies and nothing is asked.
     ///
     /// ```no_run
     /// # use gtk::prelude::*;

@@ -188,13 +188,18 @@ pub(crate) fn positions(model: &gio::ListModel, wanted: &HashSet<usize>) -> Hash
     found
 }
 
+/// Whether `list` is a list view (or the animator around one) with a row at `position`.
+pub(crate) fn can_reveal(list: &gtk::Widget, position: u32) -> bool {
+    list_of(list).and_then(|list| model_of(&list)).is_some_and(|m| position < m.n_items())
+}
+
 /// Scroll `list` (a list view, or the animator around one) by the least it takes to show
-/// the row at `position`. `false` if it isn't a list view.
+/// the row at `position`. `false` if it isn't a list view or has no such row.
 pub(crate) fn reveal(list: &gtk::Widget, position: u32) -> bool {
-    let Some(list) = list_of(list) else { return false };
-    if model_of(&list).is_none_or(|m| position >= m.n_items()) {
+    if !can_reveal(list, position) {
         return false;
     }
+    let Some(list) = list_of(list) else { return false };
     if let Some(list) = list.downcast_ref::<gtk::ListView>() {
         list.scroll_to(position, gtk::ListScrollFlags::NONE, None);
     } else if let Some(grid) = list.downcast_ref::<gtk::GridView>() {
