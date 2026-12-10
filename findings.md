@@ -450,8 +450,9 @@ is acceptable (an upstream GTK API for item animations would make it safe)
   Pango) 5.86 (5.75–6.03) before, 5.99 (5.90–6.27) after; `long-list` list
   (`SMTH_BENCH=8`) 4.97 (4.81–5.16) → 4.90 (4.77–5.03); grid 8.51 (7.81–8.96) → 8.47
   (7.84–8.82). The lists show no change; the tiles may be ~0.1 ms (2 %) slower (after was
-  higher in 4 of 6 pairs, the ranges overlap; the machine shares its CPU with a VM). To be
-  re-checked on an idle machine (Deferred).
+  higher in 4 of 6 pairs, the ranges overlap; the machine shares its CPU with a VM).
+  Re-checked on an idle machine on 2026-12-10: noise (see "Findings from re-checking two
+  small costs").
 - **Decided by the owner (2026-12-03)** on this round's open questions:
   - Drag to reorder keeps the reorder spring when a timed curve is set (the children
     making room and the drop follow the pointer). Kept; documented on `set_timed`, the
@@ -566,7 +567,8 @@ interface didn't have, and what changed:
   decorations context became lazy (a first version that collected every child's drawn
   place each frame showed ~0.1 ms more there). Nothing on the frame path does more than a
   virtual call and a borrow; the remaining ~1 % (0.05–0.12 ms, inside the spread; the
-  binary also grew by 160 kB) goes with the deferred idle-machine re-check.
+  binary also grew by 160 kB) went with the deferred idle-machine re-check: noise (see
+  "Findings from re-checking two small costs", 2026-12-10).
 
 ## Findings from the tab strip, round two
 
@@ -2916,6 +2918,10 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     `SMTH_OPEN=row`, Cairo and the stock list view; `drive-long-list.py` with
     `SMTH_OPEN_FAR=1 SMTH_RETURN=reveal` passes in the list, right to left, the grid and
     as a container (the swipe takes the frame wait).
+- **The two small costs re-checked on an idle machine** (the to-do item "re-check the
+  possible ~2 % `tiles-prototype` cost of the curve enum and the possible ~1 % of the
+  tab-strip interface hooks"): both noise, +0.03 ms on GPU in 5 of 9 rounds each; see
+  "Findings from re-checking two small costs".
 
 ## Findings from flights into and out of a list view
 
@@ -2994,3 +3000,55 @@ departures left by the list (the column doesn't fly the item), the list's pictur
 (a picture left in the list), no edge target after the row went (it ends thousands of
 pixels beyond the edge).
 
+## Findings from re-checking two small costs
+
+On 2026-12-10, the two possible costs left in Deferred: ~2 % (~0.1 ms) for the curve
+enum in `tiles-prototype` and ~1 % for the tab strip's interface hooks. The commits the
+earlier findings name were rewritten when the repo moved; the same trees are 756410a
+(b0763f0, before the timed curves) and 6e12869 (aec4c82, before the tab strip). After:
+58e9b8c (the end of the timed-curves round) and 39385c8 (the tab strip's hooks with the
+lazy decorations context). Each built in its own worktree, same toolchain (Rust 1.99.1),
+release profile and `Cargo.lock` dependencies; `tiles-prototype` with `SMTH_SEED=7
+SMTH_BENCH=6` (`PROTO_*` for the two older ones), system Pango, each run in its own
+`headless.sh` shell, rounds interleaved with the order reversed every other round, and
+before each run a wait until the 1-minute load average is below 2 (8 threads). No VM and
+nothing compiling; the load before the runs was 0.9–2.0, the benchmark's own shells. CPU
+ms per frame, median (min–max), 9 rounds:
+
+| | GPU | Cairo |
+|---|---|---|
+| 756410a, before the curves | 5.79 (5.40–5.92) | 18.42 (16.60–22.54) |
+| 58e9b8c, after | 5.85 (5.24–5.90) | 18.63 (16.56–21.57) |
+| after − before, per round | +0.03 (−0.16…+0.13), higher in 5 of 9 | −0.54 (−2.14…+1.89), 4 of 9 |
+| 6e12869, before the hooks | 5.75 (5.40–5.86) | 18.76 (16.75–19.94) |
+| 39385c8, after | 5.74 (5.59–5.96) | 18.75 (16.64–20.25) |
+| after − before, per round | +0.03 (−0.16…+0.24), higher in 5 of 9 | −0.01 (−1.17…+2.73), 4 of 9 |
+
+- **Both are noise.** On GPU each difference is +0.03 ms with after higher in 5 of 9
+  rounds, well inside the spread; the snapshot time per frame doesn't move either
+  (+0.01 and 0.00). Cairo spreads by ±2 ms between rounds, too much to see 0.1 ms; it
+  shows no sign of a cost either. Nothing to fix.
+- **Today's HEAD (db81756) is not comparable as built.** Its bench reads 6.26–6.33 on GPU,
+  0.5 ms above both after commits in every round. Bisected: the library is not it (the
+  39385c8 demo built against today's library: +0.08, −0.10…+0.27, higher in 4 of 7); the
+  step comes with the demo commit 770e81b, which moved the CPU time from
+  `/proc/thread-self/schedstat` to `CLOCK_THREAD_CPUTIME_ID`. Not the snapshot meter nor
+  the per-phase handlers (taking each out changed nothing). The new clock reads ~0.35 ms
+  a frame more on the same work: CPU figures for this bench before 770e81b (2026-12-04)
+  and after it can't be compared directly.
+- **HEAD against the after commits, with the old clock** (HEAD built with the `/proc`
+  reading put back; 9 rounds):
+
+| | GPU | Cairo |
+|---|---|---|
+| 58e9b8c | 5.88 (5.74–6.27) | 18.40 (17.64–20.10) |
+| 39385c8 | 5.84 (5.73–6.11) | 19.28 (17.14–20.08) |
+| db81756, old clock | 5.98 (5.80–6.41) | 16.46 (15.76–18.17) |
+| db81756, as built | 6.33 (6.14–6.78) | 17.43 (16.02–18.93) |
+
+  On GPU HEAD is +0.18 (−0.17…+0.53, higher in 8 of 9) over 58e9b8c and +0.19
+  (0.00…+0.40, 7 of 9) over 39385c8, with the same clock. Part of that may be the demo's
+  own newer measuring (with the old clock, five more `/proc` reads a frame for the phases
+  and the meter; not measured apart); the library alone, under the old demo, was +0.08
+  and not resolved. A week of library work for at most ~0.1–0.2 ms a frame here. On Cairo HEAD is 2–3 ms
+  faster (0 of 9 rounds slower), from the software rendering work since.

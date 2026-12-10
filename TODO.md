@@ -153,12 +153,6 @@ Behaviour:
       Cairo surfaces was tried and is not faster. Deferred
       by the owner on 2026-12-06; measure on real hardware first (a picture taken once
       cost 2.8–10 ms in the headless session, more than it saved there)
-- [ ] Re-check the possible ~2 % (~0.1 ms) `tiles-prototype` cost of the curve enum
-      (b0763f0 against the timed-curves commit; see
-      [findings](findings.md#findings-from-timed-curves-reduced-motion-and-frame-pacing))
-      on an idle machine, and the
-      possible ~1 % of the tab-strip interface hooks (aec4c82 against the tab-strip
-      commits; see [findings](findings.md#findings-from-the-tab-strip))
 - [ ] Let GTK know (a note, no merge request, written by hand like the Pango note): the
       stock 4.22 bug where splicing thousands of items so the anchored row moves far away
       leaves a `GtkListView` blank until it is scrolled 1 px (reproduces without
