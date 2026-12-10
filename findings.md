@@ -1751,8 +1751,9 @@ window, Escape and a cancel over a second window of the app fly back); tabs with
           half way and all the way, after a pinch too: all fine
     - *(Open, in [TODO.md](TODO.md).)* With Cairo, libadwaita's floating dialog alone costs ~43 ms a frame at
           900 × 700 (22 frames a second on screen; 6 with every core busy). The flight
-          adds nothing there; look at where the dialog's frame goes (its scale over the
-          dimmed window) and whether upstream wants to hear of it
+          adds nothing there. Where the frame goes, measured on 2026-12-10: GSK's Cairo
+          drawing of the sheet's blurred shadows under libadwaita's scale, and the page
+          under the dimming ([below](#findings-from-a-floating-libadwaita-dialogs-frames-with-cairo))
     - [x] Container transform: an element (thumbnail, button, row) grows into a card
           or detail page and shrinks back (below), into a dialog too (phase 6)
   - [x] Build it into the demo (a tile opening into a detail view and back): `gallery`
@@ -4301,3 +4302,166 @@ So the item stays open, narrowed to what would need cairo: text drawn live while
 child is scaled with Cairo keeps costing a new rasterization of every glyph at every
 new scale; the texture's scaled text (the cache's look where frames leave time, as a
 layer on other platforms) stays the only cheaper drawing, and it is not the live look.
+
+## Findings from a floating libadwaita dialog's frames with Cairo
+
+On 2026-12-10, the open item from the dialog flights (phase 6, above): with GSK's Cairo
+renderer a floating `AdwDialog` alone costs about 43 ms a frame at 900 × 700 while it
+opens or closes. Where those milliseconds go, for a note to GTK (and libadwaita) the
+owner writes by hand. **The cause is in GSK's Cairo shadow drawing, set off by
+libadwaita's scale animation; gtk-smth isn't involved. Nothing changed in the library.**
+
+**Method.** Versions: GTK 4.22.4, libadwaita 1.9.1, cairo 1.18.4, pixman 0.46.4; sources
+read at the tags `4.22.4` and `1.9.1`. Two throwaway C programs (not kept), all runs that
+open windows inside `demos/scripts/headless.sh` (one session at a time):
+- a probe that links only libadwaita (no gtk-smth): an `AdwApplicationWindow` with a
+  header bar and a scrolled grid of 18 cards (a picture and a label each, like the
+  gallery's grid), and a floating `AdwDialog` (header bar, a 640 × 480 picture, two
+  labels: a 688 × 610 sheet; `PDLG=small`, a 320 × 240 picture, a 368 × 370 sheet),
+  opened and closed every 700 ms as `SMTH_DIALOG_BENCH` does. Per frame, the CPU time
+  of the paint phase (from the end of layout to `after-paint`) and of the window's
+  snapshot (its `snapshot` vfunc, timed around the parent's), for the frames in which the
+  dimming's opacity is between 0.02 and 0.98. It wrote the window's render node to a
+  file at about half way open (scale 0.914, opacity 0.57), half way closed, with no
+  dialog and with the dialog settled;
+- a replay of those files with GSK's own Cairo drawing (`gsk_render_node_draw`, what
+  the Cairo renderer does) into an image surface, at scales 1 and 2 (a device scale on
+  the surface), whole frames, with parts left out or changed (below); runs of each
+  variant interleaved, CPU time of the thread. With it an `LD_PRELOAD` shim that times
+  GTK's calls into cairo (`cairo_mask`, `cairo_fill`, `cairo_paint_with_alpha`, ...),
+  split by whether the CTM has a scale, and logs the arguments of the slow ones.
+`perf` isn't open to a user here (`perf_event_paranoid` 4) and sysprof wants its system
+daemon, so the split is by leaving out and by timing the cairo calls, not by samples.
+Outside load: the Android emulator (about half a core), JVMs (about one core), clamd
+(0.25); load average 1.5–3 during the live rounds and 5.6–6.9 during the
+replay rounds below (stable within them; an idle machine draws the replays about 1.2
+times as fast: 28.4 ms for 33.7). Three interleaved rounds each, min–max (median).
+
+**The live frame (900 × 700, Cairo).** Per animated frame, as the app counts it:
+
+| Run | Paint, CPU ms a frame (median of a run; the gallery's: its average) | Frames a second while it moves |
+|---|---|---|
+| Probe, no gtk-smth | 31.0–35.8 (31.6) | 26–29 (27) |
+| Probe, the smaller dialog (368 × 370) | 19.1–22.8 (19.5) | 39–47 (44) |
+| Probe, nothing under the dialog but the header bar | 20.0–21.9 (20.3) | 38–42 (38) |
+| Probe, reduced motion (libadwaita fades, no scale) | 15.9–17.0 (16.1) | 52–56 (53) |
+| Probe, window 600 × 500 | 22.8–27.5 (23.2) | 35–38 (38) |
+| Probe, window 1600 × 1000 | 41.6–48.1 (42.9) | 19–21 (20) |
+| Probe, GL renderer | 1.2–2.8 (2.1) | 57–59 (58) |
+| Probe, Vulkan renderer | 3.4–4.1 (3.8) | 57–59 (59) |
+| `gallery` `SMTH_DIALOG_BENCH`, no flight (`SMTH_GALLERY_ELEMENTS=0`) | 38.6–40.5 (40.5) | 23.5–25.0 on screen |
+| `gallery`, the photo flying | 37.0–39.0 (37.3) | 24.6–27.3 on screen |
+
+The window's snapshot is 0.02–0.03 ms a frame (median; 0.1–0.2 on average): libadwaita
+only reallocates the sheet, and every other widget's node is reused. Layout is 0.04 ms
+(the gallery's update and layout 0.2–0.3). So **the frame is GSK's Cairo rendering**,
+more than 99 % of it. With the dialog settled open nothing is drawn (no frames); its transform is then a plain
+translation (`gsk_transform_scale` drops a scale of exactly 1, `gsk_transform_scale_3d`),
+and its opacity node is gone.
+
+**Where the rendering goes** (replay of the half-way frame, 900 × 700, the 688 × 610
+sheet, CPU ms per frame):
+
+| Variant | Scale 1 | Scale 2 |
+|---|---|---|
+| As drawn | 33.2–34.0 (33.7) | 142.7–146.0 (145.3) |
+| The sheet's outset shadows left out | 17.2–17.7 (17.3) | 31.0–31.3 (31.3) |
+| The sheet's scale replaced by a translation to the same centre | 17.7–18.0 (18.0) | 34.3–35.0 (34.8) |
+| The sheet left out (the page under the dimming, and the dimming) | 14.3–14.7 (14.4) | 23.2–23.7 (23.3) |
+| No dialog (the page alone) | 13.2–13.5 (13.3) | 18.4–18.6 (18.6) |
+| The dimming left out | 32.4–32.9 (32.9) | 138.3–141.3 (141.3) |
+| The opacity groups replaced by their child | 31.8–32.5 (32.2) | 135.3–141.4 (137.5) |
+
+- **The page under the dimming: 13 ms** at scale 1 (19 at 2). The dimming's opacity
+  changes every frame, and the dimming covers the window, so GSK's diff damages the
+  whole window and the page is drawn again in full in every frame. That part is what
+  any full-window fade costs with Cairo (GSK keeps no drawn layers). The dimming itself
+  (0.8 ms; 4 at scale 2) and both opacity groups (1.5 ms; 8 at scale 2; the sheet's is
+  a `cairo_push_group` the size of the sheet) are small.
+- **The sheet's two blurred box-shadows: 16 ms** at scale 1 (49 % of the frame), **114
+  ms** at scale 2 (78 %). The sheet's own drawing apart from its shadows is 3 ms (8).
+  The CSS is libadwaita's `floating-sheet > sheet` (`src/stylesheet/widgets/_dialogs.scss`):
+  `box-shadow: 0 0 14px 2px, 0 0 5px 2px, 0 0 0 1px`, radius 15. The third (no blur) is
+  cheap. Blur 0 for the other two (same spread), in a run on the idle machine: 15.8 ms
+  against 14.9 without them and 28.5 as drawn.
+- **Only while the sheet is scaled.** Replace the scale by a translation and the
+  shadows cost 0.7 ms (scale 1) as on any other card. `AdwFloatingSheet` scales the
+  sheet from 0.8 to 1 (`MIN_SCALE`) with its opacity, on a spring with damping 0.62
+  (`adw-floating-sheet.c`, `adw_floating_sheet_size_allocate` and
+  `open_animation_cb`), so every frame of the open and the close is scaled, the
+  spring's overshoot above 1 too. With reduced motion (`use_fade`, from
+  `gtk-interface-reduced-motion`) there is no scale, and the live frame is 16 ms.
+
+**The cause, in GSK.** `gsk_outset_shadow_node_draw` (`gsk/gskoutsetshadownode.c`)
+draws a blurred outset shadow in nine parts, each clipped by the ones before
+(`cairo_region_t remaining`), inside an even-odd clip of the outline and the shadow's
+box. The four corners are masks cached by blur radius and corner size
+(`gsk_cairo_shadow_draw_corner`, `gsk/gskcairoshadow.c`); scaled, they cost 0.35 ms a
+frame for both shadows. The four sides (`gsk_cairo_shadow_draw_side`) are drawn anew
+every time: `gsk_cairo_blur_start_drawing` (`gsk/gskcairoblur.c`) makes an A8 surface
+one pixel long along the side (`GSK_BLUR_REPEAT`), at the CTM's scale as its device
+scale (`apply_current_scale`), fills and blurs it, and `gsk_cairo_blur_finish_drawing`
+masks it back along the side with `CAIRO_EXTEND_REPEAT` (`mask_surface_repeat`, the
+pattern's filter left at `CAIRO_FILTER_GOOD`). The shim's count for the half-way frame:
+**the eight side masks of the scaled sheet take 12.8 ms a frame at scale 1 (1.0–2.7 ms
+each) and 98.6 ms at scale 2**. The page's 60 unscaled side masks take 0.8 ms together.
+Logged, one of the slow ones: a 1 × 73 strip, device scale 0.914, device offset
+(−31.43, 38.50), CTM `scale 0.914, translate (135.57, 71.22)`, clip 619 × 40 in user
+space. Without a scale the strips land on whole device pixels as far as measured (an unscaled
+side mask takes about 0.01 ms); with a scale the strip's matrix to the device is a
+translation by a fraction of a pixel (the scales cancel, the offsets don't), and
+cairo then has pixman resample a repeated pattern with a smoothing filter instead of
+copying it. A cairo-only
+test with the logged arguments: a fractional translation alone (scale 1, the strip off
+by 0.57 px) costs 6.0 ms a side against 0.5 at a whole pixel, the same with
+`CAIRO_FILTER_BILINEAR`; `CAIRO_FILTER_NEAREST` 0.5; the strip stretched with
+`CAIRO_EXTEND_PAD` instead of repeated 0.6. Inside GTK, `NEAREST` on the side masks
+alone (set by the shim) gives back a third to a half of the shadows' cost: the frame
+33.7 → 28.0 ms (scale 1), 145 → 91 ms (scale 2); the rest is the clips, which under a
+scale are no longer on whole pixels either.
+
+**Size.** The sheet's shadows grow faster than the sheet's outline: 5.8 ms (scale 1) and
+33 ms (scale 2) for the 368 × 370 sheet, 16 and 114 for the 688 × 610 one (replays,
+three rounds each; the outline is 1.8 times as long). The page under the dimming grows
+with the window (13 ms at 900 × 700; live, 1600 × 1000 is 43 ms a frame with the big
+sheet). Scale 2 makes the shadows 6–7 times as dear, the page only 1.4 times.
+
+**GL and Vulkan.** The same frames with `gtk4-rendernode-tool benchmark` (wall time per
+render with the result downloaded, 20 runs): no dialog Cairo 7–8 ms, GL 5, Vulkan 6;
+half way Cairo 28 ms, GL 7, Vulkan 9. Live, GL and Vulkan keep 57–59 frames a second
+at 2–4 ms of CPU a frame. The GPU renderers draw a blurred outset shadow as one box
+shadow operation (`gsk_gpu_box_shadow_op` from
+`gsk_gpu_node_processor_add_outset_shadow_node`, `gsk/gpu/gskgpunodeprocessor.c`),
+with no strips and nothing that depends on whole pixels.
+
+**gtk-smth isn't involved.** The probe has no gtk-smth and shows the same split; the
+gallery's frame (37–41 ms) is the probe's plus a heavier page under the dimming (its
+own grid of photo cards), the same with and without the flight. In
+the window's node the sheet and its shadows are libadwaita's widgets' and GSK's
+drawing.
+
+**What a fix upstream could be** (for the owner's note; measured where it says so):
+- **GSK, Cairo renderer (the cause):** draw a blurred outset shadow in device space when
+  the CTM is a scale and a translation: map the outline through the CTM, scale the blur
+  radius, spread and offset by it, and draw the nine parts with the CTM's scale taken
+  out, so the clips and the strips land on whole pixels as they do unscaled. Emulated
+  in the replay (each shadow node rebuilt at the scaled size under a `scale(1/s)`, which
+  leaves GSK a plain translation): the half-way frame **33.7 → 21.3 ms** at scale 1
+  (21.3–22.4) and **145 → 45 ms** at scale 2 (44.1–45.4); the 368 × 370 sheet 21.2 →
+  18.1 and 58.8 → 32.5. Pixels against GSK's own drawing: at most 3 of 255 off, in
+  0.09 % (scale 1) and 0.14 % (scale 2) of the channels. A smaller change: in
+  `gsk_cairo_blur_finish_drawing`, snap the strip's position to whole device pixels (or
+  set `CAIRO_FILTER_NEAREST` on it: it is the same along the side anyway); measured
+  with `NEAREST` only: a third to a half of the shadows' cost (above).
+- **libadwaita (works around it, doesn't fix it):** the sheet's shadow could stay out of
+  the scaled subtree (drawn by the floating sheet at the scaled box), or the open and
+  close could fade without a scale under the Cairo renderer, as with reduced motion
+  (16 ms live). Neither removes the full redraw of the page under the dimming (13 ms at
+  900 × 700), which any animated full-window dimming costs with Cairo.
+- Facts for a note: GTK 4.22.4, libadwaita 1.9.1, cairo 1.18.4, pixman 0.46.4;
+  `gskoutsetshadownode.c` `gsk_outset_shadow_node_draw`, `gskcairoshadow.c`
+  `gsk_cairo_shadow_draw_side`, `gskcairoblur.c` `gsk_cairo_blur_start_drawing`,
+  `apply_current_scale`, `mask_surface_repeat`, `gsk_cairo_blur_finish_drawing`;
+  `adw-floating-sheet.c` `adw_floating_sheet_size_allocate`, `MIN_SCALE` 0.8;
+  `_dialogs.scss` `floating-sheet > sheet`. Reproduces with plain libadwaita and
+  `GSK_RENDERER=cairo`: any floating `AdwDialog` opening over a window.

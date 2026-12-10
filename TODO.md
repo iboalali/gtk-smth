@@ -178,9 +178,14 @@ Cost and frames:
       opacity groups (0.36 ms, as much as the slide's own). The copy is GSK's (`gdk_texture_download_surface` in every
       `gsk_texture_node_draw`); a Cairo node of a kept surface doesn't copy but isn't the
       same pixels scaled (it is replayed through an image of its own)
-- [ ] With Cairo, libadwaita's floating dialog alone costs ~43 ms a frame at 900 × 700 (22
-      frames a second on screen; 6 with every core busy). The flight adds nothing there;
-      look at where the dialog's frame goes and whether upstream wants to hear of it
+- [ ] With Cairo, libadwaita's floating dialog alone costs 31–43 ms a frame at 900 × 700
+      while it opens or closes (22–29 frames a second; 6 with every core busy), with or
+      without gtk-smth (measured 2026-12-10): about half is GSK's Cairo drawing of the
+      sheet's two blurred box-shadows while libadwaita scales the sheet (their side
+      strips are masked off whole pixels: 13 of 16 ms; 114 ms at scale 2), 13 ms the
+      page under the dimming drawn again in full. Nothing for the library to do; left
+      for the owner's hand-written note to GTK (below)
+      ([findings](findings.md#findings-from-a-floating-libadwaita-dialogs-frames-with-cairo))
 
 Behaviour:
 
@@ -223,6 +228,12 @@ Behaviour:
       gtk-smth; reproduction kept locally), and a request for an official hook for item
       animations in `GtkListView` / `GtkGridView`, so `ListAnimator` needn't allocate
       GTK's private row widgets from outside. Also, as facts with no patch: GSK's Cairo
+      renderer draws a blurred outset shadow under a scale more than 20 times as slowly
+      as unscaled (`gsk_cairo_shadow_draw_side` masks its blurred side strips with
+      `CAIRO_EXTEND_REPEAT` off whole device pixels; a floating `AdwDialog` opening:
+      the sheet's shadows 16 of 34 ms a frame at scale 1, 0.7 unscaled; 114 of 145 at
+      scale 2; the frame drawn with the shadows in device space, emulated, 21 and 45;
+      [findings](findings.md#findings-from-a-floating-libadwaita-dialogs-frames-with-cairo)); GSK's Cairo
       renderer draws a transform node hot pink when the transform came from a
       `graphene_matrix_t` (`gsk_transform_matrix`), even when the matrix is a plain 2D
       translation or scale, because such a transform is counted as 3D; with
@@ -256,8 +267,11 @@ Behaviour:
       `postponeEnterTransition`), for shared element transitions (see
       [shared-element-design.md](shared-element-design.md#binding-to-adwnavigationview)).
       Also, as a fact with no patch: with GTK's Cairo renderer a floating `AdwDialog`
-      alone costs about 43 ms a frame at 900 × 700 (22 frames a second; 6 with every core
-      busy), from scaling the sheet over the dimmed window, with or without gtk-smth
+      costs 31–43 ms a frame at 900 × 700 while it opens or closes, with or without
+      gtk-smth; the cause is GSK's (the GTK note above), set off by
+      `AdwFloatingSheet`'s scale (a fade without the scale under Cairo would work
+      around it: 16 ms)
+      ([findings](findings.md#findings-from-a-floating-libadwaita-dialogs-frames-with-cairo))
 - [ ] Let cairo know (a note, no merge request, written by hand like the Pango note): its
       FreeType glyph rasters depend only on the 26.6 size, the 16.16 shape, the load
       flags and the quarter-pixel phase, but are cached per scaled font, keyed by the
