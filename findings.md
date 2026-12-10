@@ -898,7 +898,7 @@ moves a card between two relm4 factories. The `board` tour (`SMTH_BOARD`) checks
 in the demo, also with `SMTH_BOARD_MODEL`, `SMTH_RTL`, `SMTH_REDUCED_MOTION` and
 `SMTH_TIMED`.
 
-**Open:** moved to [TODO.md](TODO.md#moving-children-and-drag-and-drop).
+**Open:** moved to [TODO.md](TODO.md#open-work).
 
 **Decided by the owner (2026-12-03):**
 - `Scale` keeps the top alignment by default (`scale-yalign` 0), not Compose's centre.
@@ -1337,7 +1337,7 @@ this round, so not caused by it):
   mutter loses that key release. Both are outside the library.
 
 **For the owner to check by hand** (a real session, a real mouse; the unchecked ones are in
-[TODO.md](TODO.md#moving-children-and-drag-and-drop)):
+[TODO.md](TODO.md#needs-the-owner)):
 - [x] GNOME Wayland: drag a card out of a column and press Escape, and drop one on the
       desktop: the compositor's fading copy and the card flying back should read as one
       motion (the window captures can't show the compositor's copy). Checked by hand on a
@@ -1403,7 +1403,7 @@ window, Escape and a cancel over a second window of the app fly back); tabs with
       on-screen place instead of jumping (the receiving side measures where it was)
       (`Departure`, `move_child_to`, `TransitionLayer`; see
       [the findings](#findings-from-moving-children))
-- *(Open, in [TODO.md](TODO.md#shared-element-transitions).)* **Shared element transitions**, like Android: an element (a card, an image, a
+- *(Open, in [TODO.md](TODO.md#open-work).)* **Shared element transitions**, like Android: an element (a card, an image, a
       title) moves and morphs from one screen or container into another, e.g. a tile
       opening into a detail page and back, instead of the old view cutting to the new one
   - [x] Research the Android View system: the transition framework (`ChangeBounds`,
@@ -1838,7 +1838,7 @@ Five interleaved rounds each, median (range), CPU ms per frame:
   Cairo node holding the image surface is painted as it is.
 - **What it can't help.** In Exact mode most moving children also resize, and each new
   size is new content: those still draw their shadows every frame (~6 ms with the cache
-  on); see the open item in [TODO.md](TODO.md#performance).
+  on); see the open item in [TODO.md](TODO.md#fix-upstream).
 - With GL (`GSK_RENDERER=gl`) the cache stays off (no images in a GL run).
 
 ## Done: housekeeping
@@ -2249,7 +2249,7 @@ Five interleaved rounds each, median (range), CPU ms per frame:
     `SMTH_BOARD_MODEL`, `SMTH_RTL`); `drive-board.py` does it with the headless shell's
     real pointer (Wayland): gap opens, follows, closes over the header bar, opens again,
     and the drop is taken.
-  - **Left open** (in [TODO.md](TODO.md#moving-children-and-drag-and-drop)): a sorted
+  - **Left open** (in [TODO.md](TODO.md#open-work)): a sorted
     gap doesn't follow the pointer; no section of its own at the start of a sectioned
     list without a section sorter; the stand-in shares the list's factory; AT-SPI
     positions of the rows after a dropped row looked stale (`3/60` next to the new

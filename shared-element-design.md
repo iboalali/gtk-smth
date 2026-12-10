@@ -4,7 +4,7 @@ Drafted 2026-12-04, decided by the owner 2026-12-05 (see [Decisions](#decisions)
 in phases 0–8, all done by 2026-12-06 (see the [plan](#phased-plan) and
 [as built](#as-built)). How to use it: the [user guide](docs/shared-elements.md). The research
 behind it is in [shared-elements-research.md](shared-elements-research.md) (Android Views, Jetpack Compose,
-GTK 4.22 / libadwaita 1.9); the to-do item is in [TODO.md](TODO.md#animation-features).
+GTK 4.22 / libadwaita 1.9); the to-do item is in [TODO.md](TODO.md#open-work).
 Two throwaway spikes checked the riskiest assumptions before anything was built; their
 results are in [the last section](#spike-results) and quoted where they matter.
 
@@ -563,7 +563,7 @@ The owner accepted every recommendation of the draft's open questions as written
    need `GtkWidgetPaintable` (one frame late) and hiding by opacity.
 3. **Navigation: follow `AdwNavigationView`** (option A). A note to libadwaita asking for
    a public transition progress and a postpone comes later, written by hand, no merge
-   request (in [TODO.md](TODO.md#deferred)).
+   request (in [TODO.md](TODO.md#fix-upstream)).
 4. **Path during a page slide: direct** to the resting place (the element zooms into
    place while the pages slide under it); riding the page is an option.
 5. **Automatic on navigation**: keys present on both pages of a followed navigation view
