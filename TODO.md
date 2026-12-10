@@ -60,7 +60,15 @@ From [moving children](findings.md#findings-from-moving-children):
       15.8 → 10.3 ms, frames dropped 75–96 → 10–17; `expensive` 20.2 → 13.4 ms, dropped
       76–89 → 17–28; with `SMTH_TICK=1` 20.3 → 14.3 ms), but its text is still drawn
       at every new scale: about 60 % of what's left of `expensive`'s rendering (FreeType
-      loading glyphs 15–17 %). In `tiles-prototype` what's left is fills and compositing,
+      loading glyphs 15–17 %). An exact cache of that text can't be had from the library
+      (2026-12-10): cairo's glyph rasters are the same for every CTM with the same 26.6
+      font size, but cairo keys them by the exact CTM, which GSK builds from float
+      transforms the library can't set, and redrawn text nodes or glyph images of its
+      own don't land on the same pixels. The fix would be in cairo (rasters shared by
+      26.6 size), worth at most about a quarter of the text's cost in `expensive`, all
+      in the spring's settling tail; a note for the owner to write by hand if wanted
+      ([findings](findings.md#findings-from-looking-for-an-exact-cache-of-scaled-text-with-cairo)).
+      In `tiles-prototype` what's left is fills and compositing,
       text 11 %, and the unblurred 1 px outline shadow drawn live with its clip (15 %).
       The tail (99th percentile 29–35 ms, longest 44–59) is the frames of a layout
       change (GTK's layout and snapshot, every card's first frame). See
@@ -250,6 +258,13 @@ Behaviour:
       Also, as a fact with no patch: with GTK's Cairo renderer a floating `AdwDialog`
       alone costs about 43 ms a frame at 900 × 700 (22 frames a second; 6 with every core
       busy), from scaling the sheet over the dimmed window, with or without gtk-smth
+- [ ] Let cairo know (a note, no merge request, written by hand like the Pango note): its
+      FreeType glyph rasters depend only on the 26.6 size, the 16.16 shape, the load
+      flags and the quarter-pixel phase, but are cached per scaled font, keyed by the
+      exact CTM, so text under an animated scale is rasterized again in every frame (in
+      `expensive` 56 % of the frames come back to a 26.6 size seen before). Facts and
+      numbers in the
+      [findings](findings.md#findings-from-looking-for-an-exact-cache-of-scaled-text-with-cairo)
 - [ ] Let upstream know: once the open items are done, post a short note on GNOME/pango
       (an issue or a comment) that the fork exists, what it changes and the numbers,
       disclosing AI assistance. No merge request (decided 2026-12-01): GTK's rules expect

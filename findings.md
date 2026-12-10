@@ -4207,3 +4207,97 @@ left out 1 stale drawing in all. `expensive` with `SMTH_TICK=1` (new content of 
 size in every frame, the case that asks whether a frame is a layout change), 3 rounds:
 CPU a frame 10.70–11.07 before, 10.83–11.03 after; 99th percentile 59.7–61.6 and
 59.8–60.6; textures rendered inside frames 42–44 and 43–44 a run: unchanged.
+
+## Findings from looking for an exact cache of scaled text with Cairo
+
+On 2026-12-10, the open item left by drawing scaled children's shadows from images with
+Cairo (above): where a scaled child is drawn live (`expensive`, `tiles-prototype`), its
+text is drawn again at every new scale, about 60 % of what is left of `expensive`'s
+rendering. The question was whether a cache can keep the exact look of GSK's live
+drawing of that text at each scale (glyph rasters, positions, hinting, antialiasing),
+and not the texture's scaled text. **It can't, from the library: nothing changed.** What
+was measured, and where the fix would belong:
+
+**Method.** A probe (not kept) inside `demos/scripts/headless.sh`, drawing GSK text
+nodes with GSK's own Cairo drawing (`gsk_render_node_draw`) into image surfaces, with
+the fonts and font options of a widget's Pango context (grey antialiasing, slight
+hinting, metrics not hinted: the headless session's defaults); `expensive`'s scales
+logged in one Cairo run (`SMTH_SIZE_MODE=scale SMTH_BENCH=6`, a build with a log line,
+not kept). The source read is cairo 1.18.4 (the version here). Outside load: a Gradle
+daemon (about 1.2 cores), the Android emulator (0.4) and a virus scanner (0.25); load
+average about 1 during the timings, so the timings compare within one run.
+
+**Where a glyph's pixels come from** (cairo 1.18.4). The image backend draws each glyph
+at whole device pixels (`POSITION(x) = floor(x + 0.125)`) from one of four rasters a
+quarter of a pixel apart (`PHASE(x)`, `cairo-image-compositor.c`), looked up in pixman's
+glyph cache by scaled font and glyph (with the phase). The FreeType backend rasterizes
+an outline glyph at `FT_Set_Char_Size` in 26.6 fixed point (1/64 of a pixel), with the
+rest of the matrix as a 16.16 `FT_Set_Transform` (none for a plain scale), the outline
+moved by the phase (`cairo-ft-font.c`). So a glyph's raster is a function of the font,
+the load flags (antialiasing, hinting), the 16.16 shape, the 26.6 size and the phase.
+But scaled fonts, and with them every glyph cache, are keyed by the exact font matrix
+and CTM (their 2 × 2 part, as doubles; `_cairo_scaled_font_init_key`).
+
+**Measured: the rasters are the same within a 26.6 size.** Four fonts (Ubuntu Sans 11 at
+14.667 px, Noto Sans Bold at 20 px, DejaVu Sans Mono at 13.733 px, Noto Serif Italic at
+30.667 px), 29–34
+glyphs each, all four phases, 400 scales from 0.45 to 2.12 (scales 1 and 2 among them):
+for each scale three other CTMs with the same 26.6 size (near both ends of it and in the
+middle): 1,200 of 1,200 identical, byte for byte, for each font; the next 26.6 size:
+400 of 400 differ.
+
+**Measured: cairo rasterizes again for any new CTM.** A column of text 300 px wide (60
+paragraphs, a 400 × 1400 surface, after a warm-up), per draw: a new scale each draw
+6.2–6.4 ms; a new CTM each draw 1e-7 apart, all in one 26.6 size, the same 6.4 ms (no
+raster is shared); one scale every draw 0.84–0.98 ms (the glyphs only composited); the
+surface alone 0.14 ms.
+
+**Measured: how often a 26.6 size comes back in `expensive`.** In a frame all four
+documents are drawn at one scale, so they already share a scaled font within the frame.
+Over 206 frames each frame's scale was new (no exact repeat), but in 115 (56 %) the body
+font's 26.6 size had been drawn in an earlier frame: the spring's settling tail, where
+the scale moves by 0.0002–0.002 a frame, less than 1/64 of a pixel of the font's size;
+on the way (steps of 0.01–0.06) every frame is a new size. Replaying that run's scales
+on the column of text: drawn as GSK draws them 1.90–2.12 ms a draw (3 rounds), each
+26.6 size drawn at the first scale it was seen at (what glyph rasters shared by 26.6
+size would give) 1.54–1.59, one scale throughout 0.84–0.98. So an exact cache could save
+about a quarter of the text's cost in `expensive` (some 15 % of its rendering), all of
+it in the settling tail, none on the way.
+
+**Why the library can't have it exactly.**
+- Cairo's cache can't be hit: the CTM at a text node is the product of the transforms
+  of the nodes above it (floats, multiplied as doubles). Inside a child scaled by `s` a
+  transform node can only multiply: `s × k` with a float `k` is a chosen CTM only when
+  `c / s` is exact as a float (`s` a power of two). So every frame is a new scaled font
+  and cairo rasterizes all its glyphs again (the 1e-7 steps above), whatever the
+  library does to the nodes.
+- Redrawing the text nodes at another CTM in the same 26.6 size (a transform node, and
+  the glyph positions divided to put each glyph back in its place) would not even give
+  the same pixels: glyph positions are whole Pango units (1/1024), and rounded they move
+  glyphs across a quarter-pixel phase. At 30 scales from 0.6 to 1.0: identical at 12; at
+  the other 18, 27–993 bytes off, by up to 58 of 255 (once 109, once 179), with up to 21
+  glyphs on another phase by an estimate of their positions. (Drawn as it was, the rewritten nodes at the same CTM were identical at all 30.)
+- Glyph rasters of the library's own, put on screen through nodes: cairo puts each glyph
+  on whole device pixels; an image handed to GSK inside the scaled child (a texture
+  node, a Cairo node, a mask) is drawn under a matrix that is not exactly a translation
+  (`_cairo_matrix_is_pixman_translation` wants `xx == 1.0`), so pixman resamples it, and
+  a Cairo node is replayed through an image of its own (see the quirks above). Text drawn
+  outside the child's transform instead would change the order of drawing against what
+  lies over it, and clips and opacity groups (a fade) would have to be split.
+
+**Where the fix belongs: cairo.** A glyph raster cache in the FreeType backend (or
+pixman's glyph cache as cairo uses it) keyed by what the raster depends on (the unscaled
+font, the load flags, the 16.16 shape, the 26.6 size, the phase) and shared by all
+scaled fonts with those, not by the exact CTM. Bitmap fonts and colour glyphs keep the
+shape as doubles and would stay keyed as now. GSK's Cairo text drawing would get it
+with no change, and every Cairo app animating a scale with it. For the owner to write
+up by hand if wanted (no merge request); facts: the numbers above, cairo 1.18.4,
+`cairo-ft-font.c` `_cairo_ft_unscaled_font_set_scale`, `cairo-scaled-font.c`
+`_cairo_scaled_font_init_key`, `cairo-image-compositor.c` `composite_glyphs`. (GSK's
+GPU glyph cache is keyed by the exact scale too, `gsk_gpu_cached_glyph_lookup`, but
+there scaled children are drawn from textures.)
+
+So the item stays open, narrowed to what would need cairo: text drawn live while a
+child is scaled with Cairo keeps costing a new rasterization of every glyph at every
+new scale; the texture's scaled text (the cache's look where frames leave time, as a
+layer on other platforms) stays the only cheaper drawing, and it is not the live look.
