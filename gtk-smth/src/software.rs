@@ -603,6 +603,24 @@ fn kept_layout(rc: f64, dy: f64, blur: f64, s: f64) -> KeptLayout {
     }
 }
 
+/// [`kept_layout`], kept for the layouts in use (it measures a shadow node of GSK's, made
+/// for it: once, not in every frame).
+fn kept_layout_kept(rc: f64, dy: f64, blur: f64, s: f64) -> KeptLayout {
+    let key = [rc.to_bits(), dy.to_bits(), blur.to_bits(), s.to_bits()];
+    KEPT.with(|k| {
+        let mut layouts = k.layouts.borrow_mut();
+        if let Some((_, l)) = layouts.iter().find(|(kk, _)| *kk == key) {
+            return *l;
+        }
+        let l = kept_layout(rc, dy, blur, s);
+        if layouts.len() >= 16 {
+            layouts.remove(0);
+        }
+        layouts.push((key, l));
+        l
+    })
+}
+
 /// A reference: the corner radius the layout was made for (`rc`, units), its own radius,
 /// the indices of its left and right edges' point and of its top and bottom edges', the
 /// offset down and the blur, and the device pixels per unit.
@@ -619,7 +637,7 @@ struct KeptKey {
 
 impl KeptKey {
     fn layout(&self) -> KeptLayout {
-        kept_layout(self.rc, self.dy, self.blur, self.s)
+        kept_layout_kept(self.rc, self.dy, self.blur, self.s)
     }
 
     /// The reference all others of its radius are compared with (edges between units).
@@ -706,6 +724,8 @@ struct Kept {
     refs: RefCell<std::collections::HashMap<KeptBits, (Rc<KeptRef>, u64)>>,
     tick: Cell<u64>,
     bytes: Cell<usize>,
+    /// The layouts in use (see [`kept_layout_kept`]).
+    layouts: RefCell<Vec<([u64; 4], KeptLayout)>>,
     /// Where two bases of neighbouring radii differ, row by row (as [`KeptRef::spans`]).
     pairs: RefCell<Vec<((KeptKey, KeptKey), Spans)>>,
     /// Bases in a colour (BGRA, premultiplied), the latest last: what doesn't differ
@@ -900,12 +920,36 @@ fn kept_forget() {
     });
 }
 
-/// One piece's references and how much each counts (of 65,536).
-type Taps = Vec<(Rc<KeptRef>, u32)>;
+/// The references a piece is mixed from, each with how much it counts (of 65,536): the
+/// two points of each edge's bracket by the two radii, at most.
+#[derive(Clone, Copy)]
+struct Want {
+    keys: [(KeptKey, u32); 8],
+    n: usize,
+}
+
+impl Want {
+    fn as_slice(&self) -> &[(KeptKey, u32)] {
+        &self.keys[..self.n]
+    }
+}
+
+/// One piece's references and how much each counts (of 65,536; see [`Want`]).
+#[derive(Clone, Copy)]
+struct Taps<'a> {
+    refs: [(&'a KeptRef, u32); 8],
+    n: usize,
+}
+
+impl<'a> Taps<'a> {
+    fn iter(&self) -> impl Iterator<Item = &(&'a KeptRef, u32)> {
+        self.refs[..self.n].iter()
+    }
+}
 /// A row drawn as cairo does under a rectilinear clip: its index, how much of it is
 /// kept, the references at its edge's first point, and for each column whether it is
 /// outside the box across (0), straddles its edge (1) or is inside (2).
-type Seam<'a> = (usize, f64, &'a Taps, &'a dyn Fn(usize) -> u8);
+type Seam<'a> = (usize, f64, &'a Taps<'a>, &'a dyn Fn(usize) -> u8);
 /// A corner: its index, its seam row (and how much of it is kept), how its columns lie
 /// (see [`Seam`]), its piece of the references and where that goes (the device pixel
 /// its references start at, and the box of those it covers).
@@ -933,7 +977,7 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
     let tr = ((r - r_lo) / RADIUS_STEP).clamp(0.0, 1.0);
     // (Neighbouring radii share a layout, four units of radius at a time.)
     let rc = ((r_lo + RADIUS_STEP) / 4.0).ceil() * 4.0;
-    let l = kept_layout(rc, dy, blur, s);
+    let l = kept_layout_kept(rc, dy, blur, s);
     let b = outline.bounds();
     let (x, y, xr, yb) = (b.x() as f64, b.y() as f64, (b.x() + b.width()) as f64, (b.y() + b.height()) as f64);
     let (bl, br, bt, bb) = (kept_bracket(x, s, false), kept_bracket(xr, s, true), kept_bracket(y, s, false), kept_bracket(yb, s, true));
@@ -947,33 +991,39 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
     // The references a piece is mixed from: the brackets of its edges across and down
     // (`None`: any, the first point between units), and of the radius.
     let fraction = |t: f64| (t * 65536.0).round() as u32;
-    let wanted = |h: Option<(usize, f64)>, v: Option<(usize, f64)>| -> Vec<(KeptKey, u32)> {
-        let two = |b: Option<(usize, f64)>| match b {
-            Some((k, t)) if t > 0.0 => vec![(k, 65536 - fraction(t)), (k + 1, fraction(t))],
-            Some((k, _)) => vec![(k, 65536)],
-            None => vec![(1, 65536)],
+    let none = Want { keys: [(key(r_lo, 1, 1), 0); 8], n: 0 };
+    let wanted = |h: Option<(usize, f64)>, v: Option<(usize, f64)>| -> Want {
+        let two = |b: Option<(usize, f64)>| -> ([(usize, u32); 2], usize) {
+            match b {
+                Some((k, t)) if t > 0.0 => ([(k, 65536 - fraction(t)), (k + 1, fraction(t))], 2),
+                Some((k, _)) => ([(k, 65536), (0, 0)], 1),
+                None => ([(1, 65536), (0, 0)], 1),
+            }
         };
-        let radii = if tr > 0.0 { vec![(r_lo, 65536 - fraction(tr)), (r_hi, fraction(tr))] } else { vec![(r_lo, 65536)] };
-        let mut out: Vec<(KeptKey, u32)> = Vec::new();
-        for (i, wi) in two(h) {
-            for (j, wj) in two(v) {
-                for &(rr, wr) in &radii {
+        let (radii, nr) = if tr > 0.0 { ([(r_lo, 65536 - fraction(tr)), (r_hi, fraction(tr))], 2) } else { ([(r_lo, 65536), (0.0, 0)], 1) };
+        let ((hs, nh), (vs, nv)) = (two(h), two(v));
+        let mut out = none;
+        for &(i, wi) in &hs[..nh] {
+            for &(j, wj) in &vs[..nv] {
+                for &(rr, wr) in &radii[..nr] {
                     let w = ((((wi as u64 * wj as u64) >> 16) * wr as u64) >> 16) as u32;
                     if w > 0 {
-                        out.push((key(rr, i, j), w));
+                        out.keys[out.n] = (key(rr, i, j), w);
+                        out.n += 1;
                     }
                 }
             }
         }
         // (The weights sum to 65,536 exactly.)
-        let sum: u32 = out.iter().map(|(_, w)| w).sum();
-        if let Some(last) = out.last_mut() {
+        let sum: u32 = out.as_slice().iter().map(|(_, w)| w).sum();
+        if out.n > 0 {
+            let last = &mut out.keys[out.n - 1];
             last.1 = (last.1 + 65536).saturating_sub(sum);
         }
         out
     };
     let br_ = |b: (f64, usize, f64)| Some((b.1, b.2));
-    let plan: [Vec<(KeptKey, u32)>; 8] = [
+    let plan: [Want; 8] = [
         wanted(br_(bl), br_(bt)),
         wanted(br_(br), br_(bt)),
         wanted(br_(bl), br_(bb)),
@@ -986,33 +1036,46 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
     // The seams of a box without corner radius (see above): the references at the top
     // and the bottom edge's first point too.
     let rectilinear = r == 0.0;
-    let seams = if rectilinear { [wanted(br_(bl), Some((bt.1, 0.0))), wanted(br_(br), Some((bt.1, 0.0))), wanted(br_(bl), Some((bb.1, 0.0))), wanted(br_(br), Some((bb.1, 0.0)))] } else { Default::default() };
+    let seams = if rectilinear { [wanted(br_(bl), Some((bt.1, 0.0))), wanted(br_(br), Some((bt.1, 0.0))), wanted(br_(bl), Some((bb.1, 0.0))), wanted(br_(br), Some((bb.1, 0.0)))] } else { [none; 4] };
+    // The references wanted (and the bases of the radii), each looked up once and now the
+    // latest used.
+    let bases = [key(r_lo, 1, 1), key(r_hi, 1, 1)];
+    let mut found: Vec<(KeptKey, Rc<KeptRef>)> = Vec::with_capacity(32);
     let mut missing: Vec<KeptKey> = Vec::new();
-    for (k, _) in plan.iter().chain(seams.iter()).flatten() {
-        if !missing.contains(k) && kept_get(k).is_none() {
-            missing.push(*k);
+    KEPT.with(|k| {
+        let mut refs = k.refs.borrow_mut();
+        let all = plan.iter().chain(seams.iter()).flat_map(|w| w.as_slice().iter().map(|(key, _)| *key));
+        for key in all.chain(bases.into_iter().take(if tr > 0.0 { 2 } else { 1 })) {
+            if found.iter().any(|(f, _)| *f == key) || missing.contains(&key) {
+                continue;
+            }
+            let tick = k.tick.get() + 1;
+            k.tick.set(tick);
+            match refs.get_mut(&key.bits()) {
+                Some(entry) => {
+                    entry.1 = tick;
+                    found.push((key, entry.0.clone()));
+                }
+                None => missing.push(key),
+            }
         }
-    }
-    for rr in [r_lo, r_hi].into_iter().take(if tr > 0.0 { 2 } else { 1 }) {
-        let base = key(rr, 1, 1);
-        if !missing.contains(&base) && kept_get(&base).is_none() {
-            missing.push(base);
-        }
-    }
+    });
     if !missing.is_empty() {
         kept_queue(missing, clock);
         kept_count(|c| c.2 += 1);
         return None;
     }
-    let taps = |want: &[(KeptKey, u32)]| -> Taps { want.iter().map(|(k, w)| (kept_get(k).expect("kept"), *w)).collect() };
-    let base_lo = kept_get(&key(r_lo, 1, 1))?;
-    // Where the two radii's bases differ (mixed there whatever the edges).
-    let pair = if tr > 0.0 {
-        let base_hi = kept_get(&key(r_hi, 1, 1))?;
-        Some(kept_pair(&key(r_lo, 1, 1), &key(r_hi, 1, 1), &base_lo, &base_hi, l.wd, l.a))
-    } else {
-        None
+    let get = |key: &KeptKey| -> &KeptRef { &found.iter().find(|(f, _)| f == key).expect("kept").1 };
+    let base_lo = get(&bases[0]);
+    let taps = |want: &Want| -> Taps {
+        let mut t = Taps { refs: [(base_lo, 0); 8], n: want.n };
+        for (n, (k, w)) in want.as_slice().iter().enumerate() {
+            t.refs[n] = (get(k), *w);
+        }
+        t
     };
+    // Where the two radii's bases differ (mixed there whatever the edges).
+    let pair = (tr > 0.0).then(|| kept_pair(&bases[0], &bases[1], base_lo, get(&bases[1]), l.wd, l.a));
     // The colour of each level of the references' alpha: as cairo paints a colour
     // through a mask (its alpha to 16 bits, then the top 8; pixman's rounded multiply).
     let alpha8 = ((color.alpha().clamp(0.0, 1.0) as f64 * 65535.0 + 0.5) as u32) >> 8;
@@ -1022,15 +1085,14 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
         ((t >> 8) + t) >> 8
     };
     let (cr8, cg8, cb8) = (channel(color.red()), channel(color.green()), channel(color.blue()));
-    let lut: Vec<[u8; 4]> = (0..256u32)
-        .map(|m| {
-            let a = mul(m, alpha8);
-            [mul(cb8, a) as u8, mul(cg8, a) as u8, mul(cr8, a) as u8, a as u8]
-        })
-        .collect();
+    let mut lut = [[0u8; 4]; 256];
+    for (m, out) in lut.iter_mut().enumerate() {
+        let a = mul(m as u32, alpha8);
+        *out = [mul(cb8, a) as u8, mul(cg8, a) as u8, mul(cr8, a) as u8, a as u8];
+    }
     let (a, bcut, wd, hd) = (l.a, l.b, l.wd, l.hd);
     let painted = KEPT.with(|k| {
-        let key = (key(r_lo, 1, 1).bits(), [alpha8, cr8, cg8, cb8]);
+        let key = (bases[0].bits(), [alpha8, cr8, cg8, cb8]);
         let mut painted = k.painted.borrow_mut();
         if let Some((_, v)) = painted.iter().find(|(kk, _)| *kk == key) {
             return v.clone();
@@ -1044,7 +1106,7 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
     });
     let mix = |taps: &Taps, i: usize| -> u32 { (taps.iter().map(|(r, w)| r.alpha[i] as u32 * w).sum::<u32>() + 32768) >> 16 };
     // The side profiles: the middle column's rows and the middle row's columns.
-    let profiles: [Taps; 4] = [taps(&plan[4]), taps(&plan[5]), taps(&plan[6]), taps(&plan[7])];
+    let profiles: [Taps; 4] = std::array::from_fn(|n| taps(&plan[4 + n]));
     let column = |t: &Taps, row: usize| mix(t, row * wd + a);
     let row_of = |t: &Taps, col: usize| mix(t, bcut * wd + col);
     let ty0 = clear_run(hd, bcut, |row| column(&profiles[0], row) == 0).0;
@@ -1062,20 +1124,21 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
     // and coloured; `seam`: a row drawn as cairo does under a rectilinear clip (its
     // index, `1 - t`, the references of its edge's first point, and for each column
     // whether it is outside the box across, straddles its edge, or is inside).
-    let piece = |taps: &Taps, seam: Option<Seam>, [l0, t0, r0, b0]: [usize; 4]| -> Option<gdk::Texture> {
+    // (The mixed alpha of a row's part where the references differ, times 65,536; one
+    // for all the pieces.)
+    let mut acc: Vec<u32> = Vec::new();
+    let mut piece = |taps: &Taps, seam: Option<Seam>, [l0, t0, r0, b0]: [usize; 4]| -> Option<gdk::Texture> {
         if r0 <= l0 || b0 <= t0 {
             return None;
         }
         let (pw, ph) = (r0 - l0, b0 - t0);
-        let mut bytes: Vec<u8> = Vec::with_capacity(pw * ph * 4);
-        // (The mixed alpha of a row's part where the references differ, times 65,536.)
-        let mut acc: Vec<u32> = Vec::with_capacity(pw);
-        for row in t0..b0 {
+        let mut bytes = vec![0u8; pw * ph * 4];
+        for (row, out) in (t0..b0).zip(bytes.chunks_exact_mut(pw * 4)) {
             // Where the references differ in this row.
             // (Which part of the row: a piece is either side of the middle column.)
             let part = 2 * row + usize::from(l0 >= a && r0 > a + 1);
             let (mut first, mut end) = (u32::MAX, 0u32);
-            for (r, _) in taps {
+            for (r, _) in taps.iter() {
                 let (f, e) = r.spans[part];
                 if e > f {
                     first = first.min(f);
@@ -1093,39 +1156,40 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
             let at = row * wd;
             let same = &base_lo.alpha[at..at + wd];
             let same_painted = &painted[at * 4..(at + wd) * 4];
-            bytes.extend_from_slice(&same_painted[l0 * 4..first * 4]);
+            let (head, rest) = out.split_at_mut((first - l0) * 4);
+            head.copy_from_slice(&same_painted[l0 * 4..first * 4]);
             match &seam {
                 Some((seam_row, keep, first_point, kind)) if *seam_row == row => {
-                    for col in first..r0 {
+                    for (px, col) in rest.chunks_exact_mut(4).zip(first..r0) {
                         let v = match kind(col) {
                             0 => mix(taps, at + col) as f64 * keep,
                             1 => mix(first_point, at + col) as f64 * keep,
                             _ => mix(taps, at + col) as f64,
                         };
-                        bytes.extend_from_slice(&lut[(v + 0.5) as usize]);
+                        px.copy_from_slice(&lut[(v + 0.5) as usize]);
                     }
                     // (The columns before `first` are the same in every reference; the
                     // seam is on them too.)
-                    let start = bytes.len() - (r0 - l0) * 4;
-                    for (n, col) in (l0..first).enumerate() {
+                    for (px, col) in head.chunks_exact_mut(4).zip(l0..first) {
                         if kind(col) != 2 {
                             let v = same[col] as f64 * keep;
-                            bytes[start + n * 4..][..4].copy_from_slice(&lut[(v + 0.5) as usize]);
+                            px.copy_from_slice(&lut[(v + 0.5) as usize]);
                         }
                     }
                 }
                 _ => {
                     acc.clear();
                     acc.resize(end - first, 0);
-                    for (r, w) in taps {
+                    for &(r, w) in taps.iter() {
                         for (sum, &v) in acc.iter_mut().zip(&r.alpha[at + first..at + end]) {
                             *sum += v as u32 * w;
                         }
                     }
-                    for sum in acc.iter() {
-                        bytes.extend_from_slice(&lut[((sum + 32768) >> 16) as usize]);
+                    let (mixed, tail) = rest.split_at_mut((end - first) * 4);
+                    for (px, sum) in mixed.chunks_exact_mut(4).zip(&acc) {
+                        px.copy_from_slice(&lut[((sum + 32768) >> 16) as usize]);
                     }
-                    bytes.extend_from_slice(&same_painted[end * 4..r0 * 4]);
+                    tail.copy_from_slice(&same_painted[end * 4..r0 * 4]);
                 }
             }
         }
@@ -1134,7 +1198,7 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
     let (sw, sh) = (((mr - ml) * s) as usize, ((mb - mt) * s) as usize);
     // The device pixel each corner's references start at.
     let (oxl, oxr, oyt, oyb) = ((l.x0 + ml) * s, (l.x0 + mr) * s, (l.y0 + mt) * s, (l.y0 + mb) * s);
-    let seam_taps: Vec<Taps> = seams.iter().map(|w| taps(w)).collect();
+    let seam_taps: [Taps; 4] = std::array::from_fn(|n| taps(&seams[n]));
     // The seam row of a corner (in its references' rows) and how much of it is kept.
     let seam_row = |top: bool| -> Option<(usize, f64)> {
         let (e, oy) = if top { (y * s, oyt) } else { (yb * s, oyb) };
@@ -1163,7 +1227,7 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
             2
         }
     };
-    let corner_taps: Vec<Taps> = plan[..4].iter().map(|w| taps(w)).collect();
+    let corner_taps: [Taps; 4] = std::array::from_fn(|n| taps(&plan[n]));
     let corners: [CornerPlan; 4] = [
         (0, seam_row(true), &kind_left, [left0, top0, a + 1, bcut + 1], (oxl, oyt, [left0, top0, a + 1, bcut + 1])),
         (1, seam_row(true), &kind_right, [a, top0, right1, bcut + 1], (oxr, oyt, [a, top0, right1, bcut + 1])),
