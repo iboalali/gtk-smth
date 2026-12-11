@@ -80,6 +80,12 @@ bumps the patch version.
   whole), still only a part of a whole render per band. Checked byte for byte in bands
   of 1 to 37 rows, at scales 1 and 2, and for a render begun between frames and
   finished inside a frame
+- With the Cairo renderer, the list of scaled children kept for the layout-change check
+  no longer grows with every move: a child that settled and moved again was listed
+  again, and the entries of children gone were only dropped on the GPU path, so with
+  Cairo the list (looked through once a frame) grew for as long as the window lived.
+  Children gone are now let go of when one is listed and when the list is looked
+  through
 
 ## 0.5.7 — 2026-12-11
 

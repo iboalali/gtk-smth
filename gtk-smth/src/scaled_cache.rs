@@ -347,7 +347,7 @@ impl ScaledCache {
         // batches (see [`gpu_batch`]).
         st.seen = Some(Seen { widget: widget.downgrade(), child: child.downgrade(), key: key.clone(), node: node.clone(), covers, frame });
         if !std::mem::replace(&mut st.listed, true) {
-            GPU.with(|g| g.states.borrow_mut().push(Rc::downgrade(&self.state)));
+            list(&self.state);
         }
         if !cairo {
             gpu_schedule();
@@ -1046,6 +1046,7 @@ fn layout_change(widget: &gtk::Widget, frame: i64) -> bool {
                 return *answer;
             }
         }
+        g.states.borrow_mut().retain(|w| w.strong_count() > 0);
         let answer = g.states.borrow().iter().filter_map(Weak::upgrade).any(|other| {
             // (The child asking is borrowed: it knows its own size.)
             let Ok(o) = other.try_borrow() else { return false };
@@ -1090,6 +1091,17 @@ fn late(widget: &gtk::Widget) -> bool {
 
 thread_local! {
     static GPU: Gpu = Gpu::default();
+}
+
+/// Put `state` in the list of scaled children (see [`Gpu::states`]), and let go of the
+/// children gone (a child that settles and moves again is listed again: with Cairo
+/// nothing else would let go of them).
+fn list(state: &Rc<RefCell<State>>) {
+    GPU.with(|g| {
+        let mut states = g.states.borrow_mut();
+        states.retain(|w| w.strong_count() > 0);
+        states.push(Rc::downgrade(state));
+    });
 }
 
 /// GPU renders (each a batch of children's textures), textures rendered, and the times a
@@ -2440,7 +2452,7 @@ mod tests {
                 let lite = lite_at(&node, scale as f32);
                 let (live, ours) = (draw(&node, 900, 700, scale, dx, dy), draw(&lite, 900, 700, scale, dx, dy));
                 let (mut live_sum, mut ours_sum, mut ours_max, mut n) = (0.0, 0.0, 0.0f64, 0);
-                for py in dy as i32..((300.0 * scale + dx) as i32).min(699) {
+                for py in dy as i32..((220.0 * scale + dy) as i32).min(699) {
                     for px in dx as i32..((300.0 * scale + dx) as i32).min(899) {
                         let i = ((py * 900 + px) * 4 + 3) as usize;
                         // The exact shadow over this pixel: 4 × 4 samples of it.
@@ -2466,6 +2478,49 @@ mod tests {
                 assert!(ours_mean <= live_mean + 0.5 && ours_max <= 16.0, "big {big} scale {scale}: live {live_mean:.3}, ours {ours_mean:.3}, max {ours_max:.1}");
             }
         }
+    }
+
+    /// A shadow image is kept by its zoom and asked for again at any scale that zoom
+    /// serves, though where its strips end inside the outline and its pieces' bounds are
+    /// worked out from the scale it was made at. Drawn at a scale far below that one (a
+    /// child shrinking from near the top of a zoom), it loses no pixel at its edges: it
+    /// is within a level of one made at that scale, and as close to GSK's live drawing.
+    #[test]
+    fn a_shadow_image_kept_draws_as_one_made_at_its_scale() {
+        let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        let forget = || SHADOW_IMAGES_KEPT.with(|k| k.borrow_mut().images.clear());
+        let diff = |a: &[u8], b: &[u8]| -> (i32, i64) {
+            a.iter().zip(b).fold((0, 0), |(max, sum), (x, y)| {
+                let d = (*x as i32 - *y as i32).abs();
+                (max.max(d), sum + d as i64)
+            })
+        };
+        for big in [false, true] {
+            let node = card(210.0, 130.0, big);
+            // (made at, drawn at): near the top of zooms 1 to 4, drawn near their bottom.
+            for (made, at) in [(0.99f32, 0.3f32), (0.99, 0.55), (1.99, 1.01), (1.99, 1.3), (2.98, 2.03), (3.99, 3.01)] {
+                let zoom = (made as f64 - 1e-3).ceil() as u32;
+                assert_eq!(zoom, (at as f64 - 1e-3).ceil().max(1.0) as u32);
+                forget();
+                let fresh = replace_shadows(&node, zoom, at as f64).unwrap();
+                forget();
+                replace_shadows(&node, zoom, made as f64).unwrap();
+                let rendered = shadow_counts().0;
+                let kept = replace_shadows(&node, zoom, at as f64).unwrap();
+                assert_eq!(shadow_counts().0, rendered, "found again");
+                for (k, (dx, dy)) in [(17.0f32, 23.0f32), (17.37, 23.61), (18.5, 24.25)].into_iter().enumerate() {
+                    let (live, a, b) = (pixels(&node, at, dx, dy), pixels(&fresh, at, dx, dy), pixels(&kept, at, dx, dy));
+                    let ((max, _), (fresh_max, fresh_sum), (kept_max, kept_sum)) = (diff(&a, &b), diff(&live, &a), diff(&live, &b));
+                    // (Measured: at most 1, on a few dozen bytes where pieces meet; a pixel
+                    // lost at a piece's edge would be the shadow's whole value there.)
+                    assert!(
+                        max <= 1 && kept_max <= fresh_max && kept_sum <= fresh_sum + fresh_sum / 100,
+                        "big {big}, made at {made}, drawn at {at}, offset {k}: {max} from one made there; from live {kept_max} (sum {kept_sum}) against {fresh_max} ({fresh_sum})"
+                    );
+                }
+            }
+        }
+        forget();
     }
 
     /// A page of cards as a navigation view draws it (each card moved by whole pixels):
@@ -2519,6 +2574,23 @@ mod tests {
         let half: gsk::RenderNode = gsk::TransformNode::new(&page, Some(&gsk::Transform::new().translate(&graphene::Point::new(0.5, 0.0)))).upcast();
         assert!(shadows_on_grid(&half, 2.0, (0.0, 0.0), 3).is_some());
         assert!(shadows_on_grid(&half, 1.0, (0.0, 0.0), 3).is_none());
+    }
+
+    /// Children that settle (their state forgotten, see [`ScaledCache::clear`]) and
+    /// move again are listed again each time, with either renderer; the list keeps only
+    /// the children still there (with Cairo nothing else let go of them, and
+    /// [`layout_change`] looked through all of them in every frame).
+    #[test]
+    fn the_list_of_scaled_children_keeps_only_those_there() {
+        let count = || GPU.with(|g| g.states.borrow().len());
+        let there: Vec<Rc<RefCell<State>>> = (0..3).map(|_| Rc::default()).collect();
+        there.iter().for_each(list);
+        for _ in 0..500 {
+            let gone: Rc<RefCell<State>> = Rc::default();
+            list(&gone);
+        }
+        assert!(count() <= there.len() + 1, "{} listed for {} children", count(), there.len());
+        assert_eq!(GPU.with(|g| g.states.borrow().iter().filter(|w| w.strong_count() > 0).count()), there.len());
     }
 
     #[test]
