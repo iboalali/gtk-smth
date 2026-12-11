@@ -28,6 +28,10 @@ Details and numbers: [shaping-cache.md](shaping-cache.md).
 - [x] Check `GtkLabel`'s work per new width: it measures a new width on a
       `pango_layout_copy`, which started without the cache; the copy now keeps it
       (104 → 25 µs), no GTK change needed
+- [x] The run extents at the end of a re-layout (one font call per glyph): the fork keeps
+      the glyph extents per font once a layout is laid out again (2026-12-11, after
+      `shape-cache-2`), with exactly the same results: 11.7 → 10.3 µs wrapped, `GtkLabel` at
+      a new width 25.7 → 23.1 µs; no change in the demo beyond noise
 
 ## Done: match stock widgets
 
@@ -4508,3 +4512,35 @@ failures in 10 runs (one frame in the middle, or none).
     the "once" case turns at 40 %, which comes within three frames of the start even
     idle, and the other checks of that test (it gets to the page, back in the row) then
     failed more often under load, as each case ran many times.
+
+## Findings from keeping glyph extents in the Pango fork (2026-12-11)
+
+The last open text item: the extents of every run at the end of a re-layout. Details,
+method and tables in
+[shaping-cache.md](shaping-cache.md#glyph-extents-2026-12-11).
+
+- **What it costs**: on the 2017 machine, a C loop over the demo's text in Ubuntu Sans 11
+  re-lays it out wrapped in 8.1 µs; computing the extents of its runs' 160 glyphs takes
+  2.2 µs of that (one `pango_font_get_glyph_extents` per glyph; PangoCairo already has
+  a small cache per font behind it, so it is the calls, not HarfBuzz). Ellipsized: 1.2 of
+  9 µs.
+- **Change, on the fork's `shape-cache` branch** (after `shape-cache-2`, no tag): a
+  layout that is laid out again from the shaping cache keeps a table per font of the
+  glyph extents it asked for (ink rectangle, logical y and height, all that the
+  extents code uses), with the same arithmetic in the same order. Keyed by font and
+  glyph, so it can't go stale; dropped and copied with the rest of the cache; at most
+  1024 glyphs per font and 8 fonts; a layout laid out only once doesn't get one. The
+  glyph loop goes from 2.2 to 1.3 µs; the rest is arithmetic.
+- **Exactness**: a new Pango test (`tests/test-extents-cache.c`) compares every layout,
+  line, run, cluster and character extent of re-used layouts with new layouts and, byte
+  for byte, with the same sweep in a child process with `PANGO_SHAPE_CACHE=0`;
+  `pango_cache_check` now compares the extents as well (9120 of 9120, also on
+  `shape-cache-2` and 1.57). Five broken builds fail them. Pango's suite as before;
+  AddressSanitizer clean.
+- **Gain**: 11.7 → 10.3 µs wrapped (-12%), 11.1 → 10.4 ellipsized, `GtkLabel` wrapped at
+  a new width 25.7 → 23.1. In the tile demo the difference is inside the spread between
+  rounds on the GPU, half and a quarter core: text is small next to rendering there.
+  A per-run cache wouldn't help further: at a new width every line breaks elsewhere, so
+  every run is new.
+- **Not tagged**: the owner decides whether it gets `shape-cache-3`; the guide pins the
+  commit until then.

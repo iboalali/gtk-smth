@@ -8,9 +8,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
 
 ## Open work
 
-- [ ] Text reflow, optional: the extents of every run at the end of a re-layout in the
-      Pango fork (~30% of what's left, one font lookup per glyph). Text is now small next
-      to rendering in the demo. Details: [shaping-cache.md](shaping-cache.md)
 - [ ] With Cairo, the scaled page picture of a whole-page container transform: GSK copies
       the texture whole into a new Cairo surface in every frame it draws it
       (`gdk_texture_download_surface` in every `gsk_texture_node_draw`, 0.1–0.4 ms), then

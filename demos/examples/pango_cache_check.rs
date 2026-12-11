@@ -2,7 +2,8 @@
 //!
 //! For many texts, one `PangoLayout` is re-used across a sweep of widths (and wrap,
 //! ellipsize, height, indent and justify changes), the way a label is during an animation.
-//! At every step its full output (lines, runs, fonts, positions, glyphs) is compared with a
+//! At every step its full output (lines, runs, fonts, positions, glyphs, and the ink and
+//! logical extents of the layout and each line, run and cluster) is compared with a
 //! fresh layout that has the same settings. Any difference means the cache returned stale
 //! shaping. Scenarios on top of the sweep:
 //!
@@ -35,21 +36,36 @@ const TEXTS: &[(&str, bool)] = &[
     ("<span insert_hyphens=\"true\">Hyphenation\u{AD}candidates with soft\u{AD}hyphens in\u{AD}side long\u{AD}er words</span> wrapping text", true),
 ];
 
-/// Everything the layout produced: lines, runs (with font and position) and glyphs.
+fn rect(r: pango::Rectangle) -> (i32, i32, i32, i32) {
+    (r.x(), r.y(), r.width(), r.height())
+}
+
+/// Everything the layout produced: lines, runs (with font and position), glyphs, and the
+/// ink and logical extents of the layout, each line, run and cluster.
 fn output(layout: &pango::Layout) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    let _ = write!(out, "{} lines {:?}|", layout.line_count(), layout.pixel_size());
+    let (ink, logical) = layout.extents();
+    let _ = write!(
+        out,
+        "{} lines {:?} {:?} {:?} b{}|",
+        layout.line_count(),
+        layout.pixel_size(),
+        rect(ink),
+        rect(logical),
+        layout.baseline()
+    );
     for line in layout.lines_readonly() {
-        let _ = write!(out, "L{}+{} ", line.start_index(), line.length());
+        let (ink, logical) = line.extents();
+        let _ = write!(out, "L{}+{} {:?} {:?} ", line.start_index(), line.length(), rect(ink), rect(logical));
     }
     let mut iter = layout.iter();
     loop {
-        let ext = iter.run_extents().1;
+        let (ink, ext) = iter.run_extents();
         if let Some(run) = iter.run_readonly() {
             let item = run.item();
             let font = item.analysis().font().describe().to_string();
-            let _ = write!(out, "R{}+{} {font} x{} y{}:", item.offset(), item.length(), ext.x(), ext.y());
+            let _ = write!(out, "R{}+{} {font} {:?} {:?}:", item.offset(), item.length(), rect(ink), rect(ext));
             let glyphs = run.glyph_string();
             for (g, c) in glyphs.glyph_info().iter().zip(glyphs.log_clusters()) {
                 let geo = g.geometry();
@@ -59,6 +75,14 @@ fn output(layout: &pango::Layout) -> String {
             out.push_str("EOL ");
         }
         if !iter.next_run() {
+            break;
+        }
+    }
+    let mut iter = layout.iter();
+    loop {
+        let (ink, logical) = iter.cluster_extents();
+        let _ = write!(out, "C{} {:?} {:?} ", iter.index(), rect(ink), rect(logical));
+        if !iter.next_cluster() {
             break;
         }
     }

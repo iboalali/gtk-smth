@@ -417,24 +417,150 @@ What it says:
 Next: the run extents (~30% of what's left), if line breaking needs to get cheaper
 still; otherwise the text cost per frame is now small next to rendering.
 
+## Glyph extents, 2026-12-11
+
+The item left from 2026-12-10: the extents of every run, which `check_lines` computes at
+the end of each re-layout (`pango_layout_get_size`). Measured on the 2017 development
+machine again, so compare with the 2026-12-10 tables.
+
+**Cost.** A scratch C program lays the demo's text out in Ubuntu Sans 11 (the desktop's
+font; `pango_breakdown` uses GTK's context), 20000 re-layouts at widths 180-379 after a
+warm-up, and times the extents of the runs on their own:
+
+| | Wrapped | Ellipsized after 2 lines |
+|---|---|---|
+| Re-layout (`shape-cache-2`) | 8.1 µs | 9.0 µs |
+| `pango_glyph_string_extents` of all runs | 2.2 µs (4.3 runs, 160 glyphs) | 1.2 µs (3 runs, 88 glyphs) |
+
+Each glyph is a `pango_font_get_glyph_extents` call: through the font class to PangoCairo's
+own 256-entry cache per font, then copying and switching on the gravity. HarfBuzz isn't
+involved after the first time. The run extents also look up the item's attributes and
+the font metrics (for the line height), about a fifth of their time.
+
+**Change** (the fork's `shape-cache` branch, commit 1d6c13d0, after `shape-cache-2`;
+[pango-patches/0003-…](pango-patches/), which applies after 0002): a layout that has been
+laid out again from the shaping cache keeps a table per font of the glyph extents it
+asked for: the ink rectangle and the logical rectangle's y and height, which is all
+that `pango_glyph_string_extents_range` uses. The run, line and cluster extents are
+computed from it with the same arithmetic in the same order.
+
+- Keyed by font (a reference is held) and glyph. A font's glyph extents don't change, so
+  an entry can't go stale, whatever happens to the context; the tables are dropped with
+  the rest of the cache (every change but the line breaking setters) only to bound their
+  memory, and given to copies like it.
+- Open addressing, 64 entries to start, doubled at half full up to 1024 per font, at
+  most 8 fonts; beyond that, and for glyphs with the unknown flag (hex boxes), the font
+  is asked as before. 28 bytes an entry: the demo's text (25 different characters) fits in the first 64, 1.8 KB.
+- Only layouts laid out again from the cache (or their copies) get tables, so a label
+  laid out once costs no memory more.
+- `PANGO_SHAPE_CACHE=0` switches it off with the rest.
+
+With the tables the glyph loop takes 1.3 µs instead of 2.2 (the self-sampling profiler of
+2026-12-10, final build); what's left is the arithmetic, which has to stay as it is for
+the same results. A per-run cache wouldn't help further: at a new width every line
+breaks elsewhere, so every run is new. Leaving out the ink rectangle in `check_lines`
+wouldn't either: GTK's snapshot asks for the line extents through a `PangoLayoutIter`,
+which needs it.
+
+**Correctness.**
+
+- A new Pango test, `tests/test-extents-cache.c`: per text (Latin with ligatures, Arabic
+  mixed with Latin, CJK, emoji sequences, private-use and unassigned characters drawn as
+  hex boxes, zero-width and control characters, soft hyphens, several paragraphs, tabs,
+  markup with fonts, sizes, letter spacing, underlines of every kind, overline,
+  strikethrough, rise and line height, shape attributes, and 1100 distinct CJK glyphs,
+  more than a table keeps), horizontal and vertical, one layout re-used over 60 steps of
+  width, wrap, ellipsize, height, justify, indent and alignment, a font change every 12
+  steps and a `pango_layout_copy` every 7. At every step it writes down the extents of
+  the layout (ink, logical, baseline), of each line (and its height), each run, each
+  cluster and each character, and compares them with a new layout; then it runs the
+  same sweep in a child process with `PANGO_SHAPE_CACHE=0` and compares the two
+  outputs byte for byte.
+- `pango_cache_check` now also compares the ink and logical extents of the layout and of
+  every line, run and cluster (before, only the runs' logical position): 9120 of 9120 on
+  the new build, and on `shape-cache-2` and Pango 1.57.
+- Pango's test suite: 26 pass (the 25 as before and the new one), `test-font` fails as
+  before, 3 skipped. AddressSanitizer build: the new test, `test-layout`, `testiter`
+  and `test-ellipsize` clean.
+- Negative controls:
+
+  | Broken on purpose | Caught |
+  |---|---|
+  | One table for all fonts | the test (64 steps differ from a new layout); `pango_cache_check` 185 differ |
+  | A table that doesn't check the glyph in a slot | the test (412 steps); `pango_cache_check` 638 differ |
+  | The glyph's x offset left out of the ink | the test |
+  | Logical height 0 for glyphs without ink | the test |
+  | A wrong entry when a table is full | the test (the 1100-glyph text) |
+
+**Benchmark.** `shape-cache-2` (a worktree at the tag) against the branch, release
+builds, none installed; five interleaved rounds (the order of the builds alternating),
+each program in its own `demos/scripts/headless.sh` session, one at a time; programs and
+setups as on 2026-12-10. The machine wasn't idle: an Android emulator (about half a
+core), a JVM (0.4) and clamd (0.2) ran throughout; load 0.9-2.0 on 8 threads. Raw
+output: `captures/bench/2026-12-11-pango-extents/` (not committed; a first run with an
+earlier build of the change, without the cap and the reflowed-only rule, gave the same
+picture: `-first`). Min-max (median).
+
+µs per re-layout at a new width:
+
+| | `shape-cache-2` | with glyph extents |
+|---|---|---|
+| Wrapped | 11.4-12.2 (11.7) | **10.1-10.8 (10.3)** |
+| Ellipsized after 2 lines (the tiles) | 10.9-11.9 (11.1) | 10.1-11.2 (10.4) |
+| `GtkLabel` wrapped, a width seen before | 10.3-11.3 (11.1) | **9.3-10.5 (10.0)** |
+| `GtkLabel` wrapped, a new width | 23.5-26.2 (25.7) | **21.9-23.8 (23.1)** |
+| `GtkLabel` ellipsized, a width seen before | 11.5-12.9 (12.3) | 11.2-12.9 (11.3) |
+| `GtkLabel` ellipsized, a new width | 34.9-40.6 (37.6) | 33.7-38.9 (36.0) |
+| No width (one line: itemize + shape) | 46.0-49.8 (46.5) | 44.2-50.8 (47.6) |
+
+The demo, CPU ms per frame of the GTK thread:
+
+| | `shape-cache-2` | with glyph extents |
+|---|---|---|
+| GPU: whole frame | 5.22-5.39 (5.31) | 5.21-5.55 (5.33) |
+| GPU: of which layout | 0.74-0.77 (0.75) | 0.74-0.79 (0.76) |
+| GPU: of which snapshot | 2.84-2.94 (2.92) | 2.83-3.01 (2.90) |
+| GPU: fps on screen | 58.7-59.1 (58.9) | 58.9-59.1 (58.9) |
+| Half a core: whole frame | 16.3-17.7 (16.6) | 16.2-18.9 (17.0) |
+| Half a core: of which layout | 0.72-0.79 (0.74) | 0.74-0.84 (0.77) |
+| Half a core: fps on screen | 27.5-29.8 (29.2) | 25.6-29.6 (28.5) |
+| A quarter core: whole frame | 31.0-35.8 (32.8) | 31.6-36.1 (32.8) |
+| A quarter core: of which layout | 1.32-1.65 (1.46) | 1.36-1.54 (1.41) |
+| A quarter core: fps on screen | 7.0-7.9 (7.5) | 7.0-7.9 (7.5) |
+
+What it says:
+
+- A wrapped re-layout at a new width is 12% cheaper (11.7 → 10.3 µs, the ranges don't
+  overlap); ellipsized 6% (the ranges overlap), since ellipsizing does more work of its
+  own. `GtkLabel` wrapped: 10% at a width it has seen, 2.6 µs less at a new width.
+- In the demo it doesn't show: the frames differ by less than the spread between rounds
+  in every setup. The saving is about 1 µs per label laid out at a new width, against
+  frames of 5 ms (GPU) to 30 ms (a quarter core), most of it rendering; the low-end
+  frames vary with the outside load more than with the build.
+- The text reflow item is done: what's left of a re-layout is line breaking itself
+  (`process_item`), ellipsizing, and work per run that is small next to it.
+
 ## Local clone
 
 The patched Pango is published as a public fork,
 [github.com/iboalali/pango](https://github.com/iboalali/pango) (default branch
-`shape-cache`, tag `shape-cache-2`; `shape-cache-1` is the first version; its README explains the fork). The working copy is
+`shape-cache`, tag `shape-cache-2` and since 2026-12-11 the glyph extents above, not tagged; `shape-cache-1` is the first version; its README explains the fork). The working copy is
 `~/Documents/projects/pango`, a full clone with remotes `origin` (GNOME's GitLab) and
 `fork` (the GitHub fork):
 
 - branch `shape-cache`: upstream `main` at 9902da6, the patch (the same change as
-  [pango-patches/](pango-patches/)) and a README commit explaining the fork, and since `shape-cache-2` the change above;
+  [pango-patches/](pango-patches/)) and a README commit explaining the fork, since
+  `shape-cache-2` the `break-cache` change, and since 2026-12-11 the glyph extents;
   tracks `fork/shape-cache`
 - `.tools/`: meson and ninja (not installed system-wide), ignored through
   `.git/info/exclude` like the `build*/` folders
 - branch `break-cache` (2026-12-10): the change above; merged into `shape-cache`,
   tagged `shape-cache-2` and deleted the same day
-- `build/`: release build of the checked-out branch; `build-wt-main/` and
-  `build-wt-shape/` are worktrees of upstream `main` (9902da6) and `shape-cache-1`, each
-  with its own `build/`, for side-by-side runs
+- 2026-12-11: the glyph extents change and its test committed straight onto `shape-cache`
+  (1d6c13d0, README after it), no tag
+- no build folders or worktrees are kept (disk space): make `build/` as below, and for
+  side-by-side runs a worktree of the version to compare (`git worktree add --detach
+  ../pango-wt-base shape-cache-2`) with its own `build/`; delete them afterwards
 
 ```bash
 cd ~/Documents/projects/pango

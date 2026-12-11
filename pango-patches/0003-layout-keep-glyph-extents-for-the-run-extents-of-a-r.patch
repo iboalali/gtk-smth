@@ -1,0 +1,808 @@
+From 1d6c13d062b80641c3b942c9432b5685677d1f80 Mon Sep 17 00:00:00 2001
+From: Ibrahim Al-Alali <iboalali@gmail.com>
+Date: Fri, 11 Dec 2026 02:10:24 +0100
+Subject: [PATCH] layout: keep glyph extents for the run extents of a re-layout
+
+At the end of every re-layout, Pango computes the extents of each run,
+asking the font for the extents of every glyph. A layout that is laid
+out again at other widths now keeps the glyph extents it asked for, in
+a small table per font (the ink rectangle and the logical y and height,
+which is what pango_glyph_string_extents_range() uses), and computes the
+run, line and cluster extents from it with the same arithmetic in the
+same order.
+
+The tables are keyed by font and glyph; a font's glyph extents don't
+change, so an entry can't go stale. They are dropped with the rest of
+the shaping cache, given to copies with it, made only once a layout has
+been laid out again from the cache, and capped (1024 glyphs per font,
+8 fonts); glyphs with the unknown flag always go to the font.
+PANGO_SHAPE_CACHE=0 switches them off with the rest.
+
+tests/test-extents-cache.c sweeps re-used layouts across widths and
+line breaking settings, with copies, font changes, vertical text, shape
+attributes, missing glyphs and more glyphs than a table keeps, and
+compares every layout, line, run, cluster and character extent with a
+new layout and, byte for byte, with the same sweep run in a child
+process with PANGO_SHAPE_CACHE=0.
+---
+ pango/pango-layout-private.h |   4 +
+ pango/pango-layout.c         | 301 +++++++++++++++++++++++++++--
+ tests/meson.build            |   1 +
+ tests/test-extents-cache.c   | 361 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 655 insertions(+), 12 deletions(-)
+ create mode 100644 tests/test-extents-cache.c
+
+diff --git a/pango/pango-layout-private.h b/pango/pango-layout-private.h
+index 290b66ae..fe3619b9 100644
+--- a/pango/pango-layout-private.h
++++ b/pango/pango-layout-private.h
+@@ -87,8 +87,12 @@ struct _PangoLayout
+   GPtrArray *item_cache;        /* per paragraph: GList of PangoItem, after post-processing */
+   GArray *glyph_cache;          /* ShapeCacheEntry, one per cached item */
+   GArray *ellipsis_cache;       /* EllipsisCacheEntry, the shaped ellipses */
++  GPtrArray *extents_cache;     /* GlyphExtentsCache, one per font: glyph extents
++                                 * for the run extents at the end of a re-layout */
+   guint log_attrs_complete : 1; /* log_attrs were computed for the whole text,
+                                  * under the current context */
++  guint reflowed : 1;           /* lines were made from the cache at least once:
++                                 * the layout gets glyph extents tables from then on */
+ 
+   GSList *lines;
+   guint line_count;		/* Number of lines in @lines. 0 if lines is %NULL */
+diff --git a/pango/pango-layout.c b/pango/pango-layout.c
+index b868d523..4194f317 100644
+--- a/pango/pango-layout.c
++++ b/pango/pango-layout.c
+@@ -3285,6 +3285,269 @@ shape_cache_enabled (void)
+   return enabled;
+ }
+ 
++/* The extents of the glyphs of one font, kept with the shaping cache so
++ * that the run extents at the end of a re-layout don't ask the font for
++ * every glyph again. Keyed by font and glyph: a font's glyph extents don't
++ * change, so an entry can't go stale; the tables go with the rest of the
++ * cache only to bound their memory. Only what
++ * pango_glyph_string_extents_range() uses is kept: the ink rectangle and
++ * the logical rectangle's y and height.
++ */
++#define GLYPH_EXTENTS_FREE PANGO_GLYPH_INVALID_INPUT /* has the unknown flag: never a key */
++#define GLYPH_EXTENTS_MIN_SIZE 64
++#define GLYPH_EXTENTS_MAX_SIZE 1024
++#define GLYPH_EXTENTS_MAX_FONTS 8
++
++typedef struct
++{
++  PangoGlyph glyph;
++  PangoRectangle ink;
++  int logical_y;
++  int logical_height;
++} GlyphExtentsEntry;
++
++typedef struct
++{
++  PangoFont *font;
++  guint size;                   /* a power of two */
++  guint used;
++  GlyphExtentsEntry *entries;
++} GlyphExtentsCache;
++
++static void
++glyph_extents_cache_free (gpointer data)
++{
++  GlyphExtentsCache *cache = data;
++
++  g_object_unref (cache->font);
++  g_free (cache->entries);
++  g_free (cache);
++}
++
++static GlyphExtentsCache *
++glyph_extents_cache_copy (const GlyphExtentsCache *src)
++{
++  GlyphExtentsCache *cache = g_new (GlyphExtentsCache, 1);
++
++  cache->font = g_object_ref (src->font);
++  cache->size = src->size;
++  cache->used = src->used;
++  cache->entries = g_memdup2 (src->entries, sizeof (GlyphExtentsEntry) * src->size);
++
++  return cache;
++}
++
++static void
++glyph_extents_cache_alloc (GlyphExtentsCache *cache,
++                           guint              size)
++{
++  cache->size = size;
++  cache->used = 0;
++  cache->entries = g_new (GlyphExtentsEntry, size);
++  for (guint i = 0; i < size; i++)
++    cache->entries[i].glyph = GLYPH_EXTENTS_FREE;
++}
++
++static inline guint
++glyph_extents_slot (const GlyphExtentsCache *cache,
++                    PangoGlyph               glyph)
++{
++  guint mask = cache->size - 1;
++  guint i = glyph & mask;
++
++  while (cache->entries[i].glyph != GLYPH_EXTENTS_FREE &&
++         cache->entries[i].glyph != glyph)
++    i = (i + 1) & mask;
++
++  return i;
++}
++
++static void
++glyph_extents_cache_grow (GlyphExtentsCache *cache)
++{
++  GlyphExtentsEntry *old = cache->entries;
++  guint old_size = cache->size;
++
++  glyph_extents_cache_alloc (cache, old_size * 2);
++  for (guint i = 0; i < old_size; i++)
++    if (old[i].glyph != GLYPH_EXTENTS_FREE)
++      {
++        cache->entries[glyph_extents_slot (cache, old[i].glyph)] = old[i];
++        cache->used++;
++      }
++
++  g_free (old);
++}
++
++/* The extents of @glyph in the cache's font, as pango_font_get_glyph_extents()
++ * gives them; @scratch holds them when they aren't kept. */
++static inline const GlyphExtentsEntry *
++glyph_extents_lookup (GlyphExtentsCache *cache,
++                      PangoGlyph         glyph,
++                      GlyphExtentsEntry *scratch)
++{
++  PangoRectangle logical;
++  guint i = 0;
++
++  if (G_LIKELY (!(glyph & PANGO_GLYPH_UNKNOWN_FLAG)))
++    {
++      i = glyph_extents_slot (cache, glyph);
++      if (G_LIKELY (cache->entries[i].glyph == glyph))
++        return &cache->entries[i];
++    }
++
++  pango_font_get_glyph_extents (cache->font, glyph, &scratch->ink, &logical);
++  scratch->glyph = glyph;
++  scratch->logical_y = logical.y;
++  scratch->logical_height = logical.height;
++
++  if (glyph & PANGO_GLYPH_UNKNOWN_FLAG)
++    return scratch;
++
++  if ((cache->used + 1) * 2 > cache->size)
++    {
++      if (cache->size >= GLYPH_EXTENTS_MAX_SIZE)
++        return scratch;
++      glyph_extents_cache_grow (cache);
++      i = glyph_extents_slot (cache, glyph);
++    }
++
++  cache->entries[i] = *scratch;
++  cache->used++;
++
++  return &cache->entries[i];
++}
++
++static GlyphExtentsCache *
++glyph_extents_cache_for_font (PangoLayout *layout,
++                              PangoFont   *font)
++{
++  GlyphExtentsCache *cache;
++
++  /* Only layouts that are laid out again at other widths (or their copies)
++   * keep tables; a layout laid out once asks the fonts, as before. */
++  if (!layout->extents_cache)
++    {
++      if (!layout->reflowed)
++        return NULL;
++      layout->extents_cache = g_ptr_array_new_with_free_func (glyph_extents_cache_free);
++    }
++
++  for (guint i = 0; i < layout->extents_cache->len; i++)
++    {
++      cache = g_ptr_array_index (layout->extents_cache, i);
++      if (cache->font == font)
++        return cache;
++    }
++
++  if (layout->extents_cache->len >= GLYPH_EXTENTS_MAX_FONTS)
++    return NULL;
++
++  cache = g_new (GlyphExtentsCache, 1);
++  cache->font = g_object_ref (font);
++  glyph_extents_cache_alloc (cache, GLYPH_EXTENTS_MIN_SIZE);
++  g_ptr_array_add (layout->extents_cache, cache);
++
++  return cache;
++}
++
++/* pango_glyph_string_extents_range(), with the glyph extents from @layout's
++ * cache. The same arithmetic in the same order, so the same result. */
++static void
++layout_glyph_string_extents_range (PangoLayout      *layout,
++                                   PangoGlyphString *glyphs,
++                                   int               start,
++                                   int               end,
++                                   PangoFont        *font,
++                                   PangoRectangle   *ink_rect,
++                                   PangoRectangle   *logical_rect)
++{
++  GlyphExtentsCache *cache;
++  int x_pos = 0;
++  int i;
++
++  if (!layout || !font || !shape_cache_enabled () ||
++      !(cache = glyph_extents_cache_for_font (layout, font)))
++    {
++      pango_glyph_string_extents_range (glyphs, start, end, font, ink_rect, logical_rect);
++      return;
++    }
++
++  g_return_if_fail (start <= end);
++
++  if (G_UNLIKELY (!ink_rect && !logical_rect))
++    return;
++
++  if (ink_rect)
++    {
++      ink_rect->x = 0;
++      ink_rect->y = 0;
++      ink_rect->width = 0;
++      ink_rect->height = 0;
++    }
++
++  if (logical_rect)
++    {
++      logical_rect->x = 0;
++      logical_rect->y = 0;
++      logical_rect->width = 0;
++      logical_rect->height = 0;
++    }
++
++  for (i = start; i < end; i++)
++    {
++      GlyphExtentsEntry scratch;
++      const GlyphExtentsEntry *e = glyph_extents_lookup (cache, glyphs->glyphs[i].glyph, &scratch);
++      const PangoRectangle *glyph_ink = &e->ink;
++      PangoGlyphGeometry *geometry = &glyphs->glyphs[i].geometry;
++
++      if (ink_rect && glyph_ink->width != 0 && glyph_ink->height != 0)
++        {
++          if (ink_rect->width == 0 || ink_rect->height == 0)
++            {
++              ink_rect->x = x_pos + glyph_ink->x + geometry->x_offset;
++              ink_rect->width = glyph_ink->width;
++              ink_rect->y = glyph_ink->y + geometry->y_offset;
++              ink_rect->height = glyph_ink->height;
++            }
++          else
++            {
++              int new_x, new_y;
++
++              new_x = MIN (ink_rect->x, x_pos + glyph_ink->x + geometry->x_offset);
++              ink_rect->width = MAX (ink_rect->x + ink_rect->width,
++                                     x_pos + glyph_ink->x + glyph_ink->width + geometry->x_offset) - new_x;
++              ink_rect->x = new_x;
++
++              new_y = MIN (ink_rect->y, glyph_ink->y + geometry->y_offset);
++              ink_rect->height = MAX (ink_rect->y + ink_rect->height,
++                                      glyph_ink->y + glyph_ink->height + geometry->y_offset) - new_y;
++              ink_rect->y = new_y;
++            }
++        }
++
++      if (logical_rect)
++        {
++          logical_rect->width += geometry->width;
++
++          if (i == start)
++            {
++              logical_rect->y = e->logical_y;
++              logical_rect->height = e->logical_height;
++            }
++          else
++            {
++              int new_y = MIN (logical_rect->y, e->logical_y);
++              logical_rect->height = MAX (logical_rect->y + logical_rect->height,
++                                          e->logical_y + e->logical_height) - new_y;
++              logical_rect->y = new_y;
++            }
++        }
++
++      x_pos += geometry->width;
++    }
++}
++
+ static void
+ free_item_list (gpointer data)
+ {
+@@ -3324,6 +3587,9 @@ pango_layout_clear_shape_cache (PangoLayout *layout)
+         }
+       g_clear_pointer (&layout->ellipsis_cache, g_array_unref);
+     }
++
++  g_clear_pointer (&layout->extents_cache, g_ptr_array_unref);
++  layout->reflowed = FALSE;
+ }
+ 
+ /* Give @dest the shaped text of @src, which has the same text, attributes
+@@ -3366,6 +3632,14 @@ pango_layout_copy_shape_cache (PangoLayout *dest,
+ 
+       g_array_append_val (dest->glyph_cache, copy);
+     }
++
++  if (src->extents_cache)
++    {
++      dest->extents_cache = g_ptr_array_new_full (src->extents_cache->len, glyph_extents_cache_free);
++      for (guint i = 0; i < src->extents_cache->len; i++)
++        g_ptr_array_add (dest->extents_cache,
++                         glyph_extents_cache_copy (g_ptr_array_index (src->extents_cache, i)));
++    }
+ }
+ 
+ gboolean
+@@ -5719,6 +5993,7 @@ pango_layout_check_lines (PangoLayout *layout)
+         {
+           /* Only the width (or another line breaking setting) changed */
+           state.items = copy_item_list (g_ptr_array_index (layout->item_cache, para));
++          layout->reflowed = TRUE;
+         }
+       else
+         {
+@@ -6439,7 +6714,8 @@ pango_layout_get_empty_extents_and_height_at_index (PangoLayout    *layout,
+ }
+ 
+ static void
+-pango_layout_run_get_extents_and_height (PangoLayoutRun *run,
++pango_layout_run_get_extents_and_height (PangoLayout    *layout,
++                                         PangoLayoutRun *run,
+                                          PangoRectangle *run_ink,
+                                          PangoRectangle *run_logical,
+                                          PangoRectangle *line_logical,
+@@ -6476,8 +6752,8 @@ pango_layout_run_get_extents_and_height (PangoLayoutRun *run,
+                               properties.shape_logical_rect,
+                               run_ink, run_logical);
+   else
+-    pango_glyph_string_extents (run->glyphs, run->item->analysis.font,
+-                                run_ink, run_logical);
++    layout_glyph_string_extents_range (layout, run->glyphs, 0, run->glyphs->num_glyphs,
++                                       run->item->analysis.font, run_ink, run_logical);
+ 
+   if (run_ink && (has_underline || has_overline || properties.strikethrough))
+     {
+@@ -6672,7 +6948,7 @@ pango_layout_line_get_extents_and_height (PangoLayoutLine *line,
+       PangoRectangle run_logical;
+       int run_height;
+ 
+-      pango_layout_run_get_extents_and_height (run,
++      pango_layout_run_get_extents_and_height (line->layout, run,
+                                                ink_rect ? &run_ink : NULL,
+                                                NULL,
+                                                &run_logical,
+@@ -8647,12 +8923,13 @@ pango_layout_iter_get_cluster_extents (PangoLayoutIter *iter,
+       return;
+     }
+ 
+-  pango_glyph_string_extents_range (iter->run->glyphs,
+-                                    iter->cluster_start,
+-                                    iter->next_cluster_glyph,
+-                                    iter->run->item->analysis.font,
+-                                    ink_rect,
+-                                    logical_rect);
++  layout_glyph_string_extents_range (iter->layout,
++                                     iter->run->glyphs,
++                                     iter->cluster_start,
++                                     iter->next_cluster_glyph,
++                                     iter->run->item->analysis.font,
++                                     ink_rect,
++                                     logical_rect);
+ 
+   if (ink_rect)
+     {
+@@ -8693,7 +8970,7 @@ pango_layout_iter_get_run_extents (PangoLayoutIter *iter,
+ 
+   if (iter->run)
+     {
+-      pango_layout_run_get_extents_and_height (iter->run, ink_rect, logical_rect, NULL, NULL);
++      pango_layout_run_get_extents_and_height (iter->layout, iter->run, ink_rect, logical_rect, NULL, NULL);
+ 
+       if (ink_rect)
+         {
+@@ -8713,7 +8990,7 @@ pango_layout_iter_get_run_extents (PangoLayoutIter *iter,
+         {
+           /* The empty run at the end of a non-empty line */
+           PangoLayoutRun *run = g_slist_last (iter->line->runs)->data;
+-          pango_layout_run_get_extents_and_height (run, ink_rect, logical_rect, NULL, NULL);
++          pango_layout_run_get_extents_and_height (iter->layout, run, ink_rect, logical_rect, NULL, NULL);
+         }
+       else
+         {
+diff --git a/tests/meson.build b/tests/meson.build
+index 5536cdb7..e29947f6 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -53,6 +53,7 @@ if cairo_dep.found()
+     [ 'testcontext', [ 'testcontext.c' ], [ libpangocairo_dep ] ],
+     [ 'testiter', [ 'testiter.c' ], [ libpangocairo_dep ] ],
+     [ 'test-ellipsize', [ 'test-ellipsize.c' ], [ libpangocairo_dep ] ],
++    [ 'test-extents-cache', [ 'test-extents-cache.c' ], [ libpangocairo_dep ] ],
+     [ 'markup-parse', [ 'markup-parse.c' , 'test-common.c' ], [ libpangocairo_dep ] + common_deps ],
+     [ 'test-itemize', [ 'test-itemize.c', 'test-common.c' ], [ libpangocairo_dep ] + common_deps ],
+     [ 'test-shape', [ 'test-shape.c', 'test-common.c' ], [ libpangocairo_dep ] + common_deps ],
+diff --git a/tests/test-extents-cache.c b/tests/test-extents-cache.c
+new file mode 100644
+index 00000000..f91ef9ac
+--- /dev/null
++++ b/tests/test-extents-cache.c
+@@ -0,0 +1,361 @@
++/* Pango
++ * test-extents-cache.c: the extents of a layout re-used across width
++ * changes, against a layout that computes them fresh.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Library General Public
++ * License as published by the Free Software Foundation; either
++ * version 2 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Library General Public License for more details.
++ *
++ * You should have received a copy of the GNU Library General Public
++ * License along with this library; if not, write to the
++ * Free Software Foundation, Inc., 59 Temple Place - Suite 330,
++ * Boston, MA 02111-1307, USA.
++ */
++
++/* A PangoLayout keeps its shaped text and the extents of its glyphs while
++ * only its width (or another line breaking setting) changes. This test
++ * sweeps one layout per text across widths and settings, with copies, font
++ * changes and vertical text, and writes down every extent Pango reports:
++ * the layout's, each line's, each run's, each cluster's and each
++ * character's, ink and logical. It runs the same sweep in a child process
++ * with PANGO_SHAPE_CACHE=0, where every extent is computed fresh from the
++ * fonts, and the two must be the same, byte for byte. A second check
++ * compares the re-used layout with a new layout at every step, in this
++ * process.
++ */
++
++#include <string.h>
++#include <glib.h>
++#include <pango/pangocairo.h>
++
++static const char *texts[] = {
++  "A longer text. It wraps over several lines, so a taller tile shows more of it and a short tile cuts it off with an ellipsis at the end of the last line that fits.",
++  "office affluent \xef\xac\x81nal waffle shuffle difficult ffi ffl \xe2\x80\x94 ligatures across breaks",
++  "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 \xd8\xa8\xd8\xa7\xd9\x84\xd8\xb9\xd8\xa7\xd9\x84\xd9\x85\xd8\x8c \xd9\x87\xd8\xb0\xd8\xa7 \xd9\x86\xd8\xb5 \xd8\xb9\xd8\xb1\xd8\xa8\xd9\x8a mixed with English 123",
++  "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\xe3\x81\xae\xe3\x83\x86\xe3\x82\xad\xe3\x82\xb9\xe3\x83\x88\xe3\x81\xaf\xe5\x8d\x98\xe8\xaa\x9e\xe3\x81\xae\xe9\x96\x93\xe3\x81\xab\xe7\xa9\xba\xe7\x99\xbd\xe3\x81\x8c\xe3\x81\x82\xe3\x82\x8a\xe3\x81\xbe\xe3\x81\x9b\xe3\x82\x93\xe3\x80\x82\xe4\xb8\xad\xe6\x96\x87\xe4\xb9\x9f\xe6\x98\xaf\xe8\xbf\x99\xe6\xa0\xb7\xe3\x80\x82",
++  "Emoji \xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7 family \xf0\x9f\x91\x8d\xf0\x9f\x8f\xbd and text that keeps going on",
++  /* missing glyphs (hex boxes), a zero width joiner and space, controls */
++  "Private \xee\x80\x80\xee\x80\x81 use and \xf4\x8f\xbf\xbd unassigned, zero\xe2\x80\x8bwidth\xe2\x80\x8d joiner, soft\xc2\xad" "hyphen and a\x01" "control",
++  "First paragraph that wraps a little.\nSecond paragraph, also long enough to wrap twice.\n\nFourth after an empty one.",
++  "Tabs\tbetween\twords\tand\tmore tabs\there",
++};
++
++static const char *markup =
++  "<b>Bold</b> and <i>italic</i> and <span letter_spacing=\"2048\">spaced out</span> "
++  "<span font_family=\"monospace\">mono text</span> <span size=\"x-large\">big</span> "
++  "<u>underlined</u> <s>struck</s> <span overline=\"single\">over</span> "
++  "<span underline=\"error\">error</span> <span underline=\"low\">low</span> "
++  "<span rise=\"4000\">up</span> <sub>sub</sub> <span line_height=\"1.6\">tall lines</span> "
++  "<span font_family=\"serif\" size=\"small\">small serif</span> words wrapping";
++
++static void
++append_rect (GString        *s,
++             const char     *name,
++             PangoRectangle *r)
++{
++  g_string_append_printf (s, "%s %d %d %d %d ", name, r->x, r->y, r->width, r->height);
++}
++
++static void
++dump_layout (GString     *s,
++             PangoLayout *layout)
++{
++  PangoRectangle ink, logical;
++  PangoLayoutIter *iter;
++  int i;
++
++  pango_layout_get_extents (layout, &ink, &logical);
++  append_rect (s, "layout", &ink);
++  append_rect (s, "", &logical);
++  g_string_append_printf (s, "baseline %d lines %d ellipsized %d unknown %d\n",
++                          pango_layout_get_baseline (layout),
++                          pango_layout_get_line_count (layout),
++                          pango_layout_is_ellipsized (layout),
++                          pango_layout_get_unknown_glyphs_count (layout));
++
++  for (i = 0; i < pango_layout_get_line_count (layout); i++)
++    {
++      PangoLayoutLine *line = pango_layout_get_line_readonly (layout, i);
++      int height;
++
++      pango_layout_line_get_extents (line, &ink, &logical);
++      pango_layout_line_get_height (line, &height);
++      g_string_append_printf (s, " line %d+%d ", line->start_index, line->length);
++      append_rect (s, "", &ink);
++      append_rect (s, "", &logical);
++      g_string_append_printf (s, "h %d\n", height);
++    }
++
++  iter = pango_layout_get_iter (layout);
++  do
++    {
++      PangoLayoutRun *run = pango_layout_iter_get_run_readonly (iter);
++
++      pango_layout_iter_get_line_extents (iter, &ink, &logical);
++      append_rect (s, " iline", &ink);
++      append_rect (s, "", &logical);
++      pango_layout_iter_get_run_extents (iter, &ink, &logical);
++      append_rect (s, "run", &ink);
++      append_rect (s, "", &logical);
++      if (run)
++        g_string_append_printf (s, "item %d+%d glyphs %d",
++                                run->item->offset, run->item->length,
++                                run->glyphs->num_glyphs);
++      g_string_append_c (s, '\n');
++    }
++  while (pango_layout_iter_next_run (iter));
++  pango_layout_iter_free (iter);
++
++  iter = pango_layout_get_iter (layout);
++  g_string_append (s, " clusters");
++  do
++    {
++      pango_layout_iter_get_cluster_extents (iter, &ink, &logical);
++      g_string_append_printf (s, " %d:", pango_layout_iter_get_index (iter));
++      append_rect (s, "", &ink);
++      append_rect (s, "", &logical);
++    }
++  while (pango_layout_iter_next_cluster (iter));
++  pango_layout_iter_free (iter);
++
++  iter = pango_layout_get_iter (layout);
++  g_string_append (s, "\n chars");
++  do
++    {
++      pango_layout_iter_get_char_extents (iter, &logical);
++      append_rect (s, "", &logical);
++    }
++  while (pango_layout_iter_next_char (iter));
++  pango_layout_iter_free (iter);
++  g_string_append_c (s, '\n');
++}
++
++/* The text of layout @t at step @k: a few steps change the font or the
++ * text, the rest only line breaking settings. */
++static void
++set_content (PangoLayout *layout,
++             int          t,
++             int          k)
++{
++  PangoFontDescription *desc;
++  int n = G_N_ELEMENTS (texts);
++
++  if (t < n)
++    pango_layout_set_text (layout, texts[t], -1);
++  else if (t == n + 2)
++    {
++      /* more distinct glyphs than a layout keeps extents for */
++      GString *s = g_string_new ("");
++
++      for (gunichar c = 0x4e00; c < 0x4e00 + 1100; c++)
++        g_string_append_unichar (s, c);
++      pango_layout_set_text (layout, s->str, -1);
++      g_string_free (s, TRUE);
++    }
++  else if (t == n)
++    pango_layout_set_markup (layout, markup, -1);
++  else if (t == n + 1)
++    {
++      /* shape attributes, which have extents of their own */
++      PangoAttrList *attrs = pango_attr_list_new ();
++      PangoRectangle ink = { 0, -20 * PANGO_SCALE, 12 * PANGO_SCALE, 20 * PANGO_SCALE };
++      PangoRectangle logical = { 0, -22 * PANGO_SCALE, 14 * PANGO_SCALE, 26 * PANGO_SCALE };
++      PangoAttribute *attr = pango_attr_shape_new (&ink, &logical);
++
++      pango_layout_set_text (layout, "Shaped \xef\xbf\xbc object and \xef\xbf\xbc two of them in a line that wraps", -1);
++      attr->start_index = 7;
++      attr->end_index = 10;
++      pango_attr_list_insert (attrs, pango_attribute_copy (attr));
++      attr->start_index = 22;
++      attr->end_index = 25;
++      pango_attr_list_insert (attrs, attr);
++      pango_layout_set_attributes (layout, attrs);
++      pango_attr_list_unref (attrs);
++    }
++
++  desc = pango_font_description_from_string ((k / 12) % 2 ? "Sans Bold 13" : "Sans 11");
++  pango_layout_set_font_description (layout, desc);
++  pango_font_description_free (desc);
++}
++
++static void
++set_breaking (PangoLayout *layout,
++              int          k,
++              int          width)
++{
++  static const PangoEllipsizeMode ellipsize[] = {
++    PANGO_ELLIPSIZE_NONE, PANGO_ELLIPSIZE_END, PANGO_ELLIPSIZE_NONE,
++    PANGO_ELLIPSIZE_MIDDLE, PANGO_ELLIPSIZE_NONE, PANGO_ELLIPSIZE_START,
++  };
++  static const PangoWrapMode wrap[] = {
++    PANGO_WRAP_WORD_CHAR, PANGO_WRAP_WORD, PANGO_WRAP_CHAR,
++  };
++
++  pango_layout_set_width (layout, width * PANGO_SCALE);
++  pango_layout_set_wrap (layout, wrap[k % 3]);
++  pango_layout_set_ellipsize (layout, ellipsize[(k / 2) % 6]);
++  pango_layout_set_height (layout, (k / 5) % 2 ? -2 : -1);
++  pango_layout_set_justify (layout, (k / 7) % 2);
++  pango_layout_set_indent (layout, (k / 9) % 2 ? 10 * PANGO_SCALE : 0);
++  pango_layout_set_alignment (layout, (PangoAlignment) ((k / 4) % 3));
++}
++
++#define N_STEPS 60
++
++static char *
++dump_all (gboolean  check_fresh,
++          int      *differ)
++{
++  GString *s = g_string_new ("");
++  PangoFontMap *fontmap = pango_cairo_font_map_get_default ();
++
++  for (int vertical = 0; vertical < 2; vertical++)
++    for (int t = 0; t < (int) G_N_ELEMENTS (texts) + 3; t++)
++      {
++        PangoContext *context = pango_font_map_create_context (fontmap);
++        PangoLayout *layout;
++
++        if (vertical)
++          {
++            pango_context_set_base_gravity (context, PANGO_GRAVITY_EAST);
++            pango_context_set_gravity_hint (context, PANGO_GRAVITY_HINT_NATURAL);
++          }
++
++        layout = pango_layout_new (context);
++        set_content (layout, t, 0);
++
++        for (int k = 0; k < N_STEPS; k++)
++          {
++            int width = k < N_STEPS / 2 ? 30 + 13 * k : 30 + 13 * (N_STEPS - k) + 5;
++            GString *step;
++
++            if (k > 0 && k % 12 == 0)
++              set_content (layout, t, k);
++
++            /* GtkLabel measures new widths on a copy */
++            if (k % 7 == 3)
++              {
++                PangoLayout *copy;
++
++                pango_layout_get_line_count (layout);
++                copy = pango_layout_copy (layout);
++                g_object_unref (layout);
++                layout = copy;
++              }
++
++            set_breaking (layout, k, width);
++
++            step = g_string_new ("");
++            g_string_append_printf (step, "== vertical %d text %d step %d width %d\n",
++                                    vertical, t, k, width);
++            dump_layout (step, layout);
++
++            if (check_fresh)
++              {
++                PangoLayout *fresh = pango_layout_new (context);
++                GString *other = g_string_new ("");
++
++                set_content (fresh, t, k);
++                set_breaking (fresh, k, width);
++                g_string_append_printf (other, "== vertical %d text %d step %d width %d\n",
++                                        vertical, t, k, width);
++                dump_layout (other, fresh);
++                if (!g_string_equal (step, other))
++                  {
++                    if (*differ < 3)
++                      g_test_message ("differs from a new layout: vertical %d text %d step %d",
++                                      vertical, t, k);
++                    (*differ)++;
++                  }
++                g_string_free (other, TRUE);
++                g_object_unref (fresh);
++              }
++
++            g_string_append (s, step->str);
++            g_string_free (step, TRUE);
++          }
++
++        g_object_unref (layout);
++        g_object_unref (context);
++      }
++
++  return g_string_free (s, FALSE);
++}
++
++static char *self_path;
++
++static void
++test_extents_cache (void)
++{
++  char *cached, *fresh = NULL, *err = NULL;
++  char *argv[] = { self_path, (char *) "--dump", NULL };
++  char **envp;
++  GError *error = NULL;
++  int status;
++  int differ = 0;
++
++  cached = dump_all (TRUE, &differ);
++  g_assert_cmpint (differ, ==, 0);
++
++  envp = g_environ_setenv (g_get_environ (), "PANGO_SHAPE_CACHE", "0", TRUE);
++  g_spawn_sync (NULL, argv, envp, G_SPAWN_DEFAULT, NULL, NULL,
++                &fresh, &err, &status, &error);
++  g_assert_no_error (error);
++  g_spawn_check_wait_status (status, &error);
++  g_assert_no_error (error);
++
++  g_assert_cmpuint (strlen (cached), >, 100000);
++  if (strcmp (cached, fresh) != 0)
++    {
++      char **a = g_strsplit (cached, "\n", -1);
++      char **b = g_strsplit (fresh, "\n", -1);
++
++      for (int i = 0; a[i] && b[i]; i++)
++        if (strcmp (a[i], b[i]) != 0)
++          {
++            g_test_message ("first difference, line %d:\n  cached: %s\n  fresh:  %s", i, a[i], b[i]);
++            break;
++          }
++      g_strfreev (a);
++      g_strfreev (b);
++    }
++  g_assert_cmpstr (cached, ==, fresh);
++
++  g_strfreev (envp);
++  g_free (cached);
++  g_free (fresh);
++  g_free (err);
++}
++
++int
++main (int argc, char *argv[])
++{
++  if (argc > 1 && strcmp (argv[1], "--dump") == 0)
++    {
++      int differ = 0;
++      char *s = dump_all (FALSE, &differ);
++
++      fputs (s, stdout);
++      g_free (s);
++      return 0;
++    }
++
++  /* this process lays out with the cache */
++  g_unsetenv ("PANGO_SHAPE_CACHE");
++
++  self_path = g_file_read_link ("/proc/self/exe", NULL);
++  if (!self_path)
++    self_path = g_strdup (argv[0]);
++
++  g_test_init (&argc, &argv, NULL);
++
++  g_test_add_func ("/layout/extents-cache", test_extents_cache);
++
++  return g_test_run ();
++}
+-- 
+2.53.0
+
