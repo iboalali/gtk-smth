@@ -978,6 +978,9 @@ pub(crate) struct Shared {
     scroll_hooks: Option<ScrollHooks>,
     /// The mapped elements without a key (see [`Beneath`]).
     unkeyed: Vec<glib::WeakRef<SharedElement>>,
+    /// What [`backdrop`] found in this frame's [`frame`], for [`draw_flights`] (taken
+    /// there): the flights don't change between the two.
+    backdrop: Option<Backdrop>,
 }
 
 /// A list to scroll to a key's row (`Reveal`, `ScrollTo`), and what then.
@@ -1952,6 +1955,7 @@ pub(crate) fn frame(layer: &TransitionLayer) {
                 nav_prepare_later(&mut shared, layer);
             }
             if shared.is_idle() {
+                shared.backdrop = None;
                 shared.nav.hush(false);
                 return;
             }
@@ -2125,7 +2129,8 @@ pub(crate) fn frame(layer: &TransitionLayer) {
         flight.mix = Some((mix, now));
     }
     // (Before the view is drawn in this frame.)
-    let replaces_slide = backdrop(&shared.nav, &shared.flights, layer).is_some();
+    shared.backdrop = backdrop(&shared.nav, &shared.flights, layer);
+    let replaces_slide = shared.backdrop.is_some();
     shared.nav.hush(replaces_slide);
 }
 
@@ -3186,21 +3191,34 @@ fn draw_flights(layer: &TransitionLayer, snapshot: &gtk::Snapshot, window: Optio
         None => graphene::Rect::new(0.0, 0.0, layer.width() as f32, layer.height() as f32),
     };
     snapshot.push_clip(&bounds);
-    let Shared { flights, pictures, nav, .. } = &mut *guard;
+    let Shared { flights, pictures, nav, backdrop: found, .. } = &mut *guard;
     if window.is_none() {
         pictures.new_frame();
     }
     let layer_rect = Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64);
     let rise = imp.fallback.get().rise();
     // (Software rendering on whole device pixels: shadows the cheaper way.)
-    let grid = crate::software::grid(layer.upcast_ref());
-    let device = crate::software::device(layer.upcast_ref());
+    let (grid, device, place) = crate::software::pixels_of(layer.upcast_ref());
     let software = Software { grid, device, light: device.is_some() && imp.software_effects.get() == crate::SharedEffects::Light };
     let drawn: Vec<usize> = (0..flights.len()).filter(|&n| flights[n].drawn.is_some() && flights[n].in_dialog() == window.is_some()).collect();
-    let parents = parts_of(flights, &drawn);
-    let roots = in_drawing_order(flights, drawn.iter().copied().filter(|&n| parents[n].is_none()).collect());
-    let place = crate::software::place(layer.upcast_ref());
-    let backdrop = backdrop(nav, flights, layer).filter(|_| window.is_none());
+    // (One flight is no part of another: the usual case, with nothing to look through.)
+    let (parents, roots) = if drawn.len() <= 1 {
+        (vec![None; flights.len()], drawn.clone())
+    } else {
+        let parents = parts_of(flights, &drawn);
+        let roots = in_drawing_order(flights, drawn.iter().copied().filter(|&n| parents[n].is_none()).collect());
+        (parents, roots)
+    };
+    // (The one this frame's `frame` found, while it still names a flight drawn as the
+    // whole page; above the dialogs, none.)
+    let backdrop = match window {
+        Some(_) => None,
+        None => match found.take() {
+            Some(b) if flights.get(b.4).is_some_and(|f| f.stage == Stage::Flying && f.container.is_some()) => Some(b),
+            Some(_) => backdrop(nav, flights, layer),
+            None => None,
+        },
+    };
     // (Under a whole-page transform the flights are drawn first, aside, so what its box
     // covers is known when the page under it is drawn; then put above the page.)
     let aside = backdrop.as_ref().map(|_| gtk::Snapshot::new());
@@ -3242,7 +3260,7 @@ fn draw_flights(layer: &TransitionLayer, snapshot: &gtk::Snapshot, window: Optio
     // (With the Cairo renderer, the page's blurred shadows on whole device pixels
     // from images: GSK draws each of them through a clip of its outline, and under
     // the scrim the whole page is drawn again in every frame.)
-    let lighter = crate::software::device(layer.upcast_ref()).and_then(|device| {
+    let lighter = software.device.and_then(|device| {
         let tmp = gtk::Snapshot::new();
         view.snapshot_child(&page, &tmp);
         let node = tmp.to_node()?;
@@ -3579,7 +3597,11 @@ fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, picture
 /// what should be seen behind the box is the screen it opens from. The lower page stays
 /// where it is during a navigation, so drawing it again where the upper page is (its
 /// render node as the view drew it in this frame) puts that screen back, whole.
-fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(gtk::Widget, gtk::Widget, graphene::Point, graphene::Rect, usize)> {
+/// The navigation view and its lower page, where the view is in the layer, the upper
+/// page's part of it, and the flight drawn as the whole upper page (see [`backdrop`]).
+type Backdrop = (gtk::Widget, gtk::Widget, graphene::Point, graphene::Rect, usize);
+
+fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<Backdrop> {
     let run = nav.run.as_ref()?;
     if !run.lower.is_mapped() || !run.upper.is_mapped() {
         return None;
@@ -3608,7 +3630,7 @@ fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(g
 #[derive(Clone, Copy)]
 struct Software {
     /// Device pixels per unit, where the full look can be drawn the cheaper way (see
-    /// [`crate::software::grid`]).
+    /// [`crate::software::pixels_of`]).
     grid: Option<f64>,
     /// Where the layer is on the device pixels, with any software rendering.
     device: Option<crate::software::Device>,

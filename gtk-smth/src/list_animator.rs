@@ -45,7 +45,7 @@ use crate::fit::{Fitted, ScaleFit};
 use crate::departure::{Departure, Source};
 use crate::flight::BoxChannels;
 use crate::layout_manager::Rect;
-use crate::list_animator_model::{Change, Join, ListAnimatorModel};
+use crate::list_animator_model::{Change, InnerItems, Join, ListAnimatorModel};
 use crate::resolve::edge_place;
 use crate::scaled_cache::{self, ScaledCache};
 use crate::transition_layer::TransitionLayer;
@@ -558,20 +558,20 @@ impl Order {
 
     /// Where the sorters put `item` among `items` (sorted): after its equals, as a sorted
     /// model puts an item added last.
-    fn place(&self, items: &[glib::Object], item: &glib::Object) -> u32 {
+    fn place(&self, items: InnerItems, item: &glib::Object) -> u32 {
         items.partition_point(|i| self.compare(i, item) != gtk::Ordering::Larger) as u32
     }
 
     /// The section of stand-ins at `at` among `items`: the one of the item before or
     /// after it the section sorter puts them in (`by_sorter`), or one of their own;
     /// otherwise the one before, the first at the start.
-    fn join(&self, items: &[glib::Object], at: u32, item: &glib::Object, by_sorter: bool) -> Join {
+    fn join(&self, items: InnerItems, at: u32, item: &glib::Object, by_sorter: bool) -> Join {
         let at = at as usize;
         match self.section_sorter.as_ref().filter(|_| by_sorter) {
             Some(s) => {
-                if at > 0 && s.compare(&items[at - 1], item) == gtk::Ordering::Equal {
+                if at > 0 && s.compare(items.get(at - 1), item) == gtk::Ordering::Equal {
                     Join::Prev
-                } else if at < items.len() && s.compare(item, &items[at]) == gtk::Ordering::Equal {
+                } else if at < items.len() && s.compare(item, items.get(at)) == gtk::Ordering::Equal {
                     Join::Next
                 } else {
                     Join::Own
@@ -1315,6 +1315,7 @@ mod imp {
             let seen = Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64);
             let rows = self.arrival_rows(&list, &arrivals.iter().map(|a| a.key).collect());
             let mut ancestors = None;
+            let mut scaled_frame = None;
             for a in arrivals.iter_mut() {
                 let look = self.flight_look(&list, &a.options);
                 let opacity = fade(a.shown.value(now));
@@ -1356,7 +1357,8 @@ mod imp {
                     (Some(node), Some(key), Some(row)) if row_drawn && !frozen && look.mode == SizeMode::Scale => {
                         let f = look.place_new(a.picture_size, (r.w, r.h), true);
                         let (ax, ay) = ancestors.get_or_insert_with(|| scaled_cache::scale_of(obj.upcast_ref()));
-                        let (image, used) = a.scaled.image(obj.upcast_ref(), row.upcast_ref(), key, node, (f.sx * *ax, f.sy * *ay), None);
+                        let frame = scaled_frame.get_or_insert_with(|| scaled_cache::frame_of(obj.upcast_ref()));
+                        let (image, used) = a.scaled.image(obj.upcast_ref(), frame, row.upcast_ref(), key, node, (f.sx * *ax, f.sy * *ay), None);
                         a.scaled_image = image;
                         let (kept, rendered, live) = self.scaled_counts.get();
                         self.scaled_counts.set(match used {
@@ -3021,8 +3023,7 @@ mod imp {
             if stand_ins.is_empty() {
                 return false;
             }
-            let items = model.inner_items();
-            if stand_ins.iter().any(|s| items.contains(s)) || (1..stand_ins.len()).any(|i| stand_ins[..i].contains(&stand_ins[i])) {
+            if model.with_inner_items(|items| stand_ins.iter().any(|s| items.contains(s))) || (1..stand_ins.len()).any(|i| stand_ins[..i].contains(&stand_ins[i])) {
                 glib::g_critical!("ListAnimator", "a stand-in for a drop must be an item that isn't in the list's model (a new one, or the dragged one once it left)");
                 return false;
             }
@@ -3057,16 +3058,20 @@ mod imp {
                 let drop = self.dropping.borrow();
                 let Some(drop) = drop.as_ref() else { return };
                 let lead = &drop.stand_ins[drop.lead];
-                let items = model.inner_items();
                 if !drop.order.shows(lead) {
                     None
                 } else if drop.order.sorted() && self.drop_order.get() == DropOrder::Sorter {
-                    let at = drop.order.place(&items, lead);
-                    Some((at, drop.order.join(&items, at, lead, true)))
+                    Some(model.with_inner_items(|items| {
+                        let at = drop.order.place(items, lead);
+                        (at, drop.order.join(items, at, lead, true))
+                    }))
                 } else {
                     // (The app's own order: the pointer decides, as without a sorter.)
-                    let (at, join) = self.drop_place(&model, drop).unwrap_or_else(|| (model.gap_at().unwrap_or(items.len() as u32), None));
-                    Some((at, join.unwrap_or_else(|| drop.order.join(&items, at, lead, false))))
+                    let place = self.drop_place(&model, drop);
+                    Some(model.with_inner_items(|items| {
+                        let (at, join) = place.unwrap_or_else(|| (model.gap_at().unwrap_or(items.len() as u32), None));
+                        (at, join.unwrap_or_else(|| drop.order.join(items, at, lead, false)))
+                    }))
                 }
             };
             let Some(stand_ins) = self.dropping.borrow().as_ref().map(|d| d.stand_ins.clone()) else { return };

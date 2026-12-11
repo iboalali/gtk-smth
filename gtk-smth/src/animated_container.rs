@@ -1083,6 +1083,16 @@ fn fade(shown: f64) -> (f64, f64) {
     (p, EXIT_SCALE + (1.0 - EXIT_SCALE) * p)
 }
 
+/// What the children drawn in one frame share (the same for each of them): the visible
+/// part of the container, the scale of its coordinates on the surface and what a scaled
+/// child's texture needs of it (see [`scaled_cache::frame_of`]).
+#[derive(Default)]
+struct DrawingFrame {
+    visible: Option<Rect>,
+    scale: Option<(f64, f64)>,
+    scaled: Option<Rc<scaled_cache::Frame>>,
+}
+
 mod imp {
     use std::sync::OnceLock;
 
@@ -1298,6 +1308,9 @@ mod imp {
         /// the surface and the surface scale, to put cached images on whole device
         /// pixels. `None` with a GPU renderer.
         pub(super) software: Cell<Option<(f64, f64, f64)>>,
+        /// What the children share while a frame is drawn (`snapshot_children`), each
+        /// worked out when first needed; `None` outside it.
+        pub(super) drawing_frame: RefCell<Option<DrawingFrame>>,
         /// Moving children drawn from a cached image, and images rendered.
         pub(super) raster_counts: Cell<(u64, u64)>,
         /// Scaled children drawn from a texture kept, textures rendered for that, and
@@ -1395,6 +1408,7 @@ mod imp {
                 pending_move: RefCell::default(),
                 snapshot_us: Cell::new((0, 0)),
                 software: Cell::new(None),
+                drawing_frame: RefCell::default(),
                 raster_counts: Cell::new((0, 0)),
                 scaled_counts: Cell::new((0, 0, 0)),
                 arriving: RefCell::default(),
@@ -2350,6 +2364,44 @@ mod imp {
         /// The part of the container that can be seen (container coordinates): what the
         /// nearest scrolling view shows of it, or all of it.
         fn visible_rect(&self) -> Rect {
+            if let Some(v) = self.drawing_frame.borrow().as_ref().and_then(|f| f.visible) {
+                return v;
+            }
+            let v = self.find_visible_rect();
+            if let Some(f) = self.drawing_frame.borrow_mut().as_mut() {
+                f.visible = Some(v);
+            }
+            v
+        }
+
+        /// The scale of the container's coordinates on the surface (see
+        /// [`scaled_cache::scale_of`]), once a frame while it is drawn.
+        fn drawing_scale(&self) -> (f64, f64) {
+            if let Some(v) = self.drawing_frame.borrow().as_ref().and_then(|f| f.scale) {
+                return v;
+            }
+            let v = scaled_cache::scale_of(self.obj().upcast_ref());
+            if let Some(f) = self.drawing_frame.borrow_mut().as_mut() {
+                f.scale = Some(v);
+            }
+            v
+        }
+
+        /// What a scaled child's texture needs of the container in the frame drawn (see
+        /// [`scaled_cache::frame_of`]), once a frame while it is drawn.
+        fn scaled_frame(&self) -> Rc<scaled_cache::Frame> {
+            if let Some(v) = self.drawing_frame.borrow().as_ref().and_then(|f| f.scaled.clone()) {
+                return v;
+            }
+            let v = Rc::new(scaled_cache::frame_of(self.obj().upcast_ref()));
+            if let Some(f) = self.drawing_frame.borrow_mut().as_mut() {
+                f.scaled = Some(v.clone());
+            }
+            v
+        }
+
+        /// See [`visible_rect`](Self::visible_rect).
+        fn find_visible_rect(&self) -> Rect {
             let obj = self.obj();
             let all = Rect::new(0.0, 0.0, obj.width() as f64, obj.height() as f64);
             let Some((view, _)) = self.scrollable() else { return all };
@@ -2864,6 +2916,7 @@ mod imp {
 
         fn snapshot_children(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
+            self.drawing_frame.replace(Some(DrawingFrame::default()));
             self.software.set(self.software_origin());
             let layout = self.layout.borrow().clone();
             // The layout's decorations, under everything else; and its mask over the
@@ -2910,8 +2963,10 @@ mod imp {
                 order
             };
             // A dragged child goes through the layer above us, if there is one, with the
-            // children flying in (on top of those).
-            let layer_above = TransitionLayer::above(obj.upcast_ref());
+            // children flying in (on top of those). (Looked for only when there is one of
+            // them.)
+            let flying_ghosts = self.ghosts.borrow().iter().any(|g| g.flying);
+            let layer_above = (flying_ghosts || slots.iter().any(|s| s.lifted || s.flying.is_some())).then(|| TransitionLayer::above(obj.upcast_ref())).flatten();
             let lifted = |n: &usize| layer_above.is_some() && slots[*n].lifted && slots[*n].flying.is_none();
             let shown = |n: &usize| slots[*n].item.is_laid_out() && slots[*n].flying.is_none() && !lifted(n);
             let scrolling: Vec<usize> = (0..slots.len()).filter(shown).filter(|&n| slots[n].sticky.is_none()).collect();
@@ -2939,7 +2994,6 @@ mod imp {
             // above them.
             let flying: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out() && slots[n].flying.is_some()).collect();
             let dragged: Vec<usize> = (0..slots.len()).filter(|&n| slots[n].item.is_laid_out() && lifted(&n)).collect();
-            let flying_ghosts = self.ghosts.borrow().iter().any(|g| g.flying);
             if flying.is_empty() && dragged.is_empty() && !flying_ghosts {
                 if let Some(layer) = self.flight_layer.take().and_then(|l| l.upgrade()) {
                     layer.set_flight(obj.upcast_ref(), None);
@@ -2981,6 +3035,7 @@ mod imp {
             if let Some(band) = self.rubberband.borrow().as_ref() {
                 obj.snapshot_child(&band.widget, snapshot);
             }
+            self.drawing_frame.replace(None);
         }
 
         /// Draw the pictures of removed children that `which` picks (those of sticky
@@ -3051,7 +3106,7 @@ mod imp {
             let draw_new = |snapshot: &gtk::Snapshot| {
                 if new <= 0.0 {
                     // Not drawn yet, but its drawing is kept all the same.
-                    self.keep_drawing(slot);
+                    self.keep_drawing(slot, None);
                     return;
                 }
                 if new < 1.0 {
@@ -3211,31 +3266,34 @@ mod imp {
                     return;
                 }
             }
+            // (The child's own drawing when one of these took it out: kept from there.)
+            let mut own = None;
             if !slot.settled
                 && slot.scaled.is_some()
                 && let Some(t) = &slot.alloc_transform
-                && self.draw_scaled(slot, t, snapshot)
+                && self.draw_scaled(slot, t, snapshot, &mut own)
             {
-                self.keep_drawing(slot);
+                self.keep_drawing(slot, own.as_ref());
                 return;
             }
             if !slot.settled
                 && let Some(origin) = self.software.get()
-                && self.draw_cached(slot, origin, snapshot)
+                && self.draw_cached(slot, origin, snapshot, &mut own)
             {
-                self.keep_drawing(slot);
+                self.keep_drawing(slot, own.as_ref());
                 return;
             }
             obj.snapshot_child(&slot.item, snapshot);
-            self.keep_drawing(slot);
+            self.keep_drawing(slot, None);
         }
 
         /// Keep the child's drawing as it was just drawn (`animate-hiding`), for the
         /// picture that fades out if it hides: once hidden, GTK has unmapped it and there
         /// is nothing to draw. GTK reuses a widget's drawing until something in it
         /// changes, so this only records again when the item was drawn anew (a second
-        /// `snapshot_child` then costs next to nothing: the drawing is fresh).
-        fn keep_drawing(&self, slot: &Slot) {
+        /// `snapshot_child` then costs next to nothing: the drawing is fresh). `own`: its
+        /// drawing (under its allocation transform) if it was taken out in this frame.
+        fn keep_drawing(&self, slot: &Slot, own: Option<&gsk::RenderNode>) {
             // (A crossfade of its content starts from it as well.)
             if !self.animate_hiding.get() && slot.item.content_fade_or(self.content_fade.get()) == ContentFade::None {
                 return;
@@ -3245,9 +3303,14 @@ mod imp {
                 return;
             }
             let Some(t) = &slot.alloc_transform else { return };
-            let own = gtk::Snapshot::new();
-            self.obj().snapshot_child(&slot.item, &own);
-            let node = own.to_node().and_then(|drawn| own_drawing(&drawn, t));
+            let node = match own {
+                Some(node) => Some(node.clone()),
+                None => {
+                    let own = gtk::Snapshot::new();
+                    self.obj().snapshot_child(&slot.item, &own);
+                    own.to_node().and_then(|drawn| own_drawing(&drawn, t))
+                }
+            };
             let size = (slot.item.width() as f64, slot.item.height() as f64);
             slot.drawing.replace(node.map(|node| Drawing { node, size, redraws: slot.item.redraws() }));
         }
@@ -3274,7 +3337,8 @@ mod imp {
         /// same as in the last frame and it is in view. The image goes on whole device
         /// pixels, so it is drawn as a copy, as sharp as the child at rest. Returns false to
         /// draw the child as usual.
-        fn draw_cached(&self, slot: &Slot, (ox, oy, scale): (f64, f64, f64), snapshot: &gtk::Snapshot) -> bool {
+        /// `own`: the child's own drawing, once taken out (see [`keep_drawing`](Self::keep_drawing)).
+        fn draw_cached(&self, slot: &Slot, (ox, oy, scale): (f64, f64, f64), snapshot: &gtk::Snapshot, own: &mut Option<gsk::RenderNode>) -> bool {
             let Some(t) = &slot.alloc_transform else { return false };
             if !matches!(t.category(), gsk::TransformCategory::Identity | gsk::TransformCategory::_2dTranslate) {
                 return false;
@@ -3288,6 +3352,7 @@ mod imp {
                 snapshot.append_node(&drawn);
                 return true;
             };
+            *own = Some(node.clone());
             let mut raster = slot.raster.borrow_mut();
             let ready = matches!(&*raster, Raster::Ready { node: n, scale: s, .. } if n.as_ptr() == node.as_ptr() && *s == scale);
             if !ready {
@@ -3308,7 +3373,7 @@ mod imp {
                     None => {
                         // Live (off the pixel grid: its blurred shadows from images, as
                         // GSK draws them the slow way there).
-                        match slot.scaled_cache.borrow_mut().live(self.obj().upcast_ref(), &node, &node, (1.0, 1.0)) {
+                        match slot.scaled_cache.borrow_mut().live(&self.scaled_frame(), &node, &node, (1.0, 1.0)) {
                             Some(lite) => {
                                 snapshot.save();
                                 snapshot.transform(Some(t));
@@ -3336,10 +3401,11 @@ mod imp {
         /// Draw a child that is scaled while it moves (`scale`) from a texture of its
         /// drawing, rendered again when the drawing changes (see [`ScaledCache`]). Returns
         /// false to draw it as usual (live).
-        fn draw_scaled(&self, slot: &Slot, t: &gsk::Transform, snapshot: &gtk::Snapshot) -> bool {
+        /// `own`: the child's own drawing, once taken out (see [`keep_drawing`](Self::keep_drawing)).
+        fn draw_scaled(&self, slot: &Slot, t: &gsk::Transform, snapshot: &gtk::Snapshot, own_node: &mut Option<gsk::RenderNode>) -> bool {
             let Some((sx, sy)) = scaled_cache::affine(t) else { return false };
             let obj = self.obj();
-            let (ax, ay) = scaled_cache::scale_of(obj.upcast_ref());
+            let (ax, ay) = self.drawing_scale();
             let scale = (sx * ax, sy * ay);
             let unscaled = scaled_cache::unscaled(scale);
             if unscaled {
@@ -3357,10 +3423,12 @@ mod imp {
                 snapshot.append_node(&drawn);
                 return true;
             };
+            *own_node = Some(node.clone());
+            let frame = self.scaled_frame();
             if unscaled {
                 // Scaled within a hair of 1 (settling): live, as sharp as at rest, its
                 // shadows from images with Cairo.
-                match slot.scaled_cache.borrow_mut().live(obj.upcast_ref(), &node, &node, scale) {
+                match slot.scaled_cache.borrow_mut().live(&frame, &node, &node, scale) {
                     Some(lite) => {
                         snapshot.save();
                         snapshot.transform(Some(t));
@@ -3372,7 +3440,7 @@ mod imp {
                 return true;
             }
             let seen = self.seen_of(slot, t);
-            let (image, used) = slot.scaled_cache.borrow_mut().image(obj.upcast_ref(), slot.item.upcast_ref(), &node, &node, scale, seen);
+            let (image, used) = slot.scaled_cache.borrow_mut().image(obj.upcast_ref(), &frame, slot.item.upcast_ref(), &node, &node, scale, seen);
             let (kept, rendered, live) = self.scaled_counts.get();
             self.scaled_counts.set(match used {
                 scaled_cache::Use::Kept | scaled_cache::Use::Near => (kept + 1, rendered, live),

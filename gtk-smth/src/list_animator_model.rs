@@ -442,6 +442,44 @@ glib::wrapper! {
         @implements gio::ListModel, gtk::SelectionModel, gtk::SectionModel;
 }
 
+/// The wrapped model's items as the list shows them: the list's items in two parts, before
+/// and after the stand-ins of a drop (see [`ListAnimatorModel::with_inner_items`]).
+#[derive(Clone, Copy)]
+pub(crate) struct InnerItems<'a> {
+    head: &'a [glib::Object],
+    tail: &'a [glib::Object],
+}
+
+impl<'a> InnerItems<'a> {
+    pub(crate) fn len(&self) -> usize {
+        self.head.len() + self.tail.len()
+    }
+
+    /// The item at `i` (`i` below [`len`](Self::len)).
+    pub(crate) fn get(&self, i: usize) -> &'a glib::Object {
+        if i < self.head.len() { &self.head[i] } else { &self.tail[i - self.head.len()] }
+    }
+
+    pub(crate) fn contains(&self, item: &glib::Object) -> bool {
+        self.head.contains(item) || self.tail.contains(item)
+    }
+
+    /// The index of the first item `pred` is false for, the items ordered so that it is
+    /// true for all before it (a binary search, as `slice::partition_point`).
+    pub(crate) fn partition_point(&self, mut pred: impl FnMut(&glib::Object) -> bool) -> usize {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(self.get(mid)) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+}
+
 impl ListAnimatorModel {
     /// A pass-through model around `model`.
     pub fn new(model: Option<&impl IsA<gio::ListModel>>) -> Self {
@@ -478,14 +516,16 @@ impl ListAnimatorModel {
         self.imp().to_inner(position)
     }
 
-    /// The wrapped model's items as the list shows them (without the stand-ins).
-    pub(crate) fn inner_items(&self) -> Vec<glib::Object> {
+    /// `f` of the wrapped model's items as the list shows them (without the stand-ins),
+    /// borrowed: not copied for every pointer motion of a drop.
+    pub(crate) fn with_inner_items<R>(&self, f: impl FnOnce(InnerItems) -> R) -> R {
         let imp = self.imp();
         let items = imp.items.borrow();
-        match imp.gap.borrow().as_ref() {
-            Some(g) => items[..g.at as usize].iter().chain(&items[(g.at + g.k()) as usize..]).cloned().collect(),
-            None => items.clone(),
-        }
+        let gap = imp.gap.borrow();
+        f(match gap.as_ref() {
+            Some(g) => InnerItems { head: &items[..g.at as usize], tail: &items[(g.at + g.k()) as usize..] },
+            None => InnerItems { head: &items, tail: &[] },
+        })
     }
 
     /// Put the stand-ins `items` into the list before the wrapped model's item `at`, or

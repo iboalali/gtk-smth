@@ -212,6 +212,29 @@ struct Seen {
     frame: i64,
 }
 
+/// What [`ScaledCache::image`] and [`ScaledCache::live`] need of the widget that draws
+/// the children (the same for all of them in a frame): see [`frame_of`].
+pub(crate) struct Frame {
+    renderer: Option<gsk::Renderer>,
+    cairo: bool,
+    /// The surface's scale.
+    device: f64,
+    /// The frame clock's frame (0 without one).
+    frame: i64,
+}
+
+/// [`Frame`] for `widget` in the frame it draws now: once a frame, for all its children.
+pub(crate) fn frame_of(widget: &gtk::Widget) -> Frame {
+    let native = widget.native();
+    let renderer = native.as_ref().and_then(|n| n.renderer());
+    Frame {
+        cairo: renderer.as_ref().is_some_and(|r| r.is::<gsk::CairoRenderer>()),
+        renderer,
+        device: native.and_then(|n| n.surface()).map_or(1.0, |s| s.scale()),
+        frame: widget.frame_clock().map_or(0, |c| c.frame_counter()),
+    }
+}
+
 /// One child's texture while it is drawn scaled (see the module).
 #[derive(Default)]
 pub(crate) struct ScaledCache {
@@ -254,16 +277,12 @@ impl ScaledCache {
     /// on the surface) though within a hair of 1 (a spring settling): with the Cairo
     /// renderer its drawing with its blurred shadows from images (see [`lighten`]: off the
     /// pixel grid GSK draws them the slow way even unscaled); `None`: draw it as it is.
-    pub(crate) fn live(&mut self, widget: &gtk::Widget, key: &gsk::RenderNode, node: &gsk::RenderNode, scale: (f64, f64)) -> Option<gsk::RenderNode> {
-        if !ON.load(Ordering::Relaxed) {
+    /// `frame`: the drawing widget's (see [`frame_of`]).
+    pub(crate) fn live(&mut self, frame: &Frame, key: &gsk::RenderNode, node: &gsk::RenderNode, scale: (f64, f64)) -> Option<gsk::RenderNode> {
+        if !ON.load(Ordering::Relaxed) || !frame.cairo {
             return None;
         }
-        let native = widget.native()?;
-        if !native.renderer()?.is::<gsk::CairoRenderer>() {
-            return None;
-        }
-        let device = native.surface().map_or(1.0, |s| s.scale());
-        lighten(&mut self.state.borrow_mut(), key, node, scale.0.max(scale.1), device)
+        lighten(&mut self.state.borrow_mut(), key, node, scale.0.max(scale.1), frame.device)
     }
 
     /// The texture to draw instead of `node` (the child's drawing this frame, in its
@@ -281,9 +300,12 @@ impl ScaledCache {
     /// frame, if it fits in the time left before the next one (see [`run_ahead`]); the
     /// next zoom is rendered there too before the scale gets to it. Inside a frame only
     /// for a child that waited [`WAIT_FRAMES`] late frames (see [`cairo_in_frame`]).
+    /// `frame` is `widget`'s in this frame (see [`frame_of`]).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn image(
         &mut self,
         widget: &gtk::Widget,
+        frame: &Frame,
         child: &gtk::Widget,
         key: &gsk::RenderNode,
         node: &gsk::RenderNode,
@@ -303,11 +325,13 @@ impl ScaledCache {
         let s = scale.0.max(scale.1);
         let step = st.last_scale.replace(s).map_or(0.0, |l| s - l);
         st.last_step = step;
-        st.seen = None;
+        // (Its widgets, kept while they are the same: a weak reference made anew in every
+        // frame costs GObject's lock twice.)
+        let last_seen = st.seen.take();
         if unscaled(scale) {
             st.kept.clear();
             drop(st);
-            return (self.live(widget, key, node, scale), Use::Live);
+            return (self.live(frame, key, node, scale), Use::Live);
         }
         // Textures of an older drawing go; one rendered ahead and never drawn was wasted.
         let unused = st.kept.iter().filter(|k| k.key.as_ptr() != key.as_ptr() && !k.used).count();
@@ -325,8 +349,8 @@ impl ScaledCache {
             },
             None => bounds,
         };
-        let Some(renderer) = widget.native().and_then(|n| n.renderer()) else { return (None, Use::Live) };
-        let cairo = renderer.is::<gsk::CairoRenderer>();
+        let Some(renderer) = frame.renderer.clone() else { return (None, Use::Live) };
+        let cairo = frame.cairo;
         // On the GPU, a margin around what is seen now, so that a long child moving in
         // view isn't rendered again every few frames.
         let margin = need.width().max(need.height()) * 0.25;
@@ -335,7 +359,8 @@ impl ScaledCache {
         // New content drawn live in its frame (GPU): it came with a new size, or in a frame
         // where another child is laid out at a new size (a layout change). With Cairo
         // nothing is rendered inside a layout change.
-        let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
+        let device = frame.device;
+        let frame = frame.frame;
         let relaid = resized || ((changed || cairo) && layout_change(widget, frame));
         if resized {
             st.resized_in = Some(frame);
@@ -345,7 +370,11 @@ impl ScaledCache {
         }
         // For [`layout_change`], and on the GPU for the renders between frames and the
         // batches (see [`gpu_batch`]).
-        st.seen = Some(Seen { widget: widget.downgrade(), child: child.downgrade(), key: key.clone(), node: node.clone(), covers, frame });
+        let (widget_ref, child_ref) = match last_seen {
+            Some(l) if l.widget.upgrade().as_ref() == Some(widget) && l.child.upgrade().as_ref() == Some(child) => (l.widget, l.child),
+            _ => (widget.downgrade(), child.downgrade()),
+        };
+        st.seen = Some(Seen { widget: widget_ref, child: child_ref, key: key.clone(), node: node.clone(), covers, frame });
         if !std::mem::replace(&mut st.listed, true) {
             list(&self.state);
         }
@@ -371,7 +400,6 @@ impl ScaledCache {
                 && next <= MAX_ZOOM * 1.0001
                 && !st.kept.iter().any(|k| k.zoom == next)
             {
-                let device = widget.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
                 let lite = lighten(&mut st, key, node, s, device);
                 drop(st);
                 queue(&self.state, widget, key, lite.as_ref().unwrap_or(node), next, covers, need);
@@ -379,7 +407,6 @@ impl ScaledCache {
             return (Some(image), if first { Use::Ahead } else { Use::Kept });
         }
         if cairo {
-            let device = widget.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
             let lite = lighten(&mut st, key, node, s, device);
             let node = lite.as_ref().unwrap_or(node);
             // After waiting [`WAIT_FRAMES`] late frames (see [`late`]: no time between
@@ -589,34 +616,26 @@ fn replace_shadows(node: &gsk::RenderNode, zoom: u32, pixels: f64) -> Option<gsk
         gsk::RenderNodeType::ContainerNode => {
             let n = node.downcast_ref::<gsk::ContainerNode>()?;
             let children: Vec<gsk::RenderNode> = (0..n.n_children()).map(|k| n.child(k)).collect();
-            let mut out = Vec::with_capacity(children.len());
-            let mut changed = false;
+            // (Made at the first child that changed, with the ones before it.)
+            let mut out: Option<Vec<gsk::RenderNode>> = None;
             let mut i = 0;
             while i < children.len() {
-                if let Some(first) = blurred(&children[i]) {
+                let (new, run) = if let Some(first) = blurred(&children[i]) {
                     // (One outline for a run: it is clipped to outside that.)
                     let outline = &shadow_key(first)[..12];
                     let run = children[i..].iter().take_while(|c| blurred(c).is_some_and(|n| &shadow_key(n)[..12] == outline)).count();
-                    match shadow_image(&children[i..i + run], zoom, pixels) {
-                        Some(image) => {
-                            out.push(image);
-                            changed = true;
-                        }
-                        None => out.extend_from_slice(&children[i..i + run]),
-                    }
-                    i += run;
+                    (shadow_image(&children[i..i + run], zoom, pixels), run)
                 } else {
-                    match replace_shadows(&children[i], zoom, pixels) {
-                        Some(c) => {
-                            out.push(c);
-                            changed = true;
-                        }
-                        None => out.push(children[i].clone()),
-                    }
-                    i += 1;
+                    (replace_shadows(&children[i], zoom, pixels), 1)
+                };
+                match (new, out.as_mut()) {
+                    (Some(new), _) => out.get_or_insert_with(|| children[..i].to_vec()).push(new),
+                    (None, Some(out)) => out.extend_from_slice(&children[i..i + run]),
+                    (None, None) => {}
                 }
+                i += run;
             }
-            changed.then(|| gsk::ContainerNode::new(&out).upcast())
+            out.map(|out| gsk::ContainerNode::new(&out).upcast())
         }
         gsk::RenderNodeType::OutsetShadowNode => {
             blurred(node)?;
@@ -725,34 +744,30 @@ fn on_grid_new(memo: &mut GridMemo, node: &gsk::RenderNode, device: f64, offset:
     match node.node_type() {
         gsk::RenderNodeType::ContainerNode => {
             let n = node.downcast_ref::<gsk::ContainerNode>()?;
-            let children: Vec<gsk::RenderNode> = (0..n.n_children()).map(|k| n.child(k)).collect();
-            let mut out = Vec::with_capacity(children.len());
-            let mut changed = false;
-            let mut i = 0;
-            while i < children.len() {
+            // (Made at the first child that changed, with the ones before it.)
+            let mut out: Option<Vec<gsk::RenderNode>> = None;
+            for k in 0..n.n_children() {
+                let child = n.child(k);
                 // (One image a shadow, each put down over what is drawn before it as GSK
                 // does: a run in one image would round its shadows together.)
-                if blurred(&children[i]).is_some() && whole(offset.0) && whole(offset.1) {
-                    match shadow_image(std::slice::from_ref(&children[i]), device as u32, device) {
-                        Some(image) => {
-                            out.push(image);
-                            changed = true;
-                        }
-                        None => out.push(children[i].clone()),
-                    }
-                    i += 1;
+                let new = if blurred(&child).is_some() && whole(offset.0) && whole(offset.1) {
+                    shadow_image(std::slice::from_ref(&child), device as u32, device)
                 } else {
-                    match on_grid(memo, &children[i], device, offset) {
-                        Some(c) => {
-                            out.push(c);
-                            changed = true;
-                        }
-                        None => out.push(children[i].clone()),
-                    }
-                    i += 1;
+                    on_grid(memo, &child, device, offset)
+                };
+                match (new, out.as_mut()) {
+                    (Some(new), _) => out
+                        .get_or_insert_with(|| {
+                            let mut out = Vec::with_capacity(n.n_children() as usize);
+                            out.extend((0..k).map(|i| n.child(i)));
+                            out
+                        })
+                        .push(new),
+                    (None, Some(out)) => out.push(child),
+                    (None, None) => {}
                 }
             }
-            changed.then(|| gsk::ContainerNode::new(&out).upcast())
+            out.map(|out| gsk::ContainerNode::new(&out).upcast())
         }
         gsk::RenderNodeType::OutsetShadowNode => {
             blurred(node)?;

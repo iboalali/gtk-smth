@@ -206,25 +206,30 @@ fn prune(node: &gsk::RenderNode, map: Map, hole: (f32, f32, f32, f32), grid: Gri
     match node.node_type() {
         gsk::RenderNodeType::ContainerNode => {
             let Some(n) = node.downcast_ref::<gsk::ContainerNode>() else { return Pruned::Same };
-            let mut out: Vec<gsk::RenderNode> = Vec::new();
-            let mut changed = false;
+            // (Made at the first child that changed, with the ones before it.)
+            let mut out: Option<Vec<gsk::RenderNode>> = None;
             for k in 0..n.n_children() {
                 let child = n.child(k);
-                match prune(&child, map, hole, grid, gone) {
-                    Pruned::Same => out.push(child),
-                    Pruned::Gone => changed = true,
-                    Pruned::New(c) => {
-                        out.push(c);
-                        changed = true;
+                let pruned = prune(&child, map, hole, grid, gone);
+                if matches!(pruned, Pruned::Same) {
+                    if let Some(out) = out.as_mut() {
+                        out.push(child);
                     }
+                    continue;
+                }
+                let out = out.get_or_insert_with(|| {
+                    let mut out = Vec::with_capacity(n.n_children() as usize);
+                    out.extend((0..k).map(|i| n.child(i)));
+                    out
+                });
+                if let Pruned::New(c) = pruned {
+                    out.push(c);
                 }
             }
-            if !changed {
-                Pruned::Same
-            } else if out.is_empty() {
-                Pruned::Gone
-            } else {
-                Pruned::New(gsk::ContainerNode::new(&out).upcast())
+            match out {
+                None => Pruned::Same,
+                Some(out) if out.is_empty() => Pruned::Gone,
+                Some(out) => Pruned::New(gsk::ContainerNode::new(&out).upcast()),
             }
         }
         gsk::RenderNodeType::TransformNode => {

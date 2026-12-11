@@ -48,47 +48,9 @@ pub(crate) fn is_on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// The pixel grid `widget` is drawn on, if it is drawn by GTK's Cairo renderer at whole
-/// device pixels: the surface's scale (1, 2 or 4, see [`exact`]) and nothing but a
-/// translation by whole device pixels from the widget to the surface. `None` otherwise
-/// (GPU renderers, other scales), and while switched off.
-pub(crate) fn grid(widget: &gtk::Widget) -> Option<f64> {
-    if !ON.load(Ordering::Relaxed) {
-        return None;
-    }
-    let native = widget.native()?;
-    if !native.renderer()?.is::<gsk::CairoRenderer>() {
-        return None;
-    }
-    let scale = native.surface()?.scale();
-    if !exact(scale) {
-        return None;
-    }
-    let m = widget.compute_transform(&native)?;
-    let whole = |v: f64| (v * scale - (v * scale).round()).abs() < 1e-3;
-    if !m.is_2d() || m.value(0, 0) != 1.0 || m.value(1, 1) != 1.0 || m.value(0, 1) != 0.0 || m.value(1, 0) != 0.0 {
-        return None;
-    }
-    let (sx, sy) = native.surface_transform();
-    (whole(m.value(3, 0) as f64 + sx) && whole(m.value(3, 1) as f64 + sy)).then_some(scale)
-}
-
-/// Where `widget` is on the device pixels of GTK's Cairo renderer, for the lighter
-/// drawing ([`SharedEffects::Light`](crate::SharedEffects::Light)): drawn by the Cairo
-/// renderer at a whole number of device pixels per unit, moved by nothing but a
-/// translation from its surface. Unlike [`grid`], any whole scale (and a widget between
-/// device pixels) will do, and it doesn't depend on `set_on`.
-pub(crate) fn device(widget: &gtk::Widget) -> Option<Device> {
-    let native = widget.native()?;
-    if !native.renderer()?.is::<gsk::CairoRenderer>() {
-        return None;
-    }
-    place(widget)
-}
-
-/// Where `widget` is on the device pixels of its surface, with any renderer: as
-/// [`device`] (a whole scale, nothing but a translation from the surface), but not only
-/// for the Cairo renderer.
+/// Where `widget` is on the device pixels of its surface, with any renderer: drawn at a
+/// whole number of device pixels per unit, moved by nothing but a translation from its
+/// surface (`None` otherwise).
 pub(crate) fn place(widget: &gtk::Widget) -> Option<Device> {
     let native = widget.native()?;
     let scale = native.surface()?.scale();
@@ -102,6 +64,28 @@ pub(crate) fn place(widget: &gtk::Widget) -> Option<Device> {
     let (sx, sy) = native.surface_transform();
     let fraction = |v: f64| v - v.floor();
     Some(Device { scale, offset: (fraction((m.value(3, 0) as f64 + sx) * scale), fraction((m.value(3, 1) as f64 + sy) * scale)) })
+}
+
+/// Where `widget` is drawn on the device pixels, worked out once: the grid, the device
+/// and the place.
+///
+/// - The pixel grid, if it is drawn by GTK's Cairo renderer at whole device pixels: the
+///   surface's scale (1, 2 or 4, see [`exact`]) and nothing but a translation by whole
+///   device pixels from the widget to the surface. `None` otherwise (GPU renderers, other
+///   scales), and while switched off ([`set_on`]).
+/// - Where it is on the device pixels of GTK's Cairo renderer, for the lighter drawing
+///   ([`SharedEffects::Light`](crate::SharedEffects::Light)): [`place`] with the Cairo
+///   renderer (any whole scale, and a widget between device pixels; not switched off).
+/// - [`place`]: the same with any renderer.
+pub(crate) fn pixels_of(widget: &gtk::Widget) -> (Option<f64>, Option<Device>, Option<Device>) {
+    let place = place(widget);
+    let cairo = widget.native().and_then(|n| n.renderer()).is_some_and(|r| r.is::<gsk::CairoRenderer>());
+    let device = place.filter(|_| cairo);
+    // (On a whole device pixel within a thousandth, either way: the offset is the
+    // fraction of where the widget's origin is on the surface's device pixels.)
+    let whole = |f: f64| f < 1e-3 || f > 1.0 - 1e-3;
+    let grid = device.filter(|d| ON.load(Ordering::Relaxed) && exact(d.scale) && whole(d.offset.0) && whole(d.offset.1)).map(|d| d.scale);
+    (grid, device, place)
 }
 
 /// A widget's place on the device pixels: how many there are per unit, and where its
@@ -1160,20 +1144,20 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
             head.copy_from_slice(&same_painted[l0 * 4..first * 4]);
             match &seam {
                 Some((seam_row, keep, first_point, kind)) if *seam_row == row => {
-                    for (px, col) in rest.chunks_exact_mut(4).zip(first..r0) {
+                    for (px, col) in rest.as_chunks_mut::<4>().0.iter_mut().zip(first..r0) {
                         let v = match kind(col) {
                             0 => mix(taps, at + col) as f64 * keep,
                             1 => mix(first_point, at + col) as f64 * keep,
                             _ => mix(taps, at + col) as f64,
                         };
-                        px.copy_from_slice(&lut[(v + 0.5) as usize]);
+                        *px = lut[(v + 0.5) as usize];
                     }
                     // (The columns before `first` are the same in every reference; the
                     // seam is on them too.)
-                    for (px, col) in head.chunks_exact_mut(4).zip(l0..first) {
+                    for (px, col) in head.as_chunks_mut::<4>().0.iter_mut().zip(l0..first) {
                         if kind(col) != 2 {
                             let v = same[col] as f64 * keep;
-                            px.copy_from_slice(&lut[(v + 0.5) as usize]);
+                            *px = lut[(v + 0.5) as usize];
                         }
                     }
                 }
@@ -1186,8 +1170,8 @@ pub(crate) fn kept_shadow_node(outline: &gsk::RoundedRect, color: &gdk::RGBA, dy
                         }
                     }
                     let (mixed, tail) = rest.split_at_mut((end - first) * 4);
-                    for (px, sum) in mixed.chunks_exact_mut(4).zip(&acc) {
-                        px.copy_from_slice(&lut[((sum + 32768) >> 16) as usize]);
+                    for (px, sum) in mixed.as_chunks_mut::<4>().0.iter_mut().zip(&acc) {
+                        *px = lut[((sum + 32768) >> 16) as usize];
                     }
                     tail.copy_from_slice(&same_painted[end * 4..r0 * 4]);
                 }
