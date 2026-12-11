@@ -4513,6 +4513,54 @@ failures in 10 runs (one frame in the middle, or none).
     idle, and the other checks of that test (it gets to the page, back in the row) then
     failed more often under load, as each case ran many times.
 
+## Findings from `scaled_text` failing at low load (2026-12-11)
+
+`scaled_text` failed 3 of 7 runs at a load of about 1.2–1.5 (the owner's Android emulator,
+Java processes and a virus scanner running). Reproduced in the headless session, the
+binary run 20 times in one session: 4 failures, all
+`same_size_content_live_in_a_layout_change` (GPU) "nothing rendered inside the frame of
+the layout change" (one render of one texture in it).
+
+- **The cause: the library.** With a log of each scaled child's turn (not kept), card 0's
+  new content came in that frame with `changed`, not `relaid`, and `layout_change` gave
+  its answer without looking: it was kept for (the frame clock's address, frame 7). The
+  test's window is new, and the one of the test before (`resized_content_live_in_its_frame`)
+  had been destroyed: its frame clock's memory went to the new clock, which counts from
+  0 again, and the answer kept for the old clock's frame 7 (no layout change) was taken.
+  The render inside the frame was card 0's (and so the fix of `7d59301` didn't hold in a
+  second window opened after one closed, whenever the frame numbers met). The same key
+  kept a frame's render budget (`gpu_batch`), and the frames children waited for a
+  texture in (`gpu_calm`) were told apart by the frame's number only, any clock's.
+- **The fix.** A frame is kept with its frame clock held weakly (`ClockFrame`): a clock
+  that went no longer matches, and another clock's frame doesn't either. No test makes
+  the address come again on purpose; the sequence of the tests does in about one run in
+  five (the test failed 4–9 times in 20 before).
+- **Cairo, `no_render_without_time` "from textures once there is time" at low load: the
+  test**, the cause of the heavy-load findings above. Logged at a load of 1: the debug
+  build's Cairo frames of the four cards of text leave between −25 and +9 ms before the
+  next frame, so a moment of other work (the virus scanner took 60 % of a core all along)
+  leaves no time in a whole move. The library catches up within a few frames once there is
+  time (the time between frames is learned again from 36 µs to 1.6 ms in four frames).
+  The checks "once there is time" in it and in `cairo_textures_between_frames` now move
+  the cards to and fro until a move draws them from textures, at most 6 moves; a library
+  that renders none once there is time fails all of them. Under heavy load (10 and more)
+  they still fail, as before.
+- **Two more checks that failed at low load, both the test:**
+  - `resized_content_live_in_its_frame` "the new line drawn in the frame it came: 0
+    dark pixels": the frame was the same as GSK's live drawing of it on every pixel. The
+    line was appended at the bottom of the card, and the card is drawn cut off at its box,
+    which grows to the new size as it moves; near the end of the move (scale 1.04–1.08,
+    when finding a calm frame took long) the line was not inside the box yet. The line now
+    goes at the top of the card, under its band (the card grows as much).
+  - "a calm frame while it moves" (`resized_content_live_in_its_frame`, the layout-change
+    test) and `no_stale_drawing_in_a_frame_render` "a render inside a frame after
+    waiting": a move whose frames have no time between them, or are late so that the
+    move ends before the cards waited 8 frames. They now move again, at most 6 times.
+- **Before and after**, the binary from before and after run in turn in one headless
+  session, 20 runs each, load 0.7–1.4: before 11 passed (8 failures were the layout
+  change, 1 "a calm frame"), after 20 passed. An earlier pair at 1.4–2.8, before the last
+  two test changes: 11 and 19.
+
 ## Findings from keeping glyph extents in the Pango fork (2026-12-11)
 
 The last open text item: the extents of every run at the end of a re-layout. Details,

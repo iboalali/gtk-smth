@@ -4,6 +4,20 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- With a GPU renderer, the 0.5.6 change that draws a scaled child's new content live in
+  a frame of a layout change didn't always hold: whether a frame is a layout change is
+  asked once a frame and kept by the frame clock's address and the frame's number, and
+  a window opened after another one closed may get its frame clock at the same address,
+  counting from 0 again. Such a frame could take the answer kept for the closed window's
+  frame of that number: no layout change, and the new content was rendered into a
+  texture inside that frame. The frame clock is now held weakly with its frame, as it
+  is for a frame's render budget and for the frames children waited for a texture in
+  (those were told apart only by the frame's number, whatever the clock)
+
 ## 0.5.6 — 2026-12-10
 
 Cheaper frames: with the Cairo renderer a container transform's own shadow is no longer blurred again in every frame of its flight, and with a GPU renderer a scaled child is no longer rendered into a texture inside a frame of a layout change or from another child's stale drawing. Nothing breaks code written for 0.5.5.

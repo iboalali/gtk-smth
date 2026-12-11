@@ -331,11 +331,25 @@ fn cairo_textures_between_frames() {
     let c = &g.c;
     let before = c.scaled_cache_counts();
     let ahead = gtk_smth::__private::scaled_cache_ahead();
-    tiles(c).set_columns(3);
-    wait_for("moving", || c.is_animating());
-    frames(c, 5);
-    let mid = c.scaled_cache_counts();
-    assert!(mid.0 > before.0, "drawn from textures: {before:?} → {mid:?}");
+    // Drawn from textures within a move's first five frames; a move whose frames leave
+    // no time (see [`moved_from_textures`]) is followed by another, at most [`MOVES`].
+    let mut n = 0;
+    let mid = loop {
+        let start = c.scaled_cache_counts();
+        tiles(c).set_columns(if n % 2 == 0 { 3 } else { 2 });
+        wait_for("moving", || c.is_animating());
+        frames(c, 5);
+        let mid = c.scaled_cache_counts();
+        n += 1;
+        if mid.0 > start.0 {
+            break mid;
+        }
+        assert!(n < MOVES, "drawn from textures: none in {n} moves ({before:?} → {mid:?})");
+        wait_for("settled", || {
+            c.queue_draw();
+            !c.is_animating()
+        });
+    };
     // New content: live in its frame (red), then textures of it.
     g.colours[1].set(RED);
     g.bands[1].queue_draw();
@@ -346,8 +360,12 @@ fn cairo_textures_between_frames() {
         c.queue_draw();
         !c.is_animating()
     });
-    let after = c.scaled_cache_counts();
-    assert!(after.0 > changed.0, "from textures again: {changed:?} → {after:?}");
+    let mut after = c.scaled_cache_counts();
+    if after.0 == changed.0 {
+        // (No time between this move's frames: see [`moved_from_textures`].)
+        moved_from_textures(c, "from textures again");
+        after = c.scaled_cache_counts();
+    }
     // Every texture drawn was rendered between frames.
     let rendered = gtk_smth::__private::scaled_cache_ahead().0 - ahead.0;
     assert!(rendered >= after.1 - before.1, "rendered between frames: {rendered} of {}", after.1 - before.1);
@@ -384,17 +402,35 @@ fn no_render_without_time() {
     clock.disconnect(slow);
     // Time again: from textures (nothing checked between the frames).
     wait_for("settled", || !c.is_animating());
-    let before = c.scaled_cache_counts();
-    tiles(c).set_columns(2);
-    wait_for("moving", || c.is_animating());
-    wait_for("settled", || {
-        c.queue_draw();
-        !c.is_animating()
-    });
-    let after = c.scaled_cache_counts();
-    assert!(after.0 > before.0, "from textures once there is time: {before:?} → {after:?}");
+    moved_from_textures(c, "from textures once there is time");
     g.window.destroy();
 }
+
+/// Move the cards (settled in a tile layout) between 2 and 3 columns, again and again, until
+/// a move draws them from textures, at most [`MOVES`] times (Cairo; nothing checked
+/// between the frames). Textures are rendered in the time left between frames, and the
+/// Cairo frames of these four cards of text leave only a few ms of a refresh in a debug
+/// build, even on an idle machine: a moment of other work on it takes that time away for
+/// a whole move. A library that renders none once there is time fails every move.
+fn moved_from_textures(c: &AnimatedContainer, what: &str) {
+    let first = c.scaled_cache_counts();
+    for _ in 0..MOVES {
+        let before = c.scaled_cache_counts();
+        tiles(c).set_columns(if tiles(c).columns() == 2 { 3 } else { 2 });
+        wait_for("moving", || c.is_animating());
+        wait_for("settled", || {
+            c.queue_draw();
+            !c.is_animating()
+        });
+        if c.scaled_cache_counts().0 > before.0 {
+            return;
+        }
+    }
+    panic!("{what}: none in {MOVES} moves ({first:?} → {:?})", c.scaled_cache_counts());
+}
+
+/// See [`moved_from_textures`].
+const MOVES: usize = 6;
 
 /// Make every frame of `c`'s clock sleep until a millisecond before the next frame is
 /// expected to start (it starts about a refresh before this one is on screen): no time
@@ -509,20 +545,9 @@ fn resized_content_live_in_its_frame() {
     let g = grid();
     let c = &g.c;
     let w = &g.cards[1];
-    tiles(c).set_columns(3);
-    wait_for("moving", || c.is_animating());
     // A calm frame: every card from a texture at its zoom, none waiting (a frame after one
     // where children waited draws new content live anyway).
-    let mut n = 0;
-    loop {
-        let waited = gtk_smth::__private::scaled_cache_gpu().2;
-        frames(c, 1);
-        n += 1;
-        assert!(n < 60 && c.is_animating() && (scale_of(c, w) - 1.0).abs() > 0.05, "a calm frame while it moves");
-        if counts(&drawn(c)).0 == 0 && gtk_smth::__private::scaled_cache_gpu().2 == waited {
-            break;
-        }
-    }
+    moving_until_calm(c, std::slice::from_ref(w));
     // No time between frames from now on (nothing rendered after a frame), and room in
     // the frame for every card's texture: the others, drawn anew at their size, are
     // rendered in the frame; the card with the new size is drawn live.
@@ -537,7 +562,9 @@ fn resized_content_live_in_its_frame() {
     });
     wait_for("the renders after the calm frame", || done.get());
     let line = gtk::Label::builder().label("A line added while it moves, so the card is taller").xalign(0.0).wrap(true).build();
-    w.downcast_ref::<gtk::Box>().unwrap().append(&line);
+    // (At the top, under the band: the card is drawn cut off at its box, which grows to
+    // the new size as it moves, so a line at the bottom may not show yet near the end.)
+    w.downcast_ref::<gtk::Box>().unwrap().insert_child_after(&line, Some(&g.bands[1]));
     let before = c.scaled_cache_counts();
     // (The next frame, without queueing a draw after it: [`drawn`] is then that frame's
     // drawing, not one made for the check.)
@@ -566,7 +593,7 @@ fn resized_content_live_in_its_frame() {
     gtk_smth::__private::set_scaled_cache_gpu_budget(None);
     // With time between frames again: the cards go on from textures.
     let before = c.scaled_cache_counts();
-    tiles(c).set_columns(2);
+    tiles(c).set_columns(if tiles(c).columns() == 2 { 3 } else { 2 });
     wait_for("moving", || c.is_animating());
     wait_for("settled", || {
         c.queue_draw();
@@ -576,22 +603,39 @@ fn resized_content_live_in_its_frame() {
     g.window.destroy();
 }
 
-/// Run until a calm frame while the cards move (every card from a texture at its zoom,
-/// none waiting: a frame after one where children waited draws new content live anyway),
-/// then take away the time between frames (nothing rendered after a frame) and leave room
+/// Move the cards (settled in a tile layout) between 2 and 3 columns until a frame while
+/// they move is calm: every card drawn from a texture at its zoom and none waiting for
+/// one, `scaled` still well away from their own size. The textures are rendered between
+/// frames, and a moment of other work on a busy machine may leave no time for them in a
+/// whole move: then the next move, at most [`MOVES`].
+fn moving_until_calm(c: &AnimatedContainer, scaled: &[gtk::Widget]) {
+    for _ in 0..MOVES {
+        tiles(c).set_columns(if tiles(c).columns() == 2 { 3 } else { 2 });
+        wait_for("moving", || c.is_animating());
+        for _ in 0..60 {
+            let waited = gtk_smth::__private::scaled_cache_gpu().2;
+            frames(c, 1);
+            if !c.is_animating() || scaled.iter().any(|w| (scale_of(c, w) - 1.0).abs() <= 0.05) {
+                break;
+            }
+            if counts(&drawn(c)).0 == 0 && gtk_smth::__private::scaled_cache_gpu().2 == waited {
+                return;
+            }
+        }
+        wait_for("settled", || {
+            c.queue_draw();
+            !c.is_animating()
+        });
+    }
+    panic!("a calm frame while it moves: none in {MOVES} moves");
+}
+
+/// Start the cards moving and run until a calm frame (see [`moving_until_calm`]: a frame
+/// after one where children waited draws new content live anyway), then take away the time between frames (nothing rendered after a frame) and leave room
 /// in a frame for every card's texture, with the renders after the calm frame done.
 fn calm_then_no_time(g: &Grid) -> glib::SignalHandlerId {
     let c = &g.c;
-    let mut n = 0;
-    loop {
-        let waited = gtk_smth::__private::scaled_cache_gpu().2;
-        frames(c, 1);
-        n += 1;
-        assert!(n < 60 && c.is_animating() && g.cards.iter().all(|w| (scale_of(c, w) - 1.0).abs() > 0.05), "a calm frame while it moves");
-        if counts(&drawn(c)).0 == 0 && gtk_smth::__private::scaled_cache_gpu().2 == waited {
-            break;
-        }
-    }
+    moving_until_calm(c, &g.cards);
     let slow = no_time_between_frames(c);
     gtk_smth::__private::set_scaled_cache_gpu_budget(Some(100_000.0));
     let done = Rc::new(Cell::new(false));
@@ -615,8 +659,6 @@ fn same_size_content_live_in_a_layout_change() {
     // (Masonry: each card as tall as its own content.)
     let g = grid_in(Some(MasonryLayout::new().upcast()));
     let c = &g.c;
-    tiles(c).set_columns(3);
-    wait_for("moving", || c.is_animating());
     let slow = calm_then_no_time(&g);
     // Card 0 (drawn first) gets new content at its size; card 3 (drawn last) a line that
     // makes it taller.
@@ -669,36 +711,47 @@ fn no_stale_drawing_in_a_frame_render() {
     let c = &g.c;
     gtk_smth::__private::set_scaled_cache_gpu_budget(Some(100_000.0));
     let slow = no_time_between_frames(c);
-    tiles(c).set_columns(3);
-    wait_for("moving", || c.is_animating());
-    let mut n = 0;
     let mut checked = false;
-    while c.is_animating() && n < 20 {
-        // Card 3 (drawn last) is drawn anew in every frame, at its size.
-        g.colours[3].set(if n % 2 == 0 { RED } else { BLUE });
-        g.bands[3].queue_draw();
-        let unused = gtk_smth::__private::scaled_cache_unused();
-        let gpu = gtk_smth::__private::scaled_cache_gpu();
-        frames(c, 1);
-        n += 1;
-        let now = gtk_smth::__private::scaled_cache_gpu();
-        if now.0 == gpu.0 {
-            continue;
-        }
-        if g.cards.iter().any(|w| (scale_of(c, w) - 1.0).abs() < 0.02) {
+    // (A move that ends before the cards waited long enough, its frames late on a busy
+    // machine, is followed by another, at most [`MOVES`].)
+    for _ in 0..MOVES {
+        tiles(c).set_columns(if tiles(c).columns() == 2 { 3 } else { 2 });
+        wait_for("moving", || c.is_animating());
+        let mut n = 0;
+        while c.is_animating() && n < 20 {
+            // Card 3 (drawn last) is drawn anew in every frame, at its size.
+            g.colours[3].set(if n % 2 == 0 { RED } else { BLUE });
+            g.bands[3].queue_draw();
+            let unused = gtk_smth::__private::scaled_cache_unused();
+            let gpu = gtk_smth::__private::scaled_cache_gpu();
+            frames(c, 1);
+            n += 1;
+            let now = gtk_smth::__private::scaled_cache_gpu();
+            if now.0 == gpu.0 {
+                continue;
+            }
+            if g.cards.iter().any(|w| (scale_of(c, w) - 1.0).abs() < 0.02) {
+                break;
+            }
+            let dropped = gtk_smth::__private::scaled_cache_unused() - unused;
+            assert_eq!(dropped, 0, "frame {n}: no texture rendered in it for a drawing it doesn't show ({gpu:?} → {now:?})");
+            let node = drawn(c);
+            let live = drawn_again(c, false);
+            for w in &g.cards {
+                let r = w.compute_bounds(c).unwrap();
+                let d = difference(&pixels(c, &node, &r), &pixels(c, &live, &r));
+                assert!(d < 12.0, "frame {n}: close to the live drawing: {d:.2}");
+            }
+            checked = true;
             break;
         }
-        let dropped = gtk_smth::__private::scaled_cache_unused() - unused;
-        assert_eq!(dropped, 0, "frame {n}: no texture rendered in it for a drawing it doesn't show ({gpu:?} → {now:?})");
-        let node = drawn(c);
-        let live = drawn_again(c, false);
-        for w in &g.cards {
-            let r = w.compute_bounds(c).unwrap();
-            let d = difference(&pixels(c, &node, &r), &pixels(c, &live, &r));
-            assert!(d < 12.0, "frame {n}: close to the live drawing: {d:.2}");
+        if checked {
+            break;
         }
-        checked = true;
-        break;
+        wait_for("settled", || {
+            c.queue_draw();
+            !c.is_animating()
+        });
     }
     assert!(checked, "a render inside a frame after waiting");
     c.frame_clock().unwrap().disconnect(slow);

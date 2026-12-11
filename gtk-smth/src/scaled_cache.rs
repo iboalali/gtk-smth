@@ -938,10 +938,30 @@ impl Fit {
 const ATLAS_SIDE: f32 = 4096.0;
 const ATLAS_GAP: f32 = 2.0;
 
+/// A frame of a frame clock, the clock held weakly: a window's clock made after another
+/// one went may get its address, and counts its frames from 0 again, so a clock's
+/// address and a frame's number don't tell a frame of the old clock from one of the new.
+#[derive(Default)]
+struct ClockFrame {
+    clock: glib::WeakRef<gdk::FrameClock>,
+    frame: i64,
+}
+
+impl ClockFrame {
+    fn new(clock: &gdk::FrameClock, frame: i64) -> Self {
+        ClockFrame { clock: clock.downgrade(), frame }
+    }
+
+    /// The frames after this one of `clock` up to `frame` (`None`: another clock's).
+    fn to(&self, clock: &gdk::FrameClock, frame: i64) -> Option<i64> {
+        self.clock.upgrade().is_some_and(|c| c == *clock).then(|| frame - self.frame)
+    }
+}
+
 #[derive(Default)]
 struct Gpu {
-    /// The frame (its frame clock and counter) and the µs spent on renders in it.
-    frame: Cell<(usize, i64)>,
+    /// The frame and the µs spent on renders in it.
+    frame: RefCell<ClockFrame>,
     spent: Cell<f64>,
     /// What a render costs, from the ones timed.
     fit: Cell<Fit>,
@@ -954,11 +974,11 @@ struct Gpu {
     budget: Cell<Option<f64>>,
     scheduled: Cell<bool>,
     /// The frame children last waited for a texture in, how many did, and how many did in
-    /// the frame before it.
-    waits: Cell<(i64, u32, u32)>,
-    /// The last frame (its frame clock and counter) asked whether it is a layout change,
-    /// and the answer (see [`layout_change`]).
-    layout: Cell<(usize, i64, bool)>,
+    /// the frame before it (of that frame's clock).
+    waits: RefCell<(ClockFrame, u32, u32)>,
+    /// The last frame asked whether it is a layout change, and the answer (see
+    /// [`layout_change`]).
+    layout: RefCell<(ClockFrame, bool)>,
 }
 
 thread_local! {
@@ -978,17 +998,18 @@ pub(crate) fn unused_count() -> u64 {
 /// the drawing). Asked once a frame (the layout doesn't change while it is drawn).
 fn layout_change(widget: &gtk::Widget, frame: i64) -> bool {
     let Some(clock) = widget.frame_clock() else { return false };
-    let id = clock.as_ptr() as usize;
     GPU.with(|g| {
-        let (c, f, answer) = g.layout.get();
-        if (c, f) == (id, frame) {
-            return answer;
+        {
+            let (asked, answer) = &*g.layout.borrow();
+            if asked.to(&clock, frame) == Some(0) {
+                return *answer;
+            }
         }
         let answer = g.states.borrow().iter().filter_map(Weak::upgrade).any(|other| {
             // (The child asking is borrowed: it knows its own size.)
             let Ok(o) = other.try_borrow() else { return false };
             let Some(seen) = o.seen.as_ref() else { return false };
-            if !seen.widget.upgrade().and_then(|w| w.frame_clock()).is_some_and(|c| c.as_ptr() as usize == id) {
+            if !seen.widget.upgrade().and_then(|w| w.frame_clock()).is_some_and(|c| c == clock) {
                 return false;
             }
             match frame - seen.frame {
@@ -999,7 +1020,7 @@ fn layout_change(widget: &gtk::Widget, frame: i64) -> bool {
                 _ => false,
             }
         });
-        g.layout.set((id, frame, answer));
+        *g.layout.borrow_mut() = (ClockFrame::new(&clock, frame), answer);
         answer
     })
 }
@@ -1022,12 +1043,17 @@ pub(crate) fn set_gpu_budget(us: Option<f64>) {
 }
 
 fn gpu_count_put_off(widget: &gtk::Widget) {
-    let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
     GPU.with(|g| {
         let (r, t, p) = g.counts.get();
         g.counts.set((r, t, p + 1));
-        let (f, now, last) = g.waits.get();
-        g.waits.set(if f == frame { (f, now + 1, last) } else { (frame, 1, if f == frame - 1 { now } else { 0 }) });
+        let Some(clock) = widget.frame_clock() else { return };
+        let frame = clock.frame_counter();
+        let mut waits = g.waits.borrow_mut();
+        let (f, now, _) = &mut *waits;
+        match f.to(&clock, frame) {
+            Some(0) => *now += 1,
+            to => *waits = (ClockFrame::new(&clock, frame), 1, if to == Some(1) { *now } else { 0 }),
+        }
     });
 }
 
@@ -1035,12 +1061,12 @@ fn gpu_count_put_off(widget: &gtk::Widget) {
 /// after one where children were drawn live or from another zoom is likely as heavy, and
 /// a render inside it would make it longer still.
 fn gpu_calm(widget: &gtk::Widget) -> bool {
-    let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
+    let Some(clock) = widget.frame_clock() else { return true };
     GPU.with(|g| {
-        let (f, now, last) = g.waits.get();
-        match frame - f {
-            0 => last == 0,
-            1 => now == 0,
+        let (f, now, last) = &*g.waits.borrow();
+        match f.to(&clock, clock.frame_counter()) {
+            Some(0) => *last == 0,
+            Some(1) => *now == 0,
             _ => true,
         }
     })
@@ -1148,9 +1174,10 @@ fn current(seen: &Seen) -> bool {
 /// it), so one render holds them all. Returns `first`'s.
 fn gpu_batch(state: &Rc<RefCell<State>>, widget: &gtk::Widget, renderer: &gsk::Renderer, first: Item) -> Option<gsk::RenderNode> {
     let clock = widget.frame_clock()?;
-    let frame = (clock.as_ptr() as usize, clock.frame_counter());
     GPU.with(|g| {
-        if g.frame.replace(frame) != frame {
+        let frame = clock.frame_counter();
+        if g.frame.borrow().to(&clock, frame) != Some(0) {
+            *g.frame.borrow_mut() = ClockFrame::new(&clock, frame);
             g.spent.set(0.0);
         }
         let spent = g.spent.get();
