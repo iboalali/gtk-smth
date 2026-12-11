@@ -4524,7 +4524,7 @@ method and tables in
   2.2 µs of that (one `pango_font_get_glyph_extents` per glyph; PangoCairo already has
   a small cache per font behind it, so it is the calls, not HarfBuzz). Ellipsized: 1.2 of
   9 µs.
-- **Change, on the fork's `shape-cache` branch** (after `shape-cache-2`, no tag): a
+- **Change, on the fork's `shape-cache` branch** (tagged `shape-cache-3`): a
   layout that is laid out again from the shaping cache keeps a table per font of the
   glyph extents it asked for (ink rectangle, logical y and height, all that the
   extents code uses), with the same arithmetic in the same order. Keyed by font and

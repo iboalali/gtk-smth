@@ -1375,10 +1375,9 @@ span:
 
 ## The Pango fork
 
-[iboalali/pango](https://github.com/iboalali/pango) (branch `shape-cache`; the snippets
-below pin commit `22d0844f`: tag `shape-cache-2` plus kept glyph extents) is upstream
-Pango with one change: a `PangoLayout` keeps its shaped text when only its width
-changes.
+[iboalali/pango](https://github.com/iboalali/pango) (branch `shape-cache`, tag
+`shape-cache-3`) is upstream Pango with one change: a `PangoLayout` keeps its shaped text
+when only its width changes.
 
 **What it speeds up.** Text that re-wraps while its width animates: labels in a card that
 resizes in the default `ReflowAll` size mode, a pane that grows. Re-laying out a
@@ -1386,7 +1385,7 @@ resizes in the default `ReflowAll` size mode, a pane that grows. Re-laying out a
 Ellipsized text reuses its glyphs as well. Since `shape-cache-2` it also keeps line
 breaking work across widths and in the copy `GtkLabel` measures on: a `GtkLabel` at a
 new width costs 25 µs instead of 104 with `shape-cache-1` (149 upstream), on a 2017
-laptop. After `shape-cache-2` it also keeps the glyph extents it needs at the end of
+laptop. Since `shape-cache-3` it also keeps the glyph extents it needs at the end of
 each re-layout (about 1 µs less per re-layout). In the tile demo a frame takes
 4.3–4.9 ms instead of 6.5–7.6 ms. The fork's README has the full numbers.
 
@@ -1407,9 +1406,8 @@ The fork needs GLib ≥ 2.88, HarfBuzz ≥ 11, fontconfig ≥ 2.17, cairo ≥ 1.
 FriBidi ≥ 1.0.6:
 
 ```bash
-git clone --branch shape-cache https://github.com/iboalali/pango.git
+git clone --branch shape-cache-3 https://github.com/iboalali/pango.git
 cd pango
-git checkout 22d0844f4f89
 meson setup build --buildtype=release
 ninja -C build
 # Run your app against it, without installing anything:
@@ -1447,7 +1445,7 @@ modules:
       - type: git
         url: https://github.com/iboalali/pango.git
         branch: shape-cache
-        commit: 22d0844f4f8934c2bc1c57ca68dde4a484db323f
+        commit: bb1ac70ce101ea6a2740e8b3769989ed91094840
     cleanup:
       - /bin
       - /include

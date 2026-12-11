@@ -437,7 +437,7 @@ own 256-entry cache per font, then copying and switching on the gravity. HarfBuz
 involved after the first time. The run extents also look up the item's attributes and
 the font metrics (for the line height), about a fifth of their time.
 
-**Change** (the fork's `shape-cache` branch, commit 1d6c13d0, after `shape-cache-2`;
+**Change** (the fork's `shape-cache` branch, commit 1d6c13d0, tagged `shape-cache-3`;
 [pango-patches/0003-…](pango-patches/), which applies after 0002): a layout that has been
 laid out again from the shaping cache keeps a table per font of the glyph extents it
 asked for: the ink rectangle and the logical rectangle's y and height, which is all
@@ -544,7 +544,7 @@ What it says:
 
 The patched Pango is published as a public fork,
 [github.com/iboalali/pango](https://github.com/iboalali/pango) (default branch
-`shape-cache`, tag `shape-cache-2` and since 2026-12-11 the glyph extents above, not tagged; `shape-cache-1` is the first version; its README explains the fork). The working copy is
+`shape-cache`, tag `shape-cache-3` with the glyph extents above (2026-12-11); `shape-cache-2` is the version without them, `shape-cache-1` the first version; its README explains the fork). The working copy is
 `~/Documents/projects/pango`, a full clone with remotes `origin` (GNOME's GitLab) and
 `fork` (the GitHub fork):
 
