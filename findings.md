@@ -5192,3 +5192,61 @@ transforms) were right in every case. Fixed.
 - **Not done.** Back to a row that isn't built (over the list's edge, a `Resolve` place)
   the place has no glyphs, so the number is scaled by its box there, as before (in
   TODO.md).
+
+## Findings from opening a row into an empty pane (2026-12-12)
+
+Found by the owner on the ThinkPad, `split`: with nothing open the detail pane shows an
+`AdwStatusPage` ("Nothing open"); a click on a row made that page vanish at once,
+leaving the bare background, while the row's box grew into the pane. Fixed in the
+library.
+
+- **The cause.** The pane is one unkeyed `SharedElement` in `Bounds` mode. A click
+  begins a transition for the row's keys, then rekeys the pane to `row:<id>` and builds
+  it again for the item. At the start the pane had no key, so nothing of it was
+  captured; in the next frame it is the target of `row:<id>` and draws nothing in place
+  until the box lands (as every target does); and its old child was already gone. The
+  empty page was part of no flight, so nothing drew it. Reproduced in
+  `shared_split.rs` before the fix: 0 of 151 725 pixels of the pane outside the box were
+  the empty pane's colour in the first frame (the window's background instead), and with
+  reduced motion 0 of 249 128 were the empty pane's or the item's.
+- **Closing** to the empty pane was already right: the pane has no key after the
+  click, so it isn't hidden as the source of the old key (it flies from the picture
+  taken at the click) and draws its empty page live, under the box that shrinks, from
+  the first frame. Switching items is unchanged: the pane's content at the click is the
+  source of the old key there.
+- **What should happen.** Material's container transform grows one container over the
+  screen behind it, which stays as it was (only the scrim dims it); closing, the screen
+  is there under the container as it shrinks. The empty page is part of the screen
+  behind: it stays, whole, and the box covers it as it lands. Fading it by the
+  transform's fade mode was the other candidate (the owner would have taken either), but
+  it can't be mirrored: closing with `FadeMode::Through`, the empty page would come back
+  only in the last part of the fade range, leaving the pane blank until then, while
+  closing draws it whole today. Whole both ways, then; under `Through` with no
+  `container-color` the box is see-through for a moment mid-fade, and the empty page
+  shows through it, as it does closing.
+- **The fix** (`shared.rs`, `shared_element.rs`). Mapped elements without a key are
+  listed with the layer. A transition keeps, when it begins, what each of them in
+  `Bounds` mode shows and where (`Beneath`: its recording, cheap while it doesn't change).
+  When it pairs its keys, an element among them that is now the target of a key, and
+  whose content at the start isn't the source of any flight, gives that flight its
+  `Beneath`: drawn at the target's place (cut off where the target is), whole, under
+  every flight, while the target draws nothing there itself. It goes when the flight
+  lands. A flight that takes over one with a `Beneath` (another item clicked mid-way:
+  the pane, now keyed, is the source of the interrupted key from where its box is drawn)
+  passes it on to the flight that targets the same element. With reduced motion the
+  item's pane fades in over it.
+- **Checked** (`the_empty_pane_stays_under_the_box`,
+  `the_empty_pane_under_interruptions`): every frame, opening and closing, left to
+  right and right to left, the pane outside the box (and its shadow) is the empty
+  pane's colour, the whole pane in the first frame of the opening; with reduced motion
+  the pane below the header is the empty pane's colour, the item's or a mix of them in
+  every frame; afterwards the pane draws itself. Another item clicked before the first
+  has opened, and the pane opened again 5 frames into closing, keep the empty page
+  outside the boxes. Each check fails without its part of the fix. The `split` tour
+  checks that the empty page is drawn under the box in every frame of the opening
+  (LTR, RTL, reduced motion).
+- **Suite** (2026-12-12): `cargo test --workspace --all-features --no-fail-fast` in the
+  headless shell passed (load 1–15 from outside during the run); clippy with and without
+  `relm4` and the docs clean. A first run, cut off while it was compiling, left stale
+  incremental objects that failed to link (`undefined hidden symbol`) on the next run;
+  `cargo clean -p gtk-smth-demos` cleared it.

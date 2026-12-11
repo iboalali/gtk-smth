@@ -278,6 +278,17 @@ build_pane_for(new);                              // …and is built again for t
   holds in whatever order the transitions or keys began. The parts' places in both
   ends are holes, also in the picture of an end that is gone (the pane built again
   for another item): it is captured once more at the click without its parts.
+- **An empty pane.** While nothing is open, leave the pane without a key and have it
+  show its empty page (an `AdwStatusPage`, "Nothing open"). A row that opens into it
+  grows over that page: the layer keeps what an unkeyed `Bounds` element shows when a
+  transition begins, and if the element takes a key it becomes the target of, what it
+  showed is drawn where it was, whole, under every flight, until the box lands over it
+  and the pane draws itself again (as Material's container transform grows over the
+  screen behind it). Closing with nothing open after, the pane has no key again and
+  draws its empty page itself, under the box that shrinks. Another item clicked before
+  the first has opened, or a pane opened again while it closes, keeps the empty page
+  under the boxes. Nothing to do in the app; an element in `Element` mode leaves a hole
+  as before.
 - **Order otherwise.** Flights that aren't parts of one another are drawn in the order
   their keys were named in `begin_transition_for` (or began), but a container transform
   that opens (towards its larger end) is drawn above one that closes: the screen that

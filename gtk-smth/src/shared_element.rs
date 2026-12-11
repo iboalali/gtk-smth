@@ -276,6 +276,10 @@ mod imp {
         /// The layer it is registered with (while mapped), and under which key.
         pub(super) layer: glib::WeakRef<TransitionLayer>,
         pub(super) registered: RefCell<Option<SharedKey>>,
+        /// The layer above it while it is mapped without a key: what it shows then is
+        /// kept at the start of a transition, for the key it may take in it (see
+        /// [`crate::shared`]'s `Beneath`).
+        pub(super) unkeyed_in: glib::WeakRef<TransitionLayer>,
         /// In a flight that draws it elsewhere: nothing is drawn in place.
         pub(super) hidden: Cell<bool>,
         pub(super) in_flight: Cell<bool>,
@@ -313,6 +317,7 @@ mod imp {
                 ride_page: Cell::new(false),
                 layer: glib::WeakRef::new(),
                 registered: RefCell::default(),
+                unkeyed_in: glib::WeakRef::new(),
                 hidden: Cell::new(false),
                 in_flight: Cell::new(false),
                 popups: RefCell::default(),
@@ -675,7 +680,16 @@ mod imp {
                 Some(stand_in) => stand_in.layer.upgrade(),
                 None => TransitionLayer::above(obj.upcast_ref()),
             };
-            let (Some(key), Some(layer)) = (self.shared_key(), layer) else { return };
+            let Some(layer) = layer else { return };
+            let Some(key) = self.shared_key() else {
+                // (Without a key, in the widget tree: listed for what it shows before it
+                // takes one.)
+                if self.stand_in.borrow().is_none() {
+                    layer.imp().shared.borrow_mut().list_unkeyed(&obj, true);
+                    self.unkeyed_in.set(Some(&layer));
+                }
+                return;
+            };
             layer.imp().shared.borrow_mut().register(&key, &obj);
             self.layer.set(Some(&layer));
             self.registered.replace(Some(key));
@@ -685,6 +699,10 @@ mod imp {
         }
 
         pub(super) fn unregister(&self) {
+            if let Some(layer) = self.unkeyed_in.upgrade() {
+                layer.imp().shared.borrow_mut().list_unkeyed(&self.obj(), false);
+            }
+            self.unkeyed_in.set(None);
             let key = self.registered.take();
             let layer = self.layer.upgrade();
             self.layer.set(None);

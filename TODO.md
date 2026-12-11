@@ -80,7 +80,9 @@ by the owner on 2026-12-10:
       back, a flick; **Back: scroll to the row**; **Open: row**; the grid; `SMTH_RTL=1`;
       Tab and Enter on a row, Escape back, and where the focus is; a screen reader on the
       row after the return
-- [ ] `split`, by eye: open, switch while one is open, switch again mid-way, close; with
+- [ ] `split`, by eye: open from the empty pane (the "Nothing open" page stays under the
+      box as it grows, fixed 2026-12-12) and close back to it, LTR and `SMTH_RTL=1`;
+      open, switch while one is open, switch again mid-way, close; with
       `SMTH_SPLIT_TITLE=scale` and `clip` to compare the titles. The app that reported the
       list and detail pane problems confirmed the fixes on v0.5.5
       ([findings](findings.md#findings-from-a-list-and-a-detail-pane))

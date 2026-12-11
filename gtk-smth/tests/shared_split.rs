@@ -10,7 +10,8 @@
 //! flights keep their order; the pane is the source of its old key and the target of its
 //! new one in the same transition, with nothing held back; text that wraps differently
 //! at its two ends flown as a container transform of its own (each look at a legible
-//! scale). GTK runs on the main thread, so this test has its own `main`
+//! scale); the empty pane (shown while nothing is open) drawn under the box that opens
+//! from it and the one that closes to it. GTK runs on the main thread, so this test has its own `main`
 //! (`harness = false`). Without a display it is skipped.
 
 use std::cell::{Cell, RefCell};
@@ -599,6 +600,192 @@ fn text_flies_legibly() {
     }
 }
 
+/// Whether a pixel is the empty pane's colour, the item's pane's, or a mix of the two
+/// (the window's own background behind the pane is neither).
+fn is_pale_or_sand(p: [u8; 4]) -> bool {
+    let within = |c: u8, a: u8, b: u8| c + 6 >= a.min(b) && c <= a.max(b) + 6;
+    // (BGRA: the pale grey is 217 in each, the sand 128, 204, 230.)
+    within(p[0], 217, 128) && within(p[1], 217, 204) && within(p[2], 217, 230) && p[3] > 250
+}
+
+/// The parts of the pane that the box of `flight` (with its shadow) doesn't reach: below
+/// it, and beside it on the side away from the list.
+fn uncovered(pane: Rect, flight: Rect, rtl: bool) -> Vec<Rect> {
+    const SHADOW: f64 = 40.0;
+    let mut out = Vec::new();
+    let below = flight.y + flight.h + SHADOW;
+    if below < pane.y + pane.h - 8.0 {
+        out.push(Rect::new(pane.x, below.max(pane.y), pane.w, pane.y + pane.h - below.max(pane.y)));
+    }
+    if rtl {
+        let left = flight.x - SHADOW;
+        if left > pane.x + 8.0 {
+            out.push(Rect::new(pane.x, pane.y, left.min(pane.x + pane.w) - pane.x, pane.h));
+        }
+    } else {
+        let right = flight.x + flight.w + SHADOW;
+        if right < pane.x + pane.w - 8.0 {
+            out.push(Rect::new(right.max(pane.x), pane.y, pane.x + pane.w - right.max(pane.x), pane.h));
+        }
+    }
+    out
+}
+
+/// With reduced motion for `f`'s length (`gtk-interface-reduced-motion` on this
+/// process's `GtkSettings`, nothing written).
+fn at_motion(reduced: bool, f: impl FnOnce()) {
+    let settings = gtk::Settings::default().expect("settings");
+    let pspec = settings.find_property("gtk-interface-reduced-motion");
+    let before = pspec.as_ref().map(|_| settings.property_value("gtk-interface-reduced-motion"));
+    if let (true, Some(pspec)) = (reduced, &pspec) {
+        let class = glib::EnumClass::with_type(pspec.value_type()).unwrap();
+        settings.set_property_from_value("gtk-interface-reduced-motion", &class.to_value(1).unwrap());
+    }
+    f();
+    if let Some(before) = before {
+        settings.set_property_from_value("gtk-interface-reduced-motion", &before);
+    }
+}
+
+/// The empty pane under the row that opens into it, and under the pane that closes
+/// back into its row: what the pane shows outside the flight (the empty page, before an
+/// item opens and after it closes) stays where it is, under the box, in every frame
+/// from the first. Opening, it is what the pane showed at the click (the pane is built
+/// again for the item at once), covered by the box as it grows; closing, the empty page
+/// built for it, uncovered as the box shrinks. Never the bare background behind the
+/// pane. With reduced motion the two looks of the pane crossfade in place. Left to
+/// right and right to left.
+fn the_empty_pane_stays_under_the_box() {
+    for reduced in [false, true] {
+        for rtl in [false, true] {
+            at_motion(reduced, || empty_pane(reduced, rtl));
+        }
+    }
+}
+
+fn empty_pane(reduced: bool, rtl: bool) {
+    let what = format!("{}{}", if reduced { "reduced motion, " } else { "" }, if rtl { "right to left" } else { "left to right" });
+    gtk::Widget::set_default_direction(if rtl { gtk::TextDirection::Rtl } else { gtk::TextDirection::Ltr });
+    let s = Split::new(false);
+    let pane = bounds(&s.pane, &s.layer);
+    // (The empty pane: pale all over.)
+    let (pale, all) = Shot::of(&s.layer).count_in(pane, is_pale);
+    assert!(pale * 100 >= all * 99, "{what}: the empty pane is drawn: {pale} of {all}");
+    for opening in [true, false] {
+        let way = if opening { "opening" } else { "closing" };
+        let t = if opening {
+            s.click(1)
+        } else {
+            let t = s.layer.begin_transition_for(keys_of(2));
+            t.set_curve(TimedParams::new(0.3, Easing::CubicBezier(0.65, 0.0, 0.35, 1.0)));
+            s.show(None);
+            t
+        };
+        let mut looked = 0;
+        let mut first = true;
+        while !t.is_finished() {
+            frames(&s.layer, 1);
+            let Some(f) = s.flight("row:2") else { continue };
+            assert_eq!(f.crossfade, reduced, "{what}, {way}: {f:?}");
+            let shot = Shot::of(&s.layer);
+            if reduced {
+                // In place: the empty pane and the item's, one fading into the other
+                // (below the item's header, whose parts fade in their places too).
+                let body = Rect::new(pane.x, pane.y + 160.0, pane.w, pane.h - 160.0);
+                let (seen, all) = shot.count_in(body, is_pale_or_sand);
+                assert!(seen * 100 >= all * 99, "{what}, {way}: the pane is the empty page, the item's or a mix of them: {seen} of {all} at {:.2}", f.progress);
+            } else {
+                assert!(f.bounds, "{what}, {way}: a container transform");
+                for r in uncovered(pane, f.rect, rtl) {
+                    let (pale, all) = shot.count_in(r, is_pale);
+                    assert!(pale * 100 >= all * 99, "{what}, {way}: the empty pane is drawn under the box at {:.2} ({:?}): {pale} of {all} pixels pale in {r:?}", f.progress, f.rect);
+                }
+            }
+            if first {
+                assert!(f.progress < 0.2, "{what}, {way}: the first frame looked at is early: {:.2}", f.progress);
+                if opening && !reduced {
+                    // (Nothing of the pane is under the row yet.)
+                    let (pale, all) = shot.count_in(pane, is_pale);
+                    assert!(pale * 100 >= all * 99, "{what}, {way}: the whole empty pane in the first frame: {pale} of {all}");
+                }
+            }
+            first = false;
+            looked += 1;
+        }
+        assert!(looked >= 5, "{what}, {way}: looked at {looked} frames");
+        s.landed();
+        assert!(!s.pane.is_hidden_in_place(), "{what}, {way}: the pane draws itself");
+        let shot = Shot::of(&s.layer);
+        if opening {
+            // The item's pane, its parts in its header.
+            let (sand, all) = shot.count_in(pane, is_sand);
+            assert!(sand * 2 >= all, "{what}, {way}: the item's pane after: {sand} of {all}");
+            assert_eq!(shot.count_in(pane, is_pale).0, 0, "{what}, {way}: nothing of the empty pane left");
+        } else {
+            let (pale, all) = shot.count_in(pane, is_pale);
+            assert!(pale * 100 >= all * 99, "{what}, {way}: the empty pane after: {pale} of {all}");
+        }
+    }
+    s.window.destroy();
+    gtk::Widget::set_default_direction(gtk::TextDirection::Ltr);
+}
+
+/// An item opened from the empty pane, then another one before it has opened, and the
+/// pane closed before that one has: the empty page stays under the boxes until one of
+/// them covers the pane, and comes back under the one that closes.
+fn the_empty_pane_under_interruptions() {
+    let s = Split::new(false);
+    let pane = bounds(&s.pane, &s.layer);
+    let t = s.click(0);
+    frames(&s.layer, 4);
+    let f = s.flight("row:1").expect("opens");
+    assert!(f.progress > 0.0 && f.progress < 0.6, "mid-way: {:.2}", f.progress);
+    // Another item: the first box closes from where it is, the second opens.
+    let t2 = s.click(1);
+    let mut looked = 0;
+    while !t2.is_finished() {
+        frames(&s.layer, 1);
+        let shot = Shot::of(&s.layer);
+        let boxes: Vec<Rect> = ["row:1", "row:2"].iter().filter_map(|k| s.flight(k)).filter(|f| f.stage == "flying").map(|f| f.rect).collect();
+        if boxes.len() < 2 {
+            continue;
+        }
+        let union = boxes.iter().copied().reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect::new(x, y, (a.x + a.w).max(b.x + b.w) - x, (a.y + a.h).max(b.y + b.h) - y)
+        });
+        for r in uncovered(pane, union.unwrap(), false) {
+            let (pale, all) = shot.count_in(r, is_pale);
+            assert!(pale * 100 >= all * 99, "switched mid-way: the empty pane is drawn under the boxes ({boxes:?}): {pale} of {all} pixels pale in {r:?}");
+        }
+        looked += 1;
+    }
+    assert!(looked >= 3, "looked at {looked} frames");
+    let _ = t;
+    s.landed();
+    // Closed mid-way, and opened again before it has closed.
+    let close = s.layer.begin_transition_for(keys_of(2));
+    s.show(None);
+    frames(&s.layer, 5);
+    let again = s.click(1);
+    let mut looked = 0;
+    while !again.is_finished() {
+        frames(&s.layer, 1);
+        let Some(f) = s.flight("row:2") else { continue };
+        let shot = Shot::of(&s.layer);
+        for r in uncovered(pane, f.rect, false) {
+            let (pale, all) = shot.count_in(r, is_pale);
+            assert!(pale * 100 >= all * 99, "opened again: the empty pane is drawn under the box ({:?}): {pale} of {all} pixels pale in {r:?}", f.rect);
+        }
+        looked += 1;
+    }
+    assert!(looked >= 3, "looked at {looked} frames");
+    let _ = close;
+    s.landed();
+    assert!(!s.pane.is_hidden_in_place());
+    s.window.destroy();
+}
+
 fn close(a: Rect, b: Rect) -> bool {
     (a.x - b.x).abs() <= 1.0 && (a.y - b.y).abs() <= 1.0 && (a.w - b.w).abs() <= 1.0 && (a.h - b.h).abs() <= 1.0
 }
@@ -629,7 +816,9 @@ fn main() {
     gtk_smth::init();
     let _ = gdk::RGBA::BLACK;
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 4] = [
+    let tests: [(&str, fn()); 6] = [
+        ("the_empty_pane_stays_under_the_box", the_empty_pane_stays_under_the_box),
+        ("the_empty_pane_under_interruptions", the_empty_pane_under_interruptions),
         ("one_element_leaves_one_key_and_takes_another", one_element_leaves_one_key_and_takes_another),
         ("parts_are_drawn_above_their_container", parts_are_drawn_above_their_container),
         ("parts_begun_first_are_still_above", parts_begun_first_are_still_above),
@@ -639,7 +828,10 @@ fn main() {
         if only.as_ref().is_some_and(|o| o != name) {
             continue;
         }
-        let complaints = gtk_complaints(test);
+        let mut complaints = gtk_complaints(test);
+        // (Reduced motion is a change of the settings, which reloads the theme: one the
+        // test session doesn't have.)
+        complaints.retain(|c| !c.contains("Theme parser error"));
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
         println!("test {name} ... ok");
     }

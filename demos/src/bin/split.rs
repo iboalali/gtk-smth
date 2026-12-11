@@ -16,6 +16,11 @@
 //!   builds it again for the new item. The pane is the source of the old key (from the
 //!   picture taken at the click) and the target of the new one (drawn live).
 //!
+//! With nothing open the pane shows an empty page ("Nothing open") and has no key. A
+//! row that opens into it grows over that page, which the layer draws where it was
+//! (from the click) until the box covers it; closing, the empty page is drawn in place
+//! under the box that shrinks. The app does nothing for that.
+//!
 //! The titles are one ellipsized line in a row and wrap in the pane. They fly as a
 //! container transform of their own (`SMTH_SPLIT_TITLE=bounds`, the default): both
 //! looks scaled by height, the one fading through the other, so each is legible while
@@ -25,8 +30,8 @@
 //!
 //! `SMTH_SPLIT=<file.mp4>` (or `-` for no video) runs a scripted tour: it opens an item,
 //! switches to another, switches again mid-way and closes, checking in every frame that
-//! nothing is held back (every flight on its way from the first frame) and each
-//! transition takes its 300 ms; it ends with `checks: N ok, M failed` and the exit status
+//! nothing is held back (every flight on its way from the first frame), the empty page is
+//! drawn under the box that opens from it, and each transition takes its 300 ms; it ends with `checks: N ok, M failed` and the exit status
 //! is 1 if any failed. `SMTH_CAPTURE=<dir>` saves PNGs mid-way. `SMTH_REDUCED_MOTION=1`
 //! and `SMTH_RTL=1` work with it.
 
@@ -302,6 +307,8 @@ struct Seen {
     held: u32,
     /// Frames in which the closing box and the opening box were both on their way.
     both: u32,
+    /// Frames in which what the pane showed before it took a key was drawn under a box.
+    beneath: u32,
 }
 
 /// The transition the tour watches: when it began, and the closing and opening rows'
@@ -342,6 +349,9 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
                 if flights.iter().any(|f| f.stage == "waiting") {
                     seen.held += 1;
                 }
+                if flights.iter().any(|f| f.beneath) {
+                    seen.beneath += 1;
+                }
                 if let Some((old, new)) = pair {
                     let on_way = |k: &SharedKey| flights.iter().any(|f| &f.key == k && f.stage == "flying" && f.progress > 0.0 && f.progress < 1.0);
                     if on_way(&old) && on_way(&new) {
@@ -359,13 +369,16 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
             running.replace(Some((t, Instant::now(), pair)));
         }
     };
-    let check_run = |ms: u64, what: &'static str, switching: bool| {
+    let check_run = |ms: u64, what: &'static str, switching: bool, from_empty: bool| {
         let (seen, took, t, done) = (seen.clone(), took.clone(), tour.clone(), took.clone());
         tour.wait_then(ms, what, move || done.get().is_some(), move || {
             let seen = seen.borrow();
             let took = took.get().unwrap_or_default();
-            println!("{what}: {} frames, {} with a flight held, {} with both boxes on their way, {took:.3} s", seen.frames, seen.held, seen.both);
+            println!("{what}: {} frames, {} with a flight held, {} with both boxes on their way, {} over the empty page, {took:.3} s", seen.frames, seen.held, seen.both, seen.beneath);
             t.report(&format!("{what}: nothing held back"), seen.held == 0);
+            if from_empty {
+                t.report(&format!("{what}: the empty page is drawn under the box"), seen.frames > 0 && seen.beneath == seen.frames);
+            }
             // (300 ms, and some for the first frame and a busy machine.)
             t.report(&format!("{what}: done in its time"), !moving || took < 0.6);
             if switching && moving {
@@ -386,7 +399,7 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
     let (s, w) = (split.clone(), watch.clone());
     tour.at(0, move || w(s.open(0), None));
     shot(150, "1-opening.png");
-    check_run(400, "open", false);
+    check_run(400, "open", false, true);
     // Another item: the pane closes into the first row while the third opens into it.
     let (s, w) = (split.clone(), watch.clone());
     tour.at(900, move || {
@@ -394,7 +407,7 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
         w(s.open(2), Some(pair));
     });
     shot(1050, "2-switching.png");
-    check_run(1300, "switch", true);
+    check_run(1300, "switch", true, false);
     {
         let s = split.clone();
         tour.check(1400, "the pane shows the third item, drawn in place", move || s.pane.shared_key() == Some(SharedKey::from(format!("row:{}", ITEMS[2].id))) && !s.pane.is_hidden_in_place() && s.rows.iter().all(|r| !r.is_hidden_in_place()));
@@ -409,7 +422,7 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
         let pair = (SharedKey::from(format!("row:{}", ITEMS[4].id)), SharedKey::from(format!("row:{}", ITEMS[6].id)));
         w(s.open(6), Some(pair));
     });
-    check_run(2300, "switch mid-way", false);
+    check_run(2300, "switch mid-way", false, false);
     // Close.
     let (s, w) = (split.clone(), watch.clone());
     tour.at(2900, move || {
@@ -417,7 +430,7 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
             w(t, None);
         }
     });
-    check_run(3300, "close", false);
+    check_run(3300, "close", false, false);
     {
         let s = split.clone();
         tour.check(3400, "everything drawn in place", move || s.layer.shared_flights().is_empty() && s.rows.iter().all(|r| !r.is_hidden_in_place()) && !s.pane.is_hidden_in_place());

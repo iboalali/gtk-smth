@@ -165,6 +165,26 @@ struct Interrupted {
     glyphs: Option<Glyphs>,
 }
 
+/// What an element showed in its place before it took the key it is the target of, if
+/// that isn't the source of any flight: a detail pane's empty page ("nothing open"),
+/// shown while the pane had no key, when a row opens into it. The pane is built again
+/// for the item at once and draws nothing in place while the row's box grows into it,
+/// so what it showed is kept at the start of the transition (from every element without
+/// a key, in `Bounds` mode) and drawn where it was, whole, under the flights: the box
+/// grows over it, as Material's container transform grows over the screen behind it,
+/// and covers it when it lands, where the pane draws itself again. (The other way, a
+/// pane that closes into its row with nothing open after, already draws what it shows
+/// then in place, under the box that shrinks: it has no key and isn't hidden.) A flight
+/// that takes over from one with this goes on with it, as long as the element is its
+/// target: another item clicked before the first has opened.
+#[derive(Clone)]
+struct Beneath {
+    element: glib::WeakRef<SharedElement>,
+    /// Where it was (layer coordinates) and what it drew there.
+    rect: Rect,
+    content: Content,
+}
+
 mod imp {
     use super::*;
 
@@ -183,6 +203,8 @@ mod imp {
         pub(super) asked: RefCell<Option<Vec<SharedKey>>>,
         pub(super) captured: RefCell<Vec<Capture>>,
         pub(super) interrupted: RefCell<Vec<Interrupted>>,
+        /// What the elements it may fly to showed when it began (see [`Beneath`]).
+        pub(super) beneath: RefCell<Vec<Beneath>>,
         /// The keys it flies (or waits for).
         pub(super) keys: RefCell<Vec<SharedKey>>,
         /// When it began (monotonic µs), for the postpone timeout.
@@ -207,6 +229,7 @@ mod imp {
                 asked: RefCell::default(),
                 captured: RefCell::default(),
                 interrupted: RefCell::default(),
+                beneath: RefCell::default(),
                 keys: RefCell::default(),
                 begun: Cell::new(0),
                 followed: Cell::new(false),
@@ -666,6 +689,9 @@ struct Flight {
     /// counts from there, not from the transition's start (a flight paired late in a
     /// long swipe or a seek waits as long as any).
     waiting_since: i64,
+    /// What its target showed in its place before it took the key, drawn there under
+    /// the flights while the target draws nothing (see [`Beneath`]).
+    beneath: Option<Beneath>,
 }
 
 /// What a flight goes on from: where it was drawn and how fast it moved, how much it
@@ -706,6 +732,7 @@ impl Flight {
             lost: None,
             asked: false,
             waiting_since: glib::monotonic_time(),
+            beneath: None,
         }
     }
 
@@ -906,6 +933,9 @@ pub struct FlightInfo {
     pub clip: Option<Rect>,
     /// One of its ends is in a dialog: the window's hook draws it, above the dialogs.
     pub in_window: bool,
+    /// What its target showed before it took the key is drawn in its place, under the
+    /// flights (see `Beneath`).
+    pub beneath: bool,
 }
 
 /// A key with nowhere to fly to: in its next update the layer asks where it goes (its
@@ -946,6 +976,8 @@ pub(crate) struct Shared {
     scrolls: Vec<Scroll>,
     /// While there are: the frame clock's handlers, and when this frame began (µs).
     scroll_hooks: Option<ScrollHooks>,
+    /// The mapped elements without a key (see [`Beneath`]).
+    unkeyed: Vec<glib::WeakRef<SharedElement>>,
 }
 
 /// A list to scroll to a key's row (`Reveal`, `ScrollTo`), and what then.
@@ -1410,6 +1442,14 @@ impl Shared {
         }
     }
 
+    /// List `element`, mapped without a key, or take it off the list.
+    pub(crate) fn list_unkeyed(&mut self, element: &SharedElement, listed: bool) {
+        self.unkeyed.retain(|e| e.upgrade().is_some_and(|e| &e != element));
+        if listed {
+            self.unkeyed.push(element.downgrade());
+        }
+    }
+
     pub(crate) fn unregister(&mut self, key: &SharedKey, element: &SharedElement) {
         self.generation += 1;
         if let Some(list) = self.elements.get_mut(key) {
@@ -1473,6 +1513,7 @@ impl Shared {
                 lost: f.lost.is_some(),
                 clip: f.clip(Rect::new(0.0, 0.0, f64::MAX / 4.0, f64::MAX / 4.0)),
                 in_window: f.in_dialog(),
+                beneath: f.beneath.is_some(),
             })
             .collect()
     }
@@ -1527,6 +1568,7 @@ impl Shared {
         }
         imp.captured.borrow_mut().clear();
         imp.interrupted.borrow_mut().clear();
+        imp.beneath.borrow_mut().clear();
         let committed = committed.unwrap_or_else(|| imp.committed.get());
         self.events.push(Event::Finished(transition.clone(), committed));
     }
@@ -1698,6 +1740,18 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
                 })
             })
             .collect();
+        // What the elements without a key show (in `Bounds` mode: the ends of a
+        // container transform), for the one that takes a key now; and what is drawn
+        // under the flights this one takes over from.
+        let mut beneath: Vec<Beneath> = shared
+            .unkeyed
+            .iter()
+            .filter_map(|e| e.upgrade())
+            .filter(|e| e.container_look().is_some() && e.is_there())
+            .filter_map(|e| Some(Beneath { rect: e.bounds_in(layer)?, content: e.record()?, element: e.downgrade() }))
+            .collect();
+        beneath.extend(shared.flights.iter().filter(|f| wanted(&f.key)).filter_map(|f| f.beneath.clone()));
+        imp.beneath.replace(beneath);
         imp.captured.replace(captured);
         imp.interrupted.replace(interrupted);
         imp.asked.replace(keys);
@@ -1726,6 +1780,8 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
     // (Sources captured with holes where their parts were: which look they fly with is
     // known once every key has its flight.)
     let mut holed: Vec<(SharedKey, Content, Vec<SharedKey>)> = Vec::new();
+    // (The elements whose content at the start flies from where they were.)
+    let mut flown_from: Vec<SharedElement> = Vec::new();
     for key in keys {
         let there: Vec<SharedElement> = shared.elements(&key);
         let before: Vec<&Capture> = captured.iter().filter(|c| c.key == key).collect();
@@ -1781,6 +1837,9 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             };
             if let Some((content, parts)) = capture.and_then(|c| c.holed.clone()) {
                 holed.push((key.clone(), content, parts));
+            }
+            if let Some(element) = capture.and_then(|c| c.element.upgrade()) {
+                flown_from.push(element);
             }
             let source = capture.map(|c| {
                 // Still shown (a stack's own transition keeps the old page mapped):
@@ -1850,6 +1909,15 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
         if let Some(flight) = shared.flights.iter_mut().find(|f| f.key == key && &f.transition == transition) {
             flight.source.content = Some(content);
             flight.source.picture = None;
+        }
+    }
+    // What an element showed before it took a key it is the target of now, unless that
+    // flies itself, is drawn in its place under the flights (see [`Beneath`]).
+    for beneath in imp.beneath.take() {
+        let Some(element) = beneath.element.upgrade().filter(|e| !flown_from.contains(e) && e.container_look().is_some()) else { continue };
+        let target_is = |f: &Flight| f.target.as_ref().is_some_and(|t| t.element.upgrade().as_ref() == Some(&element));
+        if let Some(flight) = shared.flights.iter_mut().find(|f| &f.transition == transition && f.beneath.is_none() && target_is(f)) {
+            flight.beneath = Some(beneath);
         }
     }
     imp.keys.replace(flying);
@@ -3139,6 +3207,26 @@ fn draw_flights(layer: &TransitionLayer, snapshot: &gtk::Snapshot, window: Optio
     // (Only what a box drew in this frame counts.)
     for flight in flights.iter_mut() {
         flight.covers = None;
+    }
+    // What the targets showed before they took their keys, in their places, under every
+    // flight (see [`Beneath`]).
+    for &n in &drawn {
+        let flight = &flights[n];
+        let (Some(beneath), Some(target)) = (&flight.beneath, &flight.target) else { continue };
+        // (Only while the target draws nothing there itself.)
+        if !target.element_with(&flight.key).is_some_and(|e| e.is_there() && e.is_hidden_in_place()) {
+            continue;
+        }
+        let into = aside.as_ref().unwrap_or(snapshot);
+        // (Where the target is now, cut off where it is.)
+        let rect = Rect::new(target.rect.x, target.rect.y, beneath.rect.w, beneath.rect.h);
+        let cut = match target.clip.filter(|_| target.is_cut()) {
+            Some(clip) => overlap(target.rect, clip),
+            None => target.rect,
+        };
+        into.push_clip(&to_graphene(cut));
+        draw_in_place(into, &beneath.content, rect, 1.0, software.grid);
+        into.pop();
     }
     let mut draw = Draw { snapshot: aside.as_ref().unwrap_or(snapshot), flights, pictures, layer, bounds: &bounds, layer_rect, rise, now, software, place, window: window.is_some(), parents: &parents };
     for &n in &roots {

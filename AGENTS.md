@@ -108,7 +108,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   by its box, whatever order they began in; an opening box above a closing one; the
   pane the source of its old key and the target of its new one in one transition,
   nothing held back, the closing pane drawn from what it showed at the click with
-  holes where its parts flew from; a title flown as a container transform of its
+  holes where its parts flew from; the empty pane drawn under the box that opens from
+  it and the one that closes to it, every frame, right to left, reduced motion, another
+  item clicked mid-way and a pane opened again while it closes; a title flown as a container transform of its
   own at a legible scale; `gtk-smth/tests/shared_split.rs`), out of a
   source an `AnimatedContainer` or a `ListAnimator` is moving (with its speed: a
   reorder, a resize, a hide or show, a child flying in, rows gliding or flying in,

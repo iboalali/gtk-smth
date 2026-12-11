@@ -29,6 +29,20 @@ bumps the patch version.
 
 ### Fixed
 
+- A detail pane that shows an empty page while nothing is open (an unkeyed `Bounds`
+  element, the `split` demo's "Nothing open") no longer goes blank the moment a row is
+  clicked. The pane takes the row's key and is built again for the item at once, and as
+  the target of the row's container transform it draws nothing in place until the box
+  lands, so the empty page vanished, leaving the bare background, while the box grew.
+  What an element without a key in `Bounds` mode shows when a transition begins is now
+  kept, and if it becomes the target of a key in it (and that content isn't the source
+  of a flight), it is drawn where it was, whole, under every flight until the box lands
+  over it: the box grows over the empty page, as Material's container transform grows
+  over the screen behind it. With reduced motion the item's pane fades in over it. It
+  stays under the boxes when another item is clicked before the first has opened, and
+  when a closing pane is opened again. Closing to the empty page was already right (the
+  pane, without a key again, draws its empty page under the box that shrinks) and is
+  now checked too
 - A shared element whose content is only text at both ends (a label: no background,
   border or icon; the same glyphs in as many lines) now flies by its glyphs, not by its
   box: where the glyphs are in each end's box goes from the source's to the target's,
