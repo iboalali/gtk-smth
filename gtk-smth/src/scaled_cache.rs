@@ -1795,7 +1795,16 @@ impl Partial {
     /// `node` culled to the band (see [`cull`]). The rows drawn; `None` if Cairo couldn't
     /// draw.
     fn draw(&mut self, node: &gsk::RenderNode, rows: i32) -> Option<i32> {
-        let (x0, y0, w, _, z) = self.area;
+        let (x0, y0, w, h, z) = self.area;
+        if self.done == 0 && rows >= h as i32 {
+            // One band over the whole texture (a render inside a frame, or a small one):
+            // GSK's drawing as it is, on the new surface (marked dirty, as GDK's is: see
+            // [`new_surface`]); nothing to cull, no band rows to copy.
+            node.draw(&cairo::Context::new(&self.surface).ok()?);
+            self.done = h as i32;
+            self.bands += 1;
+            return Some(self.done);
+        }
         let (from, to) = (self.done, self.end(node, rows));
         let band = graphene::Rect::new(x0 / z, (y0 + from as f32) / z, w / z, (to - from) as f32 / z);
         // (Ink past a node's bounds: text, hinted, reaches a pixel or two past them.)
@@ -2300,6 +2309,73 @@ mod tests {
                         assert!(max == 0, "{name}, device {device}, zoom {zoom:.3}, bands {bands:?}: max {max}, {differ} bytes differ");
                     }
                 }
+            }
+        }
+    }
+
+    /// Boxes of a part of `node`'s bounds (as a texture of what is seen of a child), in
+    /// device pixels at `z`: the whole, its top and bottom half, and a middle part.
+    fn parts_of(node: &gsk::RenderNode, z: f32) -> Vec<(f32, f32, f32, f32, f32)> {
+        let b = node.bounds();
+        let (x0, y0) = ((b.x() * z).floor(), (b.y() * z).floor());
+        let (w, h) = (((b.x() + b.width()) * z).ceil() - x0, ((b.y() + b.height()) * z).ceil() - y0);
+        let half = (h / 2.0).floor();
+        let (qx, qy) = ((w / 4.0).floor(), (h / 4.0).floor());
+        vec![(x0, y0, w, h, z), (x0, y0, w, half, z), (x0, y0 + half, w, h - half, z), (x0 + qx, y0 + qy, w - 2.0 * qx, h - 2.0 * qy, z)]
+    }
+
+    /// A texture's box drawn in bands of `bands` rows (the last again to the end).
+    fn box_in_bands(node: &gsk::RenderNode, area: (f32, f32, f32, f32, f32), bands: &[i32]) -> Vec<u8> {
+        let mut partial = Partial::new(area).unwrap();
+        let mut k = 0;
+        while partial.done < area.3 as i32 {
+            assert!(partial.draw(node, bands[k.min(bands.len() - 1)]).is_some());
+            k += 1;
+        }
+        let mut surface = partial.surface;
+        surface.flush();
+        surface.data().unwrap().to_vec()
+    }
+
+    /// A texture of a part of a child (what is seen of it) drawn in one band, which is
+    /// GSK's drawing of the child into the part's box as it is, has the same bytes as
+    /// the part drawn in bands (culled to each, see [`Partial::draw`]).
+    #[test]
+    fn a_part_in_one_band_is_the_part_in_bands() {
+        let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, node) in clip_read_nodes() {
+            for z in [1.0f32, STEP as f32, 2.0 * STEP.powi(3) as f32] {
+                let node = if name.ends_with("lite") { replace_shadows(&node, (z as f64 * 0.9 - 1e-3).ceil().max(1.0) as u32, z as f64 * 0.9).unwrap() } else { node.clone() };
+                for (k, area) in parts_of(&node, z).into_iter().enumerate() {
+                    let one = box_in_bands(&node, area, &[i32::MAX]);
+                    assert!(one.iter().any(|b| *b != 0), "drawn");
+                    for bands in [&[8][..], &[37], &[3, 11, 2, 29]] {
+                        let many = box_in_bands(&node, area, bands);
+                        let differ = one.iter().zip(&many).filter(|(x, y)| x != y).count();
+                        assert!(differ == 0, "{name}, zoom {z:.3}, part {k}, bands {bands:?}: {differ} bytes differ");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a texture drawn in one band costs (`cargo test --release -p gtk-smth --lib --
+    /// --ignored one_band_cost --nocapture`).
+    #[test]
+    #[ignore]
+    fn one_band_cost() {
+        let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, node) in clip_read_nodes() {
+            for z in [1.0f32, STEP as f32, 2.0, 3.0] {
+                let node = if name.ends_with("lite") { replace_shadows(&node, (z as f64 - 1e-3).ceil().max(1.0) as u32, z as f64).unwrap() } else { node.clone() };
+                let area = parts_of(&node, z)[0];
+                let mut best = f64::MAX;
+                for _ in 0..30 {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(box_in_bands(&node, area, &[i32::MAX]));
+                    best = best.min(t.elapsed().as_secs_f64() * 1e6);
+                }
+                eprintln!("one_band_cost {name:20} z {z:.2}: {best:8.1} µs");
             }
         }
     }
