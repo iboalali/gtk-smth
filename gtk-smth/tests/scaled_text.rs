@@ -201,64 +201,77 @@ fn drawn_from_textures_and_live_at_rest() {
     let (text_at_rest, bands) = counts(&drawn(c));
     assert!(text_at_rest >= 4 * 7, "the cards' text drawn live at rest: {text_at_rest}");
     assert_eq!(bands, 4, "each card's band is a picture of its own");
-    let before = c.scaled_cache_counts();
+    let first = c.scaled_cache_counts();
     let ahead = gtk_smth::__private::scaled_cache_ahead();
     let waited = gtk_smth::__private::scaled_cache_gpu().2;
-    tiles(c).set_columns(3);
-    wait_for("moving", || c.is_animating());
+    // The cards are clearly scaled for a few frames of each move, and each frame looked
+    // at is drawn three more times: on a busy machine a move can be over after one or
+    // two of them (2026-12-10). So the cards move to and fro until three frames were
+    // looked at in all; every frame of every move is checked.
     let (mut checked, mut textured) = (0, 0);
-    let mut n = 0;
-    while c.is_animating() {
-        frames(c, 1);
-        n += 1;
-        assert!(n < 300, "settles");
-        // Only the frames where every card is clearly scaled (near the end it is drawn
-        // live: at a scale of 1 that is as cheap).
-        if !g.cards.iter().all(|w| (scale_of(c, w) - 1.0).abs() > 0.02) {
-            continue;
+    let mut rounds = 0;
+    while checked < 3 {
+        assert!(rounds < 20, "checked frames on the way in {rounds} moves: {checked}");
+        rounds += 1;
+        let before = c.scaled_cache_counts();
+        tiles(c).set_columns(if rounds % 2 == 1 { 3 } else { 2 });
+        wait_for("moving", || c.is_animating());
+        let mut n = 0;
+        while c.is_animating() {
+            frames(c, 1);
+            n += 1;
+            assert!(n < 300, "settles");
+            // Only the frames where every card is clearly scaled (near the end it is drawn
+            // live: at a scale of 1 that is as cheap).
+            if !g.cards.iter().all(|w| (scale_of(c, w) - 1.0).abs() > 0.02) {
+                continue;
+            }
+            let node = drawn(c);
+            let (text, pictures) = counts(&node);
+            // A card is drawn live until its texture is rendered between frames, as far as
+            // the time before the next frame allows (with a GPU renderer also inside a frame
+            // after a few frames of waiting).
+            if text == 0 {
+                textured += 1;
+            }
+            assert_eq!(pictures, 4, "move {rounds}, frame {n}: each card from one texture (its band in it), or live");
+            let live = drawn_again(c, false);
+            assert!(counts(&live).0 >= 4 * 7, "move {rounds}, frame {n}: the switch draws them live");
+            for w in &g.cards {
+                let r = w.compute_bounds(c).unwrap();
+                let d = difference(&pixels(c, &node, &r), &pixels(c, &live, &r));
+                // (The glyphs are hinted at the texture's zoom, not at this scale: a little
+                // softer, 2–9 a channel on these cards of text.)
+                assert!(d < 12.0, "move {rounds}, frame {n}: close to the live drawing: {d:.2} at {:.3}", scale_of(c, w));
+            }
+            checked += 1;
         }
+        // At most a texture per zoom step and card on the way (not one a frame).
+        let after = c.scaled_cache_counts();
+        assert!(after.1 - before.1 <= 4 * 4, "move {rounds}: few textures: {}", after.1 - before.1);
+        frames(c, 2);
         let node = drawn(c);
+        let stock = drawn_again(c, false);
         let (text, pictures) = counts(&node);
-        // A card is drawn live until its texture is rendered between frames, as far as
-        // the time before the next frame allows (with a GPU renderer also inside a frame
-        // after a few frames of waiting).
-        if text == 0 {
-            textured += 1;
-        }
-        assert_eq!(pictures, 4, "frame {n}: each card from one texture (its band in it), or live");
-        let live = drawn_again(c, false);
-        assert!(counts(&live).0 >= 4 * 7, "frame {n}: the switch draws them live");
-        for w in &g.cards {
-            let r = w.compute_bounds(c).unwrap();
-            let d = difference(&pixels(c, &node, &r), &pixels(c, &live, &r));
-            // (The glyphs are hinted at the texture's zoom, not at this scale: a little
-            // softer, 2–9 a channel on these cards of text.)
-            assert!(d < 12.0, "frame {n}: close to the live drawing: {d:.2} at {:.3}", scale_of(c, w));
-        }
-        checked += 1;
+        assert!(text >= 4 * 7, "move {rounds}, settled: the text drawn live again");
+        assert_eq!((text, pictures), counts(&stock), "move {rounds}, settled: drawn as with the textures off");
+        assert_eq!(pictures, 4, "move {rounds}, settled: no texture, the bands only");
+        let r = graphene::Rect::new(0.0, 0.0, c.width() as f32, c.height() as f32);
+        assert_eq!(difference(&pixels(c, &node, &r), &pixels(c, &stock, &r)), 0.0, "move {rounds}, settled: the same pixels as drawn live");
     }
-    assert!(checked >= 3, "checked frames on the way: {checked}");
     // (With Cairo, whether there was time depends on these checks: see
     // `cairo_textures_between_frames`; with a GPU renderer they are rendered inside a frame
     // after waiting, see `gpu_textures_in_batches`.)
-    let after = c.scaled_cache_counts();
     if !cairo() {
+        let after = c.scaled_cache_counts();
         let waited = gtk_smth::__private::scaled_cache_gpu().2 - waited;
         assert!(textured > 0 || waited > 0, "frames drawn from textures: {textured} of {checked}, or waiting for one");
-        assert!(after.1 > before.1 || waited > 0, "textures rendered: {before:?} → {after:?}");
+        assert!(after.1 > first.1 || waited > 0, "textures rendered: {first:?} → {after:?}");
         assert_eq!(gtk_smth::__private::scaled_cache_ahead().0, ahead.0, "GPU: none rendered the Cairo way");
     }
-    // At most a texture per zoom step and card on the way (not one a frame).
-    assert!(after.1 - before.1 <= 4 * 4, "few textures: {}", after.1 - before.1);
-    frames(c, 2);
-    let node = drawn(c);
-    let stock = drawn_again(c, false);
-    let (text, pictures) = counts(&node);
-    assert!(text >= 4 * 7, "settled: the text drawn live again");
-    assert_eq!((text, pictures), counts(&stock), "settled: drawn as with the textures off");
-    assert_eq!(pictures, 4, "settled: no texture, the bands only");
-    let r = graphene::Rect::new(0.0, 0.0, c.width() as f32, c.height() as f32);
-    assert_eq!(difference(&pixels(c, &node, &r), &pixels(c, &stock, &r)), 0.0, "settled: the same pixels as drawn live");
+    if rounds > 1 {
+        println!("  {checked} frames checked in {rounds} moves");
+    }
     g.window.destroy();
 }
 

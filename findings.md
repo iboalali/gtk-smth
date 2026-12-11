@@ -4465,3 +4465,46 @@ drawing.
   `adw-floating-sheet.c` `adw_floating_sheet_size_allocate`, `MIN_SCALE` 0.8;
   `_dialogs.scss` `floating-sheet > sheet`. Reproduces with plain libadwaita and
   `GSK_RENDERER=cairo`: any floating `AdwDialog` opening over a window.
+
+## Findings from frame checks under heavy load (2026-12-11)
+
+`shared_nav_cairo` failed three times on 2026-12-10 with "frames in the middle were
+looked at (1)" while other programs kept the load around 10, and passed once it fell
+below 3. Reproduced in the headless session with 12 busy loops on the 8 cores: 10
+failures in 10 runs (one frame in the middle, or none).
+
+- **The cause: the test.** libadwaita's slide is between 15 and 85 % of the way for
+  about 100 ms (idle: three frames looked at opening, two closing). Each frame looked at
+  there draws the layer three times with Cairo, and under load one late frame (66–150
+  ms) goes past the middle at once. libadwaita's spring can't be slowed down from
+  outside. Nor is there time between frames under load to render the box shadow's
+  kept references: they are rendered once the flight is over and kept, so the check
+  that two frames drew the box's shadow from them failed next (2 in 10) once the first
+  was fixed.
+- **The fix.** The page opens and closes again until each way has had two frames in the
+  middle in all and two of them drew the box's shadow from kept references (at most 30
+  rounds). Every frame in the middle of every round is checked as before (byte-exact
+  against GSK, the kept shadow within 8). The cards' shadows are rendered into images in
+  one frame of the first opening and in no later round, which checks more than before.
+  Under the same load after: 0 failures in 15 runs, idle 0 in 3.
+- **The same cause:** `scaled_text::drawn_from_textures_and_live_at_rest` with Cairo
+  ("checked frames on the way", 6 failures in 8 under that load). The cards now move to
+  and fro until three scaled frames were checked; each move's own checks (few textures,
+  drawn live and the same pixels once settled) are made after every move. Under load it
+  needed two moves and no longer failed.
+- **Not the same cause, left as they are:**
+  - `scaled_text::cairo_textures_between_frames` and the second half of
+    `no_render_without_time` ("from textures once there is time") fail every time with
+    Cairo under load (8 of 8 with 12 busy loops, 6 of 6 with 8, 6 of 6 with 4). The Cairo
+    frames of the four cards of text then use the whole refresh, so a texture never fits
+    before the next frame, and the library never renders one inside a frame with Cairo (by
+    design). Repeating the move did not help: 0 to 10 textures drawn in 20 moves. Without
+    a change to that design, these two can only pass on a machine with time to spare.
+  - `shared_nav_lists::interrupted_once_and_twice` failed 1 in 10 and 1 in 12 under
+    the same load ("no faster from the first turn on"). The push's first frame came 100
+    ms late, the page passed half way in one frame, and the speed before the turn was
+    the mean speed across that late frame, below the element's speed at the turn.
+    Repeating a case until the three steps before each turn came on time doesn't work:
+    the "once" case turns at 40 %, which comes within three frames of the start even
+    idle, and the other checks of that test (it gets to the page, back in the row) then
+    failed more often under load, as each case ran many times.

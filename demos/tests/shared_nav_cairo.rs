@@ -7,7 +7,7 @@
 //! has its own `main` (`harness = false`); it picks the Cairo renderer for its windows.
 //! Without a display it is skipped; it fails on any GTK warning or critical.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -91,25 +91,62 @@ fn shadows_from_images_under_the_scrim() {
     window.present();
     wait_for("shown", || row.is_mapped() && row.width() > 0);
     frames(&layer, 2);
-    let both = || root.is_mapped() && detail.is_mapped();
-    let width = view.width() as f64;
     let kept_frames = Cell::new(0);
-    for opening in [true, false] {
+    // libadwaita's slide is in the middle (15–85 % of the way) for about 100 ms, six
+    // frames on time, and each frame looked at there draws the layer three times. On a
+    // busy machine a late frame goes past the middle at once (2026-12-10, load 10: one
+    // frame in the middle, or none), and libadwaita's spring can't be slowed down; nor
+    // is there time between frames there to render the box shadow's references (they
+    // are rendered once the flight is over, and kept). So the page is opened and closed
+    // again until each way has had two frames in the middle in all, and two of those
+    // drew the box's shadow from kept references; every frame in the middle of every
+    // round is checked.
+    let mut looked = [0; 2];
+    let mut rounds = 0;
+    while looked.iter().any(|&n| n < 2) || kept_frames.get() < 2 {
+        assert!(rounds < 30, "in {rounds} rounds: frames in the middle looked at (opening, closing) {looked:?}, the box's shadow from kept references in {}", kept_frames.get());
+        for opening in [true, false] {
+            let way = Way { layer: &layer, view: &view, root: &root, detail: &detail, kept_frames: &kept_frames };
+            looked[!opening as usize] += way.look(opening, rounds == 0 && opening);
+        }
+        rounds += 1;
+    }
+    println!("{rounds} round(s); frames in the middle looked at (opening, closing) {looked:?}, the box's shadow from kept references in {}", kept_frames.get());
+    window.destroy();
+}
+
+/// What one opening or closing of the page needs.
+struct Way<'a> {
+    layer: &'a TransitionLayer,
+    view: &'a adw::NavigationView,
+    root: &'a adw::NavigationPage,
+    detail: &'a adw::NavigationPage,
+    kept_frames: &'a Cell<usize>,
+}
+
+impl Way<'_> {
+    /// Opens (`opening`) or closes the page, checks every frame in the middle of the way
+    /// and returns how many there were. The cards' shadows are rendered into images in
+    /// the first opening (`first`) and kept from then on.
+    fn look(&self, opening: bool, first: bool) -> usize {
+        let (layer, view, detail) = (self.layer, self.view, self.detail);
+        let both = || self.root.is_mapped() && detail.is_mapped();
+        let width = view.width() as f64;
         let images = gtk_smth::__private::scaled_shadows().0;
         if opening {
-            view.push(&detail);
+            view.push(detail);
         } else {
             view.pop();
         }
-        let looked = Cell::new(0);
-        let rendered_at = RefCell::new(Vec::new());
+        let mut looked = 0;
+        let mut rendered = Vec::new();
         loop {
-            frames(&layer, 1);
+            frames(layer, 1);
             if !both() {
                 break;
             }
-            rendered_at.borrow_mut().push(gtk_smth::__private::scaled_shadows().0 - images);
-            let edge = slide(&detail, &view);
+            rendered.push(gtk_smth::__private::scaled_shadows().0 - images);
+            let edge = slide(detail, view);
             if layer.shared_flights().is_empty() || edge < 0.15 * width || edge > 0.85 * width {
                 continue;
             }
@@ -118,36 +155,30 @@ fn shadows_from_images_under_the_scrim() {
             // With the box's shadow from kept references (once they are rendered
             // between frames), within a few steps.
             let kept_before = gtk_smth::__private::kept_box_shadows().1;
-            let kept = layer_bytes(&layer);
-            kept_frames.set(kept_frames.get() + (gtk_smth::__private::kept_box_shadows().1 > kept_before) as usize);
+            let kept = layer_bytes(layer);
+            self.kept_frames.set(self.kept_frames.get() + (gtk_smth::__private::kept_box_shadows().1 > kept_before) as usize);
             gtk_smth::__private::set_kept_box_shadows(false);
-            let ours = layer_bytes(&layer);
+            let ours = layer_bytes(layer);
             gtk_smth::__private::set_scaled_shadows(false);
-            let gsks = layer_bytes(&layer);
+            let gsks = layer_bytes(layer);
             gtk_smth::__private::set_scaled_shadows(true);
             gtk_smth::__private::set_kept_box_shadows(true);
             let differ = ours.iter().zip(&gsks).filter(|(a, b)| a != b).count();
             assert_eq!(differ, 0, "opening {opening}, the page at {edge:.0}: {differ} bytes differ");
             let worst = kept.iter().zip(&gsks).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
             assert!(worst <= 8, "opening {opening}, the page at {edge:.0}: the box's shadow from kept references off by {worst}");
-            looked.set(looked.get() + 1);
+            looked += 1;
         }
-        assert!(looked.get() >= 2, "opening {opening}: frames in the middle were looked at ({})", looked.get());
-        let rendered = rendered_at.borrow();
-        // The cards' two blurred shadows were rendered into images in one frame (the
-        // first time; closing, they are kept from opening), never again.
+        // The cards' two blurred shadows were rendered into images in one frame of the
+        // first opening, never again (closing and in later rounds, they are kept).
         let frames_rendering = rendered.first().is_some_and(|&n| n > 0) as usize + rendered.windows(2).filter(|w| w[1] > w[0]).count();
         let all = rendered.last().copied().unwrap_or(0);
-        assert!(frames_rendering <= 1 && all <= 2, "opening {opening}: images rendered by frame {rendered:?}");
-        if opening {
-            assert_eq!(all, 2, "opening: the cards' shadows from images {rendered:?}");
-        }
+        assert!(frames_rendering <= 1, "opening {opening}: images rendered by frame {rendered:?}");
+        assert_eq!(all, if first { 2 } else { 0 }, "opening {opening}, first {first}: the cards' shadows from images {rendered:?}");
         wait_for("landed", || layer.shared_flights().is_empty());
-        frames(&layer, 2);
+        frames(layer, 2);
+        looked
     }
-    // (Asked for in the first frames with a shadow, rendered between frames.)
-    assert!(kept_frames.get() >= 2, "the box's shadow from kept references in {} frames looked at", kept_frames.get());
-    window.destroy();
 }
 
 fn gtk_complaints(f: impl FnOnce()) -> Vec<String> {

@@ -229,7 +229,11 @@ widget's size, which a jump can stay under: make sure it fails with the code tha
 prevents the jump switched off. A jump and the way back from it can fall into one late
 frame, where a step per refresh interval looks like going on: the frame of a turn is
 also checked against where going on at its speed puts it at that frame's time
-(`shared_nav`'s `a_late_frame_at_the_turn`).
+(`shared_nav`'s `a_late_frame_at_the_turn`). A check that needs some frames inside a short
+stretch (the middle of a slide, the frames in which cards are scaled) repeats the
+transition until it has seen them in all, checking every one it sees
+(`shared_nav_cairo`, `scaled_text`' `drawn_from_textures_and_live_at_rest`): on a busy
+machine one late frame can go past the whole stretch.
 
 - **Unit tests**: the layouts, springs, motion, keyboard targets and rubber band; the
   default navigation, transforms (matrix round trip, pivots, mirroring), the `GtkFlowBox`
