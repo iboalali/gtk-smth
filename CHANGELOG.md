@@ -4,7 +4,14 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.7 — 2026-12-11
+
+A fix for 0.5.6's change to scaled children with a GPU renderer: in a window opened after another one closed, new content in a frame of a layout change could still be rendered into a texture inside that frame. The guide builds the Pango fork from its new tag `shape-cache-3`, which also keeps the glyph extents a re-layout needs (about 1 µs less per re-layout, exactly the same results). Nothing breaks code written for 0.5.6.
+
+### Changed
+
+- The guide's Pango fork snippets (the clone and the Flatpak module) use tag
+  `shape-cache-3` (commit `bb1ac70c`) instead of `shape-cache-2`
 
 ### Fixed
 
