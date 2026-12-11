@@ -29,6 +29,15 @@ bumps the patch version.
 
 ### Fixed
 
+- A popup anchored inside a shared element no longer stays where the element rests
+  while the layer draws the element moved and scaled: the touch caret of a text view
+  (GTK's text handle, seen over the Subject field when a swipe back shrank `mail`'s
+  editor into its button), an open popover, the emoji chooser, the magnifier. Each is a
+  surface of its own that GTK places from the allocation, which a flight doesn't
+  change. While the element draws nothing in place they are see-through (1/255: GTK
+  doesn't draw a surface again at opacity 0); when it lands, or its page is taken away,
+  they are as they were. Nothing else changes: still shown and open, the text's focus,
+  cursor and selection as they were
 - With the Cairo renderer, a scaled child's texture rendered between frames in several
   bands of rows is now the same bytes as one drawn in one band, which is GSK's drawing
   of the child at that zoom. It wasn't: blurred shadows differed by up to 76 of 255

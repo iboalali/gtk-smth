@@ -44,6 +44,10 @@ name = "shared"
 harness = false
 
 [[test]]
+name = "shared_popups"
+harness = false
+
+[[test]]
 name = "shared_lists"
 harness = false
 

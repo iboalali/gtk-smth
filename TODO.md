@@ -37,6 +37,17 @@ found are in [findings.md](findings.md); numbers live there, not here.
       load: a late first frame lowers the speed measured before the turn
       ([findings](findings.md#findings-from-frame-checks-under-heavy-load-2026-12-11))
 
+- [ ] A popup opened or shown for the first time while its shared element flies (a
+      touch caret made by a tap during the flight) isn't turned see-through: the
+      element's popups are looked for when it starts drawing nothing in place
+      ([findings](findings.md#findings-from-popups-inside-a-flying-element-2026-12-11))
+- [ ] `begin_transition` called right after a change that queues a layout inside a
+      source (a popover popped up in it, in the same turn of the main loop) makes GTK
+      warn `Trying to snapshot … without a current allocation`: the source's content is
+      recorded then, before the layout. Found while testing popups (the test waits two
+      frames); not in any demo
+      ([findings](findings.md#findings-from-popups-inside-a-flying-element-2026-12-11))
+
 ## Needs the owner
 
 Hand checks on the ThinkPad (the headless shell has no touchpad or touchscreen), deferred
@@ -51,6 +62,11 @@ by the owner on 2026-12-10:
       swipe; `SMTH_RTL=1`; opening and going back quickly in turn; `SMTH_MAIL_EXPLICIT=1`;
       and how the turn in the middle looks on Material's motion (it is fast at its start,
       so a turn early on goes on opening for a moment: about 0.4 of the way in the tour)
+- [ ] `mail` on the touchscreen: tap into the editor's body (the touch caret shows), swipe
+      back half way and let go, then all the way, left to right and `SMTH_RTL=1`: the
+      caret is gone while the editor shrinks and shows again where it was if the editor
+      comes back (fixed 2026-12-11; the headless test emulates the touch with
+      `GTK_DEBUG=touch-ui`)
 - [ ] `long-list`: open a row with its arrow, **+1000**, swipe back slowly, half way and
       back, a flick; **Back: scroll to the row**; **Open: row**; the grid; `SMTH_RTL=1`;
       Tab and Enter on a row, Escape back, and where the focus is; a screen reader on the
@@ -169,6 +185,18 @@ explain every line, and reject comments that read as AI-written; I can collect f
         renderers keep render data. A Cairo node of a kept surface is no way around it:
         within 3 of 255 at best, and no faster in real frames
         ([findings](findings.md#findings-from-drawing-a-container-transforms-pictures-without-gsks-copy-2026-12-11))
+      - Fact: a popup surface (`GtkNative` child: `GtkTextHandle`, `GtkPopover`) is
+        placed from its parent's allocation (`gtk_widget_compute_point` to the native),
+        never from how an ancestor draws it, and there is no public way to hide one for a
+        while without changing its state: unmapping a text handle
+        (`gtk_widget_set_child_visible`) makes it hide itself for good
+        (`surface_mapped_changed` sets it invisible, and `GtkTextView` shows it again only
+        on its next cursor, selection or scroll change), a popover's unmapping closes it.
+        Opacity 0 isn't a way either: `gtk_widget_render` draws nothing when the root's
+        node is `NULL` (`gtk_widget_create_render_node2` returns `NULL` at opacity 0), so
+        the surface keeps showing its last frame; 1/255 works. A hook to hide a widget's
+        popups while an ancestor draws it transformed (or opacity 0 drawing a clear
+        surface) would do it
       - Fact: GSK's Cairo renderer draws a transform node hot pink when the transform came
         from a `graphene_matrix_t` (`gsk_transform_matrix`), even for a plain 2D
         translation or scale, because such a transform is counted as 3D

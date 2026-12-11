@@ -225,6 +225,14 @@ navigation view, a transform that is the whole page takes the place of the view'
 curve); the screen that opens has to be drawn above the one it opens from (an overlay,
 not a stack page that replaces it) for the list to be seen under the scrim.
 
+Popups anchored inside an end are surfaces of their own that GTK places from the
+widgets' allocations, so they can't be drawn moved and scaled with the box: a text
+field's touch carets, an open popover, the emoji chooser, the magnifier. While an end
+draws nothing in place (the layer draws it in the box, in any flight) they are
+see-through, and they show again where they were when it lands, still open, with the
+text's focus, cursor and selection untouched. A popup opened while the end flies isn't
+hidden.
+
 ## A list and a detail pane
 
 Rows beside a pane that shows the item clicked (a `GtkPaned`, a split view that isn't

@@ -5065,3 +5065,65 @@ texture drawn in one band. GTK 4.22.4 and cairo 1.18.4 sources read for the caus
   or more are rendered (`tiles-prototype` 0–25 a run, 10–42 ms in all, against 5–7).
   Inside a frame at most one a run (`tiles-prototype` before; idle frames rarely come
   late).
+
+## Findings from popups inside a flying element (2026-12-11)
+
+Found by the owner on the ThinkPad's touchscreen, `mail`, left to right and right to left:
+tap into the editor's body (GTK shows its touch caret, a red handle), swipe back. The
+editor shrinks into its button, but the caret only followed the page's slide across, not
+the transform's scale and move down: it stayed at its full-size height, over the shrunken
+page (over the Subject field). Fixed. GTK 4.22.4 sources read (`gtktexthandle.c`,
+`gtktext.c`, `gtktextview.c`, `gtkwidget.c`, `gdksurface.c`, `gtkstack.c`).
+
+- **What the caret is.** A `GtkTextHandle`: a private `GtkNative` widget, a child of the
+  `GtkText` / `GtkTextView` (`gtk_widget_set_parent`), with a popup surface of its own. It
+  is placed with `gtk_widget_compute_point` from its parent to the native, i.e. from the
+  allocations: a navigation view's slide is an allocation transform, so the caret follows
+  it; a flight is drawn by the layer and leaves the allocations alone, so the caret stays
+  where the page rests. Popovers, the emoji chooser and the magnifier are the same kind of
+  surface. A surface can't be drawn scaled, so the best there is is not to show them
+  while the element is drawn elsewhere.
+- **What stock does.** No stock widget draws a page transformed with its popups open:
+  `GtkStack` unmaps the page it leaves, a slide moves the allocation (the caret follows),
+  and a text view moves its carets as it scrolls and hides one whose place is outside
+  the visible text. The rule kept: a caret is never left away from its text.
+- **Ways to hide one, from GTK's sources.**
+  - `gtk_widget_set_child_visible(handle, FALSE)` unmaps it, and `gdk_surface_hide`
+    queues the surface's `mapped` change; when it comes, the handle's
+    `surface_mapped_changed` sets the handle invisible. Shown again, it stays invisible:
+    the text view only sets its carets visible in `update_handles`, on its next cursor,
+    selection, scroll or buffer change (`GtkText` also when it is allocated). Bringing it
+    back would mean guessing what the text view wants. Not used.
+  - Unmapping a popover closes it (`closed`), which an app may answer by destroying it.
+    Not used.
+  - Opacity 0: `gtk_widget_create_render_node2` returns no node, `gtk_widget_render`
+    then renders nothing, and the surface keeps its last frame on screen. Not used.
+  - Opacity 1/255 (GTK keeps opacity in 255ths): drawn again, nothing to see. **Used.**
+    The text view keeps deciding whether and where its carets show; nothing about focus,
+    cursor, selection or a popover's state changes.
+- **The fix** (`shared_element.rs`). When an element starts drawing nothing in place (in
+  any flight: a container transform or a plain one; not a source that stays visible) and
+  is mapped, every `GtkNative` in it (not looking inside one: what is inside is on its
+  surface) is set to 1/255 with its opacity kept; mapped later while still hidden, the
+  same then. When it draws in place again, is unmapped (a page taken away: its popups are
+  unmapped with it) or disposed, each is put back, unless something else changed its
+  opacity meanwhile. One already at 1/255 or less is left alone.
+- **Tests** (`gtk-smth/tests/shared_popups.rs`). The headless shell has no touchscreen:
+  `GTK_DEBUG=touch-ui` makes GTK show its touch interface for pointer events, and a real
+  click from the headless shell's remote desktop pointer shows a real caret. A text view
+  with its caret and an open popover in an editor that flies back into a button as a
+  container transform (a stack crossfading for 4 s, so the editor stays mapped after the
+  landing): both see-through from the first frame of the flight and mid-flight, still
+  shown, mapped and open, the focus, cursor and selection unchanged; landed, both at
+  opacity 1, still shown, the same focus and cursor. A page taken away at once (no stack
+  transition): nothing see-through, the caret at opacity 1. A popover already at opacity
+  0 stays at 0.
+- **Not done.** A popup that appears while the element flies isn't hidden (the element's
+  popups are looked for when it starts to draw nothing in place); looking every frame
+  would walk the element's widgets in every frame. A tap that lands during a flight is
+  rare.
+- **Found on the way.** `begin_transition` right after a change that queues a layout in a
+  source (a popover popped up in the same turn of the main loop) records the source
+  before it is laid out, and GTK warns `Trying to snapshot GtkBox … without a current
+  allocation` (with the fix off too). The test waits two frames after the popup; left
+  open in TODO.md.

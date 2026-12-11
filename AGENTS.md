@@ -85,7 +85,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   turn in the middle and one before the open end showed, Material's curve, its
   properties and `.ui`;
   `gtk-smth/tests/shared.rs`; its maths by value in
-  `gtk-smth/src/container_transform.rs`) and
+  `gtk-smth/src/container_transform.rs`), popups inside a flying element (a text
+  view's touch caret from a real click with `GTK_DEBUG=touch-ui`, an open popover)
+  see-through on the way and as they were after (`gtk-smth/tests/shared_popups.rs`) and
   following a real `AdwNavigationView` (the progress is the page's in every frame, a
   turn, a postponed target, a third page mid-flight, right to left, a collapsed split
   view, the self-check, a container transform that opens with the page and, when it is

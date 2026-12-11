@@ -10,6 +10,11 @@ use crate::fit::ScaleFit;
 use crate::layout_manager::Rect;
 use crate::transition_layer::TransitionLayer;
 
+/// The opacity of a popup anchored inside an element while the layer draws the element
+/// elsewhere: the least GTK draws (its opacity is kept in 255ths, and at 0 a surface
+/// isn't drawn again at all), nothing to see.
+const POPUP_OPACITY: f64 = 1.0 / 255.0;
+
 /// What pairs the two ends of a shared element transition: two
 /// [`SharedElement`]s with equal keys under one [`TransitionLayer`] are the same thing
 /// on two screens.
@@ -274,6 +279,10 @@ mod imp {
         /// In a flight that draws it elsewhere: nothing is drawn in place.
         pub(super) hidden: Cell<bool>,
         pub(super) in_flight: Cell<bool>,
+        /// The popups anchored inside it that were turned see-through while it draws
+        /// nothing in place, with the opacity each had (see
+        /// [`hide_popups`](super::SharedElement::hide_popups)).
+        pub(super) popups: RefCell<Vec<(glib::WeakRef<gtk::Widget>, f64)>>,
         /// A picture of the content, good while the content is drawn the same.
         pub(super) taken: RefCell<Option<Taken>>,
         /// The content's drawing as of the last frame it flew in.
@@ -306,6 +315,7 @@ mod imp {
                 registered: RefCell::default(),
                 hidden: Cell::new(false),
                 in_flight: Cell::new(false),
+                popups: RefCell::default(),
                 taken: RefCell::default(),
                 seen: RefCell::default(),
                 text: RefCell::default(),
@@ -337,6 +347,7 @@ mod imp {
         }
 
         fn dispose(&self) {
+            self.obj().show_popups();
             self.obj().drop_picture();
             self.unregister();
             if let Some(child) = self.child.take() {
@@ -360,10 +371,16 @@ mod imp {
         fn map(&self) {
             self.parent_map();
             self.register();
+            if self.hidden.get() {
+                self.obj().hide_popups();
+            }
         }
 
         fn unmap(&self) {
             self.unregister();
+            // (Its popups are unmapped with it: whatever shows it again shows them as
+            // they were.)
+            self.obj().show_popups();
             self.parent_unmap();
         }
 
@@ -709,7 +726,11 @@ glib::wrapper! {
     /// and isn't focusable. In a flight nothing about the element or its child changes
     /// in the widget tree: input, focus and accessibility stay where they are, only the
     /// drawing is lifted into the layer (the element draws nothing in place meanwhile,
-    /// without touching the child's opacity or visibility). Give the wrapper no
+    /// without touching the child's opacity or visibility). Popups anchored inside it
+    /// are surfaces of their own that can't be drawn moved and scaled with it (a text
+    /// field's touch carets, an open popover, the emoji chooser): they turn see-through
+    /// while it draws nothing in place and show again when it lands, still open, with
+    /// the text's focus, cursor and selection as they were. Give the wrapper no
     /// background or border of its own: those would stay behind.
     ///
     /// **What is drawn in flight.** One content, laid out once and never again on the
@@ -915,9 +936,68 @@ impl SharedElement {
                     layer.emit_by_name::<()>("element-hidden", &[&key, &hidden]);
                 }
             } else {
+                if hidden {
+                    self.hide_popups();
+                } else {
+                    self.show_popups();
+                }
                 self.queue_draw();
             }
         }
+    }
+
+    /// Turn the popups anchored inside it see-through while the layer draws it
+    /// elsewhere: the text handles of a text field or view (the touch carets), an open
+    /// popover, the emoji chooser, the magnifier. Each is a surface of its own that the
+    /// compositor places from the widget's allocation: it can't be drawn moved and
+    /// scaled with the content, and would stay where the content rests, over whatever
+    /// the flight leaves there. Nothing else about them changes (they stay shown and
+    /// open, the text keeps its focus, cursor and selection), so they show again where
+    /// they were when it lands. See-through, not opacity 0: GTK skips drawing a surface
+    /// whose widget has opacity 0, and it would keep showing its last frame.
+    fn hide_popups(&self) {
+        let imp = self.imp();
+        // (Unmapped, its popups are too: `map` turns them see-through if it is still
+        // hidden then.)
+        if imp.stand_in.borrow().is_some() || !imp.popups.borrow().is_empty() || !self.is_mapped() {
+            return;
+        }
+        fn walk(widget: &gtk::Widget, found: &mut Vec<(glib::WeakRef<gtk::Widget>, f64)>) {
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                if c.is::<gtk::Native>() {
+                    // (What is inside it is on its surface: hidden with it.)
+                    let opacity = c.opacity();
+                    if opacity > POPUP_OPACITY + 0.5 / 255.0 {
+                        c.set_opacity(POPUP_OPACITY);
+                        found.push((c.downgrade(), opacity));
+                    }
+                } else {
+                    walk(&c, found);
+                }
+                child = c.next_sibling();
+            }
+        }
+        let mut found = Vec::new();
+        walk(self.upcast_ref(), &mut found);
+        imp.popups.replace(found);
+    }
+
+    /// Its popups as they were (those whose opacity nothing else changed meanwhile).
+    fn show_popups(&self) {
+        for (popup, opacity) in self.imp().popups.take() {
+            if let Some(popup) = popup.upgrade()
+                && (popup.opacity() - POPUP_OPACITY).abs() < 0.5 / 255.0
+            {
+                popup.set_opacity(opacity);
+            }
+        }
+    }
+
+    /// The popups turned see-through while it draws nothing in place (for the tests).
+    #[doc(hidden)]
+    pub fn hidden_popups(&self) -> Vec<gtk::Widget> {
+        self.imp().popups.borrow().iter().filter_map(|(p, _)| p.upgrade()).collect()
     }
 
     /// The widget in the tree it is: itself, or the widget it stands in for a box of
