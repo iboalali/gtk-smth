@@ -4544,3 +4544,103 @@ method and tables in
   every run is new.
 - **Not tagged**: the owner decides whether it gets `shape-cache-3`; the guide pins the
   commit until then.
+
+## Findings from drawing a container transform's pictures without GSK's copy (2026-12-11)
+
+The open item: with Cairo, GSK copies a whole-page container transform's page picture
+into a new Cairo surface in every frame it draws it, before compositing it scaled. Find
+an exact way around the copy, or record why not. Result: there is no exact way with
+GTK 4.22 and cairo 1.18, and the closest one (within 3 of 255) costs as much as the copy
+it saves in real frames. Not shipped.
+
+**Method.** pascal, all inside `demos/scripts/headless.sh`. GTK 4.22.4 and cairo 1.18.4
+sources (`gsktexturenode.c`, `gskcaironode.c`, `gskopacitynode.c`, `gskclipnode.c`,
+`gskroundedclipnode.c`, `gsktransformnode.c`, `gskroundedrect.c`, `gdktexture.c`,
+`gdkcairoprivate.h`; cairo's `cairo-spans-compositor.c`, `cairo-image-source.c`,
+`cairo-recording-surface.c`, `cairo-surface-snapshot.c`, `cairo-matrix.c`), pycairo
+models, then a prototype in the library (a module that replayed GSK's drawing from kept
+surfaces), compared byte for byte with GSK's drawing of the texture nodes, and timed in
+the demos in interleaved rounds (kept surfaces on and off, the order reversed every
+other round, 8 s each). Outside load at times: an Android emulator (qemu, about half a
+core) and clamd; 1-minute load 1–5 idle.
+
+**No texture type avoids the copy.** `gsk_texture_node_draw` calls
+`gdk_texture_download_surface` for every texture that fits Cairo's size limit, and that
+always makes a new image surface and downloads into it; GDK keeps no surface with a
+texture for this (render data is the GPU renderers'), and `GskTextureScaleNode` draws the
+same way. So the only other source GSK's Cairo renderer can be given is a Cairo node.
+
+**Why a Cairo node of a kept surface isn't the same pixels** (three causes, found in
+turn):
+
+1. *cairo replays a recording under a scale in fixed point.* `_cairo_path_fixed_transform`
+   takes a scale-and-translate matrix through `_cairo_path_fixed_offset_and_scale`, with
+   the scale in 24.8 fixed point: 0.8 becomes 205/256, so a page's far edges move by a
+   quarter of a pixel (pycairo: the right column 137 of 255 against GSK's 77, with a
+   solid fill). This is what the earlier attempt (a kept Cairo node under the scale) ran
+   into: 10–41 of 255 at the edges. Fixed by recording in device pixels, transforms
+   inside, the node under a scale of one over the surface's: replayed under a scale of 1,
+   the paths are where GSK puts them (pycairo, 432 cases of scales, offsets, clips and
+   fades: the same bytes).
+2. *cairo puts a recording onto a surface that isn't clear through an image of its own*
+   (`_pixman_image_for_recording`: a clear image of the drawn area, the recording
+   replayed into it, then composited); only onto a clear surface (an opacity group) does
+   it replay straight onto it. For one layer that is the same result; for several layers
+   put together in that image first (the box's colour, then two faded ends) it rounds
+   differently: up to 2 of 255 across every see-through pixel. Fixed by one recording per
+   texture, with the clips, the opacity group and the transforms above it inside (GSK's
+   drawing functions replayed call for call: `gdk_cairo_rectangle_snap_to_grid` for the
+   group, `gsk_rounded_rect_path` with its sums in floats, the pattern matrix from
+   `width / bounds.width` in floats), and everything else left to GSK under the same
+   steps rebuilt as nodes; an opacity group with more than one child left whole.
+3. *pixman's source offset depends on the origin.* cairo fits pixman's 16.16 transform
+   at the middle of each operation's extents (`_cairo_matrix_to_pixman_matrix_offset`),
+   worked out from the origin of the surface it draws on; the image the recording is
+   replayed into (and a group inside it) has another origin than the window surface, so
+   a scaled picture is sampled up to about 1/65536 of a pixel elsewhere and some pixels
+   round the other way. This one can't be fixed from outside: the origin is where
+   cairo's damage clip and the drawn area meet. A picture at its own size (no 16.16
+   offset to fit) is the same bytes.
+
+**How close it came** (the prototype, against GSK's drawing of the texture nodes): 300
+container-transform boxes at scales 1 and 2 (a page picture and its smaller copy, a
+picture between device pixels, sharp and rounded corners, faded ends, a colour, a box
+clip, the layer moved by whole device pixels), pictures of noise (the worst case):
+within 3 of 255 in 669,059 of 698,880,000 bytes (0.1 %), mean 0.001 of a step; 72 cases
+of an unscaled picture under the same clips and fades: the same bytes. In
+`shared_nav_cairo.rs` (a real `AdwNavigationView`, frames in the middle of the way):
+within 2, in 0–72 of 1,341,440 bytes a frame. Nothing copied: the surface was made over
+the texture's own memory (`gdk_texture_downloader_download_bytes` gives the texture's
+bytes for a Cairo renderer's texture), and a recording's snapshot of an image surface is
+copy-on-write and shared between frames (pycairo, a 4000 × 4000 source drawn small: 0.22
+ms a frame from a recording, 36 ms with a copy).
+
+**What it saved: nothing measurable.** CPU a frame of the frames that move, the demos'
+own meter, min–max (median):
+
+| idle, 6 rounds | kept off (GSK copies) | kept on | on − off |
+|---|---|---|---|
+| `mail` | 9.10–10.33 (9.77) | 9.12–10.55 (9.69) | −0.36–+0.34 (−0.03) |
+| `long-list`'s row | 5.80–6.59 (6.27) | 5.76–6.99 (6.27) | −0.31–+0.45 (+0.02) |
+| `springs` | 6.37–7.39 (6.68) | 6.49–7.45 (6.79) | −0.01–+0.52 (+0.05) |
+
+| every core busy, 4 rounds | kept off | kept on | on − off | frames a second, off → on |
+|---|---|---|---|---|
+| `mail` | 14.23–15.79 (15.70) | 14.47–16.11 (15.14) | −1.21–+0.39 (+0.14) | 35.1 → 36.0 |
+| `long-list`'s row | 9.51–12.01 (10.93) | 10.31–11.48 (11.21) | −1.70–+1.78 (+0.38) | 46.0 → 45.8 |
+| `springs` | 12.49–13.49 (12.96) | 12.66–13.66 (13.45) | +0.11–+0.81 (+0.20) | 37.4 → 38.7 |
+
+Idle every case 58–60 frames a second either way; 150–220 pictures a run drawn from
+kept surfaces, none left to GSK. `SMTH_RENDER_PROFILE` (frames kept and drawn again
+offline, one run each) showed `long-list`'s row at 5.32 against 6.69 ms a frame, but
+that offline replay is not what the window does, and the interleaved rounds don't show
+it. Where the copy went: cairo's image for the recording is allocated, cleared and
+composited in every frame instead, about the size of the drawn picture, which is about
+what the copy cost (0.1–0.4 ms).
+
+**Facts for the owner's notes** (no MR): GTK — GSK's Cairo renderer downloads a texture
+into a new surface in every `gsk_texture_node_draw` (it could keep the surface with the
+texture, as the GPU renderers keep render data); cairo — a recording replayed under a
+scale has its paths scaled with a 24.8 fixed-point factor
+(`_cairo_path_fixed_offset_and_scale` from `_cairo_path_fixed_transform`), so a scaled
+recording's edges move by up to 1/512 of its size.

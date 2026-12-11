@@ -8,18 +8,14 @@ found are in [findings.md](findings.md); numbers live there, not here.
 
 ## Open work
 
-- [ ] With Cairo, the scaled page picture of a whole-page container transform: GSK copies
-      the texture whole into a new Cairo surface in every frame it draws it
-      (`gdk_texture_download_surface` in every `gsk_texture_node_draw`, 0.1–0.4 ms), then
-      composites it scaled (0.3–0.6 ms). A Cairo node of a kept surface doesn't copy but
-      isn't the same pixels scaled (it is replayed through an image of its own). Find an
-      exact way or record why not
 - [ ] With Cairo, whole-page container transforms (`mail`, `long-list`'s row, `springs`)
       are still over the budget idle (about +1.0–1.8 ms on the ThinkPad, 2026-12-07;
       `mail` median +0.6 ms on pascal since its shadows come from images) and miss frames
       with every core busy (`springs` 37–38 against 53–55 frames a second, `long-list`'s
-      row 41–51 against 57). Left: the scaled page pictures (above) and, in `springs`, the
-      canvas's Cairo drawing replayed under the scrim. The box's own shadow is kept since
+      row 41–51 against 57). Left: the scaled page pictures (GSK's copy of each in every
+      frame can't be avoided exactly, and the closest way didn't save anything: see the
+      [findings](findings.md#findings-from-drawing-a-container-transforms-pictures-without-gsks-copy-2026-12-11))
+      and, in `springs`, the canvas's Cairo drawing replayed under the scrim. The box's own shadow is kept since
       2026-12-10. The one bigger fix is drawing what is under the scrim from a picture
       (Needs the owner). See the
       [findings](findings.md#findings-from-the-frames-of-whole-page-container-transforms-with-cairo)
@@ -164,6 +160,12 @@ explain every line, and reject comments that read as AI-written; I can collect f
         opening: the sheet's shadows 16 of 34 ms a frame at scale 1 (0.7 unscaled), 114 of
         145 at scale 2; drawn in device space, emulated, 21 and 45
         ([findings](findings.md#findings-from-a-floating-libadwaita-dialogs-frames-with-cairo))
+      - Fact: GSK's Cairo renderer copies a texture into a new Cairo surface in every
+        `gsk_texture_node_draw` (`gdk_texture_download_surface`, 0.1–0.4 ms a frame for
+        a page picture); it could keep the surface with the texture, as the GPU
+        renderers keep render data. A Cairo node of a kept surface is no way around it:
+        within 3 of 255 at best, and no faster in real frames
+        ([findings](findings.md#findings-from-drawing-a-container-transforms-pictures-without-gsks-copy-2026-12-11))
       - Fact: GSK's Cairo renderer draws a transform node hot pink when the transform came
         from a `graphene_matrix_t` (`gsk_transform_matrix`), even for a plain 2D
         translation or scale, because such a transform is counted as 3D
@@ -177,6 +179,11 @@ explain every line, and reject comments that read as AI-written; I can collect f
         900 × 700 while it opens or closes, with or without gtk-smth; the cause is GSK's
         (the GTK note), set off by `AdwFloatingSheet`'s scale (a fade without the scale
         under Cairo would work around it: 16 ms)
+- [ ] **cairo**, a second fact: a recording replayed under a scale has its paths scaled
+      with the factor in 24.8 fixed point (`_cairo_path_fixed_transform` →
+      `_cairo_path_fixed_offset_and_scale`): 0.8 becomes 205/256, so a recorded page's far
+      edge moves by a quarter of a pixel
+      ([findings](findings.md#findings-from-drawing-a-container-transforms-pictures-without-gsks-copy-2026-12-11))
 - [ ] **cairo**: its FreeType glyph rasters depend only on the 26.6 size, the 16.16 shape,
       the load flags and the quarter-pixel phase, but are cached per scaled font, keyed by
       the exact CTM, so text under an animated scale is rasterized again in every frame (in
