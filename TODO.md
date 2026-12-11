@@ -24,6 +24,14 @@ found are in [findings.md](findings.md); numbers live there, not here.
       (median +0.51–0.56 ms), where about 0.3 ms is the renderer drawing the list page
       under the scrim. Next idea, if any: a `GskRenderNode` cache upstream, or the
       picture under the scrim (Needs the owner)
+- [ ] `shared_nav_lists` `interrupted_once_and_twice` fails about 1 in 10 under heavy
+      load: a late first frame lowers the speed measured before the turn
+      ([findings](findings.md#findings-from-frame-checks-under-heavy-load-2026-12-11))
+- [ ] With Cairo, a scaled child's texture rendered between frames in several bands of
+      rows is not GSK's drawing at its zoom: a card's blurred shadows differ by up to
+      66 of 255 on some pixels (bands of 8 rows) where the texture drawn in one band is
+      the same bytes as GSK's drawing
+      ([findings](findings.md#findings-from-rendering-scaled-children-inside-a-frame-with-cairo-2026-12-11))
 
 ## Needs the owner
 
@@ -69,17 +77,6 @@ Decisions:
       strip reorders on the middle rule
 - [ ] Tab strip, joined tabs: no context menu or "unjoin" gesture of its own (the app
       provides them, as the demo's buttons); a browser has a menu on the tab
-- [ ] With Cairo and every core busy, a scaled child never gets its texture: drawing it
-      live takes the whole frame, so there is no time between frames, and with Cairo the
-      library never renders a texture inside a frame (the GPU path does after waiting).
-      Render inside a frame after waiting with Cairo too, or keep it so. Two `scaled_text`
-      checks fail under heavy load for this reason (`cairo_textures_between_frames`, and
-      "from textures once there is time" in `no_render_without_time`; at a low load they
-      now move the cards again until there is time, at most 6 moves); `shared_nav_lists`
-      `interrupted_once_and_twice` fails about 1 in 10 under load for another (a late
-      first frame lowers the speed measured before the turn)
-      ([findings](findings.md#findings-from-frame-checks-under-heavy-load-2026-12-11),
-      [at low load](findings.md#findings-from-scaled_text-failing-at-low-load-2026-12-11))
 - [ ] Draw what lies under a container transform's scrim from a picture while it doesn't
       change, so the renderer stops drawing the whole window again every frame: the one
       fix behind the remaining budget misses above. Deferred by the owner on 2026-12-06;

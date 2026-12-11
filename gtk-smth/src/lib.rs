@@ -394,6 +394,13 @@ pub mod __private {
         crate::scaled_cache::ahead_counts()
     }
 
+    /// With the Cairo renderer: textures of scaled children rendered inside a frame after
+    /// a child waited for one (no time between frames), and the time spent on them (µs),
+    /// since the start (this thread).
+    pub fn scaled_cache_cairo_in_frame() -> (u64, u64) {
+        crate::scaled_cache::in_frame_counts()
+    }
+
     /// With a GPU renderer: renders of scaled children's textures (each a batch of
     /// them), the textures rendered, and the times a child was drawn from the texture at
     /// the zoom next to its own or live while it waited for one, since the start (this
@@ -408,8 +415,8 @@ pub mod __private {
         crate::scaled_cache::unused_count()
     }
 
-    /// Sets what a frame may spend on rendering scaled children's textures with a GPU
-    /// renderer, in µs (`None`: the default), for tests.
+    /// Sets what a frame may spend on rendering scaled children's textures inside it (a
+    /// GPU renderer, or Cairo after waiting), in µs (`None`: the default), for tests.
     pub fn set_scaled_cache_gpu_budget(us: Option<f64>) {
         crate::scaled_cache::set_gpu_budget(us);
     }

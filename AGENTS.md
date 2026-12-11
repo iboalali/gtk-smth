@@ -55,7 +55,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   texture of their drawing, close to the live drawing, new content in the frame it comes
   (live there in a layout change: it comes with a new size, or another child's does; a
   render inside a frame never from a child's stale drawing), live at rest, with the GPU
-  and the Cairo renderer (with Cairo rendered between frames only, never without the time for it, and
+  and the Cairo renderer (with Cairo rendered between frames when there is time, inside a frame only after
+  waiting and not in a layout change, and
   drawn live a card's blurred shadows come from images, as close as drawn live;
   `gtk-smth/tests/scaled_text.rs`),
   a child's

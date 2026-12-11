@@ -32,14 +32,20 @@
 //!
 //! With the Cairo renderer a texture costs about as much as drawing the child live, or
 //! more (a card's shadows are blurred whole for any part of it), and rendered inside a
-//! frame it made that frame late. So it is never rendered inside a frame: the child is
-//! drawn live, and its texture rendered after the frame, in bands of rows, only as far as
-//! the time before the next frame allows (each band's cost guessed from what earlier ones
-//! cost, on the high side); the rest after the next frame. It is rendered at the zoom the
-//! scale will be at when it is done, and the next zoom ahead of time while one is drawn.
-//! Where frames leave no time (many cards at once), the children are drawn live as with
-//! no cache. A drawing that changed before its texture was used is only rendered once it
-//! held still for a frame after that.
+//! frame it made that frame late. So the child is drawn live, and its texture rendered
+//! after the frame, in bands of rows, only as far as the time before the next frame
+//! allows (each band's cost guessed from what earlier ones cost, on the high side); the
+//! rest after the next frame. It is rendered at the zoom the scale will be at when it is
+//! done, and the next zoom ahead of time while one is drawn. A drawing that changed before
+//! its texture was used is only rendered once it held still for a frame after that.
+//! Where frames leave no time and come late (many cards at once with every core busy), a
+//! child that waited as many of them as on the GPU is rendered inside a frame, as there:
+//! one longer frame, and the frames after it are drawn from the texture, cheap, and leave
+//! time for the next zoom. (Frames on time that leave no time don't count: a render made
+//! one of them late, and more frames were dropped than drawing live.)
+//! Not in a layout change (its frame is long already), only a drawing that held still
+//! since the last frame, and within the frame's budget; each child renders its own in its
+//! turn (no batch: a Cairo render has no fixed cost to share), drawn as between frames.
 //!
 //! Drawn live with Cairo (there, near scale 1 while it settles, or only moved), a card's
 //! blurred shadows cost the most: off the pixel grid pixman draws each side of a shadow
@@ -171,26 +177,30 @@ struct State {
     whole_us: Option<f64>,
     /// What it was drawn from in its last frame, while scaled and seen (GPU).
     seen: Option<Seen>,
-    /// In the list of children a GPU batch looks at.
+    /// In the list of children a GPU batch and [`layout_change`] look at.
     listed: bool,
-    /// Frames drawn without a texture of its own zoom (GPU).
+    /// Frames drawn without a texture of its own zoom (Cairo: late ones, see [`late`]).
     waiting: u32,
+    /// The frame clock's frame it was last drawn without one in (Cairo: a frame drawn
+    /// again for a check counts once).
+    waited_in: Option<i64>,
     /// Its drawing in its last frame was the one of the frame before.
     held: bool,
     /// The size it was laid out at in its last frame.
     size: Option<(i32, i32)>,
     /// The frame clock's frame its new drawing was last drawn live in for a layout change
-    /// (GPU: it came with a new size, or another child's did): left out of the renders
-    /// inside that frame.
+    /// (it came with a new size, or another child's did; with Cairo any drawing in a
+    /// layout change): left out of the renders inside that frame.
     live_in: Option<i64>,
-    /// The frame clock's frame its drawing last came with a new size in (GPU).
+    /// The frame clock's frame its drawing last came with a new size in.
     resized_in: Option<i64>,
     /// The drawing last drawn live with its blurred shadows from images (Cairo): its key,
     /// the zoom of the images, and that drawing (`None`: no shadow to draw so).
     lite: Option<(gsk::RenderNode, u32, Option<gsk::RenderNode>)>,
 }
 
-/// A child's drawing in its last frame, for a GPU batch made in another child's turn.
+/// A child's drawing in its last frame, for a GPU batch made in another child's turn and
+/// for [`layout_change`].
 struct Seen {
     widget: glib::WeakRef<gtk::Widget>,
     /// The child (its parent draws it).
@@ -267,10 +277,10 @@ impl ScaledCache {
     /// With a GPU renderer textures are rendered after the frame in batches (see
     /// [`gpu_between_frames`]), and inside it for new content or after waiting (see
     /// [`gpu_batch`]). With the Cairo renderer a texture costs about as much as drawing
-    /// the child live, so it is never rendered inside a frame: the child is drawn live,
-    /// and its texture rendered after the frame, if it fits in the time left before the
-    /// next one (see [`run_ahead`]); the next zoom is rendered there too before the scale
-    /// gets to it.
+    /// the child live, so the child is drawn live, and its texture rendered after the
+    /// frame, if it fits in the time left before the next one (see [`run_ahead`]); the
+    /// next zoom is rendered there too before the scale gets to it. Inside a frame only
+    /// for a child that waited [`WAIT_FRAMES`] late frames (see [`cairo_in_frame`]).
     pub(crate) fn image(
         &mut self,
         widget: &gtk::Widget,
@@ -323,22 +333,23 @@ impl ScaledCache {
         let wanted = graphene::Rect::new(need.x() - margin, need.y() - margin, need.width() + 2.0 * margin, need.height() + 2.0 * margin);
         let covers = bounds.intersection(&wanted).unwrap_or(need);
         // New content drawn live in its frame (GPU): it came with a new size, or in a frame
-        // where another child is laid out at a new size (a layout change).
-        let mut relaid = false;
+        // where another child is laid out at a new size (a layout change). With Cairo
+        // nothing is rendered inside a layout change.
+        let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
+        let relaid = resized || ((changed || cairo) && layout_change(widget, frame));
+        if resized {
+            st.resized_in = Some(frame);
+        }
+        if relaid {
+            st.live_in = Some(frame);
+        }
+        // For [`layout_change`], and on the GPU for the renders between frames and the
+        // batches (see [`gpu_batch`]).
+        st.seen = Some(Seen { widget: widget.downgrade(), child: child.downgrade(), key: key.clone(), node: node.clone(), covers, frame });
+        if !std::mem::replace(&mut st.listed, true) {
+            GPU.with(|g| g.states.borrow_mut().push(Rc::downgrade(&self.state)));
+        }
         if !cairo {
-            // For the renders between frames and the batches (see [`gpu_batch`]).
-            let frame = widget.frame_clock().map_or(0, |c| c.frame_counter());
-            relaid = resized || (changed && layout_change(widget, frame));
-            if resized {
-                st.resized_in = Some(frame);
-            }
-            if relaid {
-                st.live_in = Some(frame);
-            }
-            st.seen = Some(Seen { widget: widget.downgrade(), child: child.downgrade(), key: key.clone(), node: node.clone(), covers, frame });
-            if !std::mem::replace(&mut st.listed, true) {
-                GPU.with(|g| g.states.borrow_mut().push(Rc::downgrade(&self.state)));
-            }
             gpu_schedule();
         }
         let usable = |k: &Kept| fits(k.zoom, s) && k.covers.contains_rect(&need);
@@ -368,12 +379,39 @@ impl ScaledCache {
             return (Some(image), if first { Use::Ahead } else { Use::Kept });
         }
         if cairo {
-            // Drawn live in this frame (its blurred shadows from images: see [`lighten`]);
-            // rendered after it. A drawing that changes in every frame would waste that
-            // render: after a few, only once it held still.
             let device = widget.native().and_then(|n| n.surface()).map_or(1.0, |s| s.scale());
             let lite = lighten(&mut st, key, node, s, device);
             let node = lite.as_ref().unwrap_or(node);
+            // After waiting [`WAIT_FRAMES`] late frames (see [`late`]: no time between
+            // them for it, and drawing it live makes them miss refreshes, as with every
+            // core busy), inside this frame, as on the GPU: one longer frame, and the
+            // next ones drawn from the texture are cheap. (Frames on time with no time
+            // between them don't count: a render there made a frame on time late, and
+            // dropped more frames than drawing live.) Only for a drawing that held still since the last frame (one that
+            // changes in every frame would only be drawn once from it), with what the
+            // frame's budget leaves, and not in a layout change (its frame is long
+            // already: the children that start moving are drawn live in it).
+            if held
+                && !relaid
+                && st.waiting >= WAIT_FRAMES
+                && let Some(zoom) = zoom_for(s)
+            {
+                drop(st);
+                if let Some((image, covers)) = cairo_in_frame(&self.state, widget, key, node, zoom, covers, need) {
+                    let mut st = self.state.borrow_mut();
+                    st.waiting = 0;
+                    st.kept.retain(|k| k.zoom != zoom);
+                    st.kept.push(Kept { key: key.clone(), image: image.clone(), zoom, covers, used: true });
+                    return (Some(image), Use::Rendered);
+                }
+                st = self.state.borrow_mut();
+            }
+            if st.waited_in.replace(frame) != Some(frame) && late(widget) {
+                st.waiting += 1;
+            }
+            // Drawn live in this frame (its blurred shadows from images: see [`lighten`]);
+            // rendered after it. A drawing that changes in every frame would waste that
+            // render: after a few, only once it held still.
             if held || st.wasted < WASTED_LIMIT {
                 // At the zoom for where the scale will be once the render is done.
                 let area = device_box(widget, zoom_for(s).unwrap_or(1.0), covers).map_or(0.0, |(_, _, w, h, _)| w as f64 * h as f64);
@@ -866,11 +904,11 @@ fn shadow_image(run: &[gsk::RenderNode], zoom: u32, pixels: f64) -> Option<gsk::
     Some(image)
 }
 
-/// With a GPU renderer, what a frame may spend on rendering textures inside it, in µs
-/// (one render always fits): the children that would take more go on waiting.
+/// What a frame may spend on rendering textures inside it, in µs (one render always
+/// fits; either renderer): the children that would take more go on waiting.
 const GPU_BUDGET_US: f64 = 4000.0;
 /// Frames a child is drawn without a texture at its zoom (from the zoom next to it, or
-/// live) before one is rendered inside a frame (GPU).
+/// live) before one is rendered inside a frame (either renderer).
 const WAIT_FRAMES: u32 = 8;
 /// The fixed cost of a GPU render guessed before one was timed, and the least cost per
 /// pixel planned with, µs.
@@ -965,7 +1003,7 @@ struct Gpu {
     spent: Cell<f64>,
     /// What a render costs, from the ones timed.
     fit: Cell<Fit>,
-    /// The children drawn from textures with a GPU renderer (dropped as they go).
+    /// The scaled children drawn from textures, either renderer (dropped as they go).
     states: RefCell<Vec<Weak<RefCell<State>>>>,
     /// Renders (batches), textures rendered, and the times a child was drawn another way
     /// for lack of time in its frame.
@@ -979,6 +1017,9 @@ struct Gpu {
     /// The last frame asked whether it is a layout change, and the answer (see
     /// [`layout_change`]).
     layout: RefCell<(ClockFrame, bool)>,
+    /// The last frame asked whether it came late, its frame time and the answer (see
+    /// [`late`]).
+    beat: RefCell<(ClockFrame, i64, bool)>,
 }
 
 thread_local! {
@@ -992,8 +1033,8 @@ pub(crate) fn unused_count() -> u64 {
     UNUSED.with(Cell::get)
 }
 
-/// Whether `frame` of `widget`'s frame clock is a layout change for the children drawn
-/// with a GPU renderer: one of them (drawn in the last frame or this one) is laid out at
+/// Whether `frame` of `widget`'s frame clock is a layout change for the scaled children
+/// (either renderer): one of them (drawn in the last frame or this one) is laid out at
 /// a new size in it, whether it was drawn in it yet or not (the layout is done before
 /// the drawing). Asked once a frame (the layout doesn't change while it is drawn).
 fn layout_change(widget: &gtk::Widget, frame: i64) -> bool {
@@ -1025,6 +1066,27 @@ fn layout_change(widget: &gtk::Widget, frame: i64) -> bool {
     })
 }
 
+/// Whether the frame being drawn on `widget`'s frame clock came late: its frame time a
+/// refresh and a half or more after the one of the frame before (Cairo, for the wait
+/// before a render inside a frame: where frames miss refreshes anyway, one longer frame
+/// costs no more of them than drawing live, and the frames after it drawn from textures
+/// catch up). Not late without the frame before (its time not seen). Asked once a frame.
+fn late(widget: &gtk::Widget) -> bool {
+    let Some(clock) = widget.frame_clock() else { return false };
+    let (frame, time) = (clock.frame_counter(), clock.frame_time());
+    GPU.with(|g| {
+        let mut beat = g.beat.borrow_mut();
+        let to = beat.0.to(&clock, frame);
+        if to == Some(0) {
+            return beat.2;
+        }
+        let (interval, _) = clock.refresh_info(time);
+        let interval = if interval > 0 { interval } else { 16_667 };
+        let late = to == Some(1) && time - beat.1 >= interval * 3 / 2;
+        *beat = (ClockFrame::new(&clock, frame), time, late);
+        late
+    })
+}
 
 thread_local! {
     static GPU: Gpu = Gpu::default();
@@ -1037,7 +1099,8 @@ pub(crate) fn gpu_counts() -> (u64, u64, u64) {
     GPU.with(|g| g.counts.get())
 }
 
-/// Set the GPU renderer's budget for textures a frame (µs; `None`: the default). Tests.
+/// Set the budget for textures rendered inside a frame (µs; `None`: the default; either
+/// renderer). Tests.
 pub(crate) fn set_gpu_budget(us: Option<f64>) {
     GPU.with(|g| g.budget.set(us));
 }
@@ -1175,13 +1238,7 @@ fn current(seen: &Seen) -> bool {
 fn gpu_batch(state: &Rc<RefCell<State>>, widget: &gtk::Widget, renderer: &gsk::Renderer, first: Item) -> Option<gsk::RenderNode> {
     let clock = widget.frame_clock()?;
     GPU.with(|g| {
-        let frame = clock.frame_counter();
-        if g.frame.borrow().to(&clock, frame) != Some(0) {
-            *g.frame.borrow_mut() = ClockFrame::new(&clock, frame);
-            g.spent.set(0.0);
-        }
-        let spent = g.spent.get();
-        let budget = g.budget.get().unwrap_or(GPU_BUDGET_US);
+        let (spent, budget) = frame_budget(g, &clock);
         let fit = g.fit.get();
         let (_, _, w, h, _) = device_box(widget, first.zoom, first.covers)?;
         let mut px = w as f64 * h as f64;
@@ -1199,6 +1256,17 @@ fn gpu_batch(state: &Rc<RefCell<State>>, widget: &gtk::Widget, renderer: &gsk::R
         g.spent.set(spent + took.1.max(1.0));
         took.0
     })
+}
+
+/// What was spent on renders inside the frame being drawn on `clock` so far, and what it
+/// may spend (µs; either renderer).
+fn frame_budget(g: &Gpu, clock: &gdk::FrameClock) -> (f64, f64) {
+    let frame = clock.frame_counter();
+    if g.frame.borrow().to(clock, frame) != Some(0) {
+        *g.frame.borrow_mut() = ClockFrame::new(clock, frame);
+        g.spent.set(0.0);
+    }
+    (g.spent.get(), g.budget.get().unwrap_or(GPU_BUDGET_US))
 }
 
 /// Schedule [`gpu_between_frames`] after the frame being drawn.
@@ -1220,9 +1288,11 @@ fn gpu_schedule() {
 fn gpu_between_frames() {
     GPU.with(|g| {
         g.scheduled.set(false);
+        // (A GPU child's: the Cairo children are listed too, for [`layout_change`].)
         let Some(first) = g.states.borrow().iter().filter_map(Weak::upgrade).find_map(|s| {
             let st = s.try_borrow().ok()?;
-            st.seen.as_ref()?.widget.upgrade()
+            let w = st.seen.as_ref()?.widget.upgrade()?;
+            w.native()?.renderer().is_some_and(|r| !r.is::<gsk::CairoRenderer>()).then_some(w)
         }) else {
             return;
         };
@@ -1493,9 +1563,7 @@ fn run_ahead() {
             let Some((x0, y0, w, h, z)) = device_box(&widget, job.zoom, job.covers) else { continue };
             let (w, h) = (w as i32, h as i32);
             if job.partial.is_none() {
-                let Ok(surface) = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h) else { continue };
-                surface.set_device_scale(z as f64, z as f64);
-                surface.set_device_offset(-x0 as f64, -y0 as f64);
+                let Some(surface) = new_surface((x0, y0, w as f32, h as f32, z)) else { continue };
                 job.partial = Some((surface, 0));
             }
             let (surface, mut done) = job.partial.take().expect("made above");
@@ -1523,15 +1591,7 @@ fn run_ahead() {
                     out_of_time = true;
                     break;
                 }
-                let band = graphene::Rect::new(x0 / z, (y0 + done as f32) / z, w as f32 / z, rows as f32 / z);
-                let drawn = cairo::Context::new(&surface).is_ok_and(|cr| {
-                    cr.rectangle(band.x() as f64, band.y() as f64, band.width() as f64, band.height() as f64);
-                    cr.clip();
-                    if let Some(part) = cull(&job.node, &band) {
-                        part.draw(&cr);
-                    }
-                    true
-                });
+                let drawn = draw_rows(&surface, &job.node, (x0, y0, w as f32, z), done, rows);
                 let took = glib::monotonic_time() - now;
                 if !drawn {
                     break;
@@ -1565,19 +1625,12 @@ fn run_ahead() {
             if done < h {
                 continue;
             }
-            surface.flush();
-            let bounds = graphene::Rect::new(x0 / z, y0 / z, w as f32 / z, h as f32 / z);
-            let image = gsk::CairoNode::new(&bounds);
-            let cr = image.draw_context();
-            if cr.set_source_surface(&surface, 0.0, 0.0).is_err() || cr.paint().is_err() {
-                continue;
-            }
-            drop(cr);
+            let Some(image) = finished(&surface, (x0, y0, w as f32, h as f32, z)) else { continue };
             let (renders, us, put_off) = a.counts.get();
             a.counts.set((renders + 1, us, put_off));
             let mut st = state.borrow_mut();
             st.kept.retain(|k| k.zoom != job.zoom);
-            st.kept.push(Kept { key: job.key, image: image.upcast(), zoom: job.zoom, covers: job.covers, used: false });
+            st.kept.push(Kept { key: job.key, image, zoom: job.zoom, covers: job.covers, used: false });
         }
         if !left.is_empty() {
             let mut jobs = a.jobs.borrow_mut();
@@ -1589,6 +1642,118 @@ fn run_ahead() {
             sweep_later(a);
         }
     });
+}
+
+/// A surface for a texture (Cairo) of the box `(x0, y0, w, h, z)` (see [`device_box`]),
+/// drawn on in the child's coordinates.
+fn new_surface((x0, y0, w, h, z): (f32, f32, f32, f32, f32)) -> Option<cairo::ImageSurface> {
+    let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).ok()?;
+    surface.set_device_scale(z as f64, z as f64);
+    surface.set_device_offset(-x0 as f64, -y0 as f64);
+    Some(surface)
+}
+
+/// Draw `rows` rows of `node`'s texture from row `from` on `surface` (see [`new_surface`];
+/// the box's origin, width and scale `(x0, y0, w, z)`): `node` culled to the band (see
+/// [`cull`]) under a clip to it. False if Cairo couldn't draw.
+fn draw_rows(surface: &cairo::ImageSurface, node: &gsk::RenderNode, (x0, y0, w, z): (f32, f32, f32, f32), from: i32, rows: i32) -> bool {
+    let band = graphene::Rect::new(x0 / z, (y0 + from as f32) / z, w / z, rows as f32 / z);
+    cairo::Context::new(surface).is_ok_and(|cr| {
+        cr.rectangle(band.x() as f64, band.y() as f64, band.width() as f64, band.height() as f64);
+        cr.clip();
+        if let Some(part) = cull(node, &band) {
+            part.draw(&cr);
+        }
+        true
+    })
+}
+
+/// A texture's surface drawn whole (see [`draw_rows`]) as a node in the child's
+/// coordinates over its box `(x0, y0, w, h, z)`.
+fn finished(surface: &cairo::ImageSurface, (x0, y0, w, h, z): (f32, f32, f32, f32, f32)) -> Option<gsk::RenderNode> {
+    surface.flush();
+    let image = gsk::CairoNode::new(&graphene::Rect::new(x0 / z, y0 / z, w / z, h / z));
+    let cr = image.draw_context();
+    if cr.set_source_surface(surface, 0.0, 0.0).is_err() || cr.paint().is_err() {
+        return None;
+    }
+    drop(cr);
+    Some(image.upcast())
+}
+
+thread_local! {
+    /// Textures rendered inside a frame with Cairo, and the µs spent on them.
+    static IN_FRAME: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// With the Cairo renderer: textures rendered inside a frame after waiting, and the time
+/// spent on them (µs), since the start (this thread).
+pub(crate) fn in_frame_counts() -> (u64, u64) {
+    IN_FRAME.with(Cell::get)
+}
+
+/// Render a texture of `node` (`state`'s child, drawn now from its drawing `key`) at `zoom`
+/// over `covers` (with `need` in it) inside the frame with Cairo, the child having waited
+/// [`WAIT_FRAMES`] late frames for one (see [`late`]): if it fits in what is left of the
+/// frame's budget (the first render of a frame always does; shared with the GPU path's,
+/// see [`gpu_batch`]). A render of the same drawing at that zoom begun between frames goes
+/// on from the rows it has.
+/// Returns the texture and what it covers.
+///
+/// It is drawn as between frames (see [`run_ahead`]: the same surface and drawing, the
+/// rows left in one band), so the texture is the same. Unlike the GPU path, no other
+/// child's texture comes with it: a Cairo render has no fixed cost to share, and each
+/// child that waited renders its own in its turn, from its drawing of this frame (so
+/// never from a stale one).
+fn cairo_in_frame(
+    state: &Rc<RefCell<State>>,
+    widget: &gtk::Widget,
+    key: &gsk::RenderNode,
+    node: &gsk::RenderNode,
+    zoom: f64,
+    covers: graphene::Rect,
+    need: graphene::Rect,
+) -> Option<(gsk::RenderNode, graphene::Rect)> {
+    let clock = widget.frame_clock()?;
+    let (spent, budget) = GPU.with(|g| frame_budget(g, &clock));
+    let weak = Rc::downgrade(state);
+    let begun = |j: &Job| j.state.ptr_eq(&weak) && j.zoom == zoom && j.key.as_ptr() == key.as_ptr() && j.covers.contains_rect(&need) && j.partial.is_some();
+    let (covers, done) = AHEAD.with(|a| {
+        a.jobs.borrow().iter().find(|j| begun(j)).map_or((covers, 0), |j| (j.covers, j.partial.as_ref().map_or(0, |p| p.1)))
+    });
+    let (x0, y0, w, h, z) = device_box(widget, zoom, covers)?;
+    // Its cost guessed as between frames (see [`run_ahead`]).
+    let guess = AHEAD.with(|a| {
+        let per_pixel = match a.per_pixel.get() {
+            0.0 => FIRST_GUESS_US,
+            p => p.max(MIN_PER_PIXEL_US),
+        };
+        let whole = state.borrow().whole_us.unwrap_or(a.whole.get());
+        FIXED_US + (per_pixel * (h as f64 - done as f64) * w as f64 + whole * w as f64 * h as f64) * 1.5
+    });
+    if spent > 0.0 && spent + guess > budget {
+        return None;
+    }
+    let partial = AHEAD.with(|a| {
+        let mut jobs = a.jobs.borrow_mut();
+        let i = jobs.iter().position(begun)?;
+        jobs.remove(i).partial
+    });
+    let start = glib::monotonic_time();
+    let (surface, done) = match partial {
+        Some(p) => p,
+        None => (new_surface((x0, y0, w, h, z))?, 0),
+    };
+    let drawn = draw_rows(&surface, node, (x0, y0, w, z), done, h as i32 - done);
+    let image = if drawn { finished(&surface, (x0, y0, w, h, z)) } else { None };
+    let took = (glib::monotonic_time() - start) as f64;
+    GPU.with(|g| g.spent.set(spent + took.max(1.0)));
+    let image = image?;
+    IN_FRAME.with(|c| {
+        let (renders, us) = c.get();
+        c.set((renders + 1, us + took as u64));
+    });
+    Some((image, covers))
 }
 
 /// What of `node` can be seen in `r` (its coordinates): the nodes outside left out, so
@@ -1678,6 +1843,33 @@ mod tests {
         // Nothing there, and everything in a band over all of it.
         assert!(cull(&all, &graphene::Rect::new(0.0, 80.0, 100.0, 10.0)).is_none());
         assert_eq!(cull(&all, &graphene::Rect::new(0.0, 0.0, 100.0, 200.0)).unwrap().as_ptr(), all.as_ptr());
+    }
+
+    /// A texture rendered inside a frame from nothing (its rows in one band) has the same
+    /// bytes as GSK's own drawing of the child at that zoom, with its blurred shadows.
+    #[test]
+    fn a_texture_in_one_band_is_gsks_drawing() {
+        let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        for big in [false, true] {
+            let node = card(210.0, 130.0, big);
+            let bounds = node.bounds();
+            for zoom in [STEP.powi(-2), 1.0, STEP, STEP.powi(3)] {
+                let z = zoom as f32;
+                let (x0, y0) = ((bounds.x() * z).floor(), (bounds.y() * z).floor());
+                let (w, h) = (((bounds.x() + bounds.width()) * z).ceil() - x0, ((bounds.y() + bounds.height()) * z).ceil() - y0);
+                let bytes = |mut surface: cairo::ImageSurface| {
+                    surface.flush();
+                    surface.data().unwrap().to_vec()
+                };
+                let texture = new_surface((x0, y0, w, h, z)).unwrap();
+                assert!(draw_rows(&texture, &node, (x0, y0, w, z), 0, h as i32));
+                let gsk_drawn = new_surface((x0, y0, w, h, z)).unwrap();
+                node.draw(&cairo::Context::new(&gsk_drawn).unwrap());
+                let (texture, gsk_drawn) = (bytes(texture), bytes(gsk_drawn));
+                assert!(texture.iter().any(|b| *b != 0), "drawn");
+                assert!(texture == gsk_drawn, "zoom {zoom:.3}, big {big}: the same bytes as GSK's drawing");
+            }
+        }
     }
 
     /// A card's drawing with its shadows: libadwaita's card (a 1 px outline, two blurred

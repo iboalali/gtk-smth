@@ -4504,6 +4504,9 @@ failures in 10 runs (one frame in the middle, or none).
     before the next frame, and the library never renders one inside a frame with Cairo (by
     design). Repeating the move did not help: 0 to 10 textures drawn in 20 moves. Without
     a change to that design, these two can only pass on a machine with time to spare.
+    (Changed since: Cairo renders inside a frame after 8 late frames, and both pass
+    under this load; see
+    [inside a frame with Cairo](#findings-from-rendering-scaled-children-inside-a-frame-with-cairo-2026-12-11).)
   - `shared_nav_lists::interrupted_once_and_twice` failed 1 in 10 and 1 in 12 under
     the same load ("no faster from the first turn on"). The push's first frame came 100
     ms late, the page passed half way in one frame, and the speed before the turn was
@@ -4692,3 +4695,96 @@ texture, as the GPU renderers keep render data); cairo — a recording replayed 
 scale has its paths scaled with a 24.8 fixed-point factor
 (`_cairo_path_fixed_offset_and_scale` from `_cairo_path_fixed_transform`), so a scaled
 recording's edges move by up to 1/512 of its size.
+
+## Findings from rendering scaled children inside a frame with Cairo (2026-12-11)
+
+The owner's decision on the open item "with Cairo and every core busy, a scaled child
+never gets its texture": with the Cairo renderer, do what the GPU path does, and render
+a texture inside a frame once a child has waited long enough with no time between
+frames, accepting one longer frame so that the frames after it are cheap.
+
+- **The change** (`scaled_cache.rs`). A Cairo child drawn live while it wants a texture
+  counts the frames it waits, and after `WAIT_FRAMES` (8, the GPU's) its texture is
+  rendered inside the frame. The GPU path's rules are reused where they apply: the
+  frame's budget (shared, the first render of a frame always fits), the layout-change
+  rule (the Cairo children are listed for `layout_change` too, with the per-window
+  frame clock keys of f7c6568; with Cairo nothing at all is rendered inside a frame of a
+  layout change), and the stale-drawing rule, which can't come up: a Cairo render has no
+  fixed cost to share, so there is no batch, and each child renders its own drawing of
+  this frame in its turn. Only a drawing that held still since the last frame is
+  rendered (one that changes in every frame would be drawn once from it). The texture
+  is drawn as between frames: the same surface, culling and clip, the rows left in one
+  band (a render begun between frames goes on from its rows). New content stays live
+  in its frame, as before.
+- **Only late frames count as waiting.** First counted were all frames drawn without a
+  texture, as on the GPU. Idle, `expensive`'s Cairo frames (about 14 ms) are on time but
+  leave no time between them, so its documents waited 8 frames and were rendered inside
+  one (about 4 ms each): 49–52 frames dropped (51) against 20–23 (21) before, 42–46
+  over 16.7 ms against 10–22, the same CPU a frame. A render there makes a frame on
+  time late, and the frames after it were on time anyway. So with Cairo a frame counts
+  only when it came late (its frame time a refresh and a half or more after the frame
+  before's): where drawing live misses refreshes anyway. A frame drawn again in the
+  same frame (a test's check) counts once.
+- **Textures are GSK's drawing.** A texture drawn in one band (a render inside a frame
+  from nothing) has the same bytes as GSK drawing the child at that zoom (unit test
+  `a_texture_in_one_band_is_gsks_drawing`: a card with libadwaita's shadows, and a
+  large blurred one, at four zooms). Found on the way, **not fixed**: a texture rendered
+  between frames in several bands is not. A card's blurred shadows differ by up to 66 of
+  255 (bands of 8 rows; up to 42 in bands of 37) on some pixels, as before this change
+  (to do).
+- **Tests** (`scaled_text.rs`). New `cairo_in_frame_after_waiting`: with frames made
+  late (each sleeps until a refresh after the next frame should start), the cards are
+  live and nothing is rendered until they waited (not before the 7th frame seen of
+  the move), then all four are rendered in one frame and drawn from them, within 12
+  of the live drawing; while a card grows by a line in every frame (a layout change),
+  nothing is rendered inside a frame however long they waited, and all four are rendered
+  in the first frame after it (with the layout rule taken out, it fails in that frame).
+  `no_render_without_time` keeps frames on time with no time between them: nothing
+  rendered between frames, and nothing inside one unless the test itself saw 8 late
+  frames (with every late check taken out of the library, it fails at frame 8).
+  `cairo_textures_between_frames` now draws from textures in any move (between frames,
+  or inside a frame after waiting), puts the new content in early in a move of its
+  own, and counts the textures rendered inside a frame with those rendered between
+  them. `shadows_from_images` and the new test use 1.5 s moves at an even pace
+  (`set_timed`, linear), so a move outlasts the wait when frames come late; the
+  shadow check looks at the frames before the render inside one.
+- **Under heavy load** (the Cairo half of the test binary, 12 busy loops on the 8 cores
+  started by the script itself, load 6.6–14.5, before and after in turn): before failed 5
+  of 5 (`cairo_textures_between_frames`: no texture in 6 moves, 0 drawn from one in 260–
+  288 live), after passed 5 of 5 (all 11). An earlier round with 1.5 s moves only in the
+  new test failed `shadows_from_images` 2 of 4 ("checked 2 scaled frames"), fixed as
+  above. **At a medium load** (4 busy loops; load 8.5–12.4, partly the loops of the run before
+  dying down) both failed 2 of 3 (the
+  "from textures" moves): the frames take the whole refresh but rarely come late, so
+  nothing is rendered inside one, as before. Idle the binary passes.
+- **Numbers** (Cairo, `scale`: `expensive` `SMTH_BENCH=6`, `tiles-prototype`
+  `SMTH_SEED=7 SMTH_BENCH=6`; 3 interleaved rounds, the order reversed every other
+  round; min–max (median); the release builds before and after; "busy": 8 busy loops of
+  the script's own; outside load before each run idle 1.5–4.3 (the owner's processes),
+  busy 2.7–11.2 with the loops):
+
+| | | dropped | over 16.7 | p99 ms | longest ms | CPU ms a frame | from a texture | inside a frame |
+|---|---|---|---|---|---|---|---|---|
+| `expensive`, idle | before | 21–26 (23) | 16–25 (22) | 60–70 (68) | 64–84 (72) | 14.0–15.9 (15.8) | 0–3 | 0 |
+| | after | 22–25 (24) | 11–20 (18) | 59–69 (69) | 72–77 (76) | 13.4–15.7 (15.6) | 0–44 | 0 |
+| `tiles-prototype`, idle | before | 19–20 (20) | 52–57 (52) | 33–42 (37) | 53–61 (53) | 11.1–11.2 (11.2) | 8–29 | 0 |
+| | after | 18–25 (18) | 55–61 (59) | 34–40 (34) | 45–50 (48) | 11.0–11.6 (11.0) | 8–53 | 0–10 |
+| `expensive`, busy | before | 190–215 (198) | 81–101 (99) | 167–301 (262) | 252–360 (280) | 34.2–39.0 (36.8) | 0 | 0 |
+| | after | 192–219 (192) | 62–75 (66) | 241–300 (274) | 291–333 (330) | 36.7–41.6 (37.1) | 8–31 | 7–13 |
+| `tiles-prototype`, busy | before | 198–218 (201) | 98–123 (120) | 131–149 (138) | 175–187 (185) | 21.7–22.7 (21.8) | 0–6 | 0 |
+| | after | 179–229 (209) | 99–125 (112) | 110–152 (149) | 118–170 (164) | 21.6–22.1 (21.8) | 43–83 | 22–33 |
+
+  ("from a texture": frames of a child drawn from a kept texture, a run; "inside a
+  frame": textures rendered inside a frame after waiting, a run, 11–16 ms each on
+  average in `expensive`, 3–7 ms in `tiles-prototype` busy.)
+- **What it gives.** Idle nothing changed (within the rounds' spread). With every core
+  busy the scaled children now get textures (none before) and are drawn from them for
+  a while, but the frame numbers stay within the spread: dropped frames, p99 and CPU a
+  frame the same; `expensive` has fewer frames over 16.7 ms (66 against 99) and its
+  longest frames are a little longer (the frames with renders), `tiles-prototype`'s a
+  little shorter. A texture is drawn for few frames before the scale leaves its zoom or
+  the benchmark changes the layout again (every 120 ms in `tiles-prototype`, 700 ms in
+  `expensive`), and a frame with every core busy is long for other reasons too. The
+  first variant (every frame counting) is the idle row above: more frames drawn from
+  textures idle (212–602 a run), CPU a frame 9.7 against 11.0 in `tiles-prototype`, but
+  `expensive` dropped twice the frames.

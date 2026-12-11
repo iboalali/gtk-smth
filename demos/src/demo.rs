@@ -2772,12 +2772,14 @@ fn run_bench(
                 let (hits, renders) = grid.raster_cache_counts();
                 let (kept, rendered, live) = grid.scaled_cache_counts();
                 let (ahead, ahead_us, put_off) = gtk_smth::__private::scaled_cache_ahead();
+                let (in_frame, in_frame_us) = gtk_smth::__private::scaled_cache_cairo_in_frame();
                 let (gpu_renders, gpu_textures, gpu_off) = gtk_smth::__private::scaled_cache_gpu();
                 let (shadows, shadowed) = gtk_smth::__private::scaled_shadows();
                 format!(
-                    " · snapshot {:.2} ms/frame · cached moving children drawn {hits}, rendered {renders} · scaled children from a texture {kept}, rendered {rendered}, live {live} (shadows from images {shadowed}, {shadows} rendered) · between frames (Cairo): {ahead} rendered in {:.1} ms, put off {put_off} times · GPU: {gpu_textures} textures in {gpu_renders} renders, {gpu_off} times drawn another way waiting for one",
+                    " · snapshot {:.2} ms/frame · cached moving children drawn {hits}, rendered {renders} · scaled children from a texture {kept}, rendered {rendered}, live {live} (shadows from images {shadowed}, {shadows} rendered) · between frames (Cairo): {ahead} rendered in {:.1} ms, put off {put_off} times, inside a frame after waiting {in_frame} in {:.1} ms · GPU: {gpu_textures} textures in {gpu_renders} renders, {gpu_off} times drawn another way waiting for one",
                     grid.avg_snapshot_ms(),
-                    ahead_us as f64 / 1000.0
+                    ahead_us as f64 / 1000.0,
+                    in_frame_us as f64 / 1000.0
                 )
             }
             Host::Libadwaita(_) => String::new(),
