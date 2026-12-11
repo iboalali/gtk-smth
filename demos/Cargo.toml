@@ -56,3 +56,7 @@ harness = false
 [[test]]
 name = "relm4_shared"
 harness = false
+
+[[test]]
+name = "shared_nav_text"
+harness = false

@@ -41,6 +41,12 @@ found are in [findings.md](findings.md); numbers live there, not here.
       touch caret made by a tap during the flight) isn't turned see-through: the
       element's popups are looked for when it starts drawing nothing in place
       ([findings](findings.md#findings-from-popups-inside-a-flying-element-2026-12-11))
+- [ ] Text flown by its glyphs needs both ends to be elements: back to a row that isn't
+      built (over the list's edge, a `Resolve` place) the number is still scaled by its
+      box, 3 times the row's number there. A place could take the glyphs of the other
+      end's element as a row would have them (the source's own row's, before it was
+      scrolled away)
+      ([findings](findings.md#findings-from-text-that-flies-between-two-sizes-2026-12-11))
 - [ ] `begin_transition` called right after a change that queues a layout inside a
       source (a popover popped up in it, in the same turn of the main loop) makes GTK
       warn `Trying to snapshot … without a current allocation`: the source's content is
@@ -67,6 +73,9 @@ by the owner on 2026-12-10:
       caret is gone while the editor shrinks and shows again where it was if the editor
       comes back (fixed 2026-12-11; the headless test emulates the touch with
       `GTK_DEBUG=touch-ui`)
+- [ ] `long-list`, **Open: number**, list and grid, `SMTH_RTL=1`, by click, Escape and a
+      swipe back: the number shrinks into the row's number and lands at its size and
+      place (fixed 2026-12-11; checked from the render nodes in the headless shell)
 - [ ] `long-list`: open a row with its arrow, **+1000**, swipe back slowly, half way and
       back, a flick; **Back: scroll to the row**; **Open: row**; the grid; `SMTH_RTL=1`;
       Tab and Enter on a row, Escape back, and where the focus is; a screen reader on the

@@ -29,6 +29,19 @@ bumps the patch version.
 
 ### Fixed
 
+- A shared element whose content is only text at both ends (a label: no background,
+  border or icon; the same glyphs in as many lines) now flies by its glyphs, not by its
+  box: where the glyphs are in each end's box goes from the source's to the target's,
+  and the content's glyphs are scaled into that by its `scale-fit`. Scaled from box to
+  box, a list row's number (a label with a minimum width, as tall as the row) going
+  back to `long-list`'s row stayed 3.2 times the size of the row's number to the end,
+  and opening it jumped to 3.3 times the row's size in the first frame; right to left it
+  landed at the box's left edge, not where the row's right-aligned number is. Now its
+  glyphs start and end as the ends' glyphs (within 1 px wide; the page's bolder weight
+  is 2–3 % taller for its width), in a list and a grid, left to right and right to left,
+  at scales 1 and 2, live and from a picture. Content that draws anything else, text
+  that differs at its two ends, and a container transform are scaled by their boxes as
+  before
 - A popup anchored inside a shared element no longer stays where the element rests
   while the layer draws the element moved and scaled: the touch caret of a text view
   (GTK's text handle, seen over the Subject field when a swipe back shrank `mail`'s

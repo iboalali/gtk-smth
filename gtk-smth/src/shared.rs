@@ -55,7 +55,7 @@ use crate::adw_runtime::SheetKind;
 use crate::layout_manager::Rect;
 use crate::motion::{self, AnimationClock, Curve, MotionLevel, Preset};
 use crate::resolve::{self, Resolve};
-use crate::shared_element::{Content, PICTURE_MAX, ResizeSpec, SharedElement, SharedKey, SharedPicture, SharedResize, draws_text, picture_seen};
+use crate::shared_element::{Content, Glyphs, PICTURE_MAX, ResizeSpec, SharedElement, SharedKey, SharedPicture, SharedResize, draws_text, picture_seen};
 use crate::transition_layer::TransitionLayer;
 
 /// Progress runs in hundredths on its channel, so the springs' settle threshold (0.1)
@@ -161,6 +161,8 @@ struct Interrupted {
     /// How much it looked like that end, and how fast that changed.
     mix: f64,
     mix_velocity: f64,
+    /// Where that end's text is in its box (see [`Glyphs`]).
+    glyphs: Option<Glyphs>,
 }
 
 mod imp {
@@ -435,6 +437,10 @@ struct End {
     /// time of that (µs). Kept for a source only: a flight goes on with that speed
     /// where the source stops being measured (it is gone, or its screen is).
     motion: Option<([f64; 4], i64)>,
+    /// Where its text is in its box, when that isn't its content's own (an end that goes
+    /// on from a flight that was turned around: its content is what that flight drew,
+    /// its box the end it was flying to). `None`: its content's.
+    glyphs_at: Option<Option<Glyphs>>,
 }
 
 /// The scrolled window `element` is in, if any, and the column view: what cuts it off
@@ -483,6 +489,7 @@ impl End {
             anchor: None,
             searching: None,
             motion: None,
+            glyphs_at: None,
         }
     }
 
@@ -516,6 +523,7 @@ impl End {
             anchor: anchor.map(|a| a.downgrade()),
             searching: None,
             motion: None,
+            glyphs_at: None,
         }
     }
 
@@ -589,6 +597,11 @@ impl End {
             self.content = Some(content);
         }
         self.content.clone()
+    }
+
+    /// Where its text is in its box (its coordinates), if it shows text and nothing else.
+    fn glyphs(&self) -> Option<Glyphs> {
+        self.glyphs_at.unwrap_or_else(|| self.content.as_ref().and_then(Content::text))
     }
 }
 
@@ -1047,7 +1060,7 @@ impl Pictures {
         let picture = picture?;
         self.takes += 1;
         self.primed = true;
-        Some(Content::of_picture(picture, *size))
+        Some(Content::of_picture(picture, *size).with_text_of(content))
     }
 
     /// `element` is one to make the renderer's first picture of, when nothing moves.
@@ -1681,6 +1694,7 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
                     radius: target.radius,
                     mix: f.mix_now(),
                     mix_velocity: f.mix_velocity(),
+                    glyphs: target.glyphs(),
                 })
             })
             .collect();
@@ -1743,6 +1757,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                 anchor: None,
                 searching: None,
                 motion: None,
+                glyphs_at: Some(old.glyphs),
             };
             // (Its new source is what it was flying to: it looks like its new target
             // as much as it didn't look like the old one.)
@@ -1791,6 +1806,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
                     anchor: None,
                     searching: None,
                     motion: c.motion,
+                    glyphs_at: None,
                 }
             });
             (source, None, target)
@@ -2877,7 +2893,12 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer, now: f64) {
     // (A place that isn't an element has no content of its own, nor has a box registered
     // without a drawing: the other end's is drawn.)
     let (target_has, source_has) = (target.record().is_some(), flight.source.record().is_some());
-    flight.content_from_target = (area(target.rect) >= area(flight.source.rect) && target_has) || !source_has;
+    // (Text that is text at both ends: the end whose glyphs are larger, see [`glyphs_way`].)
+    let (larger, smaller) = match (target.glyphs(), flight.source.glyphs()) {
+        (Some(t), Some(s)) if t.alike(&s) => (area(t.ink), area(s.ink)),
+        _ => (area(target.rect), area(flight.source.rect)),
+    };
+    flight.content_from_target = (larger >= smaller && target_has) || !source_has;
     // A container transform if either end asks for one; the look is the open (larger)
     // end's if it has one.
     let (open, closed) = if flight.content_from_target { (&*target, &flight.source) } else { (&flight.source, &*target) };
@@ -2975,7 +2996,7 @@ fn append_scaled(snapshot: &gtk::Snapshot, content: &Content, x: f64, y: f64, sx
 /// costs, and no picture is rendered for it, nor copied in every frame (the Cairo
 /// renderer copies a texture before it draws it). Not an end that flies as a picture
 /// (`always`, or one that is frozen already). Its content then, else `None`.
-fn drawn_live(end: &mut End, frozen: &Option<Content>, grid: Option<f64>, scale: impl Fn((f64, f64)) -> (f64, f64)) -> Option<Content> {
+fn drawn_live(end: &mut End, frozen: &Option<Content>, grid: Option<f64>, scale: impl Fn(&Content) -> (f64, f64)) -> Option<Content> {
     let device = grid?;
     if frozen.is_some() {
         return None;
@@ -2985,7 +3006,7 @@ fn drawn_live(end: &mut End, frozen: &Option<Content>, grid: Option<f64>, scale:
         return None;
     }
     let live = end.record()?;
-    let (sx, sy) = scale(live.size);
+    let (sx, sy) = scale(&live);
     at_its_size(sx, sy, live.size, device).then_some(live)
 }
 
@@ -3359,6 +3380,45 @@ impl Draw<'_> {
     }
 }
 
+/// Where the glyphs of a flight that is text at both ends are drawn in this frame
+/// (`rect`: its box; layer coordinates), and the source's glyphs (what the content drawn
+/// has to be like). `None` unless both ends show the same text laid out alike (see
+/// [`Glyphs::alike`]).
+///
+/// The box of a label is rarely its text: a minimum width, the height of the row it is
+/// in, its alignment in a wider box. Two boxes' ratio is then not the ratio of the two
+/// font sizes, and content scaled from one box into the other lands with glyphs of
+/// another size than the end's. So text is flown by its glyphs: where they are in each
+/// end's box (as parts of the box) goes from the source's to the target's with the
+/// flight's look (0 at the source, 1 at the target), in the box as it is drawn, and the
+/// content's glyphs are scaled into that by the element's `scale-fit`. In the first
+/// frame they are the source's glyphs, in the last the target's, whatever the boxes.
+/// (Compose's `sharedBounds` of a `Text` and Android's `ChangeBounds` of a `TextView`
+/// have the text's box be its text: wrap-content text, a box that is the glyphs' line.)
+fn glyphs_way(flight: &Flight, rect: Rect) -> Option<(Rect, Glyphs)> {
+    let target = flight.target.as_ref()?;
+    let (from, to) = (flight.source.glyphs()?, target.glyphs()?);
+    let (a, b) = (flight.source.rect, target.rect);
+    if !from.alike(&to) || a.w <= 0.0 || a.h <= 0.0 || b.w <= 0.0 || b.h <= 0.0 {
+        return None;
+    }
+    let part = |g: Glyphs, r: Rect| [g.ink.x / r.w, g.ink.y / r.h, g.ink.w / r.w, g.ink.h / r.h];
+    let (pa, pb) = (part(from, a), part(to, b));
+    let m = flight.mix_now().clamp(0.0, 1.0);
+    let p: [f64; 4] = std::array::from_fn(|i| pa[i] + (pb[i] - pa[i]) * m);
+    Some((Rect::new(rect.x + p[0] * rect.w, rect.y + p[1] * rect.h, p[2] * rect.w, p[3] * rect.h), from))
+}
+
+/// Where content is drawn to put its glyphs where `way` ([`glyphs_way`]) says: its top
+/// left corner and its scale. `None` for content that isn't that text, or isn't scaled
+/// (`SharedResize::Clip`).
+fn by_glyphs(way: Option<(Rect, Glyphs)>, content: &Content, spec: ResizeSpec) -> Option<(f64, f64, f64, f64)> {
+    let (t, from) = way?;
+    let drawn = content.text().filter(|g| g.alike(&from) && spec.resize == SharedResize::Scale)?;
+    let fitted = spec.fit.place((drawn.ink.w, drawn.ink.h), (t.w, t.h), spec.align);
+    Some((t.x + fitted.dx - drawn.ink.x * fitted.sx, t.y + fitted.dy - drawn.ink.y * fitted.sy, fitted.sx, fitted.sy))
+}
+
 /// One flight that isn't a container transform: held at its source, crossfading in
 /// place, or one content moved and scaled.
 fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, pictures: &mut Pictures, layer: &TransitionLayer, grid: Option<f64>) {
@@ -3392,19 +3452,28 @@ fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, picture
             }
         }
         Stage::Flying => {
+            let way = glyphs_way(flight, rect);
             let end = if flight.content_from_target { flight.target.as_mut() } else { Some(&mut flight.source) };
             let Some(end) = end else { return };
             let spec = end.spec;
             let frozen = &mut flight.frozen[flight.content_from_target as usize];
-            let live = drawn_live(end, frozen, grid, |size| match spec.resize {
+            let live = drawn_live(end, frozen, grid, |content| match spec.resize {
                 SharedResize::Clip => (1.0, 1.0),
-                _ => {
-                    let fitted = spec.fit.place(size, (rect.w, rect.h), spec.align);
-                    (fitted.sx, fitted.sy)
-                }
+                _ => match by_glyphs(way, content, spec) {
+                    Some((_, _, sx, sy)) => (sx, sy),
+                    None => {
+                        let fitted = spec.fit.place(content.size, (rect.w, rect.h), spec.align);
+                        (fitted.sx, fitted.sy)
+                    }
+                },
             });
             if let Some((content, picture)) = live.map(|live| (live, false)).or_else(|| flown(end, frozen, pictures, layer, false)) {
-                draw_content(snapshot, &content, spec, rect, 1.0, grid);
+                match by_glyphs(way, &content, spec) {
+                    Some((x, y, sx, sy)) => {
+                        let _ = append_scaled(snapshot, &content, x, y, sx, sy, 1.0, grid);
+                    }
+                    None => draw_content(snapshot, &content, spec, rect, 1.0, grid),
+                }
                 flight.last_content = Some((content, spec));
                 flight.from_picture = picture;
             }
@@ -3619,8 +3688,8 @@ fn draw_container(
         if opacity <= 0.0 && !soon {
             return;
         }
-        let live = drawn_live(end, frozen, grid, |size| {
-            let (scale, _, _) = fit.place(size, rect);
+        let live = drawn_live(end, frozen, grid, |content| {
+            let (scale, _, _) = fit.place(content.size, rect);
             (scale, scale)
         });
         let (content, picture) = match live {

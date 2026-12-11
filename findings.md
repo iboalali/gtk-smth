@@ -5127,3 +5127,68 @@ page (over the Subject field). Fixed. GTK 4.22.4 sources read (`gtktexthandle.c`
   before it is laid out, and GTK warns `Trying to snapshot GtkBox … without a current
   allocation` (with the fix off too). The test waits two frames after the popup; left
   open in TODO.md.
+
+## Findings from text that flies between two sizes (2026-12-11)
+
+Found by the owner on the ThinkPad (3840 × 2400 at scale 2, `Ubuntu Sans 11`, the GPU
+renderer), `long-list`, **Open: number**: going back, the page's large number moved to
+the row's number but didn't shrink enough, staying visibly larger than the row's number
+until the flight ended; in the grid it looked closest. The boxes (and container
+transforms) were right in every case. Fixed.
+
+- **Measured** (`demos/tests/shared_nav_text.rs`, the demo's rows and page with its CSS,
+  `Ubuntu Sans 11`, headless shell, scale 1; the same numbers at scale 2): the row's
+  number `#3` is a bold label with `min-width: 4em`, in a box 59 × 34 (4 em wide, as tall
+  as the row's buttons); its glyphs' ink is 16.6 × 10.6. The page's number (72 px, weight
+  800, `halign: start`) is a box 91 × 87 with glyphs 82.6 × 52.1. The boxes' ratio is
+  0.648 wide and 0.391 tall, the glyphs' 0.202 and 0.204. One content flies (the page's,
+  the larger), scaled into the moving box by `ScaleFit::FillWidth`, so in the row's box
+  it is 0.648 of its size: glyphs 53.6 × 33.8 in the last frame of the way back, 3.2
+  times the row's, clipped at the box's top and bottom. Opening jumped from 10.6 to 35 px
+  tall in the first frame. Right to left the glyphs went to the box's left edge, while
+  the row's number (`xalign: 0`, mirrored) is at its right edge. The grid's boxes are the
+  same here; with the demo's longer numbers (`#1234` fills more of 4 em) the boxes' ratio
+  comes closer to the glyphs', which is likely why the grid looked closer by hand.
+- **The cause** is the hypothesis: a label's box is not its text. Its minimum width, the
+  row's height (a horizontal box fills its children's height) and its alignment make
+  extra space that differs at the two ends, so the box ratio is not the font-size ratio.
+- **How others do it.** Compose's `sharedBounds` with `ScaleToBounds` scales by the
+  bounds, but a `Text` there is usually wrap-content: its bounds are its line of text,
+  so the two agree. Android's `ChangeBounds` animates only the view's bounds; a
+  `TextView` lays out at its own text size (apps write a text-size transition for that).
+  Neither has a box wider than its text to deal with. The way kept here: fly text by its
+  glyphs.
+- **The fix** (`shared_element.rs`, `shared.rs`). A recording that draws only text
+  (through the nodes that only group, place, scale, clip or fade; not rotated) has its
+  glyphs: their ink, exact, from each text node's glyphs and font (`GlyphString::extents`;
+  a text node's own bounds are whole pixels and a pixel larger), the number of glyphs and
+  runs. Worked out when first asked; a picture has its recording's. When both ends and
+  the content drawn are that same text (as many glyphs in as many runs, about the same
+  proportions), where the glyphs are in each end's box, as parts of the box, goes from
+  the source's to the target's with the flight's look (its progress and what a turn
+  carries), in the box as it is drawn, and the content is scaled so its glyphs fill
+  that by the element's `scale-fit` and alignment. Not clipped to the box: only glyphs
+  are drawn. The end whose glyphs are larger is the one drawn. A flight turned around by
+  a new transition keeps where the end it was flying to has its glyphs. Content with
+  anything else (a background, an icon), different text, `SharedResize::Clip`, a place
+  without an element and a container transform are as before.
+- **After** (every frame, list and grid, left to right and right to left, live and from
+  a picture, scale 1 and 2): the glyphs are within 1 px of where the parts say in x and
+  width, and within 4 % in y and height (the page's weight 800 is a little taller for
+  its width than the row's bold: 10.55 against 10.62 px at the end, scaled by width);
+  their size changes one way only; the last frames are the target's glyphs, within what
+  is left of the way.
+- **Open: row** (the whole row as a container transform): the number fades with the
+  row's content. That is the container transform as Material has it
+  (`MaterialContainerTransform`: one box grows, the start content fades out and the end
+  content in, `FadeMode::In` by default here as there, nothing inside flies on its own).
+  Not a bug. A number that should fly inside an opening row would be a shared element of
+  its own nested in it, as `split`'s parts are.
+- **Suite** (2026-12-11, load 6–10 from outside): everything passed but `scaled_text`'s
+  Cairo band check (`cairo_textures_in_bands`: no texture was rendered in bands, there
+  was no time between frames); alone afterwards (load 8.5) all of `scaled_text` passed.
+  `shared_nav_text` at scale 2 runs where the headless monitor allows it
+  (`headless.sh -s 2560x1600`); at the default 1280 × 800 it says so and runs at scale 1.
+- **Not done.** Back to a row that isn't built (over the list's edge, a `Resolve` place)
+  the place has no glyphs, so the number is scaled by its box there, as before (in
+  TODO.md).

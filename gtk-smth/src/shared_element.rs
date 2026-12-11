@@ -1213,7 +1213,7 @@ impl SharedElement {
         }
         let picture = crate::picture::take(self.upcast_ref(), &child, None, 1.0, Some(picture_seen(size)))?;
         let bytes = picture.bytes;
-        let content = Content::of_picture(picture, size);
+        let content = Content::of_picture(picture, size).with_text_of(now);
         let renderer = self.native()?.renderer().map_or_else(glib::WeakRef::new, |r| r.downgrade());
         self.imp().taken.replace(Some(Taken { of: now.node.clone(), content: content.clone(), scale, renderer, bytes }));
         Some(content)
@@ -1249,13 +1249,16 @@ pub(crate) struct Content {
     /// Where it is opaque (its coordinates), as far as GSK can tell (see
     /// [`crate::occlusion`]).
     pub(crate) opaque: Option<graphene::Rect>,
+    /// Its glyphs, if it draws text and nothing else (see [`Glyphs::of`]): worked out
+    /// when first asked; a picture's are its recording's.
+    text: std::rc::Rc<std::cell::OnceCell<Option<Glyphs>>>,
 }
 
 impl Content {
     /// A drawing of content laid out at `size`.
     pub(crate) fn of_node(node: gsk::RenderNode, size: (f64, f64)) -> Content {
         let opaque = crate::occlusion::opaque_rect(&node);
-        Content { node, size, raster: None, opaque }
+        Content { node, size, raster: None, opaque, text: Default::default() }
     }
 
     /// A picture of content laid out at `size`.
@@ -1263,7 +1266,112 @@ impl Content {
         let snapshot = gtk::Snapshot::new();
         picture.snapshot(&snapshot);
         let node = snapshot.to_node().unwrap_or_else(|| gsk::ContainerNode::new(&[]).upcast());
-        Content { node, size, raster: picture.raster, opaque: picture.opaque }
+        Content { node, size, raster: picture.raster, opaque: picture.opaque, text: Default::default() }
+    }
+
+    /// The same picture, with the glyphs of `recording` (what it is a picture of).
+    pub(crate) fn with_text_of(self, recording: &Content) -> Content {
+        let _ = self.text.set(recording.text());
+        self
+    }
+
+    /// Its glyphs, if it draws text and nothing else.
+    pub(crate) fn text(&self) -> Option<Glyphs> {
+        *self.text.get_or_init(|| Glyphs::of(&self.node))
+    }
+}
+
+/// The glyphs a drawing draws, when text is all it draws (a label: no background, no
+/// border, no icon): where their ink is (the drawing's coordinates, exact, from the
+/// glyphs and their font), and how many there are in how many runs. A shared element
+/// that is such text at both ends flies by its glyphs rather than by its box: a label's
+/// box is rarely its text (a minimum width, the row's height, its alignment in a wider
+/// box), and the ratio of two boxes is not the ratio of two font sizes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Glyphs {
+    pub(crate) ink: Rect,
+    pub(crate) glyphs: u32,
+    pub(crate) runs: u32,
+}
+
+impl Glyphs {
+    /// The glyphs `node` draws, if it draws text and nothing else (through the nodes
+    /// that only group, place, scale, clip or fade; not rotated, not too many runs).
+    pub(crate) fn of(node: &gsk::RenderNode) -> Option<Glyphs> {
+        let mut found: Option<Glyphs> = None;
+        glyphs_in(node, (1.0, 1.0, 0.0, 0.0), 0, &mut found)?;
+        found
+    }
+
+    /// Whether `other` is the same text laid out alike (the same glyphs in as many
+    /// lines, in about the same proportions), only at another size or weight.
+    pub(crate) fn alike(&self, other: &Glyphs) -> bool {
+        let aspect = |g: &Glyphs| g.ink.w / g.ink.h;
+        let ratio = aspect(self) / aspect(other);
+        self.glyphs == other.glyphs && self.runs == other.runs && self.ink.w > 0.0 && self.ink.h > 0.0 && other.ink.w > 0.0 && other.ink.h > 0.0 && (0.67..1.5).contains(&ratio)
+    }
+}
+
+/// Add the glyphs under `node`, drawn scaled by `at.0, at.1` and moved by `at.2, at.3`,
+/// to `found`. `None` when it draws anything but text.
+fn glyphs_in(node: &gsk::RenderNode, at: (f64, f64, f64, f64), depth: u32, found: &mut Option<Glyphs>) -> Option<()> {
+    use gsk::RenderNodeType as T;
+    if depth > 64 {
+        return None;
+    }
+    let down = |child: gsk::RenderNode, at, found: &mut Option<Glyphs>| glyphs_in(&child, at, depth + 1, found);
+    match node.node_type() {
+        T::TextNode => {
+            let text = node.downcast_ref::<gsk::TextNode>().expect("a text node");
+            let infos = text.glyphs();
+            let mut glyphs = gtk::pango::GlyphString::new();
+            glyphs.set_size(infos.len() as i32);
+            glyphs.glyph_info_mut().clone_from_slice(&infos);
+            let (ink, _) = glyphs.extents(&text.font());
+            let unit = gtk::pango::SCALE as f64;
+            let o = text.offset();
+            let (sx, sy, dx, dy) = at;
+            let r = Rect::new(dx + (o.x() as f64 + ink.x() as f64 / unit) * sx, dy + (o.y() as f64 + ink.y() as f64 / unit) * sy, ink.width() as f64 / unit * sx, ink.height() as f64 / unit * sy);
+            let r = Rect::new(r.x.min(r.x + r.w), r.y.min(r.y + r.h), r.w.abs(), r.h.abs());
+            if r.w <= 0.0 || r.h <= 0.0 {
+                return Some(());
+            }
+            *found = Some(match found.take() {
+                None => Glyphs { ink: r, glyphs: infos.len() as u32, runs: 1 },
+                Some(g) => {
+                    if g.runs >= 32 {
+                        return None;
+                    }
+                    let (x0, y0) = (g.ink.x.min(r.x), g.ink.y.min(r.y));
+                    let (x1, y1) = ((g.ink.x + g.ink.w).max(r.x + r.w), (g.ink.y + g.ink.h).max(r.y + r.h));
+                    Glyphs { ink: Rect::new(x0, y0, x1 - x0, y1 - y0), glyphs: g.glyphs + infos.len() as u32, runs: g.runs + 1 }
+                }
+            });
+            Some(())
+        }
+        T::ContainerNode => {
+            let container = node.downcast_ref::<gsk::ContainerNode>().expect("a container node");
+            (0..container.n_children()).try_for_each(|n| down(container.child(n), at, found))
+        }
+        T::TransformNode => {
+            let t = node.downcast_ref::<gsk::TransformNode>().expect("a transform node");
+            use gsk::TransformCategory as C;
+            if !matches!(t.transform().category(), C::_2dAffine | C::_2dTranslate | C::Identity) {
+                return None;
+            }
+            let (xx, yx, xy, yy, x0, y0) = t.transform().to_2d();
+            if yx != 0.0 || xy != 0.0 {
+                return None;
+            }
+            let (sx, sy, dx, dy) = at;
+            down(t.child(), (sx * xx as f64, sy * yy as f64, dx + sx * x0 as f64, dy + sy * y0 as f64), found)
+        }
+        T::OpacityNode => down(node.downcast_ref::<gsk::OpacityNode>().expect("an opacity node").child(), at, found),
+        T::ClipNode => down(node.downcast_ref::<gsk::ClipNode>().expect("a clip node").child(), at, found),
+        T::RoundedClipNode => down(node.downcast_ref::<gsk::RoundedClipNode>().expect("a rounded clip node").child(), at, found),
+        T::ColorMatrixNode => down(node.downcast_ref::<gsk::ColorMatrixNode>().expect("a colour matrix node").child(), at, found),
+        T::DebugNode => down(node.downcast_ref::<gsk::DebugNode>().expect("a debug node").child(), at, found),
+        _ => None,
     }
 }
 

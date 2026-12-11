@@ -57,7 +57,8 @@ a GObject property, so a `.ui` file or Blueprint can say all of it).
   transitions begin by themselves.
 - **Mode** (`SharedMode`): `Element` (the default) draws one content moving and scaled:
   the larger end's, laid out once at its size and scaled into the moving box
-  (`SharedResize::Scale` with a `ScaleFit`, or `Clip`). `Bounds` is the **container
+  (`SharedResize::Scale` with a `ScaleFit`, or `Clip`; text that is only text at both
+  ends by its glyphs, see [Text that changes size](#text-that-changes-size)). `Bounds` is the **container
   transform**: one rounded box grows from one end's box to the other's with both
   contents in it, one fading into the other, with a scrim behind and a shadow
   (`ContainerTransform`, Material's motion).
@@ -539,6 +540,27 @@ property (`SharedPicture`) chooses:
 
 The first picture a renderer ever makes is slow (50–230 ms with GTK's GPU renderers), so
 it is taken while nothing moves.
+
+### Text that changes size
+
+A label's box is rarely its text: a minimum width, the height of the row it sits in, its
+alignment in a wider box. Two boxes' ratio is then not the ratio of the two font sizes,
+so content scaled from one box into the other would land with glyphs of the wrong size.
+An element in `Element` mode whose content is **text and nothing else** at both ends (a
+label without a background, border or icon), the same glyphs in as many lines, flies by
+its glyphs instead: where the glyphs are in each end's box goes from the source's to the
+target's with the flight, and the content's glyphs are scaled into that by the element's
+`scale-fit` and alignment. The first frame shows the source's glyphs where they are, the
+last the target's, at their size and place, whatever the boxes (left to right and right
+to left, at any scale, live or from a picture). The box itself moves as before (it is
+what a `resolve` place, a clip and the hole go by).
+
+Nothing to set: a row's number that flies to a page's large number does this by itself.
+Content that draws anything besides text (a card with a background, a label with an
+icon) is scaled by its box, as is text that isn't the same at both ends (see below), and
+an end that is a place without an element (a row not built, `Resolve`). With
+`ScaleFit::FillWidth` (the default) the widths of the glyphs meet exactly at the end; a
+bolder weight at the other end is a little taller for its width (2–3 %).
 
 ### Text that wraps differently at its two ends
 

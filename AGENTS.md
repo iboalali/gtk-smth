@@ -118,7 +118,10 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   following a navigation view, with the interruptions, `Reveal` asked and laid out
   ahead of the way back while the page rests, or before the pop starts, a frame that comes late just before a turn, what is under the scrim after a turn and the focus after the return
   compared with stock
-  (`demos/tests/shared_nav_lists.rs`), and boxes of a canvas (`register_bounds`,
+  (`demos/tests/shared_nav_lists.rs`), text flown by its glyphs between a row's number
+  and a page's large one (every frame, list and grid, right to left, live and from a
+  picture, scales 1 and 2; a boxed number still by its box;
+  `demos/tests/shared_nav_text.rs`), and boxes of a canvas (`register_bounds`,
   `element-hidden`: source and target, moved mid-flight, a place without a drawing,
   cut off and dropped, interrupted, the boxes' accessible objects;
   `gtk-smth/tests/shared_canvas.rs`; on a real
