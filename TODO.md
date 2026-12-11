@@ -76,6 +76,15 @@ Decisions:
       strip reorders on the middle rule
 - [ ] Tab strip, joined tabs: no context menu or "unjoin" gesture of its own (the app
       provides them, as the demo's buttons); a browser has a menu on the tab
+- [ ] With Cairo and every core busy, a scaled child never gets its texture: drawing it
+      live takes the whole frame, so there is no time between frames, and with Cairo the
+      library never renders a texture inside a frame (the GPU path does after waiting).
+      Render inside a frame after waiting with Cairo too, or keep it so. Two `scaled_text`
+      checks fail under load for this reason (`cairo_textures_between_frames`, and "from
+      textures once there is time" in `no_render_without_time`); `shared_nav_lists`
+      `interrupted_once_and_twice` fails about 1 in 10 under load for another (a late
+      first frame lowers the speed measured before the turn)
+      ([findings](findings.md#findings-from-frame-checks-under-heavy-load-2026-12-11))
 - [ ] Draw what lies under a container transform's scrim from a picture while it doesn't
       change, so the renderer stops drawing the whole window again every frame: the one
       fix behind the remaining budget misses above. Deferred by the owner on 2026-12-06;
