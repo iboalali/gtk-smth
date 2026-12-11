@@ -218,6 +218,7 @@ mod layouts;
 mod list_animator;
 mod list_animator_model;
 pub mod motion;
+mod occlusion;
 mod pane_layout;
 mod runs;
 mod scaled_cache;
@@ -433,6 +434,33 @@ pub mod __private {
     /// (µs, between frames), since the start (this thread).
     pub fn kept_box_shadows() -> (u64, u64, u64, u64) {
         crate::software::kept_counts()
+    }
+
+    /// Turns leaving out the nodes of the page under a whole-page container
+    /// transform's scrim that its opaque box covers whole off (or on again), for
+    /// measuring and comparing. The same pixels either way.
+    pub fn set_occlusion(on: bool) {
+        crate::occlusion::set_on(on);
+    }
+
+    /// Frames in which nodes of the page under a whole-page container transform's
+    /// scrim were left out because its box covers them, and the nodes left out (each a
+    /// subtree), since the start (this thread).
+    pub fn occlusion_counts() -> (u64, u64) {
+        crate::occlusion::counts()
+    }
+
+    /// Turns checking every frame in which nodes of the page under a whole-page
+    /// container transform's scrim are left out on: the layer's drawing of that frame is
+    /// rendered again with and without them and compared (slow; measuring and tests).
+    pub fn set_occlusion_check(on: bool) {
+        crate::occlusion::set_check(on);
+    }
+
+    /// With [`set_occlusion_check`]: frames checked, frames whose bytes differed, and
+    /// the most bytes that differed in one, since the start (this thread).
+    pub fn occlusion_check_counts() -> (u64, u64, u64) {
+        crate::occlusion::check_counts()
     }
 
     /// Turns drawing shared element flights the cheaper way with software rendering

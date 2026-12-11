@@ -20,13 +20,16 @@ pub(crate) struct Picture {
     pub(crate) bytes: usize,
     /// Its pixels, with the Cairo renderer: for drawing it at another size cheaply.
     pub(crate) raster: Option<Rc<Raster>>,
+    /// Where its pixels are opaque (the widget's coordinates), as far as GSK can tell
+    /// from the drawing it was rendered from (see [`crate::occlusion`]).
+    pub(crate) opaque: Option<graphene::Rect>,
 }
 
 impl Picture {
     /// A drawing of a widget of `size` (its coordinates) used as it is, not rendered: for
     /// drawing it once, into another picture.
     pub(crate) fn of_drawing(node: &gsk::RenderNode, size: (f64, f64)) -> Picture {
-        Picture { node: node.clone(), size, bytes: 0, raster: None }
+        Picture { node: node.clone(), size, bytes: 0, raster: None, opaque: crate::occlusion::opaque_rect(node) }
     }
 
     /// Draw it where the widget's drawing would be (the snapshot is in the widget's
@@ -100,10 +103,17 @@ fn render(renderer: &gsk::Renderer, node: gsk::RenderNode, zoom: f32, seen: Opti
     let b = graphene::Rect::new(b.x().floor(), b.y().floor(), (b.x() + b.width()).ceil() - b.x().floor(), (b.y() + b.height()).ceil() - b.y().floor());
     let bounds = graphene::Rect::new(b.x() / zoom, b.y() / zoom, b.width() / zoom, b.height() / zoom);
     let bytes = b.width() as usize * b.height() as usize * 4;
+    // (Where the drawing is opaque, on whole pixels of the texture and a pixel in from
+    // its edge, so no sample between pixels reaches past it.)
+    let opaque = crate::occlusion::opaque_rect(&node).and_then(|o| o.intersection(&b)).and_then(|o| {
+        let (x0, y0) = (o.x().ceil() + 1.0, o.y().ceil() + 1.0);
+        let (x1, y1) = ((o.x() + o.width()).floor() - 1.0, (o.y() + o.height()).floor() - 1.0);
+        (x1 > x0 && y1 > y0).then(|| graphene::Rect::new(x0 / zoom, y0 / zoom, (x1 - x0) / zoom, (y1 - y0) / zoom))
+    });
     let texture = renderer.render_texture(node, Some(&b));
     let node = gsk::TextureNode::new(&texture, &bounds).upcast();
     let raster = renderer.is::<gsk::CairoRenderer>().then(|| Rc::new(Raster { levels: RefCell::new(vec![texture]), bounds }));
-    Some(Picture { node, size, bytes, raster })
+    Some(Picture { node, size, bytes, raster, opaque })
 }
 
 /// How much smaller each copy of a [`Raster`] is than the one before.

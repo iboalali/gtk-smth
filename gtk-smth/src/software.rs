@@ -83,6 +83,14 @@ pub(crate) fn device(widget: &gtk::Widget) -> Option<Device> {
     if !native.renderer()?.is::<gsk::CairoRenderer>() {
         return None;
     }
+    place(widget)
+}
+
+/// Where `widget` is on the device pixels of its surface, with any renderer: as
+/// [`device`] (a whole scale, nothing but a translation from the surface), but not only
+/// for the Cairo renderer.
+pub(crate) fn place(widget: &gtk::Widget) -> Option<Device> {
+    let native = widget.native()?;
     let scale = native.surface()?.scale();
     if scale < 1.0 || scale.fract() != 0.0 {
         return None;

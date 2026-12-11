@@ -17,6 +17,15 @@ bumps the patch version.
   budget; only a drawing that held still since the last frame. Frames on time don't
   count (a render there made them late). The texture is drawn as between frames (in
   one band it has the same bytes as GSK's drawing of the child at that zoom)
+- Under a whole-page container transform, the page drawn under the scrim in every frame
+  leaves out what the opening or closing box covers whole with opaque pixels: its
+  opaque `container-color`, and with the Cairo renderer also an end's content drawn at
+  full opacity where GSK says its drawing is opaque (GTK 4.16 or later). Nodes wholly
+  under the box are left out; with Cairo, large colours, borders, text and Cairo
+  drawings mostly under it are drawn only around it, under clips of whole device
+  pixels. Every frame is the same bytes as before (checked at scales 1 and 2, Cairo and
+  GPU, right to left). With Cairo it takes about half of the page's drawing away over
+  a transition; on the GPU only a box with its own colour leaves anything out
 
 ## 0.5.7 — 2026-12-11
 

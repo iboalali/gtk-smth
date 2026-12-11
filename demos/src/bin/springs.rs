@@ -1277,6 +1277,9 @@ fn open_bench(app: &adw::Application, demo: &Rc<Demo>, stats: &Rc<FrameStats>, s
                 if let Some(line) = gtk_smth_demos::toggles::kept_shadows_line() {
                     println!("{line}");
                 }
+                if let Some(line) = gtk_smth_demos::toggles::occlusion_line() {
+                    println!("{line}");
+                }
                 if profile {
                     println!("{}", gtk_smth_demos::render_profile::report(&s.take_samples(), None));
                 }

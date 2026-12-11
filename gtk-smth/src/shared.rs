@@ -640,6 +640,10 @@ struct Flight {
     from_picture: bool,
     /// What it drew last (for a flight that takes over).
     last_content: Option<(Content, ResizeSpec)>,
+    /// What its box covered whole with opaque pixels in the frame drawn last (the
+    /// layer's coordinates, on whole device pixels, a little in from the edge), for
+    /// leaving out what lies under it (see [`crate::occlusion`]).
+    covers: Option<graphene::Rect>,
     /// Its target went away on the way and nothing took its place: it fades out, going
     /// on to where it was going (since; the clock's time).
     lost: Option<f64>,
@@ -685,6 +689,7 @@ impl Flight {
             looked: [false, false],
             from_picture: false,
             last_content: None,
+            covers: None,
             lost: None,
             asked: false,
             waiting_since: glib::monotonic_time(),
@@ -2937,9 +2942,9 @@ fn at_its_size(sx: f64, sy: f64, size: (f64, f64), device: f64) -> bool {
 /// moving child's cached image is), and a picture drawn smaller from its copy of the
 /// right size (see [`Raster`](crate::picture::Raster)).
 #[allow(clippy::too_many_arguments)]
-fn append_scaled(snapshot: &gtk::Snapshot, content: &Content, x: f64, y: f64, sx: f64, sy: f64, opacity: f64, grid: Option<f64>) {
+fn append_scaled(snapshot: &gtk::Snapshot, content: &Content, x: f64, y: f64, sx: f64, sy: f64, opacity: f64, grid: Option<f64>) -> Option<(f64, f64, f64, f64)> {
     if opacity <= 0.0 {
-        return;
+        return None;
     }
     let whole = grid.filter(|&device| at_its_size(sx, sy, content.size, device));
     let (x, y, sx, sy) = match whole {
@@ -2961,6 +2966,7 @@ fn append_scaled(snapshot: &gtk::Snapshot, content: &Content, x: f64, y: f64, sx
     if opacity < 1.0 {
         snapshot.pop();
     }
+    Some((x, y, sx, sy))
 }
 
 /// With software rendering (`grid`), an end whose content is drawn at its size
@@ -2997,7 +3003,7 @@ fn draw_content(snapshot: &gtk::Snapshot, content: &Content, spec: ResizeSpec, r
             if clip {
                 snapshot.push_clip(&to_graphene(rect));
             }
-            append_scaled(snapshot, content, x, y, 1.0, 1.0, opacity, grid);
+            let _ = append_scaled(snapshot, content, x, y, 1.0, 1.0, opacity, grid);
             if clip {
                 snapshot.pop();
             }
@@ -3009,7 +3015,7 @@ fn draw_content(snapshot: &gtk::Snapshot, content: &Content, spec: ResizeSpec, r
                 snapshot.push_clip(&to_graphene(rect));
             }
             let (sx, sy) = if fitted.is_identity() { (1.0, 1.0) } else { (fitted.sx, fitted.sy) };
-            append_scaled(snapshot, content, rect.x + fitted.dx, rect.y + fitted.dy, sx, sy, opacity, grid);
+            let _ = append_scaled(snapshot, content, rect.x + fitted.dx, rect.y + fitted.dy, sx, sy, opacity, grid);
             if clip {
                 snapshot.pop();
             }
@@ -3095,28 +3101,6 @@ fn draw_flights(layer: &TransitionLayer, snapshot: &gtk::Snapshot, window: Optio
     if window.is_none() {
         pictures.new_frame();
     }
-    if let Some((view, page, origin, upper)) = backdrop(nav, flights, layer).filter(|_| window.is_none()) {
-        snapshot.push_clip(&upper);
-        snapshot.save();
-        snapshot.translate(&origin);
-        // (With the Cairo renderer, the page's blurred shadows on whole device pixels
-        // from images: GSK draws each of them through a clip of its outline, and under
-        // the scrim the whole page is drawn again in every frame.)
-        let lighter = crate::software::device(layer.upcast_ref()).and_then(|device| {
-            let tmp = gtk::Snapshot::new();
-            view.snapshot_child(&page, &tmp);
-            let node = tmp.to_node()?;
-            let at = |o: f32, d: f64| o as f64 * device.scale + d;
-            let frame = layer.frame_clock().map_or(0, |c| c.frame_counter());
-            Some(crate::scaled_cache::shadows_on_grid(&node, device.scale, (at(origin.x(), device.offset.0), at(origin.y(), device.offset.1)), frame).unwrap_or(node))
-        });
-        match lighter {
-            Some(node) => snapshot.append_node(&node),
-            None => view.snapshot_child(&page, snapshot),
-        }
-        snapshot.restore();
-        snapshot.pop();
-    }
     let layer_rect = Rect::new(bounds.x() as f64, bounds.y() as f64, bounds.width() as f64, bounds.height() as f64);
     let rise = imp.fallback.get().rise();
     // (Software rendering on whole device pixels: shadows the cheaper way.)
@@ -3126,9 +3110,90 @@ fn draw_flights(layer: &TransitionLayer, snapshot: &gtk::Snapshot, window: Optio
     let drawn: Vec<usize> = (0..flights.len()).filter(|&n| flights[n].drawn.is_some() && flights[n].in_dialog() == window.is_some()).collect();
     let parents = parts_of(flights, &drawn);
     let roots = in_drawing_order(flights, drawn.iter().copied().filter(|&n| parents[n].is_none()).collect());
-    let mut draw = Draw { snapshot, flights, pictures, layer, bounds: &bounds, layer_rect, rise, now, software, window: window.is_some(), parents: &parents };
-    for n in roots {
+    let place = crate::software::place(layer.upcast_ref());
+    let backdrop = backdrop(nav, flights, layer).filter(|_| window.is_none());
+    // (Under a whole-page transform the flights are drawn first, aside, so what its box
+    // covers is known when the page under it is drawn; then put above the page.)
+    let aside = backdrop.as_ref().map(|_| gtk::Snapshot::new());
+    // (Only what a box drew in this frame counts.)
+    for flight in flights.iter_mut() {
+        flight.covers = None;
+    }
+    let mut draw = Draw { snapshot: aside.as_ref().unwrap_or(snapshot), flights, pictures, layer, bounds: &bounds, layer_rect, rise, now, software, place, window: window.is_some(), parents: &parents };
+    for &n in &roots {
         draw.one(n);
+    }
+    let Some(((view, page, origin, upper, n), aside)) = backdrop.zip(aside) else {
+        snapshot.pop();
+        return;
+    };
+    snapshot.push_clip(&upper);
+    snapshot.save();
+    snapshot.translate(&origin);
+    // (With the Cairo renderer, the page's blurred shadows on whole device pixels
+    // from images: GSK draws each of them through a clip of its outline, and under
+    // the scrim the whole page is drawn again in every frame.)
+    let lighter = crate::software::device(layer.upcast_ref()).and_then(|device| {
+        let tmp = gtk::Snapshot::new();
+        view.snapshot_child(&page, &tmp);
+        let node = tmp.to_node()?;
+        let at = |o: f32, d: f64| o as f64 * device.scale + d;
+        let frame = layer.frame_clock().map_or(0, |c| c.frame_counter());
+        Some(crate::scaled_cache::shadows_on_grid(&node, device.scale, (at(origin.x(), device.offset.0), at(origin.y(), device.offset.1)), frame).unwrap_or(node))
+    });
+    // (What the opening or closing box covers whole with opaque pixels is left out: it
+    // is drawn over in this frame. Not when it is a part of another box, cut off by it.)
+    let hole = flights[n].covers.filter(|_| roots.contains(&n)).and_then(|h| h.intersection(&upper)).map(|h| h.offset_r(-origin.x(), -origin.y()));
+    let node = match (lighter, hole) {
+        (Some(node), _) => Some(node),
+        (None, Some(_)) => {
+            let tmp = gtk::Snapshot::new();
+            view.snapshot_child(&page, &tmp);
+            tmp.to_node()
+        }
+        (None, None) => None,
+    };
+    let grid = place.map(|d| crate::occlusion::Grid { scale: d.scale, offset: (origin.x() as f64 * d.scale + d.offset.0, origin.y() as f64 * d.scale + d.offset.1), split: software.device.is_some() });
+    let flown = aside.to_node();
+    match (node, hole.zip(grid)) {
+        (Some(node), Some((hole, grid))) => {
+            let lighter = crate::occlusion::without_covered(&node, &hole, grid);
+            if crate::occlusion::is_checking()
+                && lighter.as_ref().is_none_or(|l| l.as_ptr() != node.as_ptr())
+                && let (Some(renderer), Some(device)) = (layer.native().and_then(|n| n.renderer()), place)
+            {
+                // (Measuring and tests: this frame both ways.)
+                let both = |page: Option<&gsk::RenderNode>| {
+                    let s = gtk::Snapshot::new();
+                    s.push_clip(&bounds);
+                    s.push_clip(&upper);
+                    s.translate(&origin);
+                    if let Some(page) = page {
+                        s.append_node(page);
+                    }
+                    s.translate(&graphene::Point::new(-origin.x(), -origin.y()));
+                    s.pop();
+                    if let Some(flown) = &flown {
+                        s.append_node(flown);
+                    }
+                    s.pop();
+                    s.to_node()
+                };
+                if let (Some(with), Some(without)) = (both(lighter.as_ref()), both(Some(&node))) {
+                    crate::occlusion::check(&renderer, &with, &without, &bounds, device.scale);
+                }
+            }
+            if let Some(node) = lighter {
+                snapshot.append_node(&node);
+            }
+        }
+        (Some(node), None) => snapshot.append_node(&node),
+        (None, _) => view.snapshot_child(&page, snapshot),
+    }
+    snapshot.restore();
+    snapshot.pop();
+    if let Some(node) = flown {
+        snapshot.append_node(&node);
     }
     snapshot.pop();
 }
@@ -3222,6 +3287,8 @@ struct Draw<'a> {
     rise: f64,
     now: f64,
     software: Software,
+    /// Where the layer is on the device pixels, with any renderer.
+    place: Option<crate::software::Device>,
     /// For the window's hook (above the dialogs).
     window: bool,
     /// What each flight is a part of ([`parts_of`]).
@@ -3254,7 +3321,7 @@ impl Draw<'_> {
             }
             if let Some(look) = look {
                 // (A dialog dims the window itself: no scrim of the transform's above it.)
-                outline = draw_container(snapshot, flight, &look, rect, self.bounds, clip, self.pictures, self.layer, self.software, gone.is_none(), !self.window);
+                outline = draw_container(snapshot, flight, &look, rect, self.bounds, clip, self.pictures, self.layer, self.software, self.place.filter(|_| gone.is_none()), !self.window);
             } else {
                 if let Some(clip) = clip {
                     snapshot.push_clip(&to_graphene(clip));
@@ -3355,7 +3422,7 @@ fn draw_plain(snapshot: &gtk::Snapshot, flight: &mut Flight, rect: Rect, picture
 /// what should be seen behind the box is the screen it opens from. The lower page stays
 /// where it is during a navigation, so drawing it again where the upper page is (its
 /// render node as the view drew it in this frame) puts that screen back, whole.
-fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(gtk::Widget, gtk::Widget, graphene::Point, graphene::Rect)> {
+fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(gtk::Widget, gtk::Widget, graphene::Point, graphene::Rect, usize)> {
     let run = nav.run.as_ref()?;
     if !run.lower.is_mapped() || !run.upper.is_mapped() {
         return None;
@@ -3364,7 +3431,7 @@ fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(g
     let covers = |r: Rect| {
         r.x <= area.x() as f64 + 0.5 && r.y <= area.y() as f64 + 0.5 && r.x + r.w >= (area.x() + area.width()) as f64 - 0.5 && r.y + r.h >= (area.y() + area.height()) as f64 - 0.5
     };
-    let whole_page = flights.iter().any(|f| {
+    let whole_page = flights.iter().position(|f| {
         let open = if f.content_from_target { f.target.as_ref() } else { Some(&f.source) };
         f.transition == run.transition
             && f.stage == Stage::Flying
@@ -3372,14 +3439,12 @@ fn backdrop(nav: &Nav, flights: &[Flight], layer: &TransitionLayer) -> Option<(g
             && f.container.is_some()
             && open.is_some_and(|end| covers(end.rect) && end.page.as_ref().is_some_and(|(page, _)| page.upgrade().as_ref() == Some(&run.upper)))
     });
-    if !whole_page {
-        return None;
-    }
+    let n = whole_page?;
     // (A page still all out at the edge, as in the first frame of a push, covers nothing
     // of the view yet; the box still takes the place of the slide. Without it the view's
     // shade was put back for that frame, at the opacity it had when it was left out.)
     let upper = run.upper.compute_bounds(layer)?.intersection(&area).unwrap_or_else(graphene::Rect::zero);
-    Some((run.view.clone(), run.lower.clone(), graphene::Point::new(area.x(), area.y()), upper))
+    Some((run.view.clone(), run.lower.clone(), graphene::Point::new(area.x(), area.y()), upper, n))
 }
 
 /// How the flights are drawn with software rendering (GTK's Cairo renderer).
@@ -3411,6 +3476,49 @@ fn append_scrim(snapshot: &gtk::Snapshot, scrim: &gdk::RGBA, layer_bounds: &grap
     }
 }
 
+/// The part of a container transform's box drawn at `rect` (cut off by `clip`) that its
+/// colour covers whole, if the colour is opaque: the box inside its rounded corners
+/// (each corner's arc meets it at 45°). In the layer's coordinates, not yet on device
+/// pixels. Whether anything above the box makes it fainter is the caller's to know.
+fn box_inner(flight: &Flight, look: &ContainerTransform, rect: Rect, clip: Option<Rect>) -> Option<Rect> {
+    look.color.filter(|c| c.alpha() >= 1.0)?;
+    box_interior(flight, look, rect, clip)
+}
+
+/// The part of a container transform's box drawn at `rect` (cut off by `clip`) inside
+/// its rounded corners, whatever is drawn there.
+fn box_interior(flight: &Flight, look: &ContainerTransform, rect: Rect, clip: Option<Rect>) -> Option<Rect> {
+    let target = flight.target.as_ref()?;
+    let openness = flight.openness(flight.mix_now()).clamp(0.0, 1.0);
+    let (closed, open) = if flight.content_from_target { (&flight.source, target) } else { (target, &flight.source) };
+    let radius = look.radius(closed.radius, open.radius, openness).min(rect.w / 2.0).min(rect.h / 2.0).max(0.0);
+    let k = radius * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let inner = Rect::new(rect.x + k, rect.y + k, rect.w - 2.0 * k, rect.h - 2.0 * k);
+    Some(clip.map_or(inner, |c| overlap(inner, c)))
+}
+
+/// What the box drawn at `rect` covers whole with opaque pixels, from what was drawn in
+/// it (`parts`: its colour and the contents drawn at full opacity where they are opaque,
+/// already cut to the box's rounded inside, in the layer's coordinates): the largest of
+/// them on whole device pixels, two device pixels in from its edge (so nothing between
+/// pixels or sampled from a picture's edge reaches it; see [`crate::occlusion`]). `None`
+/// when it may hide nothing: switched off, not on whole device pixels.
+fn box_covers(parts: &[Rect], place: Option<crate::software::Device>) -> Option<graphene::Rect> {
+    if !crate::occlusion::is_on() {
+        return None;
+    }
+    let device = place?;
+    let margin = (2.0 / device.scale) as f32;
+    parts
+        .iter()
+        .map(|r| {
+            let inside = device.inside(&to_graphene(*r));
+            graphene::Rect::new(inside.x() + margin, inside.y() + margin, inside.width() - 2.0 * margin, inside.height() - 2.0 * margin)
+        })
+        .filter(|h| h.width() > 0.0 && h.height() > 0.0)
+        .max_by(|a, b| (a.width() * a.height()).total_cmp(&(b.width() * b.height())))
+}
+
 /// The shadow under a container transform's box: a soft wide one and a tight one
 /// (offset down, blur radius, opacity), like the ones libadwaita lifts its cards and
 /// dialogs with.
@@ -3419,8 +3527,9 @@ const SHADOWS: [(f32, f32, f32); 2] = [(6.0, 24.0, 0.18), (1.0, 4.0, 0.14)];
 /// One flight in `Bounds` mode: the container transform (see [`ContainerTransform`]).
 /// From below: the scrim over the whole layer, the box's shadow, and in the box's
 /// rounded outline its colour and the two ends' contents, each scaled to the box.
-/// `software`: how it is drawn with software rendering; `opaque`: nothing above it is
-/// fainter (a flight fading out isn't).
+/// `software`: how it is drawn with software rendering; `opaque`: where the layer is on
+/// the device pixels when nothing above it is fainter (`None`: a flight fading out, or
+/// not on whole device pixels). Records what the box covers whole in `flight.covers`.
 #[allow(clippy::too_many_arguments)]
 fn draw_container(
     snapshot: &gtk::Snapshot,
@@ -3432,12 +3541,15 @@ fn draw_container(
     pictures: &mut Pictures,
     layer: &TransitionLayer,
     software: Software,
-    opaque: bool,
+    opaque: Option<crate::software::Device>,
     scrim: bool,
 ) -> Option<gsk::RoundedRect> {
     let grid = software.grid;
     let opens = flight.content_from_target;
     let openness = flight.openness(flight.mix_now()).clamp(0.0, 1.0);
+    let inner = box_inner(flight, look, rect, clip);
+    let interior = box_interior(flight, look, rect, clip);
+    flight.covers = None;
     let Flight { source, target: Some(target), frozen, looked, .. } = flight else { return None };
     let [frozen_source, frozen_target] = frozen;
     let [looked_source, looked_target] = looked;
@@ -3450,12 +3562,7 @@ fn draw_container(
     if let Some(scrim) = look.scrim_at(openness).filter(|_| scrim) {
         // (With software rendering, not under a box that covers it: its colour is
         // opaque, so are the pixels inside its corners.)
-        let inside = software.device.filter(|_| (software.light || crate::software::is_on()) && opaque && look.color.is_some_and(|c| c.alpha() >= 1.0)).map(|device| {
-            let k = radius * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
-            let inner = Rect::new(rect.x + k, rect.y + k, rect.w - 2.0 * k, rect.h - 2.0 * k);
-            let inner = clip.map_or(inner, |c| overlap(inner, c));
-            device.inside(&to_graphene(inner))
-        });
+        let inside = software.device.filter(|_| (software.light || crate::software::is_on()) && opaque.is_some()).zip(inner).map(|(device, inner)| device.inside(&to_graphene(inner)));
         append_scrim(snapshot, &scrim, layer_bounds, inside);
     }
     if rect.w <= 0.0 || rect.h <= 0.0 {
@@ -3498,6 +3605,9 @@ fn draw_container(
         snapshot.append_color(&color, &to_graphene(rect));
     }
     let mut from_picture = false;
+    // (What covers the box whole with opaque pixels: its colour, and the contents drawn
+    // at full opacity where they are opaque.)
+    let mut covering: Vec<Rect> = inner.into_iter().collect();
     // (What is drawn of each end in this frame.)
     let mut drawn: [Option<Content>; 2] = [None, None];
     // Two whole screens of content, scaled and faded: text in them is worth a picture
@@ -3527,7 +3637,17 @@ fn draw_container(
         }
         from_picture |= picture;
         let (scale, x, y) = fit.place(content.size, rect);
-        append_scaled(snapshot, &content, x, y, scale, scale, opacity, grid);
+        let at = append_scaled(snapshot, &content, x, y, scale, scale, opacity, grid);
+        // (With Cairo only: pixman's interpolation between a picture's opaque pixels
+        // comes out opaque, a GPU's texture filtering not quite, so a hair of what is
+        // below shows through there and may round a pixel the other way.)
+        if let (Some(o), Some((x, y, sx, sy)), Some(interior)) = (content.opaque, at, interior)
+            && opacity >= 1.0
+            && software.device.is_some()
+        {
+            let placed = Rect::new(x + o.x() as f64 * sx, y + o.y() as f64 * sy, o.width() as f64 * sx, o.height() as f64 * sy);
+            covering.push(overlap(placed, interior));
+        }
         drawn[which] = Some(content);
     };
     if look.fade.open_on_top() {
@@ -3542,6 +3662,7 @@ fn draw_container(
         snapshot.pop();
     }
     flight.from_picture = from_picture;
+    flight.covers = box_covers(&covering, opaque);
     // A flight that takes over comes from this one's target, with what was drawn of it
     // (none: that end isn't seen yet, and the flight that takes over records it then).
     let [closed_drawn, open_drawn] = drawn;

@@ -1043,12 +1043,12 @@ impl SharedElement {
             return None;
         }
         if let Some(stand_in) = self.imp().stand_in.borrow().as_ref() {
-            return stand_in.drawing.clone().map(|node| Content { node, size: (stand_in.rect.w, stand_in.rect.h), raster: None });
+            return stand_in.drawing.clone().map(|node| Content::of_node(node, (stand_in.rect.w, stand_in.rect.h)));
         }
         let child = self.imp().child.borrow().clone()?;
         let snapshot = gtk::Snapshot::new();
         self.snapshot_child(&child, &snapshot);
-        Some(Content { node: snapshot.to_node()?, size: (self.width() as f64, self.height() as f64), raster: None })
+        Some(Content::of_node(snapshot.to_node()?, (self.width() as f64, self.height() as f64)))
     }
 
     /// Its content's drawing as [`record`](Self::record) has it, but with nothing drawn
@@ -1166,15 +1166,24 @@ pub(crate) struct Content {
     pub(crate) size: (f64, f64),
     /// A picture's pixels with the Cairo renderer (see [`Raster`](crate::picture::Raster)).
     pub(crate) raster: Option<std::rc::Rc<crate::picture::Raster>>,
+    /// Where it is opaque (its coordinates), as far as GSK can tell (see
+    /// [`crate::occlusion`]).
+    pub(crate) opaque: Option<graphene::Rect>,
 }
 
 impl Content {
+    /// A drawing of content laid out at `size`.
+    pub(crate) fn of_node(node: gsk::RenderNode, size: (f64, f64)) -> Content {
+        let opaque = crate::occlusion::opaque_rect(&node);
+        Content { node, size, raster: None, opaque }
+    }
+
     /// A picture of content laid out at `size`.
     pub(crate) fn of_picture(picture: crate::picture::Picture, size: (f64, f64)) -> Content {
         let snapshot = gtk::Snapshot::new();
         picture.snapshot(&snapshot);
         let node = snapshot.to_node().unwrap_or_else(|| gsk::ContainerNode::new(&[]).upcast());
-        Content { node, size, raster: picture.raster }
+        Content { node, size, raster: picture.raster, opaque: picture.opaque }
     }
 }
 

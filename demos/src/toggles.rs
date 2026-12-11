@@ -25,7 +25,9 @@
 //! for measuring. `SMTH_SCALED_SHADOWS=0` draws their blurred shadows live with Cairo
 //! (GSK's way at every scale) instead of from images (and with it a container
 //! transform's own shadow blurred again in every frame); `SMTH_KEPT_SHADOWS=0` only the
-//! latter ([`kept_shadows_line`] says what was drawn which way).
+//! latter ([`kept_shadows_line`] says what was drawn which way). `SMTH_OCCLUSION=0` draws
+//! the whole page under a whole-page container transform's scrim, also where its opaque
+//! box covers it ([`occlusion_line`]).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -74,7 +76,10 @@ pub fn timed_from_env() -> Option<TimedParams> {
 /// instead of from an image of their drawing. `SMTH_SCALED_CACHE=0`: draw children scaled
 /// while they move live every frame. `SMTH_SCALED_SHADOWS=0`: with Cairo, draw their
 /// blurred shadows live (not from images). `SMTH_KEPT_SHADOWS=0`: with Cairo, blur a
-/// container transform's own shadow again in every frame.
+/// container transform's own shadow again in every frame. `SMTH_OCCLUSION=0`: draw the
+/// whole page under a whole-page container transform's scrim, also under its box;
+/// `SMTH_OCCLUSION_CHECK=1`: render each frame where some of it is left out both ways
+/// and count the bytes that differ ([`occlusion_line`]).
 pub fn raster_cache_from_env() {
     if std::env::var("SMTH_RASTER_CACHE").is_ok_and(|v| v == "0") {
         gtk_smth::__private::set_raster_cache(false);
@@ -88,6 +93,22 @@ pub fn raster_cache_from_env() {
     if std::env::var("SMTH_KEPT_SHADOWS").is_ok_and(|v| v == "0") {
         gtk_smth::__private::set_kept_box_shadows(false);
     }
+    if std::env::var("SMTH_OCCLUSION").is_ok_and(|v| v == "0") {
+        gtk_smth::__private::set_occlusion(false);
+    }
+    if std::env::var("SMTH_OCCLUSION_CHECK").is_ok_and(|v| v == "1") {
+        gtk_smth::__private::set_occlusion_check(true);
+    }
+}
+
+/// How much of the page under a whole-page container transform's scrim was left out
+/// because the box covers it (`SMTH_OCCLUSION=0` turns that off). `None` when nothing
+/// was.
+pub fn occlusion_line() -> Option<String> {
+    let (frames, nodes) = gtk_smth::__private::occlusion_counts();
+    let (checked, differed, most) = gtk_smth::__private::occlusion_check_counts();
+    let check = if checked > 0 { format!("; checked {checked} frames, {differed} differed (at most {most} bytes)") } else { String::new() };
+    (frames > 0).then(|| format!("page under the box: {nodes} nodes left out in {frames} frames{check}"))
 }
 
 /// With the Cairo renderer, how a container transform's own shadow (the full look) was

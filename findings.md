@@ -4788,3 +4788,157 @@ frames, accepting one longer frame so that the frames after it are cheap.
   first variant (every frame counting) is the idle row above: more frames drawn from
   textures idle (212–602 a run), CPU a frame 9.7 against 11.0 in `tiles-prototype`, but
   `expensive` dropped twice the frames.
+
+## Findings from leaving out what a container transform's box covers (2026-12-11)
+
+The open item: with Cairo, a whole-page container transform (`mail`, `long-list`'s row,
+`springs`) draws the whole old page under the scrim in every frame (the scrim's strength
+changes, so the renderer damages the whole layer), and the owner doesn't want a picture
+of it. The idea followed here: the opening (or closing) box is opaque where its colour
+or an end's content is, and is drawn over the page in the same frame, so what lies
+wholly under it needn't be drawn. Done, the same bytes as before; with Cairo it takes
+about half of the page's drawing away over a transition, which is a small part of a
+frame.
+
+**Method.** pascal, everything inside `demos/scripts/headless.sh` (scale 2: a 2560 × 1600
+monitor of the headless shell, set to scale 2 over its own `DisplayConfig`). A temporary
+log in the layer measured, in every frame of the demos' benchmarks (8 s, Cairo and GPU),
+how much of the page the layer draws under the scrim (its part where the upper page is)
+lies inside the box's opaque whole device pixels, how many of the page's leaf nodes,
+and what the page costs to draw with Cairo with and without them (the page's node drawn
+again offline onto an image surface the size of that part, the best of three; the
+outside load makes single numbers noisy, the totals and ratios held from run to run).
+
+**How much the box covers** (per frame, by how open the box is; "of the part": of the
+page the layer draws under the scrim, "of the page": of the whole page, as the upper
+page slides in or out the layer draws less of it; Cairo):
+
+| Cairo | openness < 0.25 | 0.25–0.5 | 0.5–0.75 | 0.75–0.9 | ≥ 0.9 | all frames: of the part / of the page; the page's Cairo cost |
+|---|---|---|---|---|---|---|
+| `mail`, opening | 10 frames, 1 % | 8, 35 / 15 % | 6, 61 / 41 % | 10, 82 / 70 % | 28, 95 / 92 % | 62: 67 / 59 %; 2.18 → 0.86 ms (−60 %) |
+| `mail`, closing | 53, 1 % | 8, 29 / 10 % | 5, 57 / 35 % | 3, 87 / 77 % | 5, 98 / 97 % | 74: 18 / 13 %; 0.95 → 0.66 ms (−31 %) |
+| `long-list`'s row, opening | 6, 0 % | 4, 39 / 15 % | 6, 63 / 40 % | 15, 83 / 70 % | 32, 96 / 92 % | 63: 77 / 68 %; 1.91 → 0.66 ms (−65 %) |
+| `long-list`'s row, closing | 59, 0 % | 6, 36 / 13 % | 3, 59 / 35 % | – | 5, 98 / 97 % | 73: 12 / 9 %; 0.76 → 0.57 ms (−26 %) |
+| `springs`, opening | 9, 0 % | 8, 2 / 1 % | 5, 37 / 25 % | 6, 70 / 59 % | 22, 93 / 89 % | 50: 53 / 49 %; 2.48 → 0.98 ms (−60 %) |
+| `springs`, closing | 56, 0 % | 7, 0 % | 5, 41 / 28 % | 2, 81 / 72 % | 5, 99 / 99 % | 75: 11 / 10 %; 0.94 → 0.58 ms (−38 %) |
+
+Leaves left out (whole or split), at ≥ 0.9 open: `mail` 47–50 % of 296 (114 in another
+run), `long-list` 42–60 % of 98, `springs` 61–91 % of 22. The cost of the part with a
+box over it: −56 % (`mail`), −64 % (`long-list`), −63 % (`springs`) in the frames with
+something covered. On the GPU the covering by colour is the same for `mail` and
+`springs` (65 / 57 % and 49 / 44 % of the part / page opening, 13 / 10 % and 12 / 12 %
+closing); `long-list`'s row covers nothing there (see below).
+
+Opening, Material's curve is fast at its start, so about half the frames have the box
+more than nine tenths open, covering 92–97 % of the page; closing, most frames are in
+the slow tail near the row (openness under a quarter), where it covers nothing. Of the
+leaves, fewer go than of the area: the ones that cross the box's edge stay (a row's
+border is as wide as the page, the canvas in `springs` is one Cairo drawing of the whole
+page).
+
+**When it may be left out** (in each frame, from what is drawn in the box in that
+frame):
+
+- The box's colour (`container-color`) when it is opaque: its rounded outline's inside
+  (the box less `radius·(1 − 1/√2)` on each side: each corner's arc meets that rectangle
+  at 45°), cut by the flight's clip.
+- With Cairo, also each end's content drawn at full opacity (no opacity group: not
+  while it fades in or out, nor in the middle of `FadeMode::Through` and `Cross`) where
+  GSK says its drawing is opaque (`gsk_render_node_get_opaque_rect`, GTK 4.16, looked up
+  at run time: on 4.14 nothing is left out for content), placed and scaled as drawn and
+  cut to the rounded inside. A picture keeps the opaque part of the drawing it was
+  rendered from, on whole texture pixels and one in from its edge.
+- Not on the GPU for content: a picture scaled by the GPU's filtering comes out with an
+  alpha a hair under 1 even between opaque pixels, so what is below shows through by a
+  fraction of a step and a pixel rounds the other way (GL and Vulkan alike, with GSK's
+  own optimizations off too: 3 bytes off by 1 in a frame of `long-list`-like content).
+  pixman's interpolation weights sum exactly, so Cairo's is opaque there. So on the GPU
+  `long-list`'s row (no colour; its page flies as a picture) leaves nothing out.
+- Not for a box fading out (its target lost: under an opacity group), a box that is a
+  part of another box (cut off by it), a box drawn above a dialog, nor at fractional
+  scales (the box's whole pixels are found from the surface's whole scale).
+- The largest of those rectangles is taken, on whole device pixels, two device pixels in
+  from its edge (nothing between pixels, no sample of a picture's edge and no mipmap of
+  the GPU reaches it). The scrim, the box's shadow (the full or the light look) and other
+  flights are drawn between the page and the box: they are drawn over in the box as
+  well, and what is drawn above the box doesn't matter.
+
+**What is left out** (`crate::occlusion::without_covered`). The page's nodes whose bounds
+lie wholly inside that box, going down through containers, translations and 2D scales,
+clips and rounded clips (rebuilt with the same clip around what is left); any other
+node (an opacity group, a blend, a mask, a shadow around a child) is kept or left out
+whole, so no group is drawn from fewer children. With Cairo, a colour, a border, text or
+a Cairo drawing at least 64 × 64 device pixels and at least half under the box is drawn
+only around it: under a clip of each strip of its whole device pixels the box doesn't
+cover (up to four, each pixel in one). GSK puts a clip node on the device pixels and a
+clip of whole pixels is a region in cairo, so the pixels inside each strip come out as
+the leaf drawn whole makes them; a Cairo drawing is replayed through an image of the
+clip's pixels at a whole offset. Not a texture (pixman's sampling depends on where the
+drawn area starts, see the findings on the pictures without GSK's copy) nor a blurred
+shadow (blurred over the clip's area). Not on the GPU: a clipped colour or border is
+drawn by another shader there and rounds a step differently at some edge pixels (seen
+in `mail`: 1–6 bytes in 1–2 of 29 frames, the alpha of the box's shadow and edges 5–20
+px outside the box). The layer now draws the flights first, aside, so what the box covers
+is known when the page under them is drawn, and puts them above it.
+`SMTH_OCCLUSION=0` (`__private::set_occlusion`) draws the whole page;
+`SMTH_OCCLUSION_CHECK=1` renders each frame where something is left out both ways and
+counts the bytes that differ (the demos print it).
+
+**The same bytes.** `demos/tests/shared_nav_occlusion.rs` (a real `AdwNavigationView`, a
+list page of libadwaita cards, a picture drawn scaled, a framed Cairo drawing and text):
+in every frame of opening and closing twice, the layer's drawing rendered by the
+window's renderer is the same bytes with the covered nodes left out as with the whole
+page, for the box's colour, an opaque page (`FadeMode::In` and `Through`), the light
+look, left to right and right to left, GPU and Cairo, at scale 1 and (with a 2560 × 1600
+headless monitor) 2: GPU 280 frames at scale 1 and 127 at scale 2, Cairo 244 and 112 (a run under an outside load of 12–16), every one the same bytes, nodes left out in 5–20 of each case's frames (on the GPU none for content). The demos with `SMTH_OCCLUSION_CHECK=1` (4 s each,
+`mail`, `long-list`'s row, `springs`, Cairo and GPU, `SMTH_RTL` 0 and 1, scale 1 and 2):
+295 frames with something left out, 0 bytes differed. `occlusion.rs`'s tests:
+what is left out, kept, split (on whole device pixels at scale 1 and 2), and what isn't.
+
+**Numbers** (CPU a frame of the frames that move, the demos' own meter, difference to the
+slide, `bench-all.py`, leaving out on and off in interleaved rounds, the order reversed
+every other round, 8 s each; min–max (median)):
+
+Paired runs, in one headless session, each round the slide (`without`), leaving out
+off and on back to back, the order rotated every round:
+
+| Cairo, idle (8 rounds; outside load 0.4–7.1, mostly under 1.5) | without (ms) | with, off − without | with, on − without | on − off | frames a second, off → on (without) |
+|---|---|---|---|---|---|
+| `mail` | 8.18–13.10 (9.07) | +0.43–+3.57 (+1.29) | +0.32–+5.38 (+0.85) | −1.67–+3.00 (−0.39) | 58.3 → 58.2 (61.3) |
+| `long-list`'s row | 4.57–6.57 (6.24) | −0.65–+6.72 (+0.21) | −0.63–+2.66 (−0.03) | −4.06–+0.05 (−0.19) | 60.0 → 59.9 (60.0) |
+| `springs` | 5.85–7.42 (6.77) | −1.16–+5.92 (+0.47) | −0.93–+1.73 (−0.00) | −4.85–+0.23 (−0.20) | 60.0 → 60.0 (60.0) |
+
+| Cairo, every core busy (4 rounds; 8 loops of the script's own, load 2.6–15.6 with them) | without | off − without | on − without | on − off | frames a second, off → on (without) |
+|---|---|---|---|---|---|
+| `mail` | 12.81–13.13 (12.93) | +2.74–+4.19 (+3.45) | +1.20–+2.53 (+2.25) | −1.96–−0.46 (−1.59) | 32.9 → 35.4 (34.3) |
+| `long-list`'s row | 5.83–7.43 (5.87) | +4.93–+8.19 (+5.32) | +1.61–+4.56 (+4.04) | −4.59–−0.37 (−2.27) | 41.1 → 49.4 (52.5) |
+| `springs` | 7.63–7.73 (7.69) | +6.20–+6.59 (+6.27) | +4.70–+4.97 (+4.88) | −1.89–−1.23 (−1.39) | 33.8 → 37.5 (52.1) |
+
+| GPU, idle (6 rounds; outside load 0.4–2.2) | without | off − without | on − without | on − off | frames a second |
+|---|---|---|---|---|---|
+| `long-list`'s row | 1.68–2.39 (2.23) | +0.40–+0.82 (+0.62) | −0.46–+0.75 (+0.47) | −0.86–+0.09 (−0.15) | 59.9 → 60.0 (60.0) |
+| `mail` | 3.19–3.46 (3.30) | −0.07–+0.77 (+0.30) | −0.78–+0.62 (−0.10) | −0.72–−0.09 (−0.32) | 58.7 → 58.9 (60.0) |
+
+On the GPU nothing is left out in `long-list`'s row, so its −0.15 is the rounds'
+spread; `mail` (its box has a colour) was lower in every round. With `bench-all.py`
+(each setting its own invocation, minutes apart, six rounds, outside load 2.3–9.2: the
+owner's builds and an emulator) the spread was ±5 ms and the medians the same way
+(on − off of "with": `mail` −0.49, `long-list`'s row −0.43, `springs` −0.73). So idle
+with Cairo the transform's frames cost about 0.2–0.4 ms less (still over the 0.3 budget
+in `mail`, within it in `long-list`'s row and `springs` in these quiet rounds); with
+every core busy 1.4–2.3 ms less and 3–8 more frames a second on screen, `mail` now at
+the slide's rate, `long-list`'s row and `springs` still below it. The benefit is in the
+frames near the open end; the closing tail draws the page whole as before.
+
+**Other picture-free ways looked at.** What is left of the page under the scrim once the
+box covers it is small; in the frames where it doesn't (the closing tail, the first
+frames of opening) the whole page is drawn, and what costs there is the page itself:
+`mail` text and fills (its cards' shadows already from images), `long-list` the rows'
+borders (as wide as the page, about 0.06 ms each with Cairo, 1.1 ms of 2.1 for a page)
+and the page's background, `springs` its canvas, one Cairo drawing replayed through an
+image of the drawn area in every frame (1.6–2.0 ms). None of those can be drawn cheaper
+with exactly the same pixels from outside: a border is GSK's own path fill, the canvas
+is the app's drawing (cairo replays a recording through an image of its own, see the
+earlier findings), and a cache of either is a picture. Damage can't be narrowed: the
+scrim changes the whole layer in every frame by design. On the GPU only the box's
+colour helps (`mail`, `springs`); a GPU frame of `long-list`'s row is unchanged.

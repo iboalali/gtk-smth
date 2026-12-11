@@ -38,6 +38,10 @@ name = "shared_nav_cairo"
 harness = false
 
 [[test]]
+name = "shared_nav_occlusion"
+harness = false
+
+[[test]]
 name = "shared_nav_lists"
 harness = false
 

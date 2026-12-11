@@ -16,13 +16,22 @@ found are in [findings.md](findings.md); numbers live there, not here.
       frame can't be avoided exactly, and the closest way didn't save anything: see the
       [findings](findings.md#findings-from-drawing-a-container-transforms-pictures-without-gsks-copy-2026-12-11))
       and, in `springs`, the canvas's Cairo drawing replayed under the scrim. The box's own shadow is kept since
-      2026-12-10. The one bigger fix is drawing what is under the scrim from a picture
+      2026-12-10. Since 2026-12-11 what the box covers of the page under the scrim is
+      left out (the same bytes; about half the page's drawing over a transition, the
+      most opening; idle −0.2 to −0.4 ms a frame), so what is left there is the page in
+      the frames the box doesn't cover yet (the closing tail, the start of opening)
+      ([findings](findings.md#findings-from-leaving-out-what-a-container-transforms-box-covers-2026-12-11)).
+      The one bigger fix is drawing what is under the scrim from a picture
       (Needs the owner). See the
       [findings](findings.md#findings-from-the-frames-of-whole-page-container-transforms-with-cairo)
 - [ ] `long-list` with the whole row as the container, GPU: within the budget on the
       ThinkPad (+0.16 ms median against 0.3), over it only in pascal's headless session
       (median +0.51–0.56 ms), where about 0.3 ms is the renderer drawing the list page
-      under the scrim. Next idea, if any: a `GskRenderNode` cache upstream, or the
+      under the scrim. Leaving out what the box covers doesn't reach it exactly: its box
+      has no colour and its page flies as a picture, and a GPU's filtering of a picture
+      isn't quite opaque (2026-12-11,
+      [findings](findings.md#findings-from-leaving-out-what-a-container-transforms-box-covers-2026-12-11)).
+      Next idea, if any: a `GskRenderNode` cache upstream, or the
       picture under the scrim (Needs the owner)
 - [ ] `shared_nav_lists` `interrupted_once_and_twice` fails about 1 in 10 under heavy
       load: a late first frame lowers the speed measured before the turn
