@@ -416,6 +416,33 @@ pub mod __private {
         crate::scaled_cache::unused_count()
     }
 
+    /// With the Cairo renderer: sets the most rows a band of a scaled child's texture
+    /// rendered between frames has (`None`: as many as the time allows), for tests.
+    pub fn set_scaled_cache_band_rows(rows: Option<i32>) {
+        crate::scaled_cache::set_band_rows(rows);
+    }
+
+    /// With the Cairo renderer: turns checking every scaled child's texture drawn in
+    /// several bands against the same texture drawn in one on or off, for tests (see
+    /// [`scaled_cache_band_checks`]).
+    pub fn set_scaled_cache_check_bands(on: bool) {
+        crate::scaled_cache::set_check_bands(on);
+    }
+
+    /// With the Cairo renderer and [`set_scaled_cache_check_bands`] on: textures drawn in
+    /// several bands and checked, those whose bytes weren't the ones drawn in one band, and
+    /// of the checked ones those begun between frames and finished inside a frame, since
+    /// the start (this thread).
+    pub fn scaled_cache_band_checks() -> (u64, u64, u64) {
+        crate::scaled_cache::band_checks()
+    }
+
+    /// Where the last texture checked (see [`set_scaled_cache_check_bands`]) that wasn't
+    /// the bytes drawn in one band differed, for tests.
+    pub fn scaled_cache_band_difference() -> Option<String> {
+        crate::scaled_cache::band_difference()
+    }
+
     /// Sets what a frame may spend on rendering scaled children's textures inside it (a
     /// GPU renderer, or Cairo after waiting), in µs (`None`: the default), for tests.
     pub fn set_scaled_cache_gpu_budget(us: Option<f64>) {

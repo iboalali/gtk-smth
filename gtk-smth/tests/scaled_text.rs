@@ -12,7 +12,8 @@
 //! live in its frame, not rendered inside it, and a render inside a frame never from a
 //! card's drawing of the frame before when it drew anew since; with Cairo, a
 //! card's blurred shadows drawn from images while it is drawn live scaled, as GSK draws
-//! them on the pixels. GTK runs on the
+//! them on the pixels, and a texture rendered in several bands the same bytes as one
+//! drawn in one. GTK runs on the
 //! main thread, so this test has its own `main` (`harness = false`). Without a display it
 //! is skipped.
 
@@ -1053,6 +1054,42 @@ fn shadows_from_images() {
     g.window.destroy();
 }
 
+/// With the Cairo renderer, every texture rendered between frames in several bands (of at
+/// most 37 rows here) has the same bytes as the same texture drawn in one band: the
+/// cards' labels, their colour band (a drawing area), their background, their outline and
+/// their blurred shadows drawn from images. (With GSK's own shadows the cards drawn live
+/// leave next to no time between frames here; that case is checked on the drawing alone
+/// in `scaled_cache.rs`, `a_texture_in_bands_is_the_one_drawn_in_one`.)
+fn cairo_textures_in_bands() {
+    if !cairo() {
+        return;
+    }
+    let css = gtk::CssProvider::new();
+    css.load_from_string(
+        ".shadowed { background: white; border-radius: 12px; \
+         box-shadow: 0 0 0 1px rgba(0, 0, 6, 0.03), 0 1px 3px 1px rgba(0, 0, 6, 0.07), 0 2px 6px 2px rgba(0, 0, 6, 0.03); }",
+    );
+    let display = gdk::Display::default().unwrap();
+    gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    let g = grid();
+    let c = &g.c;
+    for card in &g.cards {
+        card.add_css_class("shadowed");
+    }
+    frames(c, 3);
+    gtk_smth::__private::set_scaled_cache_band_rows(Some(37));
+    gtk_smth::__private::set_scaled_cache_check_bands(true);
+    let before = gtk_smth::__private::scaled_cache_band_checks();
+    moved_from_textures(c, "drawn from textures");
+    let after = gtk_smth::__private::scaled_cache_band_checks();
+    assert!(after.0 > before.0, "textures drawn in several bands checked: {before:?} → {after:?}");
+    assert_eq!(after.1, before.1, "the bytes of the texture drawn in one band: {before:?} → {after:?}: {:?}", gtk_smth::__private::scaled_cache_band_difference());
+    gtk_smth::__private::set_scaled_cache_check_bands(false);
+    gtk_smth::__private::set_scaled_cache_band_rows(None);
+    gtk::style_context_remove_provider_for_display(&display, &css);
+    g.window.destroy();
+}
+
 /// Turned off (for measuring), scaled children are drawn live in every frame.
 fn off_switch() {
     let g = grid();
@@ -1093,7 +1130,7 @@ fn main() {
         glib::log_writer_default(level, fields)
     });
     let renderer = if cairo() { "cairo" } else { "default" };
-    let tests: [(&str, fn()); 11] = [
+    let tests: [(&str, fn()); 12] = [
         ("drawn_from_textures_and_live_at_rest", drawn_from_textures_and_live_at_rest),
         ("new_content_shows_that_frame", new_content_shows_that_frame),
         ("cairo_textures_between_frames", cairo_textures_between_frames),
@@ -1104,6 +1141,7 @@ fn main() {
         ("same_size_content_live_in_a_layout_change", same_size_content_live_in_a_layout_change),
         ("no_stale_drawing_in_a_frame_render", no_stale_drawing_in_a_frame_render),
         ("shadows_from_images", shadows_from_images),
+        ("cairo_textures_in_bands", cairo_textures_in_bands),
         ("off_switch", off_switch),
     ];
     for (name, test) in tests {

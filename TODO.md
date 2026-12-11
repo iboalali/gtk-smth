@@ -36,11 +36,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
 - [ ] `shared_nav_lists` `interrupted_once_and_twice` fails about 1 in 10 under heavy
       load: a late first frame lowers the speed measured before the turn
       ([findings](findings.md#findings-from-frame-checks-under-heavy-load-2026-12-11))
-- [ ] With Cairo, a scaled child's texture rendered between frames in several bands of
-      rows is not GSK's drawing at its zoom: a card's blurred shadows differ by up to
-      66 of 255 on some pixels (bands of 8 rows) where the texture drawn in one band is
-      the same bytes as GSK's drawing
-      ([findings](findings.md#findings-from-rendering-scaled-children-inside-a-frame-with-cairo-2026-12-11))
 
 ## Needs the owner
 

@@ -1403,8 +1403,8 @@ struct Job {
     covers: graphene::Rect,
     /// When the frame after the last one that asked is expected to start (µs).
     frame: i64,
-    /// The texture so far and the rows of it drawn.
-    partial: Option<(cairo::ImageSurface, i32)>,
+    /// The texture so far.
+    partial: Option<Partial>,
     /// The times between frames it was worked on or put off in.
     gaps: u32,
 }
@@ -1438,6 +1438,46 @@ pub(crate) fn ahead_counts() -> (u64, u64, u64) {
 
 /// The fewest rows rendered at once.
 const MIN_ROWS: i32 = 8;
+
+/// How far, in device pixels, a band's nodes are looked for past it: a text node's glyphs,
+/// hinted, reach a pixel or two past its bounds (see [`cull`]).
+const REACH_ROWS: f32 = 8.0;
+
+/// The most rows a band between frames has (0: as many as the time allows); tests.
+static BAND_ROWS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+/// Whether a texture drawn in several bands is checked against the one drawn in one; tests.
+static CHECK_BANDS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Textures checked, those that weren't the same bytes, and the checked ones finished
+    /// inside a frame (see [`set_check_bands`]).
+    static BAND_CHECKS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+pub(crate) fn set_band_rows(rows: Option<i32>) {
+    BAND_ROWS.store(rows.unwrap_or(0).max(0), Ordering::Relaxed);
+}
+
+/// Check every texture drawn in several bands against the same texture drawn in one, as
+/// it is finished (counted in [`band_checks`]); tests.
+pub(crate) fn set_check_bands(on: bool) {
+    CHECK_BANDS.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn band_checks() -> (u64, u64, u64) {
+    BAND_CHECKS.with(Cell::get)
+}
+
+thread_local! {
+    /// Where the last texture checked that wasn't the same bytes differed.
+    static BAND_DIFFERENCE: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Where the last texture checked (see [`set_check_bands`]) that wasn't the same bytes
+/// differed.
+pub(crate) fn band_difference() -> Option<String> {
+    BAND_DIFFERENCE.with(|d| d.borrow().clone())
+}
 
 /// Ask for a texture of `node` at `zoom` covering `covers` (with `need` in it) after this
 /// frame; a render of the same drawing and zoom on its way goes on if it covers `need`.
@@ -1563,12 +1603,13 @@ fn run_ahead() {
             let Some((x0, y0, w, h, z)) = device_box(&widget, job.zoom, job.covers) else { continue };
             let (w, h) = (w as i32, h as i32);
             if job.partial.is_none() {
-                let Some(surface) = new_surface((x0, y0, w as f32, h as f32, z)) else { continue };
-                job.partial = Some((surface, 0));
+                let Some(partial) = Partial::new((x0, y0, w as f32, h as f32, z)) else { continue };
+                job.partial = Some(partial);
             }
-            let (surface, mut done) = job.partial.take().expect("made above");
+            let mut partial = job.partial.take().expect("made above");
             let mut out_of_time = false;
-            while done < h {
+            while partial.done < h {
+                let done = partial.done;
                 let now = glib::monotonic_time();
                 let until = job.frame;
                 if std::mem::take(&mut first) {
@@ -1586,17 +1627,23 @@ fn run_ahead() {
                 let known = state.borrow().whole_us;
                 let whole = known.unwrap_or(a.whole.get());
                 let time = (until - now - SPARE_US) as f64 - FIXED_US - whole * area * 1.5;
-                let rows = ((time / (per_pixel * w as f64 * 1.5)).floor() as i32).min(h - done);
+                let fits = ((time / (per_pixel * w as f64 * 1.5)).floor() as i32).min(h - done);
+                let most = BAND_ROWS.load(Ordering::Relaxed);
+                let rows = if most > 0 { fits.min(most.max(MIN_ROWS)) } else { fits };
                 if rows < MIN_ROWS.min(h - done) {
                     out_of_time = true;
                     break;
                 }
-                let drawn = draw_rows(&surface, &job.node, (x0, y0, w as f32, z), done, rows);
-                let took = glib::monotonic_time() - now;
-                if !drawn {
+                // Not to end inside a part GSK draws from the clip's extents, a band may
+                // have to go on past these rows (see [`Partial`]): then it waits for a
+                // time between frames that has room for it.
+                if partial.end(&job.node, rows) > done + fits {
+                    out_of_time = true;
                     break;
                 }
-                done += rows;
+                let drawn = partial.draw(&job.node, rows);
+                let took = glib::monotonic_time() - now;
+                let Some(rows) = drawn else { break };
                 // What the rows cost, and what the rest did: learn the second for this
                 // child, the first for all.
                 let px = rows as f64 * w as f64;
@@ -1616,16 +1663,25 @@ fn run_ahead() {
             if out_of_time {
                 let (renders, us, put_off) = a.counts.get();
                 a.counts.set((renders, us, put_off + 1));
-                job.partial = Some((surface, done));
+                // The guesses come down a little when a render is put off, as on the GPU:
+                // a band that cost much more than the next ones (the first glyphs drawn,
+                // the thread put aside) would otherwise keep every render off, and none
+                // would be timed to bring them down again.
+                a.whole.set(a.whole.get() * 0.9);
+                let mut st = state.borrow_mut();
+                st.whole_us = st.whole_us.map(|w| w * 0.9);
+                drop(st);
+                job.partial = Some(partial);
                 left.push(job);
                 // No time for any other either.
                 left.extend(jobs.by_ref());
                 break;
             }
-            if done < h {
+            if partial.done < h {
                 continue;
             }
-            let Some(image) = finished(&surface, (x0, y0, w as f32, h as f32, z)) else { continue };
+            partial.check(&job.node, false);
+            let Some(image) = partial.finished() else { continue };
             let (renders, us, put_off) = a.counts.get();
             a.counts.set((renders + 1, us, put_off));
             let mut st = state.borrow_mut();
@@ -1646,39 +1702,243 @@ fn run_ahead() {
 
 /// A surface for a texture (Cairo) of the box `(x0, y0, w, h, z)` (see [`device_box`]),
 /// drawn on in the child's coordinates.
+///
+/// Cairo draws the first thing on a surface it knows is clear as a copy rather than over
+/// it (a level apart where a clip's edge is between pixels). GSK draws a frame on a
+/// surface that isn't (GDK clears its damage with a fill), so the texture's surface is
+/// marked as drawn on from the start: every band, the first or not, is then drawn as
+/// GSK draws it in a frame.
 fn new_surface((x0, y0, w, h, z): (f32, f32, f32, f32, f32)) -> Option<cairo::ImageSurface> {
     let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).ok()?;
     surface.set_device_scale(z as f64, z as f64);
     surface.set_device_offset(-x0 as f64, -y0 as f64);
+    surface.mark_dirty();
     Some(surface)
 }
 
-/// Draw `rows` rows of `node`'s texture from row `from` on `surface` (see [`new_surface`];
-/// the box's origin, width and scale `(x0, y0, w, z)`): `node` culled to the band (see
-/// [`cull`]) under a clip to it. False if Cairo couldn't draw.
-fn draw_rows(surface: &cairo::ImageSurface, node: &gsk::RenderNode, (x0, y0, w, z): (f32, f32, f32, f32), from: i32, rows: i32) -> bool {
-    let band = graphene::Rect::new(x0 / z, (y0 + from as f32) / z, w / z, rows as f32 / z);
-    cairo::Context::new(surface).is_ok_and(|cr| {
-        cr.rectangle(band.x() as f64, band.y() as f64, band.width() as f64, band.height() as f64);
-        cr.clip();
-        if let Some(part) = cull(node, &band) {
-            part.draw(&cr);
-        }
-        true
-    })
+/// A texture (Cairo) drawn a band of rows at a time, from the top: GSK's drawing of the
+/// child at its zoom, the same bytes whatever the bands.
+///
+/// GSK draws some nodes from the extents of the clip it is given, not only through it: a
+/// blurred shadow is blurred on a surface the size of the clip (and its blur's reach), so
+/// a band's clip cut the blur's source short near the band's edges (up to 76 of 255 apart
+/// from the texture drawn in one band, in bands of a row), and cairo replays a Cairo node
+/// (a shadow drawn from images, a drawing area) into an image the size of the clip, a
+/// level or more apart at a band's edges, and text through a clip is drawn otherwise. So
+/// a band clips only the nodes GSK draws the same whatever the clip, and draws the
+/// others that cross its edges whole (see [`cull`]: a line of text is drawn in each band
+/// it crosses), on a surface like the texture's from which only its rows are copied. A
+/// blurred outset shadow, costly to draw whole in every band it crosses, is clipped too,
+/// and no band ends inside the rows where it is blurred from the clip's extents (see
+/// [`clip_zones`]): a band that would is cut short before them, or, starting at them,
+/// goes on to their end.
+struct Partial {
+    /// The texture so far.
+    surface: cairo::ImageSurface,
+    /// Its box (see [`device_box`]).
+    area: (f32, f32, f32, f32, f32),
+    /// The rows of it drawn.
+    done: i32,
+    /// The rows no band ends inside, in order and apart (found at the first band).
+    zones: Option<Vec<(i32, i32)>>,
+    /// The bands drawn.
+    bands: u32,
+    /// A surface like the texture's, for a band with nodes drawn whole (made when one is
+    /// first).
+    scratch: Option<cairo::ImageSurface>,
 }
 
-/// A texture's surface drawn whole (see [`draw_rows`]) as a node in the child's
-/// coordinates over its box `(x0, y0, w, h, z)`.
-fn finished(surface: &cairo::ImageSurface, (x0, y0, w, h, z): (f32, f32, f32, f32, f32)) -> Option<gsk::RenderNode> {
-    surface.flush();
-    let image = gsk::CairoNode::new(&graphene::Rect::new(x0 / z, y0 / z, w / z, h / z));
-    let cr = image.draw_context();
-    if cr.set_source_surface(surface, 0.0, 0.0).is_err() || cr.paint().is_err() {
-        return None;
+impl Partial {
+    fn new(area: (f32, f32, f32, f32, f32)) -> Option<Self> {
+        Some(Partial { surface: new_surface(area)?, area, done: 0, zones: None, bands: 0, scratch: None })
     }
-    drop(cr);
-    Some(image.upcast())
+
+    /// Where a band of `rows` rows of `node`'s texture from the rows drawn ends: there,
+    /// or before or after so as not to end inside a part GSK draws from the clip's extents.
+    fn end(&mut self, node: &gsk::RenderNode, rows: i32) -> i32 {
+        let (_, y0, _, h, z) = self.area;
+        let from = self.done;
+        let zones = self.zones.get_or_insert_with(|| {
+            let mut zones = Vec::new();
+            clip_zones(node, &gsk::Transform::new(), (y0, z), &mut zones);
+            zones.sort_unstable();
+            let mut merged: Vec<(i32, i32)> = Vec::with_capacity(zones.len());
+            for (lo, hi) in zones {
+                match merged.last_mut() {
+                    Some(last) if lo < last.1 => last.1 = last.1.max(hi),
+                    _ => merged.push((lo, hi)),
+                }
+            }
+            merged
+        });
+        let mut to = from.saturating_add(rows.max(1)).min(h as i32);
+        // (The texture's last row ends a band whatever reaches past it.)
+        if let Some(&(lo, hi)) = zones.iter().find(|(lo, hi)| *lo < to && to < *hi && to < h as i32) {
+            to = if lo > from { lo } else { hi.min(h as i32) };
+        }
+        to
+    }
+
+    /// Draw the next `rows` rows of `node`'s texture, or fewer or more (see [`Partial::end`]):
+    /// `node` culled to the band (see [`cull`]). The rows drawn; `None` if Cairo couldn't
+    /// draw.
+    fn draw(&mut self, node: &gsk::RenderNode, rows: i32) -> Option<i32> {
+        let (x0, y0, w, _, z) = self.area;
+        let (from, to) = (self.done, self.end(node, rows));
+        let band = graphene::Rect::new(x0 / z, (y0 + from as f32) / z, w / z, (to - from) as f32 / z);
+        // (Ink past a node's bounds: text, hinted, reaches a pixel or two past them.)
+        let m = REACH_ROWS / z;
+        let reach = graphene::Rect::new(band.x() - m, band.y() - m, band.width() + 2.0 * m, band.height() + 2.0 * m);
+        let mut whole = false;
+        if let Some(part) = cull(node, &band, &reach, &mut whole) {
+            if !whole {
+                // (Each node inside the band, or clipped to it.)
+                part.draw(&cairo::Context::new(&self.surface).ok()?);
+            } else {
+                // Some drawn whole: on a surface like the texture, the band's rows copied.
+                if self.scratch.is_none() {
+                    self.scratch = new_surface(self.area);
+                }
+                let scratch = self.scratch.as_mut()?;
+                {
+                    let cr = cairo::Context::new(&*scratch).ok()?;
+                    // (What an earlier band left in these rows goes.)
+                    cr.save().ok()?;
+                    cr.rectangle(band.x() as f64, band.y() as f64, band.width() as f64, band.height() as f64);
+                    cr.clip();
+                    cr.set_operator(cairo::Operator::Clear);
+                    cr.paint().ok()?;
+                    cr.restore().ok()?;
+                    part.draw(&cr);
+                }
+                scratch.flush();
+                self.surface.flush();
+                let stride = self.surface.stride() as usize;
+                let (Ok(src), Ok(mut dst)) = (scratch.data(), self.surface.data()) else { return None };
+                let (a, b) = (from as usize * stride, to as usize * stride);
+                dst[a..b].copy_from_slice(&src[a..b]);
+            }
+        }
+        self.done = to;
+        self.bands += 1;
+        Some(to - from)
+    }
+
+    /// With [`set_check_bands`] on, a texture drawn whole in several bands (`resumed`: the
+    /// last one inside a frame) checked against `node` drawn in one (tests).
+    fn check(&mut self, node: &gsk::RenderNode, resumed: bool) {
+        if !CHECK_BANDS.load(Ordering::Relaxed) || self.bands < 2 {
+            return;
+        }
+        let Some(mut one) = Partial::new(self.area) else { return };
+        if one.draw(node, i32::MAX).is_none() {
+            return;
+        }
+        self.surface.flush();
+        one.surface.flush();
+        let stride = self.surface.stride() as usize;
+        let (x0, y0, w, h, z) = self.area;
+        let same = match (self.surface.data(), one.surface.data()) {
+            (Ok(a), Ok(b)) => {
+                let differ: Vec<(usize, u8, u8)> = a.iter().zip(b.iter()).enumerate().filter(|(_, (x, y))| x != y).map(|(i, (x, y))| (i, *x, *y)).collect();
+                if let Some(&(i, _, _)) = differ.first() {
+                    let max = differ.iter().map(|d| d.1.abs_diff(d.2)).max().unwrap_or(0);
+                    let rows: std::collections::BTreeSet<usize> = differ.iter().map(|d| d.0 / stride).collect();
+                    let text = format!(
+                        "{} bytes up to {max} apart, first at row {} column {}, rows {rows:?}; box {x0},{y0} {w}×{h} at {z}, {} bands, zones {:?}",
+                        differ.len(),
+                        i / stride,
+                        (i % stride) / 4,
+                        self.bands,
+                        self.zones
+                    );
+                    BAND_DIFFERENCE.with(|d| *d.borrow_mut() = Some(text));
+                }
+                differ.is_empty()
+            }
+            _ => false,
+        };
+        BAND_CHECKS.with(|c| {
+            let (checked, differed, in_frame) = c.get();
+            c.set((checked + 1, differed + u64::from(!same), in_frame + u64::from(resumed)));
+        });
+    }
+
+    /// The texture drawn whole as a node in the child's coordinates over its box.
+    fn finished(&self) -> Option<gsk::RenderNode> {
+        let (x0, y0, w, h, z) = self.area;
+        self.surface.flush();
+        let image = gsk::CairoNode::new(&graphene::Rect::new(x0 / z, y0 / z, w / z, h / z));
+        let cr = image.draw_context();
+        if cr.set_source_surface(&self.surface, 0.0, 0.0).is_err() || cr.paint().is_err() {
+            return None;
+        }
+        drop(cr);
+        Some(image.upcast())
+    }
+}
+
+/// GSK's reach of a blur of `radius` (`gsk_cairo_blur_compute_pixels`), in the units it is
+/// drawn in.
+fn blur_reach(radius: f32) -> f32 {
+    // (3 √(2π) / 4: three box blurs for a Gaussian, and their whole kernel.)
+    (radius * 1.879_971_2 * 1.5 + 0.5).floor()
+}
+
+/// The rows (of a texture whose box starts at row `y0` at scale `z`, see [`device_box`])
+/// of `node` (under `t`, in the child's coordinates) that no band of an outset shadow may
+/// end inside, into `out`: a band's clip that holds them whole draws them as in a texture
+/// drawn in one band (see [`Partial`]). They are its rows along its top and bottom
+/// sides, with its rounded corners and its blur's reach: GSK blurs its top and bottom
+/// sides across the rows on a surface the size of the clip (`gsk_cairo_shadow_draw_side`;
+/// its left and right sides are blurred along one row, the same in any row, and its
+/// middle isn't blurred), and a band's edge through its rounded outline (which GSK clips
+/// it to) drew pixels there a level apart. (Leaving the corners out of a blurred one
+/// left a pixel a level apart at scale 2, for next to no time saved.) Looks into the
+/// nodes [`cull`] looks into (the others are drawn whole).
+fn clip_zones(node: &gsk::RenderNode, t: &gsk::Transform, (y0, z): (f32, f32), out: &mut Vec<(i32, i32)>) {
+    use gsk::RenderNodeType as T;
+    let child = match node.node_type() {
+        T::ContainerNode => {
+            let n = node.downcast_ref::<gsk::ContainerNode>().expect("its type");
+            for k in 0..n.n_children() {
+                clip_zones(&n.child(k), t, (y0, z), out);
+            }
+            return;
+        }
+        T::TransformNode => {
+            let n = node.downcast_ref::<gsk::TransformNode>().expect("its type");
+            let t = t.clone().transform(Some(&n.transform()));
+            clip_zones(&n.child(), &t, (y0, z), out);
+            return;
+        }
+        T::ClipNode => node.downcast_ref::<gsk::ClipNode>().expect("its type").child(),
+        T::RoundedClipNode => node.downcast_ref::<gsk::RoundedClipNode>().expect("its type").child(),
+        T::OpacityNode => node.downcast_ref::<gsk::OpacityNode>().expect("its type").child(),
+        T::DebugNode => node.downcast_ref::<gsk::DebugNode>().expect("its type").child(),
+        T::OutsetShadowNode => {
+            let n = node.downcast_ref::<gsk::OutsetShadowNode>().expect("its type");
+            let outline = n.outline();
+            let (o, c, s) = (outline.bounds(), outline.corner(), n.spread());
+            // (Not blurred up to 1.)
+            let r = if n.blur_radius() / 2.0 > 1.0 { blur_reach(n.blur_radius() / 2.0) } else { 0.0 };
+            let (top, bottom) = (o.y() + n.dy() - s, o.y() + o.height() + n.dy() + s);
+            let rounded_top = c[0].height().max(c[1].height()) + s.max(0.0);
+            let rounded_bottom = c[2].height().max(c[3].height()) + s.max(0.0);
+            let b = node.bounds();
+            for zone in [
+                graphene::Rect::new(b.x(), top - r - 1.0, b.width(), rounded_top + 2.0 * r + 2.0),
+                graphene::Rect::new(b.x(), bottom - rounded_bottom - r - 1.0, b.width(), rounded_bottom + 2.0 * r + 2.0),
+            ] {
+                let b = t.transform_bounds(&zone);
+                // (A row more each way for the clip's extents, rounded out to whole rows.)
+                out.push(((b.y() * z - y0).floor() as i32 - 1, ((b.y() + b.height()) * z - y0).ceil() as i32 + 1));
+            }
+            return;
+        }
+        _ => return,
+    };
+    clip_zones(&child, t, (y0, z), out);
 }
 
 thread_local! {
@@ -1719,7 +1979,7 @@ fn cairo_in_frame(
     let weak = Rc::downgrade(state);
     let begun = |j: &Job| j.state.ptr_eq(&weak) && j.zoom == zoom && j.key.as_ptr() == key.as_ptr() && j.covers.contains_rect(&need) && j.partial.is_some();
     let (covers, done) = AHEAD.with(|a| {
-        a.jobs.borrow().iter().find(|j| begun(j)).map_or((covers, 0), |j| (j.covers, j.partial.as_ref().map_or(0, |p| p.1)))
+        a.jobs.borrow().iter().find(|j| begun(j)).map_or((covers, 0), |j| (j.covers, j.partial.as_ref().map_or(0, |p| p.done)))
     });
     let (x0, y0, w, h, z) = device_box(widget, zoom, covers)?;
     // Its cost guessed as between frames (see [`run_ahead`]).
@@ -1734,18 +1994,25 @@ fn cairo_in_frame(
     if spent > 0.0 && spent + guess > budget {
         return None;
     }
-    let partial = AHEAD.with(|a| {
+    // A render begun goes on from the drawing it began with (the same child's drawing,
+    // its blurred shadows maybe from images at another zoom: see [`lighten`]).
+    let begun = AHEAD.with(|a| {
         let mut jobs = a.jobs.borrow_mut();
         let i = jobs.iter().position(begun)?;
-        jobs.remove(i).partial
+        let job = jobs.remove(i);
+        Some((job.node, job.partial?))
     });
     let start = glib::monotonic_time();
-    let (surface, done) = match partial {
-        Some(p) => p,
-        None => (new_surface((x0, y0, w, h, z))?, 0),
+    let (node, mut partial) = match begun {
+        Some((node, p)) => (node, p),
+        None => (node.clone(), Partial::new((x0, y0, w, h, z))?),
     };
-    let drawn = draw_rows(&surface, node, (x0, y0, w, z), done, h as i32 - done);
-    let image = if drawn { finished(&surface, (x0, y0, w, h, z)) } else { None };
+    let rows = h as i32 - partial.done;
+    let resumed = partial.done > 0;
+    let image = partial.draw(&node, rows).and_then(|_| {
+        partial.check(&node, resumed);
+        partial.finished()
+    });
     let took = (glib::monotonic_time() - start) as f64;
     GPU.with(|g| g.spent.set(spent + took.max(1.0)));
     let image = image?;
@@ -1758,50 +2025,99 @@ fn cairo_in_frame(
 
 /// What of `node` can be seen in `r` (its coordinates): the nodes outside left out, so
 /// that drawing a band of it doesn't load and draw every glyph of the rest (the Cairo
-/// renderer draws a text node whole, clipped or not). Nodes it doesn't look into are kept
-/// whole.
-fn cull(node: &gsk::RenderNode, r: &graphene::Rect) -> Option<gsk::RenderNode> {
-    node.bounds().intersection(r)?;
-    if r.contains_rect(&node.bounds()) {
+/// renderer draws a text node whole, clipped or not). A colour or an outset shadow inside
+/// `r` is kept as it is; one across its edge is clipped to it, as GSK draws them the same
+/// whatever the clip (an outset shadow's bands keep their edges out of its rounded corners
+/// and blur: see [`clip_zones`]). Any other node is kept whole if it reaches `reach` (`r`
+/// with a margin) and `whole` set: its ink may pass its bounds (GSK bounds text by its
+/// glyphs unhinted, cairo draws them hinted), so it has to be drawn on a surface of its
+/// own, and clipped, these were drawn apart from the texture drawn in one band: text
+/// (cairo draws a run of glyphs through a clip otherwise, up to 127 of 255 apart at the
+/// glyphs' edges), a Cairo node (cairo replays its recording into an image the size of
+/// the clip: a shadow drawn from images, a drawing area), and nodes GSK draws from the
+/// clip's extents (a blur, a shadow of text, an inset shadow, a picture scaled with a
+/// filter, a repeat); a border, a gradient and nodes not known here are kept whole too.
+fn cull(node: &gsk::RenderNode, r: &graphene::Rect, reach: &graphene::Rect, whole: &mut bool) -> Option<gsk::RenderNode> {
+    let bounds = node.bounds();
+    bounds.intersection(reach)?;
+    if r.contains_rect(&bounds) {
+        if !clip_safe(node) {
+            *whole = true;
+        }
         return Some(node.clone());
     }
+    use gsk::RenderNodeType as T;
     match node.node_type() {
-        gsk::RenderNodeType::ContainerNode => {
+        T::ContainerNode => {
             let n = node.downcast_ref::<gsk::ContainerNode>()?;
-            let mut kept: Vec<gsk::RenderNode> = (0..n.n_children()).filter_map(|k| cull(&n.child(k), r)).collect();
+            let mut kept: Vec<gsk::RenderNode> = (0..n.n_children()).filter_map(|k| cull(&n.child(k), r, reach, whole)).collect();
+            if kept.is_empty() {
+                return None;
+            }
+            // The part keeps the bounds of the whole, with a clear colour over them that
+            // draws nothing: GSK clips some nodes to their bounds (an opacity's group,
+            // rounded out to whole units), so that clip is the one of the texture drawn
+            // in one band.
+            if kept.len() < n.n_children() as usize {
+                kept.push(gsk::ColorNode::new(&gtk::gdk::RGBA::TRANSPARENT, &bounds).upcast());
+            }
             match kept.len() {
-                0 => None,
                 1 => kept.pop(),
                 _ => Some(gsk::ContainerNode::new(&kept).upcast()),
             }
         }
-        gsk::RenderNodeType::TransformNode => {
+        T::TransformNode => {
             let n = node.downcast_ref::<gsk::TransformNode>()?;
             let t = n.transform();
-            if !matches!(
-                t.category(),
-                gsk::TransformCategory::Identity | gsk::TransformCategory::_2dTranslate | gsk::TransformCategory::_2dAffine
-            ) {
+            let Some(inverse) = affine_inverse(&t) else {
+                *whole = true;
                 return Some(node.clone());
-            }
-            let Ok(inverse) = t.clone().invert() else { return Some(node.clone()) };
-            let child = cull(&n.child(), &inverse.transform_bounds(r))?;
+            };
+            let child = cull(&n.child(), &inverse.transform_bounds(r), &inverse.transform_bounds(reach), whole)?;
             Some(gsk::TransformNode::new(child, Some(&t)).upcast())
         }
-        gsk::RenderNodeType::ClipNode => {
+        T::ClipNode => {
             let n = node.downcast_ref::<gsk::ClipNode>()?;
-            Some(gsk::ClipNode::new(cull(&n.child(), r)?, &n.clip()).upcast())
+            Some(gsk::ClipNode::new(cull(&n.child(), r, reach, whole)?, &n.clip()).upcast())
         }
-        gsk::RenderNodeType::RoundedClipNode => {
+        T::RoundedClipNode => {
             let n = node.downcast_ref::<gsk::RoundedClipNode>()?;
-            Some(gsk::RoundedClipNode::new(cull(&n.child(), r)?, &n.clip()).upcast())
+            Some(gsk::RoundedClipNode::new(cull(&n.child(), r, reach, whole)?, &n.clip()).upcast())
         }
-        gsk::RenderNodeType::OpacityNode => {
+        T::OpacityNode => {
             let n = node.downcast_ref::<gsk::OpacityNode>()?;
-            Some(gsk::OpacityNode::new(cull(&n.child(), r)?, n.opacity()).upcast())
+            Some(gsk::OpacityNode::new(cull(&n.child(), r, reach, whole)?, n.opacity()).upcast())
         }
-        gsk::RenderNodeType::DebugNode => cull(&node.downcast_ref::<gsk::DebugNode>()?.child(), r),
-        _ => Some(node.clone()),
+        T::DebugNode => cull(&node.downcast_ref::<gsk::DebugNode>()?.child(), r, reach, whole),
+        T::ColorNode | T::OutsetShadowNode => {
+            bounds.intersection(r)?;
+            Some(gsk::ClipNode::new(node, r).upcast())
+        }
+        _ => {
+            *whole = true;
+            Some(node.clone())
+        }
+    }
+}
+
+/// The inverse of `t` if it is affine.
+fn affine_inverse(t: &gsk::Transform) -> Option<gsk::Transform> {
+    use gsk::TransformCategory as C;
+    matches!(t.category(), C::Identity | C::_2dTranslate | C::_2dAffine).then(|| t.clone().invert().ok()).flatten()
+}
+
+/// Whether every node of `node` draws inside its bounds whatever the clip (see [`cull`]).
+fn clip_safe(node: &gsk::RenderNode) -> bool {
+    use gsk::RenderNodeType as T;
+    match node.node_type() {
+        T::ColorNode | T::OutsetShadowNode => true,
+        T::ContainerNode => node.downcast_ref::<gsk::ContainerNode>().is_some_and(|n| (0..n.n_children()).all(|k| clip_safe(&n.child(k)))),
+        T::TransformNode => node.downcast_ref::<gsk::TransformNode>().is_some_and(|n| affine_inverse(&n.transform()).is_some() && clip_safe(&n.child())),
+        T::ClipNode => node.downcast_ref::<gsk::ClipNode>().is_some_and(|n| clip_safe(&n.child())),
+        T::RoundedClipNode => node.downcast_ref::<gsk::RoundedClipNode>().is_some_and(|n| clip_safe(&n.child())),
+        T::OpacityNode => node.downcast_ref::<gsk::OpacityNode>().is_some_and(|n| clip_safe(&n.child())),
+        T::DebugNode => node.downcast_ref::<gsk::DebugNode>().is_some_and(|n| clip_safe(&n.child())),
+        _ => false,
     }
 }
 
@@ -1828,21 +2144,40 @@ mod tests {
         let moved: gsk::RenderNode = gsk::TransformNode::new(&low, Some(&gsk::Transform::new().translate(&graphene::Point::new(0.0, 100.0)))).upcast();
         let shadowed: gsk::RenderNode = gsk::OpacityNode::new(gsk::ContainerNode::new(&[top.clone(), low.clone()]), 0.5).upcast();
         let all: gsk::RenderNode = gsk::ContainerNode::new(&[shadowed, moved]).upcast();
-        let bounds = |n: &gsk::RenderNode| {
-            let b = n.bounds();
-            (b.y(), b.height())
+        // The colours drawn (not clear), moved and at their opacity: (top, height, opacity).
+        fn drawn(n: &gsk::RenderNode, dy: f32, alpha: f32, out: &mut Vec<(f32, f32, f32)>) {
+            if let Some(c) = n.downcast_ref::<gsk::ColorNode>() {
+                if c.color().alpha() > 0.0 {
+                    out.push((n.bounds().y() + dy, n.bounds().height(), alpha));
+                }
+            } else if let Some(c) = n.downcast_ref::<gsk::ContainerNode>() {
+                (0..c.n_children()).for_each(|k| drawn(&c.child(k), dy, alpha, out));
+            } else if let Some(o) = n.downcast_ref::<gsk::OpacityNode>() {
+                drawn(&o.child(), dy, alpha * o.opacity(), out);
+            } else if let Some(t) = n.downcast_ref::<gsk::TransformNode>() {
+                drawn(&t.child(), dy + t.transform().to_translate().1, alpha, out);
+            } else if let Some(c) = n.downcast_ref::<gsk::ClipNode>() {
+                // (Clipped to the band.)
+                drawn(&c.child(), dy, alpha, out);
+            }
+        }
+        let parts = |r: graphene::Rect| {
+            let mut whole = false;
+            let part = cull(&all, &r, &r, &mut whole).unwrap();
+            assert!(!whole, "colours clipped, none drawn whole");
+            // (The bounds of the whole kept: GSK clips some nodes to theirs.)
+            assert_eq!(part.bounds(), all.bounds());
+            let mut out = vec![];
+            drawn(&part, 0.0, 1.0, &mut out);
+            out
         };
         // The top band: the first colour only, still at half opacity.
-        let part = cull(&all, &graphene::Rect::new(0.0, 0.0, 100.0, 30.0)).unwrap();
-        assert_eq!(part.node_type(), gsk::RenderNodeType::OpacityNode);
-        assert_eq!(bounds(&part), (0.0, 20.0));
+        assert_eq!(parts(graphene::Rect::new(0.0, 0.0, 100.0, 30.0)), [(0.0, 20.0, 0.5)]);
         // A band over the moved one (150..170 once moved): only it, still moved.
-        let part = cull(&all, &graphene::Rect::new(0.0, 140.0, 100.0, 40.0)).unwrap();
-        assert_eq!(part.node_type(), gsk::RenderNodeType::TransformNode);
-        assert_eq!(bounds(&part), (150.0, 20.0));
+        assert_eq!(parts(graphene::Rect::new(0.0, 140.0, 100.0, 40.0)), [(150.0, 20.0, 1.0)]);
         // Nothing there, and everything in a band over all of it.
-        assert!(cull(&all, &graphene::Rect::new(0.0, 80.0, 100.0, 10.0)).is_none());
-        assert_eq!(cull(&all, &graphene::Rect::new(0.0, 0.0, 100.0, 200.0)).unwrap().as_ptr(), all.as_ptr());
+        assert!(cull(&all, &graphene::Rect::new(0.0, 80.0, 100.0, 10.0), &graphene::Rect::new(0.0, 80.0, 100.0, 10.0), &mut false).is_none());
+        assert_eq!(cull(&all, &graphene::Rect::new(0.0, 0.0, 100.0, 200.0), &graphene::Rect::new(0.0, 0.0, 100.0, 200.0), &mut false).unwrap().as_ptr(), all.as_ptr());
     }
 
     /// A texture rendered inside a frame from nothing (its rows in one band) has the same
@@ -1850,26 +2185,151 @@ mod tests {
     #[test]
     fn a_texture_in_one_band_is_gsks_drawing() {
         let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
-        for big in [false, true] {
-            let node = card(210.0, 130.0, big);
+        for (name, node) in clip_read_nodes() {
             let bounds = node.bounds();
-            for zoom in [STEP.powi(-2), 1.0, STEP, STEP.powi(3)] {
-                let z = zoom as f32;
+            for z in [STEP.powi(-2), 1.0, STEP, STEP.powi(3)].into_iter().flat_map(|zoom| [zoom as f32, 2.0 * zoom as f32]) {
                 let (x0, y0) = ((bounds.x() * z).floor(), (bounds.y() * z).floor());
                 let (w, h) = (((bounds.x() + bounds.width()) * z).ceil() - x0, ((bounds.y() + bounds.height()) * z).ceil() - y0);
                 let bytes = |mut surface: cairo::ImageSurface| {
                     surface.flush();
                     surface.data().unwrap().to_vec()
                 };
-                let texture = new_surface((x0, y0, w, h, z)).unwrap();
-                assert!(draw_rows(&texture, &node, (x0, y0, w, z), 0, h as i32));
-                let gsk_drawn = new_surface((x0, y0, w, h, z)).unwrap();
+                let mut partial = Partial::new((x0, y0, w, h, z)).unwrap();
+                assert_eq!(partial.draw(&node, h as i32), Some(h as i32));
+                let texture = partial.surface;
+                // As GSK draws a frame: on GDK's surface, drawn on in frames before and
+                // cleared with a fill where it is drawn again, which cairo doesn't take
+                // as clear.
+                let gsk_drawn = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).unwrap();
+                gsk_drawn.set_device_scale(z as f64, z as f64);
+                gsk_drawn.set_device_offset(-x0 as f64, -y0 as f64);
+                gsk_drawn.mark_dirty();
                 node.draw(&cairo::Context::new(&gsk_drawn).unwrap());
                 let (texture, gsk_drawn) = (bytes(texture), bytes(gsk_drawn));
                 assert!(texture.iter().any(|b| *b != 0), "drawn");
-                assert!(texture == gsk_drawn, "zoom {zoom:.3}, big {big}: the same bytes as GSK's drawing");
+                assert!(texture == gsk_drawn, "{name}, scale {z:.3}: the same bytes as GSK's drawing");
             }
         }
+    }
+
+    /// `node`'s texture at scale `z` (see [`device_box`]), drawn in bands of the heights
+    /// `bands` gives in turn (the last one again to the end), as bytes.
+    fn in_bands(node: &gsk::RenderNode, z: f32, bands: &[i32]) -> Vec<u8> {
+        let bounds = node.bounds();
+        let (x0, y0) = ((bounds.x() * z).floor(), (bounds.y() * z).floor());
+        let (w, h) = (((bounds.x() + bounds.width()) * z).ceil() - x0, ((bounds.y() + bounds.height()) * z).ceil() - y0);
+        let mut partial = Partial::new((x0, y0, w, h, z)).unwrap();
+        let mut k = 0;
+        while partial.done < h as i32 {
+            assert!(partial.draw(node, bands[k.min(bands.len() - 1)]).is_some());
+            k += 1;
+        }
+        let mut surface = partial.surface;
+        surface.flush();
+        surface.data().unwrap().to_vec()
+    }
+
+    /// Nodes GSK draws from its clip's extents (see [`clip_reach`]): cards with blurred
+    /// shadows (libadwaita's, a large one, a small card whose rounded corners run into
+    /// each other), and a blurred inset shadow, a blur and a text-like shadow, under a
+    /// clip and an opacity.
+    fn clip_read_nodes() -> Vec<(&'static str, gsk::RenderNode)> {
+        let small = {
+            let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(0.0, 0.0, 30.0, 22.0), 10.0);
+            let shadow: gsk::RenderNode = gsk::OutsetShadowNode::new(&outline, &gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 0.4), 1.0, 3.0, 2.0, 14.0).upcast();
+            gsk::TransformNode::new(shadow, Some(&gsk::Transform::new().translate(&graphene::Point::new(20.0, 25.0)))).upcast()
+        };
+        let others = {
+            let outline = gsk::RoundedRect::from_rect(graphene::Rect::new(10.0, 10.0, 150.0, 90.0), 8.0);
+            let inset: gsk::RenderNode = gsk::InsetShadowNode::new(&outline, &gtk::gdk::RGBA::new(0.1, 0.0, 0.3, 0.6), 0.0, 4.0, 1.0, 12.0).upcast();
+            let colour = |r: f32, y: f32| -> gsk::RenderNode { gsk::ColorNode::new(&gtk::gdk::RGBA::new(r, 0.4, 0.2, 1.0), &graphene::Rect::new(30.0, y, 90.0, 12.0)).upcast() };
+            let blur: gsk::RenderNode = gsk::BlurNode::new(gsk::ContainerNode::new(&[colour(0.9, 30.0), colour(0.1, 55.0)]), 9.0).upcast();
+            let shadowed: gsk::RenderNode = gsk::ShadowNode::new(
+                colour(0.5, 75.0),
+                &[gsk::Shadow::new(gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 0.5), 2.0, 3.0, 6.0)],
+            )
+            .upcast();
+            let wrap = |n: gsk::RenderNode| -> gsk::RenderNode {
+                let all: gsk::RenderNode = gsk::ContainerNode::new(&[n, card(120.0, 60.0, false)]).upcast();
+                let clipped: gsk::RenderNode = gsk::ClipNode::new(all, &graphene::Rect::new(0.0, 0.0, 200.0, 125.0)).upcast();
+                gsk::OpacityNode::new(clipped, 0.8).upcast()
+            };
+            vec![("inset shadow", wrap(inset)), ("blur", wrap(blur)), ("text shadow", wrap(shadowed))]
+        };
+        let mut all = vec![("card", card(210.0, 130.0, false)), ("large shadow", card(210.0, 130.0, true)), ("small card", small), ("text", text(false)), ("hinted text", text(true))];
+        all.extend([("card lite", card(210.0, 130.0, false)), ("large shadow lite", card(210.0, 130.0, true))]);
+        all.extend(others);
+        all
+    }
+
+    /// A texture drawn between frames in bands of any height (and a render begun in bands
+    /// and finished in one, as inside a frame) has the same bytes as one drawn in one band,
+    /// which is GSK's drawing (see [`a_texture_in_one_band_is_gsks_drawing`]).
+    #[test]
+    fn a_texture_in_bands_is_the_one_drawn_in_one() {
+        let _turn = crate::software::GSK_SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, node) in clip_read_nodes() {
+            for device in [1.0f32, 2.0] {
+                for zoom in [STEP.powi(-2), 1.0, STEP, STEP.powi(3), 1.78 / 2.0] {
+                    let z = device * zoom as f32;
+                    // The shadows drawn from images, as for a child drawn live at a scale
+                    // a little under the zoom (see [`lighten`]).
+                    let node = if name.ends_with("lite") { replace_shadows(&node, (z as f64 * 0.9 - 1e-3).ceil().max(1.0) as u32, z as f64 * 0.9).unwrap() } else { node.clone() };
+                    let one = in_bands(&node, z, &[i32::MAX]);
+                    assert!(one.iter().any(|b| *b != 0), "drawn");
+                    let resumed: Vec<i32> = [8; 7].into_iter().chain([i32::MAX]).collect();
+                    // (Bands of 1, 5 and 13 rows only for the cards and text: the others are
+                    // drawn whole in every band that crosses them, and take long so.)
+                    let small: &[&[i32]] = if name.contains("card") || name.starts_with("large") || name.ends_with("text") { &[&[1], &[5], &[13]] } else { &[] };
+                    for bands in small.iter().copied().chain([&[8][..], &[37], &[3, 11, 2, 29], &resumed]) {
+                        let many = in_bands(&node, z, bands);
+                        let max = one.iter().zip(&many).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0);
+                        let differ = one.iter().zip(&many).filter(|(x, y)| x != y).count();
+                        assert!(max == 0, "{name}, device {device}, zoom {zoom:.3}, bands {bands:?}: max {max}, {differ} bytes differ");
+                    }
+                }
+            }
+        }
+    }
+
+    #[link(name = "pangocairo-1.0")]
+    unsafe extern "C" {
+        fn pango_cairo_context_set_font_options(context: *mut gtk::pango::ffi::PangoContext, options: *const cairo::ffi::cairo_font_options_t);
+        fn pango_cairo_font_map_get_default() -> *mut gtk::pango::ffi::PangoFontMap;
+    }
+
+    /// Lines of text on a white card, as labels draw them.
+    /// Text on white; `hinted`: with GTK's font options (hinted metrics), whose glyphs
+    /// reach past the text node's bounds.
+    fn text(hinted: bool) -> gsk::RenderNode {
+        use gtk::glib::translate::{from_glib_none, ToGlibPtr};
+        let map: gtk::pango::FontMap = unsafe { from_glib_none(pango_cairo_font_map_get_default()) };
+        let context = map.create_context();
+        if hinted {
+            let mut options = cairo::FontOptions::new().unwrap();
+            options.set_hint_metrics(cairo::HintMetrics::On);
+            options.set_hint_style(cairo::HintStyle::Slight);
+            options.set_antialias(cairo::Antialias::Gray);
+            unsafe { pango_cairo_context_set_font_options(context.to_glib_none().0, options.to_raw_none()) };
+        }
+        let layout = gtk::pango::Layout::new(&context);
+        layout.set_width(180 * gtk::pango::SCALE);
+        layout.set_text("Card 3\nLine 0 of card 3: some words that wrap inside the card as text does, gjpqy ÅÉ.\nLine 1 of card 3: more words.");
+        let mut nodes: Vec<gsk::RenderNode> = vec![gsk::ColorNode::new(&gtk::gdk::RGBA::WHITE, &graphene::Rect::new(0.0, 0.0, 200.0, 120.0)).upcast()];
+        let mut iter = layout.iter();
+        loop {
+            if let Some(run) = iter.run_readonly() {
+                let (x, y) = (iter.run_extents().1.x() as f32 / gtk::pango::SCALE as f32, iter.baseline() as f32 / gtk::pango::SCALE as f32);
+                let font = run.item().analysis().font();
+                if let Some(t) = gsk::TextNode::new(&font, &run.glyph_string(), &gtk::gdk::RGBA::new(0.1, 0.1, 0.12, 1.0), &graphene::Point::new(10.3 + x, 7.6 + y)) {
+                    nodes.push(t.upcast());
+                }
+            }
+            if !iter.next_run() {
+                break;
+            }
+        }
+        gsk::ContainerNode::new(&nodes).upcast()
     }
 
     /// A card's drawing with its shadows: libadwaita's card (a 1 px outline, two blurred

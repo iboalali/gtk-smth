@@ -4731,7 +4731,7 @@ frames, accepting one longer frame so that the frames after it are cheap.
   large blurred one, at four zooms). Found on the way, **not fixed**: a texture rendered
   between frames in several bands is not. A card's blurred shadows differ by up to 66 of
   255 (bands of 8 rows; up to 42 in bands of 37) on some pixels, as before this change
-  (to do).
+  (fixed: [below](#findings-from-making-textures-drawn-in-bands-gsks-drawing-2026-12-11)).
 - **Tests** (`scaled_text.rs`). New `cairo_in_frame_after_waiting`: with frames made
   late (each sleeps until a refresh after the next frame should start), the cards are
   live and nothing is rendered until they waited (not before the 7th frame seen of
@@ -4942,3 +4942,126 @@ is the app's drawing (cairo replays a recording through an image of its own, see
 earlier findings), and a cache of either is a picture. Damage can't be narrowed: the
 scrim changes the whole layer in every frame by design. On the GPU only the box's
 colour helps (`mail`, `springs`); a GPU frame of `long-list`'s row is unchanged.
+
+## Findings from making textures drawn in bands GSK's drawing (2026-12-11)
+
+The open item from rendering inside a frame (above): with Cairo, a scaled child's texture
+rendered between frames in several bands of rows was not GSK's drawing at its zoom, while
+one drawn in one band is the same bytes. Fixed: every band now gives the same bytes as the
+texture drawn in one band. GTK 4.22.4 and cairo 1.18.4 sources read for the causes.
+
+- **Four causes, each measured on its own.**
+  - *A blurred outset shadow is blurred from the clip's extents.*
+    `gsk_outset_shadow_node_draw` draws a blurred shadow as four corners (masks of their
+    own, the same whatever the clip) and four sides; `gsk_cairo_shadow_draw_side` blurs
+    the top and bottom sides across the rows on a surface that
+    `gsk_cairo_blur_start_drawing` sizes from `cairo_clip_extents` and the blur's reach
+    (`gsk_cairo_blur_compute_pixels`: ⌊r · 3√(2π)/4 · 1.5 + 0.5⌋). A band's clip cut the
+    blur's source short near the band's edges: up to 76 of 255 apart in bands of 1 row,
+    66 in bands of 8, 42 in bands of 37. The left and right sides are blurred along one
+    row (the same in any row), the middle not at all.
+  - *Cairo knows a new surface is clear.* The first thing drawn on it is composited as a
+    copy, not over it: a level apart where a clip's edge falls between pixels (an inset
+    shadow, a rounded clip). GSK draws a frame on a surface cairo doesn't know is clear
+    (GDK clears the damage with a fill), so the first band and the texture drawn in one
+    were each drawn otherwise. The texture's surface is now marked dirty when made.
+  - *Cairo replays a Cairo node into an image the size of the clip.* A shadow drawn from
+    images (`lighten`) and a drawing area are recording surfaces; painted through a band's
+    clip, cairo replays them into a clone of the clipped area
+    (`_pixman_image_for_recording`), a level or more apart at the band's edges.
+  - *Text through a clip.* A run of glyphs drawn through a band's clip was up to 127 of
+    255 apart at the glyphs' edges. And GSK bounds a text node by its glyphs unhinted
+    (`gsk_get_glyph_string_extents`) while cairo draws them hinted: ink reaches a pixel
+    or two past the bounds, so a band whose edge was just above a line left the line out
+    (found as 1 run in 6 of the widget test failing, 8 of 255 on one row).
+  Also read: the blur node, a shadow of text, an inset shadow, a texture scaled with a
+  filter and a repeat also draw from the clip's extents.
+- **The fix** (`scaled_cache.rs`, `Partial`). A band clips only what GSK draws the same
+  whatever the clip: a colour, and an outset shadow. Outset shadows have *zones*: the rows
+  along their top and bottom sides with the rounded corners, the blur's reach and a row
+  each way; no band ends inside one (a band is cut short before it, or, starting in it,
+  goes on to its end; between frames a band that would have to go on past the time left
+  waits). Every other node that crosses a band's edge (text, Cairo nodes, textures,
+  borders, gradients, blurs, shadows, nodes not known) is kept whole, found within 8
+  device rows of the band (its ink may pass its bounds), and then the band is drawn on a
+  second surface like the texture's, only the band's rows copied into the texture (that
+  surface's band rows cleared first). A node of that kind inside the band is drawn there
+  too, so its ink past its bounds doesn't land in another band's rows.
+- **Tried, not kept.** (1) Each band's clip widened by the blur's reach, the band's rows
+  copied: exact, but a large shadow drawn raw at 4.74 took 660 ms in bands of 8 against
+  46 in one. (2) Leaving the corners out of the zones: a pixel a level apart at scale 2,
+  for next to no time saved. (3) A strip of a shadow image cut to the band's rows when
+  drawn, or cut into pieces of 32 rows when made: cairo turns the image's matrix into
+  pixman's fixed point around the middle of what is filled
+  (`_cairo_matrix_to_pixman_matrix_offset` with the extents' centre), so a piece samples
+  the image a hair apart from the whole strip, 1 of 255 inside a piece and up to 6 on
+  the rows where pieces meet; and pieces drawn live cost `expensive` about 2 ms a frame
+  more (13.9 → 15.9 ms CPU a frame, 5 interleaved rounds). So a strip crossing a band is
+  drawn whole.
+- **The planner.** With bands that may have to go on, a render put off for lack of time
+  now lowers the guesses a little (×0.9, as the GPU's fit does): a band that cost much
+  more than the next ones (the first glyphs drawn, the thread put aside) otherwise kept
+  every render off, and none was timed to bring the guess down. A render begun between
+  frames and finished inside one goes on from the job's own drawing (its shadows maybe
+  from images at the zoom it began at), not from this frame's.
+- **Tests.** Unit: `a_texture_in_one_band_is_gsks_drawing` now covers a card with
+  libadwaita's shadows, a large blurred shadow, a small card whose rounded corners run
+  into each other, text (plain and with hinted metrics), the two cards with shadows from
+  images, a blurred inset shadow, a blur and a shadow of text, under a clip and an
+  opacity, at five zooms and scales 1 and 2. `a_texture_in_bands_is_the_one_drawn_in_one`
+  draws each in bands of 1, 5, 13 (the cards and text), 8, 37, 3/11/2/29, and 7 bands of
+  8 then the rest in one (a render begun between frames and finished inside a frame):
+  the same bytes. With the margin for ink past the bounds at 0 it fails (text, bands of
+  1, 50 of 255). Widget (`scaled_text.rs`, Cairo): `cairo_textures_in_bands` caps bands
+  between frames at 37 rows and checks every texture drawn in several bands against the
+  same drawn in one as it is finished (`__private::set_scaled_cache_check_bands`), for
+  cards with libadwaita-like CSS shadows: 20 runs out of 20 passed after the text fix.
+  There no render was finished inside a frame (a render begun between frames only gets
+  there when the child waited 8 late frames, and late frames leave few between them);
+  the unit test covers that path.
+- **Cost of a band** (release, a texture drawn in bands of 8 and of 37 rows; before: the
+  old drawing, the band's clip around the culled nodes; ms, the least of 5; idle, load
+  1.0–2.0):
+
+| | scale | before: all bands / longest | after: all bands / longest | in one band |
+|---|---|---|---|---|
+| libadwaita card, raw shadows, bands of 8 | 1.33 | 4.0 / 0.60 | 3.9 / 1.13 | 2.4 |
+| | 2.67 | 9.4 / 1.70 | 13.0 / 5.29 | 11.6 |
+| | 4.74 | 17.6 / 4.10 | 42.7 / 21.0 | 46.2 |
+| large shadow, raw, bands of 8 | 1.33 | 4.9 / 0.53 | 3.8 / 1.63 | 3.2 |
+| | 4.74 | 68.3 / 5.13 | 85.8 / 48.3 | 92.3 |
+| libadwaita card, shadows from images, bands of 8 | 1.33 | 2.6 / 0.23 | 7.2 / 0.67 | 1.05 |
+| | 4.74 | 5.1 / 0.13 | 21.3 / 0.78 | 1.7 |
+| the same, bands of 37 | 4.74 | 1.8 / 0.19 | 5.8 / 0.64 | 1.7 |
+| large shadow from images, bands of 8 | 1.33 | 4.9 / 0.21 | 30.6 / 1.87 | 2.8 |
+| | 4.74 | 8.4 / 0.14 | 93.6 / 3.83 | 10.0 |
+| the same, bands of 37 | 4.74 | 4.3 / 0.26 | 29.2 / 3.82 | 11.5 |
+| card with text, shadows from images, bands of 8 | 1.33 | 2.5 / 0.18 | 7.7 / 0.60 | 1.0 |
+| | 4.74 | 6.7 / 0.13 | 23.4 / 0.74 | 2.3 |
+
+  A band still costs a part of the whole render: with shadows from images (what a
+  scaled child renders when it has blurred shadows) the longest band is under 40 % of a
+  render in one band at 4.74, and up to two thirds at 1.33 (a small texture, of which 8
+  rows are a fair part); the sides' strips are drawn whole in every band that crosses
+  them, so the bands of a render cost 3–11 times their old sum in bands of 8 (2–7 times
+  in bands of 37). With raw blurred shadows (the image switch off) a band that crosses a
+  zone holds it whole: at 4.74 the longest band is about half of a render in one band.
+  The planner guesses each band's cost before it draws it (`whole`: the nodes drawn whole
+  in a band, a cost per pixel of the texture), so between frames a band too long for the
+  time left waits for a longer gap; a render inside a frame is one band anyway.
+- **Numbers in the demos** (Cairo, `scale`: `expensive` `SMTH_BENCH=6`, `tiles-prototype`
+  `SMTH_SEED=7 SMTH_BENCH=6`; 5 interleaved rounds, the order reversed every other round;
+  min–max (median); release builds before (1e290f3) and after; outside load before each
+  run 1.1–2.4):
+
+| | | dropped | over 16.7 | p99 ms | longest ms | CPU ms a frame | from a texture | rendered between frames |
+|---|---|---|---|---|---|---|---|---|
+| `expensive` | before | 21–23 (22) | 17–18 (18) | 66–68 (68) | 69–76 (71) | 15.4–15.5 (15.4) | 0 | 0 |
+| | after | 20–26 (23) | 15–26 (17) | 58–69 (69) | 60–73 (70) | 13.7–15.7 (15.5) | 0–19 | 0–2 |
+| `tiles-prototype` | before | 17–20 (18) | 45–61 (51) | 33–36 (35) | 45–63 (50) | 11.2–11.6 (11.4) | 26–30 | 5–7 |
+| | after | 12–20 (17) | 42–54 (48) | 30–36 (35) | 44–52 (45) | 10.7–11.6 (10.7) | 0–138 | 0–25 |
+
+  Within the rounds' spread: no frame got longer, and between frames as many textures
+  or more are rendered (`tiles-prototype` 0–25 a run, 10–42 ms in all, against 5–7).
+  Inside a frame at most one a run (`tiles-prototype` before; idle frames rarely come
+  late).

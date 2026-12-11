@@ -27,6 +27,24 @@ bumps the patch version.
   GPU, right to left). With Cairo it takes about half of the page's drawing away over
   a transition; on the GPU only a box with its own colour leaves anything out
 
+### Fixed
+
+- With the Cairo renderer, a scaled child's texture rendered between frames in several
+  bands of rows is now the same bytes as one drawn in one band, which is GSK's drawing
+  of the child at that zoom. It wasn't: blurred shadows differed by up to 76 of 255
+  near the bands' edges, a level on clipped edges, and text, shadows drawn from images
+  and drawing areas crossing a band's edge were drawn otherwise. GSK draws a blurred
+  shadow from the extents of the clip it is given, cairo replays a Cairo drawing into
+  an image the size of the clip and draws glyphs through a clip otherwise, and cairo
+  draws the first thing on a new surface as a copy. A band now clips only colours and
+  outset shadows, and never ends inside the rows where a shadow is blurred from the
+  clip or rounded; everything else that crosses its edges is drawn whole on a second
+  surface and only the band's rows are copied. Textures with blurred shadows drawn
+  from images now cost more over all their bands (each band crossing a side draws it
+  whole), still only a part of a whole render per band. Checked byte for byte in bands
+  of 1 to 37 rows, at scales 1 and 2, and for a render begun between frames and
+  finished inside a frame
+
 ## 0.5.7 — 2026-12-11
 
 A fix for 0.5.6's change to scaled children with a GPU renderer: in a window opened after another one closed, new content in a frame of a layout change could still be rendered into a texture inside that frame. The guide builds the Pango fork from its new tag `shape-cache-3`, which also keeps the glyph extents a re-layout needs (about 1 µs less per re-layout, exactly the same results). Nothing breaks code written for 0.5.6.
