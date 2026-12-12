@@ -89,8 +89,9 @@ by the owner on 2026-12-10:
       row after the return
 - [ ] `split`, by eye: open from the empty pane (the "Nothing open" page stays under the
       box as it grows, fixed 2026-12-12) and close back to it, LTR and `SMTH_RTL=1`;
-      open, switch while one is open, switch again mid-way, close; with
-      `SMTH_SPLIT_TITLE=scale` and `clip` to compare the titles. The app that reported the
+      open, switch while one is open, switch again mid-way, close (the titles were
+      compared on 2026-12-12: the default and `SMTH_SPLIT_TITLE=scale` look right, `clip`
+      the worst of the three; the default stays). The app that reported the
       list and detail pane problems confirmed the fixes on v0.5.5
       ([findings](findings.md#findings-from-a-list-and-a-detail-pane))
 - [ ] `Resolve::Reveal` ahead of the way back: re-check on the ThinkPad (the pop's first
