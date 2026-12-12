@@ -529,6 +529,15 @@ fn going_on(values: &[f64], times: &[i64], at: usize) -> f64 {
     values[at - 1] + speed * (times[at] - times[at - 1]) as f64
 }
 
+/// How far `values` went from the frame before the turn (frame `at - 1`) in `dt` µs, on
+/// a turn whose frames came on time (read between its frames).
+fn on_time_course(values: &[f64], times: &[i64], at: usize, dt: i64) -> f64 {
+    let t = times[at - 1] + dt;
+    let i = (at..times.len()).find(|&i| times[i] >= t).expect("frames on time that long after the turn");
+    let k = (t - times[i - 1]) as f64 / (times[i] - times[i - 1]) as f64;
+    values[i - 1] + (values[i] - values[i - 1]) * k - values[at - 1]
+}
+
 /// A push turned around: each frame's flight, how much of the page was in and the
 /// frame's time, and how many frames came before the turn.
 struct Turn {
@@ -619,8 +628,20 @@ fn element_turned_around(late: Late) {
     // In the frame of the turn it is where it was going with the speed it had, on the
     // frames' own times. (After a late frame a step per refresh interval can't tell
     // that from following the page: the page has jumped and come back part of the way.)
-    let on = going_on(&widths, &times, at);
-    assert!((widths[at] - on).abs() < 0.03 * range, "{late:?}: the frame of the turn goes on from where it was ({on:.1} px): {widths:?} at {times:?}");
+    // A frame of the turn that comes late shows where frames on time have it by then:
+    // it went on for a refresh interval and has been turning since (going on at its
+    // speed for all of a late frame would take it past where it ever gets on time).
+    if late == Late::At {
+        let on_time = turn(false, Late::No);
+        let w: Vec<f64> = on_time.flights.iter().map(|f| f.rect.w).collect();
+        let went = on_time_course(&w, &on_time.times, on_time.at, times[at] - times[at - 1]);
+        on_time.s.landed();
+        on_time.s.window.destroy();
+        assert!((widths[at] - widths[at - 1] - went).abs() < 0.03 * range, "{late:?}: the late frame of the turn is where frames on time have it ({went:+.1} px from the frame before): {widths:?} at {times:?}");
+    } else {
+        let on = going_on(&widths, &times, at);
+        assert!((widths[at] - on).abs() < 0.03 * range, "{late:?}: the frame of the turn goes on from where it was ({on:.1} px): {widths:?} at {times:?}");
+    }
     let largest = widths.iter().cloned().fold(0.0, f64::max);
     assert!(largest < s.hero_rect.w - 5.0, "{late:?}: it never got to the target: {widths:?}");
     assert!((widths.last().unwrap() - s.tile_rect.w).abs() < 0.1 * range, "{late:?}: back near the source at the end: {widths:?}");
@@ -849,8 +870,18 @@ fn container_turned_around(late: Late) {
     let before = largest_step(&open[..at], &times[..at]);
     let after = largest_step(&open[at - 1..], &times[at - 1..]);
     assert!(after < 1.5 * before + 0.03, "{late:?}: no jump at the turn: steps up to {before:.3} before, {after:.3} after: {open:?} at {times:?}");
-    let on = going_on(&open, &times, at);
-    assert!((open[at] - on).abs() < 0.03, "{late:?}: the frame of the turn goes on from how far open it was ({on:.3}): {open:?} at {times:?}");
+    if late == Late::At {
+        // (As for an element: where frames on time have it by then.)
+        let on_time = turn(true, Late::No);
+        let o: Vec<f64> = on_time.flights.iter().map(|f| f.openness).collect();
+        let went = on_time_course(&o, &on_time.times, on_time.at, times[at] - times[at - 1]);
+        on_time.s.landed();
+        on_time.s.window.destroy();
+        assert!((open[at] - open[at - 1] - went).abs() < 0.03, "{late:?}: the late frame of the turn is as open as frames on time have it ({went:+.3} from the frame before): {open:?} at {times:?}");
+    } else {
+        let on = going_on(&open, &times, at);
+        assert!((open[at] - on).abs() < 0.03, "{late:?}: the frame of the turn goes on from how far open it was ({on:.3}): {open:?} at {times:?}");
+    }
     let widest = open.iter().cloned().fold(0.0, f64::max);
     assert!(widest < 0.97, "{late:?}: it never opened all the way: {open:?}");
     assert!(*open.last().unwrap() < 0.1, "{late:?}: closed again at the end: {open:?}");
@@ -866,7 +897,8 @@ fn a_container_transform_turned_around() {
 /// A frame that comes late around a turn (a busy machine): before it, so the page and
 /// the element are further on when the view turns, and the frame of the turn itself, by
 /// which the page has jumped in and is on its way out again. The element and a
-/// container transform go on from where they were all the same.
+/// container transform go on from where they were all the same; in a late frame of the
+/// turn they are where frames on time have them by then.
 fn a_late_frame_at_the_turn() {
     for late in [Late::Before, Late::At] {
         element_turned_around(late);

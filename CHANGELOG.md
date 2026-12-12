@@ -49,6 +49,14 @@ bumps the patch version.
 
 ### Fixed
 
+- A navigation turned around (a pop in the middle of a push, a push again) whose next
+  frame came late no longer throws its shared elements past their ends: each went on
+  at its full speed for all of the late frame before it started to turn, so a frame 66
+  ms late took a row's box to a height below zero (16 px in a container transform)
+  where frames on time take it no lower than about 40. A late frame of the turn now
+  shows the elements where frames on time have them by then (within 3 % of the way):
+  on at their speed for a refresh interval, then turning, with the page where
+  libadwaita's spring had it then. Frames on time are drawn as before
 - `begin_transition` called right after a change that queues a layout inside a source
   (a popover popped up in it, a label's text set, in the same turn of the main loop)
   no longer makes GTK warn `Trying to snapshot … without a current allocation`, and

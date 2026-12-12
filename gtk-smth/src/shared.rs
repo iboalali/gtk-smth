@@ -702,6 +702,10 @@ struct Adopt {
     velocity: [f64; 4],
     mix: f64,
     mix_velocity: f64,
+    /// When that was (the clock's time) and the progress then, if not now: a followed
+    /// view turned around before a frame that came late (see [`nav_frame`]). `None`:
+    /// now, from where the base is.
+    since: Option<(f64, f64)>,
 }
 
 impl Flight {
@@ -792,7 +796,7 @@ impl Flight {
 
     /// What it would go on from now.
     fn adoption(&self) -> Adopt {
-        Adopt { rect: self.drawn_rect(), velocity: self.velocity(), mix: self.mix_now(), mix_velocity: self.mix_velocity() }
+        Adopt { rect: self.drawn_rect(), velocity: self.velocity(), mix: self.mix_now(), mix_velocity: self.mix_velocity(), since: None }
     }
 
     /// What it would go on from at `now`, a while after its last frame: where its way
@@ -819,7 +823,7 @@ impl Flight {
             Some(c) => (progress + c.value(now) / UNITS, speed + c.velocity(now) / UNITS),
             None => (progress, speed),
         };
-        Adopt { rect, velocity, mix: mix.clamp(0.0, 1.0), mix_velocity }
+        Adopt { rect, velocity, mix: mix.clamp(0.0, 1.0), mix_velocity, since: None }
     }
 
     /// Its source stopped being measured in this frame while an `AnimatedContainer`
@@ -1855,7 +1859,7 @@ fn resolve(shared: &mut Shared, layer: &TransitionLayer, transition: &SharedTran
             };
             // (Its new source is what it was flying to: it looks like its new target
             // as much as it didn't look like the old one.)
-            let adopt = Adopt { rect: old.drawn, velocity: old.velocity, mix: 1.0 - old.mix, mix_velocity: -old.mix_velocity };
+            let adopt = Adopt { rect: old.drawn, velocity: old.velocity, mix: 1.0 - old.mix, mix_velocity: -old.mix_velocity, since: None };
             (Some(source), Some(adopt), target)
         } else {
             let gone = |c: &&&Capture| c.element.upgrade().is_none_or(|e| !there.contains(&e) || is_outgoing(&e, layer));
@@ -2138,13 +2142,18 @@ pub(crate) fn frame(layer: &TransitionLayer) {
             let base = flight.base(progress);
             if let Some(adopt) = flight.adopt.take() {
                 let curve = flight.transition.curve();
-                // (What it carries is the difference to its base: so is its speed.)
+                // (What it carries is the difference to its base: so is its speed. From
+                // a moment before this frame: from its base then.)
                 let speed = flight.transition.speed_at(now);
-                let v = flight.base_velocity(progress, speed);
+                let (start, from, from_base) = match adopt.since {
+                    Some((at, then)) => (at.min(now), then, flight.base(then)),
+                    None => (now, progress, base),
+                };
+                let v = flight.base_velocity(from, speed);
                 let velocity = [adopt.velocity[0] - v[0], adopt.velocity[1] - v[1], adopt.velocity[2] - v[2], adopt.velocity[3] - v[3]];
-                flight.carry = Some(BoxChannels::moving(curve, now, Rect::default(), minus(adopt.rect, base), velocity));
+                flight.carry = Some(BoxChannels::moving(curve, start, Rect::default(), minus(adopt.rect, from_base), velocity));
                 // (The look never overshoots: a fade has nowhere to go beyond its end.)
-                flight.mix_carry = Some(Channel::moving(curve.for_fading(), now, 0.0, (adopt.mix - progress) * UNITS, (adopt.mix_velocity - speed) * UNITS));
+                flight.mix_carry = Some(Channel::moving(curve.for_fading(), start, 0.0, (adopt.mix - from) * UNITS, (adopt.mix_velocity - speed) * UNITS));
             }
             let rect = match &flight.carry {
                 Some(carry) => plus(base, carry.rect_at(now)),
@@ -2250,15 +2259,31 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
         let target = if run.to_upper { &run.upper } else { &run.lower };
         let let_go = visible.as_ref() == Some(target) && !run.reached;
         run.reached |= visible.as_ref() == Some(target);
-        run.visible = visible;
+        let old_visible = std::mem::replace(&mut run.visible, visible);
+        // In the frame of the turn each element goes on from where it was drawn last,
+        // with its speed then, and its carry starts there. That frame is a refresh
+        // interval after the last one when it comes on time. One that comes late shows
+        // what frames on time would have: the carry started a refresh interval after the
+        // last frame and has been at work since, with the page where it was then (the
+        // view finished the animation it was running when it turned, and the new one
+        // started from that end, from rest, at the last frame's time: libadwaita's
+        // page spring). Going on at full speed for all of a late frame would carry it
+        // past its end and beyond (a frame 66 ms late: to a height below zero).
+        let refresh = layer.frame_clock().map_or(0, |c| c.refresh_info(c.frame_time()).0);
+        let refresh = if refresh > 0 { refresh as f64 / 1e6 } else { 1.0 / 60.0 };
+        let jumped_to = if (old_visible.as_ref() == Some(&run.upper)) == run.to_upper { 1.0 } else { 0.0 };
+        let page_then = Channel::moving(Preset::Navigation.into(), 0.0, (1.0 - jumped_to) * UNITS, jumped_to * UNITS, 0.0).value(refresh) / UNITS;
         for flight in shared.flights.iter_mut().filter(|f| !let_go && f.transition == run.transition && f.stage == Stage::Flying) {
-            let (Some((drawn, _)), Some(_), Some(at)) = (flight.drawn, flight.target.as_ref(), flight.unpaced[0]) else { continue };
+            let (Some((drawn, drawn_at)), Some(_), Some(at)) = (flight.drawn, flight.target.as_ref(), flight.unpaced[0]) else { continue };
             // (On the view's time, as the page moves: see `Flight::frame_gap`.)
             let velocity = flight.velocity();
             let dt = (shared.clock.unpaced_now() - at).max(0.0);
-            let expected = plus(drawn, Rect::new(velocity[0] * dt, velocity[1] * dt, velocity[2] * dt, velocity[3] * dt));
+            let late = dt > 1.5 * refresh;
+            let step = if late { refresh } else { dt };
+            let expected = plus(drawn, Rect::new(velocity[0] * step, velocity[1] * step, velocity[2] * step, velocity[3] * step));
             let mix_velocity = flight.mix_velocity();
-            flight.adopt = Some(Adopt { rect: expected, velocity, mix: flight.mix_now() + mix_velocity * dt, mix_velocity });
+            let since = late.then_some((drawn_at + refresh, page_then));
+            flight.adopt = Some(Adopt { rect: expected, velocity, mix: flight.mix_now() + mix_velocity * step, mix_velocity, since });
         }
     }
     if offset != 0.0 {
@@ -2638,7 +2663,7 @@ fn nav_pair(shared: &mut Shared, layer: &TransitionLayer, run: &mut NavRun, view
             }
             adopt
         });
-        let adopt = adopt.or_else(|| late.then(|| from.bounds_in(layer)).flatten().map(|rect| Adopt { rect, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0 }));
+        let adopt = adopt.or_else(|| late.then(|| from.bounds_in(layer)).flatten().map(|rect| Adopt { rect, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0, since: None }));
         let flight = Flight::new(key.clone(), run.transition.clone(), source, Some(target_end), adopt);
         flight.hold();
         shared.flights.push(flight);
@@ -2962,7 +2987,7 @@ fn dialog_pair(shared: &mut Shared, layer: &TransitionLayer, run: &mut DialogRun
             }
             adopt
         });
-        let adopt = adopt.or_else(|| late.then_some(Adopt { rect, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0 }));
+        let adopt = adopt.or_else(|| late.then_some(Adopt { rect, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0, since: None }));
         let flight = Flight::new(key.clone(), run.transition.clone(), source, Some(target), adopt);
         flight.hold();
         shared.flights.push(flight);
@@ -3016,7 +3041,7 @@ fn take_off(flight: &mut Flight, layer: &TransitionLayer, now: f64) {
     // already a step in, and the element is in step with the page from the start.)
     if flight.adopt.is_none() && (flight.drawn.is_some() || !flight.transition.imp().followed.get()) {
         let (rect, velocity) = source_departure(flight, layer, now);
-        flight.adopt = Some(Adopt { rect, velocity, mix: 0.0, mix_velocity: 0.0 });
+        flight.adopt = Some(Adopt { rect, velocity, mix: 0.0, mix_velocity: 0.0, since: None });
     }
     flight.hold();
 }
@@ -4339,7 +4364,7 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
             let Some(source) = End::on_page(&from, layer, &leaves, &view) else { return };
             let target = place(&source, request.page.clone());
             // It is on its page until now, wherever that has slid to: from there.
-            let adopt = Adopt { rect: drawn, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0 };
+            let adopt = Adopt { rect: drawn, velocity: [0.0; 4], mix: 0.0, mix_velocity: 0.0, since: None };
             let mut flight = Flight::new(request.key.clone(), request.transition.clone(), source, Some(target), Some(adopt));
             flight.asked = true;
             flight.hold();
