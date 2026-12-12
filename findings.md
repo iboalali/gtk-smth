@@ -5250,3 +5250,86 @@ library.
   `relm4` and the docs clean. A first run, cut off while it was compiling, left stale
   incremental objects that failed to link (`undefined hidden symbol`) on the next run;
   `cargo clean -p gtk-smth-demos` cleared it.
+
+## Findings from an outside review's bugs and quick wins (2026-12-12)
+
+An outside review of the library proposed three bugs and some quick wins; the owner
+approved this batch. Each claim was checked against the code first.
+
+- **Bug: the list of scaled children grew with Cairo** (`scaled_cache.rs`). Confirmed.
+  `ScaledCache::image` lists a child's state (a `Weak`) for `layout_change` and the GPU
+  batches; `ScaledCache::clear` (a child settling) makes a new state, so every move and
+  settle listed it again, and dead entries were only dropped in `wanted()`, which only
+  the GPU path calls. With Cairo the list grew for as long as the window lived, and
+  `layout_change` looked through all of it once a frame. Now dead entries go when a
+  child is listed and when `layout_change` looks. Test
+  `the_list_of_scaled_children_keeps_only_those_there` (503 entries for 3 children
+  before, at most 4 after).
+- **Bug: a kept shadow image reused at another scale** (`shadow_image`). Not a bug in
+  practice. The images are kept by (zoom, shadows), and where the strips end inside the
+  outline (`edge`) and the pieces' bounds (`margin`) come from the `pixels` they were
+  made at, so an image made near the top of a zoom (1.99) and drawn near its bottom
+  (1.01) has a margin of less than the 1.5 device pixels it is meant to have. Measured
+  against an image made at the scale it is drawn at, at zooms 1 to 4, a libadwaita card
+  and a large shadow, three offsets between pixels: at most 1 of 255 on a few dozen
+  bytes where pieces meet, and never further from GSK's live drawing (the same largest
+  difference, the summed difference within 0.1 %). No pixel is lost at an edge. The new
+  test `a_shadow_image_kept_draws_as_one_made_at_its_scale` keeps it so; with the
+  pieces' margin taken out it fails (and so do the two older shadow tests). Nothing is
+  keyed by the scale (that would render up to several images per zoom).
+- **Bug: a test's rows** (`shadows_from_images_as_close_to_exact_as_live`). Confirmed:
+  the rows ran to `300 · scale + dx` (the exact drawing's width, from the across offset)
+  instead of `220 · scale + dy`. Fixed; it passes.
+- **One band** (`Partial::draw`). A band over the whole texture (a render inside a
+  frame, a small one) now draws the node as it is on the new surface (marked dirty, as
+  07cc7fc made it) instead of culling it, finding its zones, and drawing what is drawn
+  whole on a second surface and copying its rows. The same bytes for every node of the
+  band tests at 7 zooms (scales 1 and 2) and 4 boxes each (whole, top and bottom half, a
+  middle part): 280 hashes the same before and after; new test
+  `a_part_in_one_band_is_the_part_in_bands`. `one_band_cost` (new ignored microbench, 3
+  interleaved rounds, least of 30): text 24–36 % less (73 → 57 µs at 1, 395 → 253 at
+  3), cards with shadows from images 3–22 % less (a large one at 3: 4.7 → 1.1 ms), the
+  rest (raw blurred shadows, an inset shadow, a blur) 0–3 %.
+- **The kept shadow** (`kept_shadow_node`). Arrays instead of small `Vec`s for the
+  references a piece mixes, each reference looked up once a frame, the colour table on
+  the stack, one row buffer for all pieces, the pieces' bytes written in place, the
+  references' layout kept (it made a shadow node to measure in every frame). 720
+  shadows (scales 1 and 2, radius 0 and 12 to 0, three styles, one coloured) hash the
+  same. `kept_cost`, 5 interleaved rounds (load 4.6–7.3), median ms a frame: scale 1
+  0.079 → 0.074 (radius 0) and 0.153 → 0.143 (12 to 0); scale 2 the same (0.168 →
+  0.170, 0.447 → 0.444): the mixing is what is left.
+- **Per frame, not per child** (`animated_container.rs`, `list_animator.rs`,
+  `scaled_cache.rs`). The visible part, the container's scale on the surface and what a
+  scaled child's texture needs (renderer, device scale, frame) are worked out once a
+  frame (`DrawingFrame`, `scaled_cache::frame_of`); the layer above is looked for only
+  when a child is lifted or flying (or a picture flies); `ScaledCache::image` keeps the
+  widgets' weak references while they are the same widgets; the drawing `draw_scaled`
+  or `draw_cached` took out is passed to `keep_drawing` instead of snapshotting the
+  child again.
+- **A drop's items** (`list_animator_model.rs`). `begin_drop` and `update_drop` borrow
+  the model's items (`with_inner_items`, the list's items in two parts around the
+  stand-ins) instead of copying them on every pointer motion. The binary search for a
+  sorted drop is the same as `partition_point`'s for a sorted model. Not measured in a
+  demo: `long-list` has no drop, and the board's backlog is short.
+- **Allocations on the way** (`occlusion.rs` `prune`, `replace_shadows`,
+  `on_grid_new`): the output is made at the first child that changed.
+  `draw_flights`: `software::pixels_of` works out the grid, the Cairo device place and
+  the place at once (they called `compute_transform` four times); the backdrop
+  `frame()` found is reused (checked to name a flying box still; above the dialogs none
+  is looked for); with one flight, nothing is looked through for parts.
+- **Exactness.** Besides the hashes above, the unit tests, `scaled_text` (Cairo bands,
+  shadows from images, every texture rule), `raster_cache`, `shared_nav_cairo` (the same
+  bytes as GSK under the scrim) and `shared_nav_occlusion` (the same bytes in every
+  frame) pass.
+- **In the demos** nothing measurable: 3 interleaved rounds with load 0.8–5, and the
+  rounds of two more runs where the 1-minute load was at most 3 (the owner's builds
+  and an emulator pushed it to 15–23 in between, so most rounds of those runs are out),
+  median CPU ms a frame before → after: `tiles-prototype` scale, GPU 5.23 → 6.04
+  (4.87–6.29 against 5.14–9.17, the high end a loaded round), Cairo 10.40 → 9.90;
+  `expensive` scale, GPU 6.42 → 6.50, Cairo 15.38 → 15.77 (one round at 18.3 with 54
+  dropped frames, the others 13.3–15.6); `mail` (Cairo) 10.01 → 9.87; `long-list`'s
+  row (Cairo) 6.25 → 6.19; `springs` (Cairo) 6.84 → 7.15. Every pair within the
+  rounds' spread: the savings are microseconds a frame against frames of 5–16 ms. The
+  long-list drag-over with 5000 items wasn't driven (no drop there).
+- **Not in this batch** (deferred by the owner, in the to-do list): keeping `arrange`'s
+  targets across frames, and drawing a shadow once and slicing it.

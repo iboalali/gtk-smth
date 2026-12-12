@@ -53,6 +53,13 @@ found are in [findings.md](findings.md); numbers live there, not here.
       recorded then, before the layout. Found while testing popups (the test waits two
       frames); not in any demo
       ([findings](findings.md#findings-from-popups-inside-a-flying-element-2026-12-11))
+- [ ] Keep `arrange`'s targets from frame to frame while nothing they depend on
+      changed, instead of working them out again in every frame (deferred by the owner
+      from an outside review, 2026-12-12;
+      [findings](findings.md#findings-from-an-outside-reviews-bugs-and-quick-wins-2026-12-12))
+- [ ] Draw a blurred shadow once and slice it for the pieces that need it, instead of
+      drawing it for each (deferred by the owner from the same review;
+      [findings](findings.md#findings-from-an-outside-reviews-bugs-and-quick-wins-2026-12-12))
 
 ## Needs the owner
 

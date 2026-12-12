@@ -26,6 +26,18 @@ bumps the patch version.
   pixels. Every frame is the same bytes as before (checked at scales 1 and 2, Cairo and
   GPU, right to left). With Cairo it takes about half of the page's drawing away over
   a transition; on the GPU only a box with its own colour leaves anything out
+- Less work in every frame, the drawing the same bytes as before (from an outside
+  review): with the Cairo renderer a scaled child's texture drawn in one band (a
+  render inside a frame, a small texture) is GSK's drawing as it is, without culling
+  it to the band or copying rows (text 24–36 % less, shadows from images 3–22 %); the
+  container transform's kept shadow is put together without allocating per frame;
+  `AnimatedContainer` works out its visible part, its scale and what scaled children
+  need of the renderer once a frame instead of once per child, looks for the layer
+  above only when a child is lifted or flying, and keeps a moving child's drawing
+  without taking it out twice; a `ListAnimator` drop no longer copies the model's
+  items on every pointer motion; the page under a container transform's scrim and the
+  shadows put on the device grid allocate only where something changed, and the
+  layer's flights work out where the layer is on the device pixels once a frame
 
 ### Fixed
 
