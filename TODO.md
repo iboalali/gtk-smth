@@ -37,12 +37,11 @@ found are in [findings.md](findings.md); numbers live there, not here.
       load: a late first frame lowers the speed measured before the turn
       ([findings](findings.md#findings-from-frame-checks-under-heavy-load-2026-12-11))
 
-- [ ] Text flown by its glyphs needs both ends to be elements: back to a row that isn't
-      built (over the list's edge, a `Resolve` place) the number is still scaled by its
-      box, 3 times the row's number there. A place could take the glyphs of the other
-      end's element as a row would have them (the source's own row's, before it was
-      scrolled away)
-      ([findings](findings.md#findings-from-text-that-flies-between-two-sizes-2026-12-11))
+- [ ] Text flown by its glyphs back to a row that isn't built and never flew (the page
+      went on to another item, then back over the list's edge): its number is scaled by
+      the place's box, about 3 times the row's. A row that opened the page is right since
+      2026-12-12 (its glyphs are kept); this one would need the row's glyphs without the
+      row ([findings](findings.md#findings-from-text-that-flies-back-to-a-row-that-isnt-built-2026-12-12))
 - [ ] `begin_transition` called right after a change that queues a layout inside a
       source (a popover popped up in it, in the same turn of the main loop) makes GTK
       warn `Trying to snapshot … without a current allocation`: the source's content is

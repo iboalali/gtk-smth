@@ -5218,9 +5218,45 @@ transforms) were right in every case. Fixed.
   was no time between frames); alone afterwards (load 8.5) all of `scaled_text` passed.
   `shared_nav_text` at scale 2 runs where the headless monitor allows it
   (`headless.sh -s 2560x1600`); at the default 1280 × 800 it says so and runs at scale 1.
-- **Not done.** Back to a row that isn't built (over the list's edge, a `Resolve` place)
-  the place has no glyphs, so the number is scaled by its box there, as before (in
-  TODO.md).
+- **Not done then** (done 2026-12-12, see below). Back to a row that isn't built (over
+  the list's edge, a `Resolve` place) the place had no glyphs, so the number was scaled
+  by its box there.
+
+## Findings from text that flies back to a row that isn't built (2026-12-12)
+
+Text flown by its glyphs needed both ends to be elements. Back to a row that isn't built
+any more (the list scrolled to its end while the page showed), the number flew over the
+list's edge to a place without an element and was scaled by the place's box: at the
+place, 76 × 48 px of glyphs over the first frames scaled by width, and in the end about 3
+times the row's number. Fixed.
+
+- **What a place could go by.** A place is a box (`edge_place`: as large as the nearest
+  built row's element, where the lattice of rows puts the row) with no content. The row
+  that would be there isn't built, so its glyphs can't be measured. The other built
+  rows show other numbers (another text, other ink), so they don't give the glyphs
+  either. What is known exactly is the row's own number from when it opened the page:
+  it was the source of that flight, its content recorded, its glyphs worked out.
+- **The fix** (`shared.rs`). When a flight lands, each end that is an element and showed
+  only text leaves where its glyphs were in its box, with its key, its element and its
+  box's size (the last 64 per layer). A place made later for the key (`edge_place`, a
+  `Resolve::Bounds` or `Resolve::Widget` place) takes the glyphs of an element other
+  than the end it flies from whose box was as large as the place (within 0.5 px: the
+  same layout); the flight then goes by its glyphs as between two elements. A place
+  that takes over a lost target mid-way keeps what that target had. Anything else (a
+  row that never flew, a place of another size) is scaled by its box, as before.
+- **Test** (`demos/tests/shared_nav_text.rs`, `over_the_edge`): open row 3 with the
+  animation, scroll the list to row 299 while the page shows, go back. Every frame the
+  glyphs are where the two ends' glyphs are as parts of the box, between the page's and
+  the row's by one fraction (read from their width; the flight starts from where the
+  page has slid to when the place is found, so not the page's progress), that fraction
+  only grows, and the last frame is within the rest of the way of the row's glyphs. List
+  and grid, left to right and right to left, `SharedPicture::Never` and `Auto`: 14–16
+  frames, the last glyphs 10.57–10.70 px tall against the row's 10.62, at scales 1 and
+  2 (`headless.sh -s 2560x1600`). Without the fix the first frame already failed (the
+  glyphs 48.2 px tall where the parts say 45.3, scaled by width).
+- **Not done.** A row that never flew (the page went on to another item with "Next",
+  then back over the edge) has no glyphs kept: its number is scaled by its box there.
+  Exact glyphs for it would need the row built.
 
 ## Findings from opening a row into an empty pane (2026-12-12)
 

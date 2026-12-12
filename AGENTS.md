@@ -124,7 +124,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   compared with stock
   (`demos/tests/shared_nav_lists.rs`), text flown by its glyphs between a row's number
   and a page's large one (every frame, list and grid, right to left, live and from a
-  picture, scales 1 and 2; a boxed number still by its box;
+  picture, scales 1 and 2, back over the list's edge to a row not built; a boxed
+  number still by its box;
   `demos/tests/shared_nav_text.rs`), and boxes of a canvas (`register_bounds`,
   `element-hidden`: source and target, moved mid-flight, a place without a drawing,
   cut off and dropped, interrupted, the boxes' accessible objects;

@@ -49,6 +49,16 @@ bumps the patch version.
 
 ### Fixed
 
+- Text flown by its glyphs also lands right at a place without an element: a row's
+  number going back from a page to a row that isn't built any more (the list was
+  scrolled while the page showed: over the list's edge, or a `Resolve` box) ended as
+  the page's number scaled by the place's box, about 3 times the row's number. The
+  layer now keeps where an element's text was in its box when a flight of its key
+  lands (the last 64), and a place of that key as large as the element was takes those
+  glyphs: the number flies to where the row had it, at its size (within 0.1 px in
+  height), list and grid, right to left, live and from a picture, scales 1 and 2. A
+  place with no such glyphs (a row that never flew, another size) is scaled by its box
+  as before
 - A popup made or shown inside a shared element while it flies (a touch caret from a
   tap during the flight, a popover popped up on the way) is see-through from its first
   frame, as the element's popups already were when its flight began, and is put back

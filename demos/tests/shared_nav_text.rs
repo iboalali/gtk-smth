@@ -4,7 +4,8 @@
 //! draws in every frame: the flying glyphs (their ink, from the text node's glyphs)
 //! start where the source's glyphs are, end where the target's are, at their size, and
 //! go between the two on the way, in a list and in a grid, left to right and right to
-//! left, at scale 1 and (where the test session's monitor can be set to it) 2. And a
+//! left, at scale 1 and (where the test session's monitor can be set to it) 2; also
+//! back over the list's edge to a row that isn't built any more. And a
 //! number that is part of a card (a label that draws a box of its own) still flies by
 //! its box. GTK runs on the main thread, so this test has its own `main`
 //! (`harness = false`). Without a display it is skipped; it fails on any GTK warning or
@@ -491,6 +492,71 @@ fn list_and_grid() {
     }
 }
 
+/// Back to a row that isn't built any more (the list scrolled to its end while the page
+/// showed): the number flies over the list's edge, to where the row would be (a place
+/// without an element, as large as the rows' numbers there). Its glyphs still go to
+/// where the row's number had them, as parts of the box, at the row's size: the row's,
+/// from when it opened the page.
+fn back_over_the_edge(kind: Kind, rtl: bool, picture: SharedPicture) {
+    let what = format!("{kind:?}{}, {picture:?}, over the edge", if rtl { ", right to left" } else { "" });
+    gtk::Widget::set_default_direction(if rtl { gtk::TextDirection::Rtl } else { gtk::TextDirection::Ltr });
+    let s = Scene::new(kind, false, picture);
+    let item = s.store.item(3).unwrap();
+    let ends = rest(&s, &item);
+    s.view.push(&s.detail);
+    s.settled();
+    match s.list.downcast_ref::<gtk::ListView>() {
+        Some(list) => list.scroll_to(299, gtk::ListScrollFlags::NONE, None),
+        None => s.list.downcast_ref::<gtk::GridView>().unwrap().scroll_to(299, gtk::ListScrollFlags::NONE, None),
+    }
+    frames(&s.view, 3);
+    s.view.pop();
+    let (from, to, from_box, to_box) = (ends.page, ends.row, ends.page_box, ends.row_box);
+    // (The flight starts where the page has slid to when the place is found, so how far
+    // the glyphs are from one end's parts to the other's is the flight's own, not the
+    // page's progress: read from their width.)
+    let mut ms: Vec<f64> = Vec::new();
+    let mut last = None;
+    let n = s.each_frame(&ends, |f, g| {
+        assert!(f.to_place, "{what}: to a place: {f:?}");
+        let target = f.target.expect("a target");
+        assert!((target.w - to_box.w).abs() < 0.5 && (target.h - to_box.h).abs() < 0.5, "{what}: the place is as large as a row's number: {target:?}, {to_box:?}");
+        let (a, b) = (same_parts(from, from_box, f.rect), same_parts(to, to_box, f.rect));
+        let g = g.rect;
+        let m = (g.w - a.w) / (b.w - a.w);
+        let want = lerp(a, b, m);
+        let tall = 0.04 * want.h + 0.5;
+        assert!(
+            (-0.01..=1.01).contains(&m) && (g.x - want.x).abs() < 1.0 && (g.y - want.y).abs() < tall && (g.h - want.h).abs() < tall,
+            "{what}: {m:.3} of the way the glyphs are {g:?}, not {want:?} (box {:?})",
+            f.rect
+        );
+        ms.push(m);
+        last = Some((f.progress, g, target));
+    });
+    assert!(n >= 5, "{what}: {n} frames");
+    assert!(ms.windows(2).all(|w| w[1] >= w[0] - 0.002), "{what}: the glyphs go one way: {ms:?}");
+    let (p, g, target) = last.unwrap();
+    assert!(p > 0.97, "{what}: the last frame at {p}");
+    let to = same_parts(to, to_box, target);
+    let m = *ms.last().unwrap();
+    assert!(m > 0.9 && (g.h - to.h).abs() <= (1.0 - m) * (from.h - to.h).abs() + 0.04 * to.h + 0.5, "{what}: ends at {g:?} ({m:.3} of the way), the row's glyphs would be {to:?}");
+    s.settled();
+    println!("{what}: {n} frames, glyphs {:.1} → {:.1} px tall, last {:.2} ({m:.3} of the way; the row's {:.2})", from.h, to.h, g.h, to.h);
+    s.window.destroy();
+    gtk::Widget::set_default_direction(gtk::TextDirection::Ltr);
+}
+
+fn over_the_edge() {
+    for kind in [Kind::List, Kind::Grid] {
+        for rtl in [false, true] {
+            for picture in [SharedPicture::Never, SharedPicture::Auto] {
+                back_over_the_edge(kind, rtl, picture);
+            }
+        }
+    }
+}
+
 /// A number with a box of its own drawn (a background) is not just text: it flies by
 /// its box as before (the page's number scaled to the row's box width).
 fn a_boxed_number_flies_by_its_box() {
@@ -591,7 +657,7 @@ fn main() {
     }
     println!("font {}", gtk::Settings::default().unwrap().gtk_font_name().unwrap_or_default());
     let scaled = std::env::var("SMTH_TEXT_TEST_SCALE").is_ok_and(|v| v == "2");
-    let tests: [(&str, fn()); 2] = [("list_and_grid", list_and_grid), ("a_boxed_number_flies_by_its_box", a_boxed_number_flies_by_its_box)];
+    let tests: [(&str, fn()); 3] = [("list_and_grid", list_and_grid), ("over_the_edge", over_the_edge), ("a_boxed_number_flies_by_its_box", a_boxed_number_flies_by_its_box)];
     for (name, test) in tests {
         let complaints = gtk_complaints(test);
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");

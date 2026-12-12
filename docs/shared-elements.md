@@ -569,8 +569,13 @@ what a `resolve` place, a clip and the hole go by).
 
 Nothing to set: a row's number that flies to a page's large number does this by itself.
 Content that draws anything besides text (a card with a background, a label with an
-icon) is scaled by its box, as is text that isn't the same at both ends (see below), and
-an end that is a place without an element (a row not built, `Resolve`). With
+icon) is scaled by its box, as is text that isn't the same at both ends (see below).
+An end that is a place without an element (a row not built when the page closes, a
+`Resolve` box) takes the glyphs of the element it stands in for, as that element had
+them when a flight of its key last landed (the row that opened the page), if the place
+is as large as that element was; the number then flies back over the list's edge at the
+row's size. A place with no such glyphs (a row that never flew, a place of another
+size) is scaled by its box. With
 `ScaleFit::FillWidth` (the default) the widths of the glyphs meet exactly at the end; a
 bolder weight at the other end is a little taller for its width (2–3 %).
 

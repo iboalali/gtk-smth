@@ -981,6 +981,35 @@ pub(crate) struct Shared {
     /// What [`backdrop`] found in this frame's [`frame`], for [`draw_flights`] (taken
     /// there): the flights don't change between the two.
     backdrop: Option<Backdrop>,
+    /// Where the text of the ends of the last flights was in their boxes (see
+    /// [`SeenText`]), the latest last.
+    seen_text: Vec<SeenText>,
+}
+
+/// Where an element that showed only text had its glyphs in its box when a flight it
+/// was an end of landed: a list row's number that opened a page. A place without an
+/// element that stands in for it later (its row isn't built when the page closes: the
+/// list was scrolled, a `Resolve` box) takes these glyphs, so the text flies to where
+/// the row would have it, at the row's size, and not the other end's text scaled by
+/// the box. Only for a place as large as the element was (the same layout).
+struct SeenText {
+    key: SharedKey,
+    element: glib::WeakRef<SharedElement>,
+    size: (f64, f64),
+    glyphs: Glyphs,
+}
+
+/// How many [`SeenText`]s a layer keeps.
+const SEEN_TEXT: usize = 64;
+
+/// The glyphs a place of `key` as large as `rect` takes (see [`SeenText`]): those of
+/// another element than `like`'s (the other end) that had the key, in a box that
+/// large.
+fn seen_glyphs(seen: &[SeenText], key: &SharedKey, rect: Rect, like: &End) -> Option<Glyphs> {
+    seen.iter()
+        .rev()
+        .find(|s| &s.key == key && (s.size.0 - rect.w).abs() < 0.5 && (s.size.1 - rect.h).abs() < 0.5 && s.element != like.element)
+        .map(|s| s.glyphs)
 }
 
 /// A list to scroll to a key's row (`Reveal`, `ScrollTo`), and what then.
@@ -3941,6 +3970,7 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
         let shared = &mut *guard;
         let now = shared.clock.tick(frame_clock);
         let pictures = &mut shared.pictures;
+        let mut seen = Vec::new();
         shared.flights.retain(|f| {
             let done = match f.stage {
                 Stage::Waiting => false,
@@ -3957,6 +3987,16 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
             };
             if done {
                 f.release();
+                // Where each end's text was, for a place that stands in for it later.
+                if f.stage == Stage::Flying {
+                    for end in std::iter::once(&f.source).chain(f.target.as_ref()).filter(|e| e.glyphs_at.is_none() && !e.place_only) {
+                        if let Some(glyphs) = end.content.as_ref().and_then(Content::text)
+                            && end.element_with(&f.key).is_some()
+                        {
+                            seen.push(SeenText { key: f.key.clone(), element: end.element.clone(), size: (end.rect.w, end.rect.h), glyphs });
+                        }
+                    }
+                }
                 // Content with text that flew live and is still shown: a picture of it,
                 // taken now that it has landed, is there for the way back.
                 // (A container transform drew both ends.)
@@ -3975,6 +4015,14 @@ fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::Control
             }
             !done
         });
+        for text in seen {
+            shared.seen_text.retain(|s| !(s.key == text.key && s.element == text.element) && s.element.upgrade().is_some());
+            shared.seen_text.push(text);
+        }
+        if shared.seen_text.len() > SEEN_TEXT {
+            let extra = shared.seen_text.len() - SEEN_TEXT;
+            shared.seen_text.drain(..extra);
+        }
         shared.finish_empty();
         let idle = shared.is_idle();
         if idle {
@@ -4268,6 +4316,10 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
         end.clip = clip;
         // (Where the widget is now.)
         end.measure(&request.key, layer);
+        // Text that was where it stands in for: there as it was.
+        if let Some(glyphs) = seen_glyphs(&shared.seen_text, &request.key, end.rect, like) {
+            end.glyphs_at = Some(Some(glyphs));
+        }
         end
     };
     match case {
@@ -4300,6 +4352,7 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
                 end.container = old.container;
                 end.radius = old.radius;
                 end.page = old.page;
+                end.glyphs_at = old.glyphs_at;
                 flight.adopt = Some(from);
             }
             flight.target = Some(end);
