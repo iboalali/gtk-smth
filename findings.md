@@ -5347,3 +5347,24 @@ approved this batch. Each claim was checked against the code first.
   the edge). Now the parts take 1.2 s and the box 0.6 s in that case: the box is still
   twice as fast, 5–6 frames fall inside, and the test asks for at least 3. 10 runs of
   the whole file in a row pass (load 1.5–3.3).
+- **Rows' textures in one render** (`ListAnimator`, rows that leave or crossfade: one
+  `to_texture` each). Tried and dropped: it can't be the same bytes and cheaper.
+  Rendering the rows together into one texture, each moved by whole device pixels and
+  cut to its own box, gives each row's part the same bytes as its own render (7 kinds
+  of row: text, markup, a card with a shadow, an icon, a faded label, an entry, a
+  button; Vulkan and GL, scales 1 and 2), but only for a picture drawn at its own size:
+  one drawn at another size (by fractions of a pixel) has its text 1 of 255 off here
+  and there, as the whole pixels it is moved by become parts of a pixel inside its
+  scale. Drawing a row from its part of that texture (a clip over the larger texture,
+  as `render_batch` does for scaled children) is not the same as drawing its own
+  texture: up to 48 of 255 at the edges when it is moved between pixels and faded, and
+  1 of 255 on a few bytes even at whole pixels at scale 2. So each row's part has to
+  become a texture of its own: download the texture and make one memory texture per
+  row (these draw the same bytes as the rows' own textures, both renderers, both
+  scales). The download is what costs: the rows' own textures stay on the GPU
+  (dmabufs), the downloaded ones go back up when drawn. For 7 rows, made and then drawn
+  once (least of 15, interleaved, load about 4): Vulkan 4.12 → 3.58 ms at scale 1,
+  4.46 → 4.60 at scale 2; GL 3.77 → 3.31 and 4.86 → 5.93. The render of all of them
+  takes about 0.9 ms (Vulkan) against about 0.4 ms for each alone, and reading a
+  3240 × 64 texture back takes about 1 ms. Once per change, not per frame, and at most
+  0.5 ms either way, so nothing changed in the library.
