@@ -97,6 +97,9 @@ enum Covers {
     /// Its own colour, with the lighter scrim and shadow of software rendering
     /// (`SharedEffects::Light`).
     Light,
+    /// Its own colour and a page with an opaque background: with Cairo, the box's
+    /// colour (and the lower end) is drawn only around where the page covers it.
+    Both,
 }
 
 struct Scene {
@@ -143,6 +146,10 @@ fn scene(covers: Covers) -> Scene {
     match covers {
         Covers::Colour | Covers::Light => page.set_container_color(Some(&gdk::RGBA::new(0.98, 0.98, 0.97, 1.0))),
         Covers::Content => content.add_css_class("view"),
+        Covers::Both => {
+            page.set_container_color(Some(&gdk::RGBA::new(0.98, 0.98, 0.97, 1.0)));
+            content.add_css_class("view");
+        }
         Covers::Through => {
             content.add_css_class("view");
             page.set_fade_mode(gtk_smth::FadeMode::Through);
@@ -211,10 +218,20 @@ fn both_ways(covers: Covers) -> (usize, usize) {
 fn same_bytes() {
     for rtl in [false, true] {
         gtk::Widget::set_default_direction(if rtl { gtk::TextDirection::Rtl } else { gtk::TextDirection::Ltr });
-        let cases: &[Covers] = if rtl { &[Covers::Colour, Covers::Content] } else { &[Covers::Colour, Covers::Content, Covers::Through, Covers::Light] };
+        let cases: &[Covers] = if rtl { &[Covers::Colour, Covers::Content, Covers::Both] } else { &[Covers::Colour, Covers::Content, Covers::Through, Covers::Light, Covers::Both] };
         for &covers in cases {
+            let boxes = gtk_smth::__private::occlusion_box_counts();
             let (compared, left_out) = both_ways(covers);
-            println!("{covers:?}, right to left {rtl}: {compared} frames the same bytes, {left_out} of them with nodes left out");
+            let boxes = gtk_smth::__private::occlusion_box_counts() - boxes;
+            if matches!(covers, Covers::Both) {
+                // (Only with Cairo: a GPU's filtering of a picture isn't quite opaque.)
+                if cairo() {
+                    assert!(boxes >= 2, "{covers:?}: the box's colour left out under the page in only {boxes} frames");
+                } else {
+                    assert_eq!(boxes, 0, "{covers:?}: the box's colour left out with the GPU renderer");
+                }
+            }
+            println!("{covers:?}, right to left {rtl}: {compared} frames the same bytes, {left_out} of them with nodes left out, {boxes} with some of the box's own colour or lower end");
             assert!(compared >= 8, "{covers:?}: only {compared} frames compared");
             match (covers, cairo()) {
                 // (A GPU's filtering of a picture isn't quite opaque: only the box's own

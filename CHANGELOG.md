@@ -38,6 +38,14 @@ bumps the patch version.
   items on every pointer motion; the page under a container transform's scrim and the
   shadows put on the device grid allocate only where something changed, and the
   layer's flights work out where the layer is on the device pixels once a frame
+- With the Cairo renderer, a container transform's box leaves out its own colour and
+  its lower end where its upper end covers them whole with opaque pixels (drawn at
+  full opacity where GSK says its drawing is opaque), as the page under the scrim
+  already did: what is wholly under it is left out, large colours are drawn only
+  around it, under clips of whole device pixels. Every frame is the same bytes as
+  before (checked at scales 1 and 2, right to left, and with `SMTH_OCCLUSION_CHECK=1`
+  in `mail`, `long-list` and `springs`). Nothing changes on the GPU, where GSK leaves
+  out what is under an opaque node itself
 
 ### Fixed
 

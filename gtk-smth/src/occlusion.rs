@@ -18,6 +18,10 @@
 //! the same clip); any other node (an opacity group, a blend, a mask, a shadow around a
 //! child) is kept or left out whole, so no group is drawn from fewer children.
 //!
+//! The same goes for the box itself, with Cairo: where its upper end is drawn at full
+//! opacity with opaque pixels (GSK says so), the box's colour and its lower end are
+//! left out under it in the same way (`draw_container` in `shared.rs`).
+//!
 //! `SMTH_OCCLUSION=0` in the demos ([`set_on`]) draws the whole page, to compare.
 
 use std::cell::Cell;
@@ -33,6 +37,8 @@ static CHECK: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// Frames drawn with nodes left out, and the nodes left out (each a subtree).
     static COUNTS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    /// Boxes drawn with some of their colour or lower end left out under the upper end.
+    static BOXES: Cell<u64> = const { Cell::new(0) };
     /// With the check on: frames checked, frames that differed, the most bytes that
     /// differed in one.
     static CHECKED: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
@@ -91,6 +97,18 @@ pub(crate) fn is_on() -> bool {
 /// (this thread).
 pub(crate) fn counts() -> (u64, u64) {
     COUNTS.with(Cell::get)
+}
+
+/// A container transform's box drawn with some of its colour or its lower end left out
+/// where its upper end covers them (counted in [`counts`] too).
+pub(crate) fn count_box() {
+    BOXES.with(|b| b.set(b.get() + 1));
+}
+
+/// Boxes drawn with some of their colour or lower end left out, since the start (this
+/// thread).
+pub(crate) fn box_counts() -> u64 {
+    BOXES.with(Cell::get)
 }
 
 /// Where `node` is opaque, as GSK tells (`gsk_render_node_get_opaque_rect`, GTK 4.16

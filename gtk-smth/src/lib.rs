@@ -477,6 +477,13 @@ pub mod __private {
         crate::occlusion::counts()
     }
 
+    /// Container transforms' boxes drawn (with the Cairo renderer) with some of their
+    /// own colour or lower end left out where their upper end covers it with opaque
+    /// pixels, since the start (this thread). Counted in [`occlusion_counts`] too.
+    pub fn occlusion_box_counts() -> u64 {
+        crate::occlusion::box_counts()
+    }
+
     /// Turns checking every frame in which nodes of the page under a whole-page
     /// container transform's scrim are left out on: the layer's drawing of that frame is
     /// rendered again with and without them and compared (slow; measuring and tests).

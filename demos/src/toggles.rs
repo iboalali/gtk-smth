@@ -108,7 +108,9 @@ pub fn occlusion_line() -> Option<String> {
     let (frames, nodes) = gtk_smth::__private::occlusion_counts();
     let (checked, differed, most) = gtk_smth::__private::occlusion_check_counts();
     let check = if checked > 0 { format!("; checked {checked} frames, {differed} differed (at most {most} bytes)") } else { String::new() };
-    (frames > 0).then(|| format!("page under the box: {nodes} nodes left out in {frames} frames{check}"))
+    let boxes = gtk_smth::__private::occlusion_box_counts();
+    let boxes = if boxes > 0 { format!(" ({boxes} times in the box itself, under its upper end)") } else { String::new() };
+    (frames > 0).then(|| format!("page under the box: {nodes} nodes left out in {frames} frames{boxes}{check}"))
 }
 
 /// With the Cairo renderer, how a container transform's own shadow (the full look) was

@@ -3040,11 +3040,7 @@ fn append_scaled(snapshot: &gtk::Snapshot, content: &Content, x: f64, y: f64, sx
     if opacity <= 0.0 {
         return None;
     }
-    let whole = grid.filter(|&device| at_its_size(sx, sy, content.size, device));
-    let (x, y, sx, sy) = match whole {
-        Some(device) => ((x * device).round() / device, (y * device).round() / device, 1.0, 1.0),
-        None => (x, y, sx, sy),
-    };
+    let (x, y, sx, sy) = placement(content, x, y, sx, sy, grid);
     let scaled = (sx - 1.0).abs() > 1e-6 || (sy - 1.0).abs() > 1e-6;
     let smaller = content.raster.as_ref().zip(grid).filter(|_| scaled).and_then(|(raster, device)| raster.scaled_node(sx * device, sy * device));
     if opacity < 1.0 {
@@ -3061,6 +3057,16 @@ fn append_scaled(snapshot: &gtk::Snapshot, content: &Content, x: f64, y: f64, sx
         snapshot.pop();
     }
     Some((x, y, sx, sy))
+}
+
+/// Where [`append_scaled`] draws `content` asked at `x`, `y` scaled `sx`, `sy`: at its
+/// size on whole device pixels with software rendering (`grid`) when it is at its size
+/// there.
+fn placement(content: &Content, x: f64, y: f64, sx: f64, sy: f64, grid: Option<f64>) -> (f64, f64, f64, f64) {
+    match grid.filter(|&device| at_its_size(sx, sy, content.size, device)) {
+        Some(device) => ((x * device).round() / device, (y * device).round() / device, 1.0, 1.0),
+        None => (x, y, sx, sy),
+    }
 }
 
 /// With software rendering (`grid`), an end whose content is drawn at its size
@@ -3779,10 +3785,6 @@ fn draw_container(
         let (c, d) = look.opacities((openness + SOON).min(1.0));
         (a.max(c) > 0.0, b.max(d) > 0.0)
     };
-    snapshot.push_rounded_clip(&outline);
-    if let Some(color) = look.color {
-        snapshot.append_color(&color, &to_graphene(rect));
-    }
     let mut from_picture = false;
     // (What covers the box whole with opaque pixels: its colour, and the contents drawn
     // at full opacity where they are opaque.)
@@ -3793,30 +3795,113 @@ fn draw_container(
     // from the first frame it is seen in (a frame of scaled text costs more than taking
     // one), and an end that isn't seen yet gets its picture a little ahead of the frame
     // that shows it. (An end that is drawn anew in every frame gets one picture too
-    // many, then flies live.)
-    let mut one = |(end, frozen, looked): (&mut End, &mut Option<Content>, &mut bool), opacity: f64, soon: bool, which: usize| {
+    // many, then flies live.) What each end draws in this frame, the lower one first.
+    let mut content_of = |(end, frozen, looked): (&mut End, &mut Option<Content>, &mut bool), opacity: f64, soon: bool| -> Option<(Content, bool)> {
         if opacity <= 0.0 && !soon {
-            return;
+            return None;
         }
         let live = drawn_live(end, frozen, grid, |content| {
             let (scale, _, _) = fit.place(content.size, rect);
             (scale, scale)
         });
-        let (content, picture) = match live {
+        let got = match live {
             Some(live) => (live, false),
             None => {
                 let eager = !std::mem::replace(looked, true);
-                let Some(drawn) = flown(end, frozen, pictures, layer, eager) else { return };
-                drawn
+                flown(end, frozen, pictures, layer, eager)?
             }
         };
-
-        if opacity <= 0.0 {
-            return;
-        }
-        from_picture |= picture;
+        (opacity > 0.0).then_some(got)
+    };
+    let (lower, upper) = if look.fade.open_on_top() {
+        let lower = content_of(closed, closed_opacity, closed_soon).map(|(c, p)| (c, p, closed_opacity, 0));
+        (lower, content_of(open, open_opacity, open_soon).map(|(c, p)| (c, p, open_opacity, 1)))
+    } else {
+        let lower = content_of(open, open_opacity, open_soon).map(|(c, p)| (c, p, open_opacity, 1));
+        (lower, content_of(closed, closed_opacity, closed_soon).map(|(c, p)| (c, p, closed_opacity, 0)))
+    };
+    let draw_end = |snapshot: &gtk::Snapshot, (content, _, opacity, _): &(Content, bool, f64, usize)| {
         let (scale, x, y) = fit.place(content.size, rect);
-        let at = append_scaled(snapshot, &content, x, y, scale, scale, opacity, grid);
+        append_scaled(snapshot, content, x, y, scale, scale, *opacity, grid)
+    };
+    let fill = |snapshot: &gtk::Snapshot| {
+        if let Some(color) = look.color {
+            snapshot.append_color(&color, &to_graphene(rect));
+        }
+    };
+    // With Cairo, where the upper end covers the box whole with opaque pixels (drawn at
+    // full opacity, where GSK says its drawing is opaque, on whole device pixels two in
+    // from its edge as in `box_covers`), the box's colour and the lower end below it
+    // are drawn only around that: every pixel there is the upper end's (see
+    // `crate::occlusion`). Not on the GPU (its filtering of a picture isn't quite
+    // opaque, and GSK leaves out what is under an opaque node there itself).
+    let hole = upper.as_ref().filter(|u| u.2 >= 1.0 && software.device.is_some()).and_then(|(content, ..)| {
+        let (o, interior) = (content.opaque?, interior?);
+        let (scale, x, y) = fit.place(content.size, rect);
+        let (x, y, sx, sy) = placement(content, x, y, scale, scale, grid);
+        let placed = Rect::new(x + o.x() as f64 * sx, y + o.y() as f64 * sy, o.width() as f64 * sx, o.height() as f64 * sy);
+        box_covers(&[overlap(placed, interior)], opaque)
+    });
+    snapshot.push_rounded_clip(&outline);
+    let mut lower_at = None;
+    match hole.zip(opaque) {
+        None => {
+            fill(snapshot);
+            lower_at = lower.as_ref().and_then(|l| draw_end(snapshot, l));
+        }
+        Some((hole, device)) => {
+            let under = gtk::Snapshot::new();
+            fill(&under);
+            if let Some(l) = &lower {
+                lower_at = draw_end(&under, l);
+            }
+            if let Some(node) = under.to_node() {
+                let grid = crate::occlusion::Grid { scale: device.scale, offset: device.offset, split: true };
+                let lighter = crate::occlusion::without_covered(&node, &hole, grid);
+                if crate::occlusion::is_checking()
+                    && lighter.as_ref().is_none_or(|l| l.as_ptr() != node.as_ptr())
+                    && let Some(renderer) = layer.native().and_then(|n| n.renderer())
+                {
+                    // (Measuring and tests: the box both ways, drawn as it was before.)
+                    let both = |below: Option<&gsk::RenderNode>| {
+                        let s = gtk::Snapshot::new();
+                        s.push_rounded_clip(&outline);
+                        match below {
+                            Some(below) => s.append_node(below),
+                            None => {
+                                fill(&s);
+                                if let Some(l) = &lower {
+                                    draw_end(&s, l);
+                                }
+                            }
+                        }
+                        if let Some(u) = &upper {
+                            draw_end(&s, u);
+                        }
+                        s.pop();
+                        s.to_node()
+                    };
+                    let with = match &lighter {
+                        Some(l) => both(Some(l)),
+                        None => both(Some(&gsk::ContainerNode::new(&[]).upcast())),
+                    };
+                    if let (Some(with), Some(without)) = (with, both(None)) {
+                        crate::occlusion::check(&renderer, &with, &without, layer_bounds, device.scale);
+                    }
+                }
+                if lighter.as_ref().is_none_or(|l| l.as_ptr() != node.as_ptr()) {
+                    crate::occlusion::count_box();
+                }
+                if let Some(node) = lighter {
+                    snapshot.append_node(&node);
+                }
+            }
+        }
+    }
+    let upper_at = upper.as_ref().and_then(|u| draw_end(snapshot, u));
+    for (end, at) in [(lower, lower_at), (upper, upper_at)] {
+        let Some((content, picture, opacity, which)) = end else { continue };
+        from_picture |= picture;
         // (With Cairo only: pixman's interpolation between a picture's opaque pixels
         // comes out opaque, a GPU's texture filtering not quite, so a hair of what is
         // below shows through there and may round a pixel the other way.)
@@ -3828,13 +3913,6 @@ fn draw_container(
             covering.push(overlap(placed, interior));
         }
         drawn[which] = Some(content);
-    };
-    if look.fade.open_on_top() {
-        one(closed, closed_opacity, closed_soon, 0);
-        one(open, open_opacity, open_soon, 1);
-    } else {
-        one(open, open_opacity, open_soon, 1);
-        one(closed, closed_opacity, closed_soon, 0);
     }
     snapshot.pop();
     if clip.is_some() {

@@ -5368,3 +5368,32 @@ approved this batch. Each claim was checked against the code first.
   takes about 0.9 ms (Vulkan) against about 0.4 ms for each alone, and reading a
   3240 × 64 texture back takes about 1 ms. Once per change, not per frame, and at most
   0.5 ms either way, so nothing changed in the library.
+- **The box under its upper end** (`draw_container`). With Cairo, where the upper end
+  of a container transform is drawn at full opacity and GSK says its drawing is opaque,
+  the box's own colour and its lower end are now drawn only around that part: the same
+  rule as for the page under the scrim (`occlusion::without_covered` on whole device
+  pixels, two in from the edge, inside the rounded corners, large colours and the like
+  drawn in strips around it). On the GPU nothing changes: a GPU's filtering of a
+  picture isn't quite opaque, and GSK leaves out what is under an opaque node there
+  itself. Leaving all of the covered end and the colour out, as first thought, isn't
+  the same bytes: at the box's edges and corners its pixels are only partly covered,
+  and the colour and the lower end show through there. With `SMTH_OCCLUSION_CHECK=1`
+  each such box is also drawn as before and compared. `mail`, `long-list`'s row and
+  `springs` with Cairo, left to right and right to left: in 37–40, 23–27 and 29–40
+  frames a run some of the box was left out, every checked frame the same bytes.
+  `shared_nav_occlusion` has a new case, `Both` (the box's own colour and a page with
+  an opaque background): with Cairo the box's colour is left out under the page in
+  24–34 frames at scale 1 and 16 at scale 2, left to right and right to left, the same
+  bytes as with it drawn; with the GPU renderer in none. (Its other cases never reach
+  it: there the lower end is a picture scaled over the whole box, and a texture isn't
+  drawn in strips, so most of what goes is the box's colour.)
+- **What it saves** is a large colour a frame (and parts of a live lower end): little
+  against frames of 6–12 ms. 5 interleaved rounds of 8 s, Cairo, load 1.2–7.3 (other
+  builds on the machine), median CPU ms a frame before → after: `mail` 11.52 → 11.15
+  (rounds 9.66–15.77 against 9.78–11.87), `long-list`'s row 6.26 → 6.22 (6.06–10.19
+  against 6.00–10.35), `springs` 7.48 → 7.16 (6.90–13.14 against 6.36–12.84); in the
+  quietest round (load at most 2.4) 10.03 → 9.78, 6.26 → 6.21 and 6.90 → 6.36. The GPU,
+  3 rounds (load 0.9–5.9), drawing the same: `mail` 2.60 → 2.88, `long-list`'s row
+  2.21 → 1.88, `springs` 5.86 → 5.93, all noise. `long-list`'s list and grid weren't
+  measured: with the rows' textures left as they were (above), nothing they draw
+  changed.

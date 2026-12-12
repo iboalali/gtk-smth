@@ -97,7 +97,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   same bytes as GSK's own drawing, opening and closing, and the transform's own shadow
   mixed from kept drawings within 8 of 255 of it;
   `demos/tests/shared_nav_cairo.rs`; the page under the scrim drawn without what the
-  box covers whole, the same bytes in every frame, GPU and Cairo, right to left, at
+  box covers whole, and with Cairo the box's own colour without what its opaque page
+  covers, the same bytes in every frame, GPU and Cairo, right to left, at
   scale 2 with a 2560 × 1600 headless monitor; `demos/tests/shared_nav_occlusion.rs`),
   and shared elements in the rows of a
   stock list view and grid view and in an `AnimatedContainer` (back to a row that was
