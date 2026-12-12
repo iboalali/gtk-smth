@@ -49,6 +49,14 @@ bumps the patch version.
 
 ### Fixed
 
+- A popup made or shown inside a shared element while it flies (a touch caret from a
+  tap during the flight, a popover popped up on the way) is see-through from its first
+  frame, as the element's popups already were when its flight began, and is put back
+  as it was when the element lands. It is caught as it is mapped, by a hook on every widget's
+  `map` from the first flight on (a type check per widget mapped; walking the
+  element's widgets in every frame took about 1 ms for 2400 widgets). A popup inside
+  two elements that draw nothing in place (one nested in the other) stays
+  see-through until both have landed
 - A detail pane that shows an empty page while nothing is open (an unkeyed `Bounds`
   element, the `split` demo's "Nothing open") no longer goes blank the moment a row is
   clicked. The pane takes the row's key and is built again for the item at once, and as

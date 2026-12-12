@@ -3,7 +3,8 @@
 //! text view's allocation), and an open popover. They can't be drawn moved and scaled
 //! with the element, so they turn see-through while it flies and show again when it
 //! lands, still shown and open, with the text's focus, cursor and selection untouched;
-//! and they are as they were once a page that is taken away unmaps them.
+//! and they are as they were once a page that is taken away unmaps them. Popups that
+//! appear on the way (a popover popped up, a caret from a tap) turn see-through too.
 //!
 //! The carets come from a real click (the headless shell's remote desktop pointer)
 //! with `GTK_DEBUG=touch-ui`, which shows GTK's touch interface for pointer events. GTK
@@ -265,6 +266,57 @@ fn popups_hide_while_the_page_flies(pointer: &Pointer) {
     s.close();
 }
 
+/// Popups that appear while the element flies: a popover made and popped up and a touch caret
+/// made by a real tap in the text view, while the editor opens from the button (held
+/// half way). Each is see-through within a frame of showing, stays shown, and is as it
+/// was when the editor lands.
+fn popups_that_appear_on_the_way(pointer: &Pointer) {
+    let s = Scene::new();
+    s.stack.set_transition_type(gtk::StackTransitionType::None);
+    s.stack.set_visible_child_name("list");
+    frames(&s.layer, 3);
+    assert!(shown_caret(&s.view).is_none());
+
+    let t = s.layer.begin_transition();
+    t.seek(0.4);
+    s.stack.set_visible_child_name("editor");
+    wait_for("the editor flying", || s.editor.is_hidden_in_place() && s.editor.is_mapped() && s.view.width() > 600);
+    frames(&s.layer, 2);
+    assert_eq!(s.layer.shared_flights().len(), 1);
+    // (The closed popover is a popup of the editor already: turned see-through with it.)
+    assert_eq!(s.editor.hidden_popups(), vec![s.popover.clone().upcast::<gtk::Widget>()]);
+
+    // A popover made and popped up on the way.
+    let subject = s.popover.parent().expect("the subject");
+    let late = gtk::Popover::builder().autohide(false).child(&gtk::Label::new(Some("Late"))).build();
+    late.set_parent(&subject);
+    late.popup();
+    wait_for("the late popover open", || late.is_mapped());
+    frames(&s.layer, 1);
+    assert!(see_through(late.upcast_ref()), "the popover made on the way is see-through: {}", late.opacity());
+    assert!(s.editor.hidden_popups().contains(late.upcast_ref()));
+
+    let caret = s.tap_text(pointer);
+    assert!(s.editor.is_hidden_in_place(), "still flying");
+    assert!(s.editor.hidden_popups().contains(&caret));
+    assert!(see_through(&caret), "the caret made on the way is see-through: {}", caret.opacity());
+    assert!(caret.is_visible() && caret.is_mapped() && late.is_visible() && late.is_mapped());
+    let before = s.cursor();
+
+    t.finish(true, 0.0);
+    wait_for("landed", || s.layer.shared_flights().is_empty());
+    assert!(!s.editor.is_hidden_in_place());
+    assert!(s.editor.hidden_popups().is_empty());
+    assert_eq!(caret.opacity(), 1.0);
+    assert_eq!(late.opacity(), 1.0);
+    assert_eq!(s.popover.opacity(), 1.0);
+    assert!(caret.is_visible() && late.is_visible() && late.is_mapped());
+    assert!(s.view.is_focus());
+    assert_eq!(s.cursor(), before);
+    late.unparent();
+    s.close();
+}
+
 /// A page taken away at once (no stack transition) unmaps its popups: they are put
 /// back as they were for when it shows again.
 fn popups_of_a_page_taken_away(pointer: &Pointer) {
@@ -331,6 +383,7 @@ fn main() {
     for (name, test) in [
         ("popups_hide_while_the_page_flies", popups_hide_while_the_page_flies as fn(&Pointer)),
         ("popups_of_a_page_taken_away", popups_of_a_page_taken_away),
+        ("popups_that_appear_on_the_way", popups_that_appear_on_the_way),
     ] {
         let complaints = gtk_complaints(|| test(&pointer));
         assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");

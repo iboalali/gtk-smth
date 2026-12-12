@@ -747,8 +747,9 @@ glib::wrapper! {
     /// without touching the child's opacity or visibility). Popups anchored inside it
     /// are surfaces of their own that can't be drawn moved and scaled with it (a text
     /// field's touch carets, an open popover, the emoji chooser): they turn see-through
-    /// while it draws nothing in place and show again when it lands, still open, with
-    /// the text's focus, cursor and selection as they were. Give the wrapper no
+    /// while it draws nothing in place (also those made or shown on the way) and show
+    /// again when it lands, still open, with the text's focus, cursor and selection as
+    /// they were. Give the wrapper no
     /// background or border of its own: those would stay behind.
     ///
     /// **What is drawn in flight.** One content, laid out once and never again on the
@@ -973,6 +974,10 @@ impl SharedElement {
     /// open, the text keeps its focus, cursor and selection), so they show again where
     /// they were when it lands. See-through, not opacity 0: GTK skips drawing a surface
     /// whose widget has opacity 0, and it would keep showing its last frame.
+    ///
+    /// A popup made or shown while it flies (a touch caret from a tap on the way, a
+    /// popover popped up) is caught as it is mapped, before its first frame: see
+    /// [`watch_popups`].
     fn hide_popups(&self) {
         let imp = self.imp();
         // (Unmapped, its popups are too: `map` turns them see-through if it is still
@@ -980,6 +985,7 @@ impl SharedElement {
         if imp.stand_in.borrow().is_some() || !imp.popups.borrow().is_empty() || !self.is_mapped() {
             return;
         }
+        watch_popups();
         fn walk(widget: &gtk::Widget, found: &mut Vec<(glib::WeakRef<gtk::Widget>, f64)>) {
             let mut child = widget.first_child();
             while let Some(c) = child {
@@ -1001,13 +1007,28 @@ impl SharedElement {
         imp.popups.replace(found);
     }
 
-    /// Its popups as they were (those whose opacity nothing else changed meanwhile).
+    /// A popup inside it was mapped while it draws nothing in place: see-through too.
+    fn hide_popup(&self, popup: &gtk::Widget) {
+        let imp = self.imp();
+        let opacity = popup.opacity();
+        if opacity > POPUP_OPACITY + 0.5 / 255.0 && !imp.popups.borrow().iter().any(|(p, _)| p.upgrade().as_ref() == Some(popup)) {
+            popup.set_opacity(POPUP_OPACITY);
+            imp.popups.borrow_mut().push((popup.downgrade(), opacity));
+        }
+    }
+
+    /// Its popups as they were (those whose opacity nothing else changed meanwhile). One
+    /// that is also inside another element that still draws nothing in place (one it is
+    /// nested in, or nested in it) stays see-through until that one lands.
     fn show_popups(&self) {
         for (popup, opacity) in self.imp().popups.take() {
-            if let Some(popup) = popup.upgrade()
-                && (popup.opacity() - POPUP_OPACITY).abs() < 0.5 / 255.0
-            {
-                popup.set_opacity(opacity);
+            let Some(popup) = popup.upgrade() else { continue };
+            if (popup.opacity() - POPUP_OPACITY).abs() >= 0.5 / 255.0 {
+                continue;
+            }
+            match hidden_element_around(&popup, Some(self)) {
+                Some(other) => other.imp().popups.borrow_mut().push((popup.downgrade(), opacity)),
+                None => popup.set_opacity(opacity),
             }
         }
     }
@@ -1805,6 +1826,63 @@ impl Moving {
         let r = self.rect;
         let b = m.transform_bounds(&graphene::Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32));
         Some(Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64))
+    }
+}
+
+/// The innermost element around `widget` (not `except`) that draws nothing in place and
+/// turns its popups see-through.
+fn hidden_element_around(widget: &gtk::Widget, except: Option<&SharedElement>) -> Option<SharedElement> {
+    let mut parent = widget.parent();
+    while let Some(p) = parent {
+        if let Some(element) = p.downcast_ref::<SharedElement>()
+            && Some(element) != except
+            && element.imp().hidden.get()
+            && element.imp().stand_in.borrow().is_none()
+            && element.is_mapped()
+        {
+            return Some(element.clone());
+        }
+        parent = p.parent();
+    }
+    None
+}
+
+/// Watch every widget being mapped, from the first flight on: a popup (a `GtkNative`
+/// with a parent) mapped inside an element that draws nothing in place turns
+/// see-through before its first frame. Popups are made and shown at any time (a touch
+/// caret when the text is tapped, a popover when it pops up), and nothing tells the
+/// element; walking its widgets in every frame of a flight costs about 1 ms for a page
+/// of 2400 widgets. The hook costs a type check per widget mapped.
+fn watch_popups() {
+    thread_local! {
+        static WATCHING: Cell<bool> = const { Cell::new(false) };
+    }
+    if WATCHING.replace(true) {
+        return;
+    }
+    unsafe extern "C" fn mapped(
+        _hint: *mut glib::gobject_ffi::GSignalInvocationHint,
+        n_values: std::ffi::c_uint,
+        values: *const glib::gobject_ffi::GValue,
+        _data: glib::ffi::gpointer,
+    ) -> glib::ffi::gboolean {
+        if n_values >= 1 {
+            // SAFETY: the first value of a signal's emission is its instance; `map` is a
+            // `GtkWidget` signal, so it holds a widget.
+            let value = unsafe { &*(values as *const glib::Value) };
+            if let Ok(widget) = value.get::<gtk::Widget>()
+                && widget.is::<gtk::Native>()
+                && let Some(element) = hidden_element_around(&widget, None)
+            {
+                element.hide_popup(&widget);
+            }
+        }
+        glib::ffi::GTRUE
+    }
+    let signal = glib::subclass::signal::SignalId::lookup("map", gtk::Widget::static_type()).expect("GtkWidget::map");
+    // SAFETY: a hook on a signal that exists, without data; it stays for the process.
+    unsafe {
+        glib::gobject_ffi::g_signal_add_emission_hook(glib::translate::IntoGlib::into_glib(signal), 0, Some(mapped), std::ptr::null_mut(), None);
     }
 }
 

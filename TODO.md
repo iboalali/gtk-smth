@@ -37,10 +37,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
       load: a late first frame lowers the speed measured before the turn
       ([findings](findings.md#findings-from-frame-checks-under-heavy-load-2026-12-11))
 
-- [ ] A popup opened or shown for the first time while its shared element flies (a
-      touch caret made by a tap during the flight) isn't turned see-through: the
-      element's popups are looked for when it starts drawing nothing in place
-      ([findings](findings.md#findings-from-popups-inside-a-flying-element-2026-12-11))
 - [ ] Text flown by its glyphs needs both ends to be elements: back to a row that isn't
       built (over the list's edge, a `Resolve` place) the number is still scaled by its
       box, 3 times the row's number there. A place could take the glyphs of the other

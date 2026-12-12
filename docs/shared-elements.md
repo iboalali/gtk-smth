@@ -231,8 +231,9 @@ widgets' allocations, so they can't be drawn moved and scaled with the box: a te
 field's touch carets, an open popover, the emoji chooser, the magnifier. While an end
 draws nothing in place (the layer draws it in the box, in any flight) they are
 see-through, and they show again where they were when it lands, still open, with the
-text's focus, cursor and selection untouched. A popup opened while the end flies isn't
-hidden.
+text's focus, cursor and selection untouched. A popup made or shown while the end
+flies (a caret from a tap on the way, a popover popped up) is see-through from its
+first frame too.
 
 ## A list and a detail pane
 

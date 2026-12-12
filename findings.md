@@ -5118,15 +5118,44 @@ page (over the Subject field). Fixed. GTK 4.22.4 sources read (`gtktexthandle.c`
   opacity 1, still shown, the same focus and cursor. A page taken away at once (no stack
   transition): nothing see-through, the caret at opacity 1. A popover already at opacity
   0 stays at 0.
-- **Not done.** A popup that appears while the element flies isn't hidden (the element's
-  popups are looked for when it starts to draw nothing in place); looking every frame
-  would walk the element's widgets in every frame. A tap that lands during a flight is
-  rare.
+- **Not done then** (done 2026-12-12, see below). A popup that appears while the element
+  flies wasn't hidden (the element's popups were looked for when it started to draw
+  nothing in place).
 - **Found on the way.** `begin_transition` right after a change that queues a layout in a
   source (a popover popped up in the same turn of the main loop) records the source
   before it is laid out, and GTK warns `Trying to snapshot GtkBox … without a current
   allocation` (with the fix off too). The test waits two frames after the popup; left
   open in TODO.md.
+
+## Findings from popups that appear during a flight (2026-12-12)
+
+A popup made or shown inside an element while it flies (a touch caret from a tap during
+the flight, a popover popped up) stayed at full opacity where the element rests: only
+the popups there when the element started drawing nothing in place were turned
+see-through. Fixed.
+
+- **Looking again in every frame** was tried first: walk the hidden element's widgets in
+  the layer's tick. It works, but costs: an element of 2414 widgets (400 rows of a box, a
+  label, a button and a check button in a scrolled window, headless shell, release
+  build) took a median 0.99–1.01 ms a frame and up to 1.41 ms, far over the budget's
+  0.3 ms. Not kept.
+- **What is kept** (`shared_element.rs`): an emission hook on `GtkWidget::map`, added the
+  first time an element hides its popups and kept for the process. For each widget
+  mapped it checks the type; a `GtkNative` (a popover, a text handle, the emoji chooser;
+  a window has no parent and stops at once) has its parents walked up to the innermost
+  element that draws nothing in place, which turns it see-through and keeps its opacity.
+  A popup is mapped before it is drawn, so its first frame is already see-through. The
+  walk when the flight starts stays (popups already made, mapped or not).
+- **Nested elements.** A popup inside two hidden elements (a part inside a container
+  transform) is put back only when neither draws nothing in place any longer: the one
+  that lands first hands it to the other.
+- **Test** (`gtk-smth/tests/shared_popups.rs`, `popups_that_appear_on_the_way`): the
+  editor opens from its button as a container transform held half way (`seek`); a
+  popover made and popped up, then a real tap in the text view (its caret, with
+  `GTK_DEBUG=touch-ui`), each see-through within a frame, shown and mapped; landed, both
+  at opacity 1, the focus and cursor as they were. Without the fix the new popover
+  stayed at opacity 1. (A popover made before the flight and only popped up on the way
+  was already caught: the walk at the start finds natives that aren't mapped.)
 
 ## Findings from text that flies between two sizes (2026-12-11)
 
