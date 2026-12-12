@@ -1710,6 +1710,9 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
         for key in shared.elements.keys().filter(|k| wanted(k)) {
             for element in shared.elements(key) {
                 if let Some(rect) = element.bounds_in(layer) {
+                    // (A change in this turn of the main loop may have left it waiting
+                    // for its layout.)
+                    element.lay_out_now();
                     let content = element.record();
                     let parts: Vec<SharedElement> = all.iter().filter(|e| *e != &element && e.is_under(&element)).cloned().collect();
                     let holed = (!parts.is_empty()).then(|| element.record_without(&parts)).flatten().map(|c| (c, parts.iter().filter_map(|e| e.shared_key()).collect()));
@@ -1780,7 +1783,10 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
             .iter()
             .filter_map(|e| e.upgrade())
             .filter(|e| e.container_look().is_some() && e.is_there())
-            .filter_map(|e| Some(Beneath { rect: e.bounds_in(layer)?, content: e.record()?, element: e.downgrade() }))
+            .filter_map(|e| {
+                e.lay_out_now();
+                Some(Beneath { rect: e.bounds_in(layer)?, content: e.record()?, element: e.downgrade() })
+            })
             .collect();
         beneath.extend(shared.flights.iter().filter(|f| wanted(&f.key)).filter_map(|f| f.beneath.clone()));
         imp.beneath.replace(beneath);

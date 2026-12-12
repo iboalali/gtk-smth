@@ -88,7 +88,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   `gtk-smth/src/container_transform.rs`), popups inside a flying element (a text
   view's touch caret from a real click with `GTK_DEBUG=touch-ui`, an open popover)
   see-through on the way, also those made or shown on the way (a popover, a tap's
-  caret), and as they were after (`gtk-smth/tests/shared_popups.rs`) and
+  caret), and as they were after, and a source recorded right after a change that
+  queued its layout, in the same turn (`gtk-smth/tests/shared_popups.rs`) and
   following a real `AdwNavigationView` (the progress is the page's in every frame, a
   turn, a postponed target, a third page mid-flight, right to left, a collapsed split
   view, the self-check, a container transform that opens with the page and, when it is

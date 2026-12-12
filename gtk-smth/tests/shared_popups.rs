@@ -15,8 +15,8 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use gtk::{gio, glib, prelude::*};
-use gtk_smth::{SharedElement, SharedMode, TransitionLayer};
+use gtk::{gio, glib, graphene, gsk, prelude::*};
+use gtk_smth::{SharedElement, SharedMode, SharedPicture, TransitionLayer};
 
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -211,6 +211,32 @@ impl Scene {
         panic!("no touch caret after clicking in the text view");
     }
 
+    /// The texts the layer draws in the next frame (window coordinates), read right
+    /// after it is drawn.
+    fn drawn_texts(&self) -> Vec<(usize, graphene::Rect)> {
+        let found = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let clock = self.layer.frame_clock().expect("realized");
+        let (f, window, layer) = (found.clone(), self.window.clone(), self.layer.clone());
+        let handler = clock.connect_after_paint(move |_| {
+            if f.borrow().is_some() {
+                return;
+            }
+            let snapshot = gtk::Snapshot::new();
+            window.snapshot_child(&layer, &snapshot);
+            let mut out = Vec::new();
+            if let Some(node) = snapshot.to_node() {
+                texts_in(&node, (1.0, 1.0, 0.0, 0.0), &mut out);
+            }
+            f.replace(Some(out));
+        });
+        wait_for("a frame", || {
+            self.layer.queue_draw();
+            found.borrow().is_some()
+        });
+        clock.disconnect(handler);
+        found.take().unwrap()
+    }
+
     fn cursor(&self) -> (i32, Option<(i32, i32)>) {
         let buffer = self.view.buffer();
         (buffer.cursor_position(), buffer.selection_bounds().map(|(a, b)| (a.offset(), b.offset())))
@@ -317,7 +343,89 @@ fn popups_that_appear_on_the_way(pointer: &Pointer) {
     s.close();
 }
 
-/// A page taken away at once (no stack transition) unmaps its popups: they are put
+/// The text a node draws: each text node's number of glyphs and its bounds, through a
+/// 2D transform `(sx, sy, dx, dy)`.
+fn texts_in(node: &gsk::RenderNode, at: (f64, f64, f64, f64), out: &mut Vec<(usize, graphene::Rect)>) {
+    use gsk::RenderNodeType as T;
+    let down = |child: gsk::RenderNode, out: &mut Vec<(usize, graphene::Rect)>| texts_in(&child, at, out);
+    match node.node_type() {
+        T::ContainerNode => {
+            let c = node.downcast_ref::<gsk::ContainerNode>().unwrap();
+            for i in 0..c.n_children() {
+                down(c.child(i), out);
+            }
+        }
+        T::ClipNode => down(node.downcast_ref::<gsk::ClipNode>().unwrap().child(), out),
+        T::RoundedClipNode => down(node.downcast_ref::<gsk::RoundedClipNode>().unwrap().child(), out),
+        T::OpacityNode => down(node.downcast_ref::<gsk::OpacityNode>().unwrap().child(), out),
+        T::DebugNode => down(node.downcast_ref::<gsk::DebugNode>().unwrap().child(), out),
+        T::TransformNode => {
+            let t = node.downcast_ref::<gsk::TransformNode>().unwrap();
+            let (xx, yx, xy, yy, x0, y0) = t.transform().to_2d();
+            assert!(yx.abs() < 1e-6 && xy.abs() < 1e-6, "only scales and offsets");
+            let (sx, sy, dx, dy) = at;
+            texts_in(&t.child(), (sx * xx as f64, sy * yy as f64, dx + sx * x0 as f64, dy + sy * y0 as f64), out);
+        }
+        T::TextNode => {
+            let t = node.downcast_ref::<gsk::TextNode>().unwrap();
+            let b = node.bounds();
+            let (sx, sy, dx, dy) = at;
+            let r = graphene::Rect::new((dx + b.x() as f64 * sx) as f32, (dy + b.y() as f64 * sy) as f32, (b.width() as f64 * sx) as f32, (b.height() as f64 * sy) as f32);
+            out.push((t.num_glyphs() as usize, r));
+        }
+        _ => {}
+    }
+}
+
+/// `begin_transition` right after a change that queues a layout inside the source, in
+/// the same turn of the main loop: a popover popped up in it, and its subject grown to
+/// two lines (the text view below it moves down). The source is laid out before it is
+/// recorded: GTK doesn't warn about drawing it without an allocation, and what flies is
+/// the editor as GTK lays it out and draws it (where its texts are, relative to each
+/// other), not its old layout.
+fn begin_right_after_a_change() {
+    let s = Scene::new();
+    s.stack.set_transition_type(gtk::StackTransitionType::None);
+    // (Drawn live, not from a picture: its texts are read from the drawing.)
+    s.editor.set_picture(SharedPicture::Never);
+    let subject = s.popover.parent().and_downcast::<gtk::Label>().expect("the subject");
+    let old_view_y = s.view.compute_bounds(&s.layer).unwrap().y();
+
+    s.popover.popup();
+    subject.set_label("Subject of\nthis mail");
+    let t = s.layer.begin_transition();
+    s.stack.set_visible_child_name("list");
+    assert!(s.layer.shared_flights().len() <= 1);
+    // The flight's first frame, drawn from what was recorded: the texts in it.
+    // The flight's first frame, drawn from what was recorded: the texts in it.
+    let flown = s.drawn_texts();
+    wait_for("landed", || s.layer.shared_flights().is_empty());
+    assert!(t.is_finished());
+
+    // The editor as GTK lays it out and draws it.
+    s.popover.popdown();
+    s.stack.set_visible_child_name("editor");
+    wait_for("the editor shown", || s.view.is_mapped());
+    frames(&s.layer, 3);
+    let new_view_y = s.view.compute_bounds(&s.layer).unwrap().y();
+    assert!(new_view_y > old_view_y + 5.0, "the text view moved down: {old_view_y} → {new_view_y}");
+    let stock = s.drawn_texts();
+    // (The subject's two lines and the text view's three: as GTK draws them, relative to
+    // the subject's first line, wherever the first frame put the box.)
+    let relative = |texts: &[(usize, graphene::Rect)]| -> Vec<(usize, f32, f32)> {
+        let first = texts.first().expect("texts").1;
+        texts.iter().map(|(n, r)| (*n, r.x() - first.x(), r.y() - first.y())).collect()
+    };
+    let (flown, stock) = (relative(&flown), relative(&stock));
+    assert_eq!(flown.len(), stock.len(), "the same texts: {flown:?} vs {stock:?}");
+    println!("texts relative to the first: flown {flown:?}, GTK {stock:?}");
+    for (f, g) in flown.iter().zip(&stock) {
+        assert!(f.0 == g.0 && (f.1 - g.1).abs() < 1.0 && (f.2 - g.2).abs() < 1.0, "flown {flown:?}, GTK draws {stock:?}");
+    }
+    s.close();
+}
+
+/// A page taken away at once/// A page taken away at once (no stack transition) unmaps its popups: they are put
 /// back as they were for when it shows again.
 fn popups_of_a_page_taken_away(pointer: &Pointer) {
     let s = Scene::new();
@@ -373,9 +481,11 @@ fn main() {
         glib::log_writer_default(level, fields)
     });
     gtk_smth::init();
-    let complaints = gtk_complaints(popups_left_alone);
-    assert!(complaints.is_empty(), "popups_left_alone: GTK complained: {complaints:?}");
-    println!("test popups_left_alone ... ok");
+    for (name, test) in [("popups_left_alone", popups_left_alone as fn()), ("begin_right_after_a_change", begin_right_after_a_change)] {
+        let complaints = gtk_complaints(test);
+        assert!(complaints.is_empty(), "{name}: GTK complained: {complaints:?}");
+        println!("test {name} ... ok");
+    }
     let Some(pointer) = Pointer::new() else {
         println!("not in the headless test session: skipping the clicks");
         return;

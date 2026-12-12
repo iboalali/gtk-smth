@@ -5124,8 +5124,8 @@ page (over the Subject field). Fixed. GTK 4.22.4 sources read (`gtktexthandle.c`
 - **Found on the way.** `begin_transition` right after a change that queues a layout in a
   source (a popover popped up in the same turn of the main loop) records the source
   before it is laid out, and GTK warns `Trying to snapshot GtkBox … without a current
-  allocation` (with the fix off too). The test waits two frames after the popup; left
-  open in TODO.md.
+  allocation` (with the fix off too). The test waits two frames after the popup. Fixed
+  2026-12-12 (see below).
 
 ## Findings from popups that appear during a flight (2026-12-12)
 
@@ -5156,6 +5156,35 @@ see-through. Fixed.
   at opacity 1, the focus and cursor as they were. Without the fix the new popover
   stayed at opacity 1. (A popover made before the flight and only popped up on the way
   was already caught: the walk at the start finds natives that aren't mapped.)
+
+## Findings from a transition begun right after a change in its source (2026-12-12)
+
+`begin_transition` called in the same turn of the main loop as a change that queues a
+layout inside a source (a popover popped up in it, a label's text set) made GTK warn
+`Trying to snapshot GtkBox … without a current allocation`. Fixed.
+
+- **What happened.** `begin_transition` records each source's drawing then, before the
+  frame's layout. GTK's `gtk_widget_snapshot` doesn't draw a widget that waits for its
+  allocation: it warns and returns. So the warning was not only noise: the source's
+  content was empty, and a source that is gone after the change (a stack page switched
+  without a transition) flew as nothing.
+- **What stock shows.** Without shared elements the next frame lays the page out and
+  draws it laid out. The right content is that drawing.
+- **The fix** (`shared_element.rs`, `shared.rs`). Before an element is recorded at the
+  start of a transition (each keyed element, and the unkeyed ones whose drawing is kept
+  beneath), its children are measured where they wait for it and its layout manager
+  allocates them at the element's size, as GTK's layout does in the element's
+  `size_allocate`. For content that is laid out, GTK's measure and allocate keep what
+  they have (the size caches, the same allocation): nothing changes. The element's own
+  box is as it is; if the change would give it another size, the next frame measures
+  the flight's ends again as always.
+- **Test** (`gtk-smth/tests/shared_popups.rs`, `begin_right_after_a_change`): the
+  editor's popover popped up and its subject set to two lines (the text view below
+  moves down 17.6 px), `begin_transition` and the stack switched without a transition,
+  all in one turn; the flight's first frame drawn live (`SharedPicture::Never`). No
+  warning; the 4 text runs in the flight are where GTK draws them once the editor is
+  shown again, the same to the pixel relative to each other. Without the fix: the
+  warning, and no text at all in the flight.
 
 ## Findings from text that flies between two sizes (2026-12-11)
 

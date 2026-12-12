@@ -49,6 +49,14 @@ bumps the patch version.
 
 ### Fixed
 
+- `begin_transition` called right after a change that queues a layout inside a source
+  (a popover popped up in it, a label's text set, in the same turn of the main loop)
+  no longer makes GTK warn `Trying to snapshot … without a current allocation`, and
+  the source no longer flies empty: GTK draws nothing of a widget that waits for its
+  layout. Each element is laid out at its size before it is recorded (its children
+  measured and its layout manager's allocate, as GTK's next layout does; nothing for
+  content that is laid out), so what flies is what that frame would draw of it (the
+  texts where GTK puts them, within 1 px)
 - Text flown by its glyphs also lands right at a place without an element: a row's
   number going back from a page to a row that isn't built any more (the list was
   scrolled while the page showed: over the list's edge, or a `Resolve` box) ended as

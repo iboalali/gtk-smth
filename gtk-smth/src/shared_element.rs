@@ -1153,6 +1153,32 @@ impl SharedElement {
         (!levels.is_empty()).then_some(Moving { widget, rect: r, levels, since })
     }
 
+    /// Lay its content out now, at its size, if a change since the last frame queued a
+    /// layout in it (a popover popped up, a label's text set) and the next frame hasn't
+    /// laid it out yet: what its layout manager does in its `size_allocate`, with the
+    /// sizes measured again. GTK draws nothing of a widget that waits for its
+    /// allocation (and warns), so a source recorded right after such a change, in the
+    /// same turn of the main loop, would fly empty. Recorded after this, it is what the
+    /// next frame would draw of it at this size. Nothing is done for content that is laid
+    /// out: GTK's measure and allocate keep what they have for the same size.
+    pub(crate) fn lay_out_now(&self) {
+        if self.imp().stand_in.borrow().is_some() || !self.is_placed() {
+            return;
+        }
+        let Some(manager) = self.layout_manager() else { return };
+        let mut child = self.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            if c.should_layout() {
+                // (What GTK's layout does before it allocates: a widget is measured
+                // before it is given a size.)
+                c.measure(gtk::Orientation::Horizontal, -1);
+                c.measure(gtk::Orientation::Vertical, self.width());
+            }
+        }
+        manager.allocate(self, self.width(), self.height(), self.baseline());
+    }
+
     /// Its content's drawing as of now (its coordinates) and the size it is laid out at.
     /// GTK keeps a widget's render node until the widget draws again, so this costs
     /// next to nothing while the content doesn't change. (One that stands in for a box:

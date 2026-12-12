@@ -42,12 +42,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
       the place's box, about 3 times the row's. A row that opened the page is right since
       2026-12-12 (its glyphs are kept); this one would need the row's glyphs without the
       row ([findings](findings.md#findings-from-text-that-flies-back-to-a-row-that-isnt-built-2026-12-12))
-- [ ] `begin_transition` called right after a change that queues a layout inside a
-      source (a popover popped up in it, in the same turn of the main loop) makes GTK
-      warn `Trying to snapshot … without a current allocation`: the source's content is
-      recorded then, before the layout. Found while testing popups (the test waits two
-      frames); not in any demo
-      ([findings](findings.md#findings-from-popups-inside-a-flying-element-2026-12-11))
 - [ ] Keep `arrange`'s targets from frame to frame while nothing they depend on
       changed, instead of working them out again in every frame (deferred by the owner
       from an outside review, 2026-12-12;
