@@ -33,9 +33,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
       [findings](findings.md#findings-from-leaving-out-what-a-container-transforms-box-covers-2026-12-11)).
       Next idea, if any: a `GskRenderNode` cache upstream, or the
       picture under the scrim (Needs the owner)
-- [ ] `shared_nav_lists` `interrupted_once_and_twice` fails about 1 in 10 under heavy
-      load: a late first frame lowers the speed measured before the turn
-      ([findings](findings.md#findings-from-frame-checks-under-heavy-load-2026-12-11))
 
 - [ ] Text flown by its glyphs back to a row that isn't built and never flew (the page
       went on to another item, then back over the list's edge): its number is scaled by

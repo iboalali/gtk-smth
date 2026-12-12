@@ -808,82 +808,146 @@ fn scrolled_in_the_middle_of_the_way_back() {
     }
 }
 
+/// Whether every step between the boxes from `from` on came on time (within one and a
+/// half refresh intervals), and there is one.
+fn on_time_since(boxes: &[Stamped], from: usize) -> bool {
+    boxes.len() >= from + 2 && boxes[from..].windows(2).all(|w| ((w[1].1 - w[0].1) as f64) <= 1.5 * REFRESH)
+}
+
+/// How far past where it is asked for a turn may come: the test waits for a frame on
+/// time to turn in (see [`interrupted_once_and_twice`]).
+const TURN_WINDOW: f64 = 0.3;
+
+/// How many times a case of [`interrupted_once_and_twice`] is tried before it fails
+/// for frames that came late.
+const TRIES: usize = 20;
+
 /// Open and back at once; and open, back, and open again before that has settled.
+///
+/// Its checks need frames on time where they look. The speed before a turn is read
+/// from the steps before it, per refresh interval; a step across a late frame is the
+/// mean speed across it, below the fastest the page went in it (libadwaita's spring is
+/// fastest early on, in the push's first frames, which come late most often). A late
+/// frame can also carry the page past where the turn is asked for, to the end (the
+/// push's first frames came 83–233 ms late with every core busy). And a landing in a
+/// late frame lands from further away. So a turn is made only after steps that all
+/// came on time (all of them before the first turn; the three that are read before the
+/// second), no further than [`TURN_WINDOW`] past where it is asked for, and a try
+/// whose turns couldn't be made so, or whose landing frame came late, says nothing and
+/// is made again (up to [`TRIES`] times). The checks of a try made on time are as
+/// strict as ever.
 fn interrupted_once_and_twice() {
     for mode in [SharedMode::Element, SharedMode::Bounds] {
-        // Once: it ends in the row.
-        let s = Scene::new(Setup { mode, animate: true, ..Setup::list() });
-        let item = s.item(5);
-        let row_rect = s.row_rect(&item);
-        s.open(&item);
-        let turned = Cell::new(None);
-        let mut boxes = Vec::new();
-        s.each_frame(|f, shown| {
-            boxes.push(s.stamped(f.unwrap_or_else(|| panic!("{mode:?}: it flies all the way")).rect));
-            if turned.get().is_none() && shown > 0.4 {
-                s.view.pop();
-                turned.set(Some(boxes.len()));
+        for (case, run) in [("once", interrupted_once as fn(SharedMode) -> bool), ("twice", interrupted_twice)] {
+            let tries = (1..=TRIES).find(|_| run(mode)).unwrap_or_else(|| panic!("{mode:?}, {case}: frames came late where the checks look, {TRIES} times"));
+            if tries > 1 {
+                println!("{mode:?}, {case}: checked on try {tries} (frames came late before)");
             }
-        });
-        let at = turned.get().expect("turned");
-        let range = apart(row_rect, s.hero_rect);
-        let (turn, before) = Scene::steps_at_turn(&boxes, at);
-        assert!(turn <= TURN * before + 1.0, "{mode:?}: no jump at the turn (frame {at}): steps up to {before:.1} before, {turn:.1} at it: {boxes:?}");
-        assert!(Scene::largest_step(&boxes[at - 1..]) <= Scene::largest_step(&boxes[..at]) + 1.0, "{mode:?}: no faster from the turn on: {boxes:?}");
-        assert!(apart(boxes.last().unwrap().0, row_rect) < 0.15 * range, "{mode:?}: back in the row: {boxes:?}");
-        assert!(boxes.iter().all(|b| b.0.h < s.hero_rect.h - 5.0), "{mode:?}: it never got to the page");
-        s.settled();
-        assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("list"));
-        s.window.destroy();
-
-        // Twice: open, back, open again. It ends on the page.
-        let s = Scene::new(Setup { mode, animate: true, ..Setup::list() });
-        let item = s.item(5);
-        let row_rect = s.row_rect(&item);
-        s.open(&item);
-        let turns = Cell::new(0);
-        let mut boxes = Vec::new();
-        let mut at = Vec::new();
-        loop {
-            frames(&s.view, 1);
-            if !s.sliding() && turns.get() == 2 {
-                break;
-            }
-            let shown = s.shown();
-            if let Some(f) = s.flight() {
-                boxes.push(s.stamped(f.rect));
-            }
-            if turns.get() == 0 && shown > 0.5 {
-                s.view.pop();
-                turns.set(1);
-                at.push(boxes.len());
-            } else if turns.get() == 1 && s.sliding() && shown < 0.45 {
-                // (As a click on the row would.)
-                s.view.push(&s.detail);
-                turns.set(2);
-                at.push(boxes.len());
-            }
-            assert!(boxes.len() < 900, "{mode:?}: the view never finished");
         }
-        assert_eq!(at.len(), 2, "{mode:?}: both turns were in time");
-        let range = apart(row_rect, s.hero_rect);
-        for (n, &at) in at.iter().enumerate() {
-            let (turn, before) = Scene::steps_at_turn(&boxes, at);
-            assert!(turn <= TURN * before + 1.0, "{mode:?}: no jump at turn {} (frame {at}): steps up to {before:.1} before, {turn:.1} at it: {boxes:?}", n + 1);
-        }
-        assert!(Scene::largest_step(&boxes[at[0] - 1..]) <= Scene::largest_step(&boxes[..at[0]]) + 1.0, "{mode:?}: no faster from the first turn on: {boxes:?}");
-        assert!(apart(boxes.last().unwrap().0, s.hero_rect) < 0.15 * range, "{mode:?}: it ends on the page: {:?}", boxes.last());
-        s.settled();
-        assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("row"));
-        assert!(s.hero.is_mapped());
-        // Everything that started has ended, and the way back works as ever.
-        wait_for("told", || s.finished.get().0 + s.finished.get().1 == s.started.get());
-        s.view.pop();
-        let n = s.each_frame(|f, _| assert!(f.is_some_and(|f| close(f.target.unwrap(), row_rect, 0.5)), "{mode:?}: back to the row"));
-        assert!(n >= 5);
-        s.settled();
-        s.window.destroy();
     }
+}
+
+/// Open and back at once: it ends in the row. `false`: frames came late where the
+/// checks look (see [`interrupted_once_and_twice`]).
+fn interrupted_once(mode: SharedMode) -> bool {
+    let s = Scene::new(Setup { mode, animate: true, ..Setup::list() });
+    let item = s.item(5);
+    let row_rect = s.row_rect(&item);
+    // (Opened and closed once first: the page's first push takes longest.)
+    s.opened(&item);
+    s.view.pop();
+    s.settled();
+    s.open(&item);
+    let turned = Cell::new(None);
+    let mut boxes = Vec::new();
+    s.each_frame(|f, shown| {
+        boxes.push(s.stamped(f.unwrap_or_else(|| panic!("{mode:?}: it flies all the way")).rect));
+        if turned.get().is_none() && shown > 0.4 && shown < 0.4 + TURN_WINDOW && on_time_since(&boxes, 0) {
+            s.view.pop();
+            turned.set(Some(boxes.len()));
+        }
+    });
+    let landed_on_time = ((drawn_at(&s.view) - boxes.last().map_or(0, |b| b.1)) as f64) <= 1.5 * REFRESH;
+    let Some(at) = turned.get().filter(|_| landed_on_time) else {
+        s.settled();
+        s.window.destroy();
+        return false;
+    };
+    let range = apart(row_rect, s.hero_rect);
+    let (turn, before) = Scene::steps_at_turn(&boxes, at);
+    assert!(turn <= TURN * before + 1.0, "{mode:?}: no jump at the turn (frame {at}): steps up to {before:.1} before, {turn:.1} at it: {boxes:?}");
+    assert!(Scene::largest_step(&boxes[at - 1..]) <= Scene::largest_step(&boxes[..at]) + 1.0, "{mode:?}: no faster from the turn on: {boxes:?}");
+    assert!(apart(boxes.last().unwrap().0, row_rect) < 0.15 * range, "{mode:?}: back in the row: {boxes:?}");
+    assert!(boxes.iter().all(|b| b.0.h < s.hero_rect.h - 5.0), "{mode:?}: it never got to the page: {boxes:?}");
+    s.settled();
+    assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("list"));
+    s.window.destroy();
+    true
+}
+
+/// Open, back, open again: it ends on the page. `false`: frames came late where the
+/// checks look (see [`interrupted_once_and_twice`]).
+fn interrupted_twice(mode: SharedMode) -> bool {
+    let s = Scene::new(Setup { mode, animate: true, ..Setup::list() });
+    let item = s.item(5);
+    let row_rect = s.row_rect(&item);
+    // (Opened and closed once first: the page's first push takes longest.)
+    s.opened(&item);
+    s.view.pop();
+    s.settled();
+    s.open(&item);
+    let turns = Cell::new(0);
+    let mut boxes = Vec::new();
+    let mut at = Vec::new();
+    loop {
+        frames(&s.view, 1);
+        if !s.sliding() && turns.get() == 2 {
+            break;
+        }
+        if !s.sliding() && s.layer.shared_flights().is_empty() {
+            // (The page got to an end before a turn could be made on time.)
+            break;
+        }
+        let shown = s.shown();
+        if let Some(f) = s.flight() {
+            boxes.push(s.stamped(f.rect));
+        }
+        if turns.get() == 0 && shown > 0.5 && shown < 0.5 + TURN_WINDOW && on_time_since(&boxes, 0) {
+            s.view.pop();
+            turns.set(1);
+            at.push(boxes.len());
+        } else if turns.get() == 1 && s.sliding() && shown < 0.45 && shown > 0.45 - TURN_WINDOW && on_time_since(&boxes, boxes.len().saturating_sub(4)) {
+            // (As a click on the row would.)
+            s.view.push(&s.detail);
+            turns.set(2);
+            at.push(boxes.len());
+        }
+        assert!(boxes.len() < 900, "{mode:?}: the view never finished");
+    }
+    let landed_on_time = ((drawn_at(&s.view) - boxes.last().map_or(0, |b| b.1)) as f64) <= 1.5 * REFRESH;
+    if at.len() != 2 || !landed_on_time {
+        s.settled();
+        s.window.destroy();
+        return false;
+    }
+    let range = apart(row_rect, s.hero_rect);
+    for (n, &at) in at.iter().enumerate() {
+        let (turn, before) = Scene::steps_at_turn(&boxes, at);
+        assert!(turn <= TURN * before + 1.0, "{mode:?}: no jump at turn {} (frame {at}): steps up to {before:.1} before, {turn:.1} at it: {boxes:?}", n + 1);
+    }
+    assert!(Scene::largest_step(&boxes[at[0] - 1..]) <= Scene::largest_step(&boxes[..at[0]]) + 1.0, "{mode:?}: no faster from the first turn on: {boxes:?}");
+    assert!(apart(boxes.last().unwrap().0, s.hero_rect) < 0.15 * range, "{mode:?}: it ends on the page: {:?} (turns at {at:?}: {boxes:?})", boxes.last());
+    s.settled();
+    assert_eq!(s.view.visible_page().and_then(|p| p.tag()).as_deref(), Some("row"));
+    assert!(s.hero.is_mapped());
+    // Everything that started has ended, and the way back works as ever.
+    wait_for("told", || s.finished.get().0 + s.finished.get().1 == s.started.get());
+    s.view.pop();
+    let n = s.each_frame(|f, _| assert!(f.is_some_and(|f| close(f.target.unwrap(), row_rect, 0.5)), "{mode:?}: back to the row"));
+    assert!(n >= 5);
+    s.settled();
+    s.window.destroy();
+    true
 }
 
 /// A frame that comes late just before a turn (a slow first frame, a busy machine).

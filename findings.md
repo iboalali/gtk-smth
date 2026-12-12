@@ -4514,7 +4514,8 @@ failures in 10 runs (one frame in the middle, or none).
     Repeating a case until the three steps before each turn came on time doesn't work:
     the "once" case turns at 40 %, which comes within three frames of the start even
     idle, and the other checks of that test (it gets to the page, back in the row) then
-    failed more often under load, as each case ran many times.
+    failed more often under load, as each case ran many times. (Done 2026-12-12: see
+    [late frames around a turn](#findings-from-late-frames-around-a-turn-2026-12-12).)
 
 ## Findings from `scaled_text` failing at low load (2026-12-11)
 
@@ -5185,6 +5186,64 @@ layout inside a source (a popover popped up in it, a label's text set) made GTK 
   warning; the 4 text runs in the flight are where GTK draws them once the editor is
   shown again, the same to the pixel relative to each other. Without the fix: the
   warning, and no text at all in the flight.
+
+## Findings from late frames around a turn (2026-12-12)
+
+`shared_nav_lists::interrupted_once_and_twice` failed about 1 in 10 under heavy load.
+Measured with 12 busy loops on the 8 cores (started and killed by the test script), 20
+and 40 runs: 1 failure in 20 and 3 in 40, three different checks. Two causes in the test
+and one in the library.
+
+- **The test: the speed before a turn.** It is read from the steps before the turn, per
+  refresh interval. A step across a late frame is the mean speed across it, below the
+  fastest the page went in it: libadwaita's spring is fastest in the push's first
+  frames, and those come late most often (83–233 ms with every core busy). Then a step
+  after the turn, on time, looks faster than anything before it ("no faster from the
+  first turn on"). Asking only for the step just before the turn to be on time was not
+  enough: with some load from other programs and none of the test's, 1 in 10 failed
+  the same way, the late step being the first one.
+- **The test: where the turn is.** A late frame can carry the page past where the turn
+  is asked for, up to the end ("it never got to the page" failed for the case that
+  turns at 40 %; once it turned at frame 2, with the page all the way in).
+- **The library: a late frame after the turn.** With all steps before the turns on
+  time, 1 in 40 still failed: after the second turn the element went from 109 px high
+  to 10.8 in one frame 65 ms late, then caught up faster than it ever went before. On
+  time it goes no lower than 38.8–50.4 px. Made late on purpose (the frame after the
+  turn held 33, 50, 66 ms): lowest heights 36.6, 33.2 and −12.8 px (a height below zero)
+  for an element, 45.5, 16.0 and 2.9 for a container transform. The cause: in the frame
+  of a turn every element went on from where it was drawn last at its speed for all of
+  the time since, in a straight line, and only then did its carry start to turn it. On
+  time that is one refresh interval; a frame 66 ms late is four of them at full speed.
+- **The fix** (`shared.rs`, `nav_frame`). A frame of the turn that comes on time is as
+  before. One that comes late (more than one and a half refresh intervals after the
+  last) shows what frames on time would have: the element went on at its speed for one
+  refresh interval, and its carry started there, with its base where the page was then,
+  and has been at work since. Where the page was then is libadwaita's: when the view
+  turns it finishes the animation it was running at once (its page jumps to that end,
+  checked by `shared_nav`'s `libadwaita_behaves_as_assumed`) and starts the new one
+  from rest, from the last frame's time, on its page spring (the library's
+  `Preset::Navigation`: damping ratio 1, stiffness 1000). After: with the frame after the
+  turn held 33, 50 and 66 ms the lowest heights are 44.8, 38.8 and 38.8 px for an
+  element and 40.2, 47.0 and 42.5 for a container transform, as on time.
+- **`shared_nav`'s `a_late_frame_at_the_turn`** checked the old rule: a frame of the turn
+  36 ms late had to be where the element's speed takes it in a straight line (630 px
+  wide, when frames on time never take it past about 500). It now checks that the late
+  frame is where a turn on time has the element (or the container transform's
+  openness) that long after the frame before the turn, within 3 % of the way: +75 px,
+  measured +58 to +69 px from the frame before; without the fix +228 px, and it fails.
+- **The test now** (`interrupted_once_and_twice`). Each case opens and closes the page
+  once first (the page's first push has the slowest frames). A turn is made only after
+  steps that all came on time (all of them before the first turn; the three that are
+  read before the second) and no more than 0.3 of the way past where it is asked for;
+  a try whose turns couldn't be made so, or whose landing frame came late, is made
+  again, up to 20 times. A try made on time has every check as before.
+- **Proof.** Before (12 busy loops): 1 failure in 20 runs, 3 in 40. With the test's
+  changes alone: 0 in 40 at 12 busy loops, 0 in 20 at 16, but 1 in 40 at 12 (the
+  library's late frame after the turn). With the library fix too: 0 in 40 at 12 busy
+  loops (other programs added a load of about 15 on top); tries made again: 2 to 4 in
+  most runs, at most 11 of the 20 for one case. Without the test's busy loops (other
+  programs only): 0 in 20; the case run first needs a second try about half the time
+  (the process's first window).
 
 ## Findings from text that flies between two sizes (2026-12-11)
 
