@@ -417,8 +417,11 @@ fn parts_begun_first_are_still_above() {
         let s = Split::new(false);
         let parts = s.layer.begin_transition_for(["key:1", "status:1", "title:1"]);
         let row = s.layer.begin_transition_for(["row:1"]);
-        parts.set_curve(TimedParams::new(0.6, Easing::LINEAR));
-        row.set_curve(TimedParams::new(if faster_box { 0.3 } else { 0.6 }, Easing::LINEAR));
+        // (With the box faster, its left side passes the 32 px part in a few frames: the
+        // curves are twice as long there, so that some frames fall inside it whatever
+        // the frames' phase.)
+        parts.set_curve(TimedParams::new(if faster_box { 1.2 } else { 0.6 }, Easing::LINEAR));
+        row.set_curve(TimedParams::new(0.6, Easing::LINEAR));
         s.show(Some(&ITEMS[0]));
         if !faster_box {
             frames(&s.layer, 4);
@@ -451,7 +454,7 @@ fn parts_begun_first_are_still_above() {
                 assert!(all_in == 0 || green_in * 10 >= all_in * 9, "seen in its box: {green_in} of {all_in}");
                 seen += 1;
             }
-            assert!(seen >= 2, "looked at {seen} frames");
+            assert!(seen >= 3, "looked at {seen} frames");
         }
         s.landed();
         s.window.destroy();

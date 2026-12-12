@@ -5333,3 +5333,17 @@ approved this batch. Each claim was checked against the code first.
   long-list drag-over with 5000 items wasn't driven (no drop there).
 - **Not in this batch** (deferred by the owner, in the to-do list): keeping `arrange`'s
   targets across frames, and drawing a shadow once and slicing it.
+
+## Findings from batched list textures and the container transform's covered end (2026-12-12)
+
+- **The flaky split test** (`shared_split`, `parts_begun_first_are_still_above`, the
+  box on a faster curve than its parts). It failed in about half of the runs with
+  "looked at 1 frames", at low load too. Not a library bug, and not from f0b5412: the
+  frames it looks at are those where the box's left side is inside the 32 px part (more
+  than 4 px from each of its sides). With the parts over 0.6 s and the box over 0.3 s,
+  the box's side passes the part at 10–13 px a frame, so only 1 to 3 frames fall in
+  that window, by where the frames happen to fall (logged: the box's side at 26.5,
+  37.0, 49.9, 64.9 against the part's at 24.0–35.3, two frames in, the third just at
+  the edge). Now the parts take 1.2 s and the box 0.6 s in that case: the box is still
+  twice as fast, 5–6 frames fall inside, and the test asks for at least 3. 10 runs of
+  the whole file in a row pass (load 1.5–3.3).
