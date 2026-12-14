@@ -52,10 +52,8 @@ found are in [findings.md](findings.md); numbers live there, not here.
 Hand checks on the ThinkPad (the headless shell has no touchpad or touchscreen), deferred
 by the owner on 2026-12-10:
 
-- [ ] `long-list`: open a row with its arrow, **+1000**, swipe back slowly, half way and
-      back, a flick; **Back: scroll to the row**; **Open: row**; the grid; `SMTH_RTL=1`;
-      Tab and Enter on a row, Escape back, and where the focus is; a screen reader on the
-      row after the return
+- [ ] `long-list`: a screen reader on the row after the return (the rest of this check
+      passed on 2026-12-14; the ThinkPad's accessibility bus wasn't running then)
 
 Decisions:
 

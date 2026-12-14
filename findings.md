@@ -5637,6 +5637,10 @@ The owner checked these by hand on the ThinkPad (scale 2, GPU) and all passed:
   empty gap and nothing else moves, the pane flies back into it on close and switch and
   the row shows when it lands, switching mid-way, Enter right after the start, Down and
   Space, LTR and `SMTH_RTL=1` (2026-12-14). The titles were compared on 2026-12-12.
+- `long-list`, **Open: row** and **number**, after **+1000**: a swipe back slowly, half
+  way and back, a flick; **Back: scroll to the row** picked after +1000 (eb3a3ab); the
+  grid; Tab, Enter and Escape back with the focus on the row; LTR and `SMTH_RTL=1`
+  (2026-12-14, on 8f401e9).
 
 ## Findings from Enter on a row of the split demo (2026-12-14)
 
