@@ -66,8 +66,6 @@ by the owner on 2026-12-10:
 
 Decisions:
 
-- [ ] Tab strip, joined tabs: no context menu or "unjoin" gesture of its own (the app
-      provides them, as the demo's buttons); a browser has a menu on the tab
 - [ ] Draw what lies under a container transform's scrim from a picture while it doesn't
       change, so the renderer stops drawing the whole window again every frame: the one
       fix behind the remaining budget misses above. Deferred by the owner on 2026-12-06;

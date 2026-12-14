@@ -60,6 +60,10 @@
 //!   takes the tabs out of the unit instead (see
 //!   [`settle_order`](crate::AnimatedLayoutManagerImpl::settle_order)). A closed tab
 //!   leaves its unit, and a unit with one tab left comes apart (`tab-link-changed`).
+//!   The strip has no menu or gesture of its own to join or unjoin tabs: the app
+//!   provides them ([`link_tabs`](TabStripLayout::link_tabs),
+//!   [`unlink_tabs`](TabStripLayout::unlink_tabs); the guide shows a tab menu with
+//!   "Unjoin Tabs").
 //! - **Multiple selection** (`selection-mode` multiple), as in a browser: a click selects
 //!   only that tab, Ctrl+click adds or takes away one, Shift+click selects the range from
 //!   the anchor, Ctrl+Shift+click adds it. The active tab (`active-tab`, the one the app

@@ -6064,3 +6064,14 @@ in Chromium's source (main, December 2026): `chrome/browser/ui/views/tabs/tab_st
   - **Differences from Chrome, on purpose.** Other drags keep the middle rule from
     `AdwTabBox` for their place (with Chrome's threshold now in front of it). The full
     width the threshold scales by is `max-tab-width`, the strip's own full tab.
+
+- **Joined tabs' menu: the app provides it** (decision, no library change). The strip
+  keeps no context menu or gesture of its own to join or unjoin tabs. A browser has a
+  menu on its tabs, but its wording and other items are the app's (the `tabs` demo uses
+  buttons and Ctrl+J / Ctrl+Shift+J). The guide now shows a tab menu with "Unjoin Tabs"
+  that opens on a right click, a long press on a touchscreen, or Shift+F10 / the Menu
+  key on the focused tab, and calls `unlink_tabs`. The tab strip's module docs point to
+  it. The example was built and run once in the headless session (not kept as a test):
+  the menu opened over the strip (124 × 70) and its action took the unit apart. A popover
+  parented to the container must be unparented when the container goes (the example
+  does it on `destroy`), or GTK warns that a child is left at finalization.

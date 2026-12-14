@@ -1133,6 +1133,89 @@ pub fn joined_and_selected(strip: &AnimatedContainer, tabs: &TabStripLayout, pag
 }
 ```
 
+The strip has no menu of its own for joined tabs (a browser has one on its tabs): the
+app adds it, with its own wording and other items. Here a right click, a long press on a
+touchscreen, or Shift+F10 / the Menu key on the focused tab opens a menu whose "Unjoin
+Tabs" takes the tab's unit apart:
+
+```rust
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gtk::{gdk, gio, glib, prelude::*};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, TabStripLayout};
+
+/// A menu on the tabs with "Unjoin Tabs" for joined ones: a right click, a long press
+/// on a touchscreen, or Shift+F10 / the Menu key on the focused tab.
+pub fn tab_menu(strip: &AnimatedContainer, tabs: &TabStripLayout) {
+    let menu = gio::Menu::new();
+    menu.append(Some("Unjoin Tabs"), Some("tab.unjoin"));
+    let popover = gtk::PopoverMenu::from_model(Some(&menu));
+    popover.set_parent(strip);
+    popover.set_has_arrow(false);
+    // (The strip doesn't take away children it didn't add.)
+    strip.connect_destroy(glib::clone!(#[weak] popover, move |_| popover.unparent()));
+    // The tab the menu is open for.
+    let target: Rc<RefCell<Option<AnimatedContainerItem>>> = Rc::default();
+
+    let unjoin = gio::SimpleAction::new("unjoin", None);
+    unjoin.connect_activate(glib::clone!(#[weak] tabs, #[strong] target, move |_, _| {
+        if let Some(link) = target.borrow().as_ref().and_then(|item| tabs.tab_link(item)) {
+            tabs.unlink_tabs(&link);
+        }
+    }));
+    let actions = gio::SimpleActionGroup::new();
+    actions.add_action(&unjoin);
+    strip.insert_action_group("tab", Some(&actions));
+
+    // Open it for a tab, at a point (container coordinates) or under the whole tab.
+    let open = Rc::new(glib::clone!(#[weak] strip, #[weak] tabs, #[weak] popover, #[upgrade_or] false, move |item: AnimatedContainerItem, at: Option<(f64, f64)>| {
+        if tabs.group_header_of(&item).is_some() {
+            return false;
+        }
+        unjoin.set_enabled(tabs.tab_link(&item).is_some());
+        let rect = match (at, strip.position_of(&item)) {
+            (Some((x, y)), _) => gdk::Rectangle::new(x as i32, y as i32, 1, 1),
+            (None, Some((x, y))) => gdk::Rectangle::new(x as i32, y as i32, item.width(), item.height()),
+            (None, None) => return false,
+        };
+        target.replace(Some(item));
+        popover.set_pointing_to(Some(&rect));
+        popover.popup();
+        true
+    }));
+    let click = gtk::GestureClick::builder().button(gdk::BUTTON_SECONDARY).build();
+    click.connect_pressed(glib::clone!(#[weak] strip, #[strong] open, move |g, _, x, y| {
+        if let Some(item) = strip.child_at_pos(x, y)
+            && open(item, Some((x, y)))
+        {
+            g.set_state(gtk::EventSequenceState::Claimed);
+        }
+    }));
+    strip.add_controller(click);
+    let press = gtk::GestureLongPress::builder().touch_only(true).build();
+    press.connect_pressed(glib::clone!(#[weak] strip, #[strong] open, move |g, x, y| {
+        if let Some(item) = strip.child_at_pos(x, y)
+            && open(item, Some((x, y)))
+        {
+            g.set_state(gtk::EventSequenceState::Claimed);
+        }
+    }));
+    strip.add_controller(press);
+    let keys = gtk::ShortcutController::new();
+    keys.add_shortcut(gtk::Shortcut::new(
+        gtk::ShortcutTrigger::parse_string("<Shift>F10|Menu"),
+        Some(gtk::CallbackAction::new(move |strip, _| {
+            match strip.focus_child().and_downcast::<AnimatedContainerItem>() {
+                Some(item) if open(item.clone(), None) => glib::Propagation::Stop,
+                _ => glib::Propagation::Proceed,
+            }
+        })),
+    ));
+    strip.add_controller(keys);
+}
+```
+
 In a `drag-out` handler, `AnimatedContainer::drag_out_children` lists every tab that left
 (the dragged tab's unit, or all selected tabs), in order. The receiving strip makes room
 for all of them with `TabStripLayout::begin_drop_many` and takes them with
