@@ -1261,14 +1261,27 @@ pub(crate) struct Nav {
     /// What `resolve` said when the pop began, before its first frame, about keys the
     /// page that leaves has alone, and the page shown next (see [`nav_hiding`]).
     early: Vec<(SharedKey, Resolve, glib::WeakRef<gtk::Widget>)>,
-    /// Keys asked about ahead of the way back from the page at rest, what was said (until
-    /// the way back takes it), and that page (see [`nav_prepare`]).
-    prepared: Vec<(SharedKey, Option<Resolve>, glib::WeakRef<gtk::Widget>)>,
+    /// Keys asked about ahead of the way back from the page at rest (see
+    /// [`nav_prepare`]).
+    prepared: Vec<Prepared>,
     /// The registry's generation and the page at rest when they were last looked at
     /// ahead of the way back.
     prepare_seen: Option<(u64, glib::WeakRef<gtk::Widget>)>,
     /// A look ahead of the way back is scheduled.
     prepare_scheduled: bool,
+}
+
+/// A key asked about ahead of the way back from the page at rest ([`nav_prepare`]).
+struct Prepared {
+    key: SharedKey,
+    /// What was said (`None` for `Wait`, asked again on the way back), until the way back
+    /// takes it.
+    said: Option<Resolve>,
+    /// The page at rest.
+    page: glib::WeakRef<gtk::Widget>,
+    /// The scroll positions of the list the answer scrolled, before and after: put back
+    /// if the answer is another when the way back begins ([`nav_recheck`]).
+    scrolled: Vec<(gtk::Adjustment, f64, f64)>,
 }
 
 /// One transition of the navigation view being followed.
@@ -2349,15 +2362,20 @@ fn nav_frame(shared: &mut Shared, layer: &TransitionLayer, now: f64) {
 /// it begins; a scroll waits for a frame then, see [`Scroll`]), not in the middle of a
 /// navigation, and not with reduced motion or animations off (nothing is asked then).
 /// Usually the page that comes was made ready while the page that leaves rested
-/// ([`nav_prepare`]): its keys are there, or what was said is kept and used here.
+/// ([`nav_prepare`]), and asked again first ([`nav_recheck`], for a swipe too): its
+/// keys are there, or what was said is kept and used here.
 fn nav_hiding(layer: &TransitionLayer, leaving: &gtk::Widget) {
-    let (view, comes, keys) = {
-        let mut guard = layer.imp().shared.borrow_mut();
-        let shared = &mut *guard;
+    {
+        let mut shared = layer.imp().shared.borrow_mut();
         shared.nav.early.clear();
         if shared.nav.run.is_some() || motion::level(layer) != MotionLevel::Full {
             return;
         }
+    }
+    nav_recheck(layer, leaving);
+    let (view, comes, keys) = {
+        let mut guard = layer.imp().shared.borrow_mut();
+        let shared = &mut *guard;
         let Some(view) = shared.nav.view() else { return };
         if leaving.parent().as_ref() != Some(&view) {
             return;
@@ -2428,7 +2446,7 @@ fn nav_prepare_later(shared: &mut Shared, layer: &TransitionLayer) {
     }
     // (What was asked while another page rested is for that visit only: a page shown
     // again is asked again.)
-    shared.nav.prepared.retain(|(_, _, on)| on.upgrade().as_ref() == Some(&page));
+    shared.nav.prepared.retain(|p| p.page.upgrade().as_ref() == Some(&page));
     // (Nothing under the first page: a list scrolled on it changes the registry in
     // every frame.)
     if let Some(view) = shared.nav.view()
@@ -2465,8 +2483,10 @@ fn nav_prepare_later(shared: &mut Shared, layer: &TransitionLayer) {
 /// and nothing is bound or laid out in a frame of a swipe (which libadwaita begins with
 /// the event that starts it, so nothing can be done between its start and its first
 /// frame), or before a pop starts ([`nav_hiding`]). The answers are kept for the first
-/// way back from the page, which doesn't ask again (but for `Wait`: what the app does
-/// then is for the page that is shown). Each key is asked once while the page rests.
+/// way back from the page, which asks again when it begins and does what was done here
+/// only if the answer is the same ([`nav_recheck`]; `Wait` is asked again later: what
+/// the app does then is for the page that is shown). Each key is asked once while the
+/// page rests.
 /// Not in the middle of a navigation, not while something flies (looked at again a
 /// little later), not with reduced motion or animations off (nothing is asked then).
 fn nav_prepare(layer: &TransitionLayer) {
@@ -2514,7 +2534,7 @@ fn nav_prepare(layer: &TransitionLayer) {
         let keys: Vec<SharedKey> = shared
             .elements
             .iter()
-            .filter(|(key, list)| key.as_item().is_some() && !prepared.iter().any(|(k, _, _)| k == *key) && list.iter().filter_map(|e| e.upgrade()).any(|e| e.is_there() && e.is_under(&page)))
+            .filter(|(key, list)| key.as_item().is_some() && !prepared.iter().any(|p| &p.key == *key) && list.iter().filter_map(|e| e.upgrade()).any(|e| e.is_there() && e.is_under(&page)))
             .map(|(key, _)| key.clone())
             .collect();
         if keys.is_empty() {
@@ -2534,18 +2554,25 @@ fn nav_prepare(layer: &TransitionLayer) {
         return;
     }
     let mut scrolled = false;
+    let mut asked = Vec::new();
     for (key, (list, position)) in keys {
         let said = layer.emit_by_name::<Option<Resolve>>("resolve", &[&key]).unwrap_or_default();
         // (`Wait` is asked again on the way back: what the app does then, a scroll that
         // takes the focus for one, is for the page that is shown.)
         let kept = (said != Resolve::Wait).then(|| said.clone());
-        layer.imp().shared.borrow_mut().nav.prepared.push((key.clone(), kept, page.downgrade()));
-        match said {
-            Resolve::Reveal => scrolled |= resolve::reveal(&list, position),
-            Resolve::ScrollTo { list, position } => scrolled |= resolve::reveal(&list, position),
-            Resolve::Wait => scrolled = true,
-            _ => {}
+        // (The scroll positions before, to put back if the answer is another when the
+        // way back begins.)
+        let target = match &said {
+            Resolve::Reveal => Some((list, position)),
+            Resolve::ScrollTo { list, position } => Some((list.clone(), *position)),
+            _ => None,
+        };
+        let before = target.as_ref().map(|(list, _)| adjustments(list)).unwrap_or_default();
+        if let Some((list, position)) = &target {
+            scrolled |= resolve::reveal(list, *position);
         }
+        scrolled |= said == Resolve::Wait;
+        asked.push(Prepared { key: key.clone(), said: kept, page: page.downgrade(), scrolled: before.into_iter().map(|(a, value)| (a, value, value)).collect() });
     }
     let (width, height) = (view.width(), view.height());
     if scrolled && width > 0 && height > 0 && !comes.is_mapped() {
@@ -2556,6 +2583,12 @@ fn nav_prepare(layer: &TransitionLayer) {
         let _ = comes.measure(gtk::Orientation::Horizontal, height);
         comes.allocate(width, height, -1, None);
     }
+    for prepared in &mut asked {
+        for (adjustment, _, after) in &mut prepared.scrolled {
+            *after = adjustment.value();
+        }
+    }
+    layer.imp().shared.borrow_mut().nav.prepared.extend(asked);
     // (The rows bound just now changed the registry: that is seen.)
     let mut shared = layer.imp().shared.borrow_mut();
     if shared.nav.prepare_seen.as_ref().is_some_and(|(_, seen)| seen.upgrade().as_ref() == Some(&page)) {
@@ -2626,7 +2659,75 @@ fn early_answer(layer: &TransitionLayer, request: &Request) -> Option<Resolve> {
 /// What `resolve` said about `key` while `leaves` was at rest ([`nav_prepare`]), once:
 /// for the first way back from it.
 fn take_prepared(shared: &mut Shared, key: &SharedKey, leaves: &gtk::Widget) -> Option<Resolve> {
-    shared.nav.prepared.iter_mut().find(|(k, _, page)| k == key && page.upgrade().as_ref() == Some(leaves)).and_then(|(_, said, _)| said.take())
+    shared.nav.prepared.iter_mut().find(|p| &p.key == key && p.page.upgrade().as_ref() == Some(leaves)).and_then(|p| p.said.take())
+}
+
+/// The scroll positions of `list` (a list view, or the animator around one): its
+/// adjustments and their values.
+fn adjustments(list: &gtk::Widget) -> Vec<(gtk::Adjustment, f64)> {
+    let Some(scrollable) = resolve::list_of(list).and_then(|l| l.dynamic_cast::<gtk::Scrollable>().ok()) else { return Vec::new() };
+    [scrollable.hadjustment(), scrollable.vadjustment()].into_iter().flatten().map(|a| (a.clone(), a.value())).collect()
+}
+
+/// A way back from `leaving` begins (its `hiding`: a pop, or the start of a swipe), and
+/// keys were asked about ahead of it while the page rested ([`nav_prepare`]): they are
+/// asked again, as the answer is the app's and may have changed since (a setting changed
+/// on the page). The same answer: what was done ahead stands. Another: that is kept for
+/// the way back instead, and a list the first answer scrolled is scrolled back where it
+/// was (if nothing has scrolled it since) and the page under laid out again, so a scroll
+/// the new answer asks for is done as when nothing was asked ahead ([`nav_hiding`] for a
+/// pop, between two frames for a swipe), and a key the new answer sends elsewhere has no
+/// row built for it.
+fn nav_recheck(layer: &TransitionLayer, leaving: &gtk::Widget) {
+    let (view, keys) = {
+        let mut shared = layer.imp().shared.borrow_mut();
+        let Some(view) = shared.nav.view() else { return };
+        let keys: Vec<SharedKey> = shared.nav.prepared.iter().filter(|p| p.said.is_some() && p.page.upgrade().as_ref() == Some(leaving)).map(|p| p.key.clone()).collect();
+        (view, keys)
+    };
+    if keys.is_empty() {
+        return;
+    }
+    let mut back = Vec::new();
+    for key in keys {
+        let said = layer.emit_by_name::<Option<Resolve>>("resolve", &[&key]).unwrap_or_default();
+        let mut shared = layer.imp().shared.borrow_mut();
+        let Some(prepared) = shared.nav.prepared.iter_mut().find(|p| p.key == key && p.page.upgrade().as_ref() == Some(leaving)) else { continue };
+        if prepared.said.as_ref() == Some(&said) {
+            continue;
+        }
+        // (`Wait`: asked again when the way back needs it, as when it was said ahead.)
+        prepared.said = (said != Resolve::Wait).then_some(said);
+        back.append(&mut prepared.scrolled);
+    }
+    // (The page under it: in a pop the view has taken the page that leaves off its
+    // stack already, and shows the one that comes.)
+    let comes = nav_previous(&view, leaving).or_else(|| view.property::<Option<gtk::Widget>>("visible-page").filter(|page| page != leaving));
+    let Some(comes) = comes else { return };
+    let (width, height) = (view.width(), view.height());
+    if back.is_empty() || width <= 0 || height <= 0 {
+        return;
+    }
+    // (As where the page was made ready: see `nav_prepare`. A list the app scrolled
+    // since, while hidden, takes its new place when it is laid out: done first, so a
+    // scroll of the app's is seen and left alone.)
+    let lay_out = || {
+        let _ = comes.measure(gtk::Orientation::Vertical, width);
+        let _ = comes.measure(gtk::Orientation::Horizontal, height);
+        comes.allocate(width, height, -1, None);
+    };
+    lay_out();
+    let mut moved = false;
+    // (The list binds its rows as it scrolls: their elements register.)
+    for (adjustment, before, after) in back {
+        if adjustment.value() == after && before != after {
+            adjustment.set_value(before);
+            moved = true;
+        }
+    }
+    if moved {
+        lay_out();
+    }
 }
 
 /// Pair the keys that have an element on both pages of `run` and don't fly yet. Keys on

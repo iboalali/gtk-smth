@@ -379,9 +379,13 @@ asked about right away, outside any frame. A list that the answer scrolls (`Reve
 `ScrollTo`, or your own scroll with `Wait`) is scrolled and laid out then, while its page
 is hidden (your code sees it scrolled from then on), so a swipe back or a pop finds the
 row built: the element flies into it from the first frame, the pop starts at once, and
-no frame of the way back binds or lays out rows. The answer is kept for the first way
-back from that page, which doesn't ask again; `Wait` is asked again then (what you do
-for it, a scroll that takes the focus for one, is for the page that is shown). If the
+no frame of the way back binds or lays out rows. When the way back begins (a pop, or
+the start of a swipe) it is asked again, also outside any frame, since your answer may
+have changed while the page rested (a setting on the page): the same answer, and what
+was done ahead stands; another, and the new one is what happens. A list scrolled ahead
+is then scrolled back where it was (unless you scrolled it since) and a scroll the new
+answer asks for is done as below. `Wait` said ahead is asked again then too (what you
+do for it, a scroll that takes the focus for one, is for the page that is shown). If the
 way back comes before the page has rested (a pop in the same turn of the main loop as
 the change), it is asked when the pop begins, before libadwaita starts its animation,
 and the list is laid out right then: the pop starts a little later and none of its

@@ -59,6 +59,18 @@ bumps the patch version.
 
 ### Fixed
 
+- Following a navigation view, an answer of `resolve` that changed while the page
+  rested is the one that counts: `resolve` is asked again when the way back begins (a
+  pop, or the start of a swipe), outside any frame, about each key it was asked about
+  ahead of the way back. With the same answer nothing more is done; with another, that
+  is what happens: a list the first answer scrolled while hidden is scrolled back where
+  it was (unless the app scrolled it since) and the element leaves over its edge or
+  stays with its page, and a `Reveal` or `ScrollTo` said now scrolls the list as when
+  nothing was asked ahead (before a pop starts, between two frames of a swipe). Since
+  0.5.4 the first answer was kept for the way back, so `long-list`'s **Back: scroll to
+  the row** set after **+1000** went over the list's edge (and the other way round
+  scrolled anyway). `resolve` is now called twice for such a key: at rest, and when the
+  way back begins
 - A navigation turned around (a pop in the middle of a push, a push again) whose next
   frame came late no longer throws its shared elements past their ends: each went on
   at its full speed for all of the late frame before it started to turn, so a frame 66

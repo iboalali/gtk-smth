@@ -581,7 +581,10 @@ fn reveal_scrolls_to_the_row() {
         assert!(Scene::largest_step(&boxes) < 0.5 * s.view.height() as f64, "{what}: no jump: {boxes:?}");
         s.settled();
         assert!(s.scroll() > 1000.0, "{what}");
-        assert_eq!(*s.asked.borrow(), [SharedKey::item(&other)], "{what}");
+        // (While the page rested, and again when the pop began: the same answer.)
+        let asked = s.asked.borrow();
+        assert!(!asked.is_empty() && asked.len() <= 2 && asked.iter().all(|k| *k == SharedKey::item(&other)), "{what}: {asked:?}");
+        drop(asked);
         wait_for("told", || s.finished.get() == (2, 0));
         s.window.destroy();
     }
@@ -657,9 +660,10 @@ fn reveal_lays_out_before_the_pop() {
 /// The page goes on to another item and rests: `Reveal` is asked then, outside any
 /// frame, and the list on the page under it, hidden, is scrolled to the row and laid
 /// out at once at the view's size, so the way back (a swipe or a pop) finds the row
-/// built: no row is bound anew in a frame of it, nobody is asked again, and the
-/// element flies into the row from the first frame. Then the same the other way: the
-/// page opened again from the row the list was scrolled to is asked about anew.
+/// built: asked again when it begins, outside any frame, with the same answer nothing
+/// more is done, no row is bound anew in a frame of it, and the element flies into the
+/// row from the first frame. Then the same the other way: the page opened again from
+/// the row the list was scrolled to is asked about anew.
 fn reveal_ahead_of_the_way_back() {
     for (kind, animate) in [(Kind::List, false), (Kind::Grid, true)] {
         let what = format!("{kind:?}, animator {animate}");
@@ -714,13 +718,84 @@ fn reveal_ahead_of_the_way_back() {
             let target = flights.last().cloned().flatten().and_then(|f| f.target).expect("a target");
             assert!(close(target, row_rect, 0.5), "{what}: to the row: {target:?} {row_rect:?}");
             s.settled();
-            assert_eq!(*asked_in.borrow(), [false], "{what}: not asked again");
-            assert_eq!(*s.asked.borrow(), [SharedKey::item(&other)], "{what}: asked once");
+            assert_eq!(*asked_in.borrow(), [false, false], "{what}: asked again when the way back began, outside any frame");
+            assert_eq!(*s.asked.borrow(), [SharedKey::item(&other), SharedKey::item(&other)], "{what}: asked at rest and when the way back began");
             let told = 2 * (round as u32 + 1);
             wait_for("told", || s.finished.get() == (told, 0));
         }
         clock.disconnect(before);
         clock.disconnect(after);
+        s.window.destroy();
+    }
+}
+
+/// The app's answer changes while the page rests, after it was asked ahead of the way
+/// back (a setting on the page, as `long-list`'s **Back** drop-down): the answer when the
+/// way back begins is what happens. `Auto` ahead, `Reveal` then: the list is scrolled to
+/// the row and the element flies into it in every frame. `Reveal` ahead (the list
+/// scrolled while hidden), `Auto` then: the list is scrolled back where it was and the
+/// element leaves over its edge; `Lost` then: back where it was, and nothing flies. And
+/// the list scrolled by someone else after the look ahead stays where they put it.
+fn an_answer_changed_while_the_page_rests() {
+    for (kind, animate) in [(Kind::List, false), (Kind::Grid, true)] {
+        let s = Scene::new(Setup { kind, animate, ..Setup::list() });
+        let answer = Rc::new(RefCell::new(Resolve::Auto));
+        let a = answer.clone();
+        s.layer.connect_resolve(move |_, _| a.borrow().clone());
+        for (ahead, then) in [(Resolve::Auto, Resolve::Reveal), (Resolve::Reveal, Resolve::Auto), (Resolve::Reveal, Resolve::Lost)] {
+            let what = format!("{kind:?}, animator {animate}, {ahead:?} ahead, {then:?} when the way back began");
+            s.scroll_to(0, gtk::ListScrollFlags::NONE);
+            frames(&s.view, 2);
+            answer.replace(ahead.clone());
+            s.asked.borrow_mut().clear();
+            let item = s.item(5);
+            s.opened(&item);
+            let scroll = s.scroll();
+            let other = s.item(1200);
+            s.show(&other);
+            wait_for("asked ahead", || !s.asked.borrow().is_empty());
+            frames(&s.view, 2);
+            assert_eq!(s.scroll() > scroll + 1000.0, ahead == Resolve::Reveal, "{what}: scrolled ahead only for Reveal");
+            answer.replace(then.clone());
+            s.view.pop();
+            let mut flights = Vec::new();
+            s.each_frame(|f, _| flights.push(f));
+            s.settled();
+            let flown: Vec<FlightInfo> = flights.into_iter().flatten().collect();
+            match then {
+                Resolve::Reveal => {
+                    assert!(flown.len() >= 5 && flown.iter().all(|f| !f.to_place && !f.lost && f.target.is_some()), "{what}: into the row in every frame: {flown:?}");
+                    let row = s.row_of(&other).expect("the list scrolled to the row");
+                    assert!(close(flown.last().unwrap().target.unwrap(), bounds(&row, &s.view), 0.5), "{what}: to the row");
+                }
+                Resolve::Auto => {
+                    assert!(flown.len() >= 5 && flown.iter().all(|f| f.to_place && !f.lost), "{what}: over the list's edge in every frame: {flown:?}");
+                    assert!(s.row_of(&other).is_none() && (s.scroll() - scroll).abs() < 0.5, "{what}: scrolled back where it was: {scroll} → {}", s.scroll());
+                }
+                _ => {
+                    assert!(flown.is_empty(), "{what}: nothing flies: {flown:?}");
+                    assert!(s.row_of(&other).is_none() && (s.scroll() - scroll).abs() < 0.5, "{what}: scrolled back where it was: {scroll} → {}", s.scroll());
+                }
+            }
+            assert_eq!(s.asked.borrow().len(), 2, "{what}: asked at rest and when the way back began");
+        }
+        // Scrolled by the app after the look ahead: left where it is.
+        let what = format!("{kind:?}, animator {animate}, scrolled by the app");
+        s.scroll_to(0, gtk::ListScrollFlags::NONE);
+        frames(&s.view, 2);
+        answer.replace(Resolve::Reveal);
+        s.asked.borrow_mut().clear();
+        s.opened(&s.item(5));
+        let other = s.item(1200);
+        s.show(&other);
+        wait_for("the row built on the page under", || s.rows().iter().any(|e| e.key_item().as_ref() == Some(&other)));
+        s.scroll_to(1800, gtk::ListScrollFlags::NONE);
+        frames(&s.view, 2);
+        answer.replace(Resolve::Auto);
+        s.view.pop();
+        s.each_frame(|_, _| {});
+        s.settled();
+        assert!(s.row_of(&s.item(1800)).is_some(), "{what}: where the app scrolled it");
         s.window.destroy();
     }
 }
@@ -1258,12 +1333,13 @@ fn main() {
     });
     gtk_smth::init();
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 14] = [
+    let tests: [(&str, fn()); 15] = [
         ("a_row_opens_and_closes", a_row_opens_and_closes),
         ("back_to_a_row_that_is_not_built", back_to_a_row_that_is_not_built),
         ("reveal_scrolls_to_the_row", reveal_scrolls_to_the_row),
         ("reveal_lays_out_before_the_pop", reveal_lays_out_before_the_pop),
         ("reveal_ahead_of_the_way_back", reveal_ahead_of_the_way_back),
+        ("an_answer_changed_while_the_page_rests", an_answer_changed_while_the_page_rests),
         ("removed_while_the_page_is_open", removed_while_the_page_is_open),
         ("filled_anew_while_the_page_is_open", filled_anew_while_the_page_is_open),
         ("scrolled_in_the_middle_of_the_way_back", scrolled_in_the_middle_of_the_way_back),

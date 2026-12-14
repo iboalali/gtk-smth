@@ -474,18 +474,20 @@ impl TransitionLayer {
     /// `Wait`) is scrolled and laid out there and then, while its page is hidden (the
     /// app sees it scrolled from then on), so a swipe back or a pop finds the row built
     /// and the element flies into it from the first frame, with no frame of the way
-    /// back binding or laying out rows. The answer is kept for the first way back from
-    /// the page, which doesn't ask again (but for `Wait`, which is asked again then).
-    /// Otherwise, on a pop it is called when the pop begins, before libadwaita starts
-    /// its animation (from the leaving page's `hiding`, after the view has given the
-    /// focus back): a list that the answer scrolls is laid out there and then, so the
-    /// pop starts later by that much instead of a frame of it coming late. On a swipe
-    /// back that comes too soon for that, and in an app's own transition, it is called
-    /// from the frame clock's update phase, one frame after the transition was first
-    /// seen, and a list the layer scrolls is scrolled between two frames, after one that
-    /// left time for it: the element starts from where it is drawn then. With reduced
-    /// motion a navigation view crossfades its pages, nothing flies and nothing is
-    /// asked.
+    /// back binding or laying out rows. When the way back begins (a pop, the start of a
+    /// swipe) it is asked again, outside any frame, as the answer may have changed while
+    /// the page rested: the same answer leaves what was done ahead; another is what
+    /// happens (a list scrolled ahead is scrolled back where it was, unless the app
+    /// scrolled it since, and a scroll asked for now is done as below). Otherwise, on a
+    /// pop it is called when the pop begins, before libadwaita starts its animation
+    /// (from the leaving page's `hiding`, after the view has given the focus back): a
+    /// list that the answer scrolls is laid out there and then, so the pop starts later
+    /// by that much instead of a frame of it coming late. On a swipe back that comes too
+    /// soon for that, and in an app's own transition, it is called from the frame
+    /// clock's update phase, one frame after the transition was first seen, and a list
+    /// the layer scrolls is scrolled between two frames, after one that left time for
+    /// it: the element starts from where it is drawn then. With reduced motion a
+    /// navigation view crossfades its pages, nothing flies and nothing is asked.
     ///
     /// ```no_run
     /// # use gtk::prelude::*;
