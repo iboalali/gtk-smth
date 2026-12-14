@@ -72,7 +72,11 @@
 //!   stay pinned, at the end of the pinned tabs (or where they were dropped among them),
 //!   the others where they were dropped (at the start of the others if that was among the
 //!   pinned tabs). Those not in a group taken whole join or leave groups as a single
-//!   tab does (see **Drag to reorder**).
+//!   tab does (see **Drag to reorder**). A run with pinned and other tabs is shown where
+//!   it would land while it is held, as Chrome moves it: a gap at the end of the pinned
+//!   tabs (or where the run is among them) and one where the run is among the others,
+//!   the run drawn together at the pointer; it takes the place where it would start
+//!   nearest to where it is drawn (Chrome's `CalculateInsertionIndex`).
 //!   Escape puts each back where it was, in its group; a drag out (with a tab that isn't
 //!   pinned) carries all of them, as they were. Keyboard moves take only the active
 //!   (or focused) tab, as Chrome's (see **Keyboard**).
@@ -85,7 +89,10 @@
 //!   its own group a little longer), never a collapsed one, never for a pinned tab. While
 //!   dragged it is drawn with that group's line, and it lands after that group's header
 //!   (out of a group: before it). Each tab whose group changed gets `tab-group-changed`;
-//!   the moves go through `reorder`, so a bound model follows. With the container's
+//!   the moves go through `reorder`, so a bound model follows. Once the strip changed,
+//!   it changes again only after the pointer moved 16 px from there (scaled by the width
+//!   of the tab at the new place against `max-tab-width`), Chrome's rule against jitter.
+//!   With the container's
 //!   `can-drag-out` a drag well off the strip (four times
 //!   the drag threshold; never a pinned tab alone, nor only pinned tabs) ends in the container's `drag-out` signal, for the app to start a drag and drop or open a window. As in
 //!   `AdwTabBox`, the strip then scrolls back by half the tab and holds the widths, as for
@@ -836,6 +843,9 @@ mod imp {
         pub(super) drag_group: RefCell<Option<Option<TabGroup>>>,
         /// The group collapsed while its header is dragged (opened again at the end).
         drag_collapsed: RefCell<Option<TabGroup>>,
+        /// Where the pointer was (along the row) when a drag last changed the strip: it
+        /// changes it again only once the pointer moved on from there (Chrome's rule).
+        reorder_anchor: Cell<Option<f64>>,
     }
 
     impl Default for TabStripLayout {
@@ -874,6 +884,7 @@ mod imp {
                 selection_run: RefCell::default(),
                 drag_group: RefCell::default(),
                 drag_collapsed: RefCell::default(),
+                reorder_anchor: Cell::default(),
             }
         }
     }
@@ -1420,6 +1431,8 @@ mod imp {
                 if lead_dragged {
                     // The drag starts now.
                     self.drag_group.replace(None);
+                    // (Its first look counts, as Chrome's session starts with a move.)
+                    self.reorder_anchor.set(None);
                     self.selection_run.replace(set.iter().map(|&n| items[n].downgrade()).collect());
                     if info.header_of.is_some() {
                         self.collapse_for_drag(lead);
@@ -1654,26 +1667,136 @@ mod imp {
         /// unpinned tabs, into the group it leans towards, after that group's header (or
         /// out of the group, before it), with the group it would join kept for drawing
         /// and for the drop.
-        fn selection_target(&self, cx: &ReorderContext, selection: &[usize], run: (usize, usize), drawn: Rect) -> usize {
+        fn selection_target(&self, cx: &ReorderContext, selection: &[usize], run: (usize, usize), drawn: Rect) -> (usize, Option<TabGroup>) {
             let items = cx.items;
             let makeup = self.run_makeup(items, selection);
-            let units = self.selection_units(items, run, makeup);
-            let centres = Self::centres(&units, cx.rects);
-            let sp = self.spacing.get() as f64;
-            let to = drag_target(&units, &centres, run, drawn, sp).unwrap_or(cx.moving);
+            let to = if makeup.0 && makeup.1 {
+                self.insertion_index(cx, selection, run, drawn)
+            } else {
+                let units = self.selection_units(items, run, makeup);
+                let centres = Self::centres(&units, cx.rects);
+                drag_target(&units, &centres, run, drawn, self.spacing.get() as f64).unwrap_or(cx.moving)
+            };
             let area = if makeup.0 { cx.visible } else { cx.scroll_area };
             let group = if makeup.2 { None } else { self.selection_group(cx, selection, to, drawn.x, (area.x, area.x + area.w)) };
+            (self.landing_target(cx, selection, to, group.as_ref()), group)
+        }
+
+        /// The group a drag would join, kept for drawing and for the drop.
+        fn set_drag_group(&self, group: Option<TabGroup>) {
             if self.drag_group.borrow().as_ref() != Some(&group) {
-                self.drag_group.replace(Some(group.clone()));
+                self.drag_group.replace(Some(group));
                 if let Some(container) = self.obj().container() {
                     container.queue_draw();
                 }
             }
+        }
+
+        /// Where a dragged selection with pinned and other tabs goes, as Chrome's
+        /// `TabDragContextImpl::CalculateInsertionIndex`: of the places among the other
+        /// children, the one where the whole run would start nearest to where it is drawn
+        /// (`drawn`), never inside joined tabs or a collapsed group. (Its tabs then land
+        /// apart, see `mixed_drag_rects`, so the middle rule could swap back and forth.)
+        fn insertion_index(&self, cx: &ReorderContext, selection: &[usize], run: (usize, usize), drawn: Rect) -> usize {
+            let items = cx.items;
+            let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
+            let sp = self.spacing.get() as f64;
+            // Along the row from its start (right to left: from the right).
+            let width = self.obj().container().map_or(0.0, |c| c.width() as f64);
+            let along = |x: f64, w: f64| if cx.rtl { width - x - w } else { x };
+            let target = along(drawn.x, drawn.w);
+            let others: Vec<usize> = (0..items.len()).filter(|n| !selection.contains(n)).collect();
+            let now = others.iter().filter(|&&n| n < run.0).count();
+            let linked = |a: usize, b: usize| infos[a].link.is_some() && infos[a].link == infos[b].link && infos[a].header_of.is_none() && infos[b].header_of.is_none();
+            let collapsed_inside = |a: usize, b: usize| {
+                let g = infos[a].header_of.clone().or_else(|| infos[a].group.clone());
+                g.is_some_and(|g| g.collapsed() && infos[b].header_of.is_none() && infos[b].group.as_ref() == Some(&g))
+            };
+            let (mut best, mut best_at) = (f64::INFINITY, now);
+            // Where the run would start at place `k`: after the shown others before it.
+            let mut end: Option<(usize, f64)> = None;
+            for k in 0..=others.len() {
+                let valid = k == 0 || k == others.len() || !(linked(others[k - 1], others[k]) || collapsed_inside(others[k - 1], others[k]));
+                if valid {
+                    let x = end.map_or(0.0, |(_, e)| e + sp);
+                    if (target - x).abs() < best {
+                        (best, best_at) = ((target - x).abs(), k);
+                    }
+                }
+                if k < others.len()
+                    && let Some(r) = cx.rects[others[k]]
+                {
+                    let n = others[k];
+                    let start = end.map_or(0.0, |(prev, e)| e + if linked(prev, n) { LINK_SPACING.min(sp) } else { sp });
+                    end = Some((n, start + r.w));
+                }
+            }
+            // (`run_moved_to`'s index for that place.)
+            match best_at.cmp(&now) {
+                std::cmp::Ordering::Less => best_at,
+                std::cmp::Ordering::Greater => best_at + selection.len() - 1,
+                std::cmp::Ordering::Equal => cx.moving,
+            }
+        }
+
+        /// While a selection with pinned and other tabs is dragged, Chrome's model has
+        /// already put them where they would land (`TabStripModel::MoveSelectedTabsTo`):
+        /// the pinned ones among the pinned tabs, the others where the run is. The other
+        /// children are laid out in that order, with a gap where each of the dragged ones
+        /// would land, while the dragged ones keep their places side by side beside the
+        /// dragged tab (they are drawn together at the pointer). `rects` are the boxes in
+        /// child order, where the run is together.
+        fn mixed_drag_rects(&self, children: &LayoutChildren, rects: &[Rect]) -> Option<Vec<Rect>> {
+            let container = children.container();
+            let lead = container.dragged_child()?;
+            let dragged = container.dragged_children();
+            let items: Vec<AnimatedContainerItem> = (0..children.len()).map(|k| children.item(k).clone()).collect();
+            let run: Vec<AnimatedContainerItem> = items.iter().filter(|i| dragged.contains(i)).cloned().collect();
+            let kinds: Vec<Kind> = run.iter().map(|i| self.kind(i)).collect();
+            if !(kinds.contains(&Kind::Pinned) && kinds.iter().any(|k| *k != Kind::Pinned)) {
+                return None;
+            }
+            let l = items.iter().position(|i| i == &lead)?;
+            // The group they would land in, as the drop decides it.
+            let into = if kinds.contains(&Kind::Header) {
+                None
+            } else {
+                match self.drag_group.borrow().clone() {
+                    Some(g) => g,
+                    None => run.iter().find(|i| self.kind(i) == Kind::Tab).and_then(|i| self.info(i).group),
+                }
+            };
+            let landing = selection_landing(&items, &run, |i| self.kind(i) == Kind::Pinned, |i| self.info(i).header_of, |i| self.info(i).group, into.as_ref());
+            let sp = self.spacing.get() as f64;
+            let mut view = rects.to_vec();
+            let mut x = 0.0;
+            let mut prev: Option<&AnimatedContainerItem> = None;
+            for item in &landing {
+                let k = items.iter().position(|i| i == item)?;
+                if let Some(p) = prev {
+                    let (a, b) = (self.info(p).link, self.info(item).link);
+                    x += if a.is_some() && a == b { LINK_SPACING.min(sp) } else { sp };
+                }
+                view[k] = Rect { x, ..rects[k] };
+                x += rects[k].w;
+                prev = Some(item);
+            }
+            for item in &run {
+                let k = items.iter().position(|i| i == item)?;
+                view[k] = Rect { x: view[l].x + rects[k].x - rects[l].x, ..rects[k] };
+            }
+            Some(view)
+        }
+
+        /// The index the run goes to with `to` and the group it joins: past a header when
+        /// it joins that group or leaves it, as a browser's tabs go.
+        fn landing_target(&self, cx: &ReorderContext, selection: &[usize], to: usize, group: Option<&TabGroup>) -> usize {
+            let items = cx.items;
             // Where its children land with that group: the run goes there now if that is
             // past a header (into the group, or out of it), as a browser's tabs do.
             let run_items: Vec<AnimatedContainerItem> = selection.iter().map(|&n| items[n].clone()).collect();
             let moved = crate::runs::run_moved_to(items, &run_items, to);
-            let landing = selection_landing(&moved, &run_items, |i| self.kind(i) == Kind::Pinned, |i| self.info(i).header_of, |i| self.info(i).group, group.as_ref());
+            let landing = selection_landing(&moved, &run_items, |i| self.kind(i) == Kind::Pinned, |i| self.info(i).header_of, |i| self.info(i).group, group);
             let at_of = |order: &[AnimatedContainerItem]| {
                 let first = order.iter().position(|i| run_items.contains(i) && self.kind(i) != Kind::Pinned)?;
                 Some(order[..first].iter().filter(|i| !run_items.contains(i)).count())
@@ -1956,6 +2079,7 @@ mod imp {
             container.set_drag_end_hook(None);
             container.set_step_hook(None);
             self.selection_run.take();
+            self.reorder_anchor.take();
             self.drag_group.take();
             self.expand_after_drag();
             self.attention.take();
@@ -2143,6 +2267,7 @@ mod imp {
         /// for the drag opens again either way.
         pub(super) fn drag_ended(&self, members: &[AnimatedContainerItem], dropped: bool) {
             self.selection_run.take();
+            self.reorder_anchor.take();
             let group = self.drag_group.take();
             self.expand_after_drag();
             let Some(container) = self.obj().container() else { return };
@@ -2542,7 +2667,7 @@ mod imp {
             let gaps = self.gaps(children);
             let ws = widths_gapped(&sizings, width as f64, &p, gaps.iter().sum());
             let mut x = 0.0;
-            let rects: Vec<Rect> = ws
+            let mut rects: Vec<Rect> = ws
                 .iter()
                 .zip(&gaps)
                 .map(|(&w, &gap)| {
@@ -2552,6 +2677,9 @@ mod imp {
                     r
                 })
                 .collect();
+            if let Some(view) = self.mixed_drag_rects(children, &rects) {
+                rects = view;
+            }
             // Pinned tabs stay where they are while the others scroll (libadwaita gives them
             // a box of their own); the others scroll out of sight under them.
             let placements = rects
@@ -2719,10 +2847,26 @@ mod imp {
 
         fn reorder_target(&self, cx: &ReorderContext) -> Option<usize> {
             let (run, offset, width) = self.run_extent(cx);
-            if let ReorderKind::Drag { drawn, .. } = cx.kind {
+            if let ReorderKind::Drag { drawn, pointer, .. } = cx.kind {
                 // Every drag by Chrome's rules (a single tab is a selection of one there).
                 let selection = self.selection_run_of(cx)?;
-                return Some(self.selection_target(cx, &selection, run, Rect { x: drawn.x - offset, w: width, ..drawn }));
+                let (to, group) = self.selection_target(cx, &selection, run, Rect { x: drawn.x - offset, w: width, ..drawn });
+                // Chrome's rule against jitter (`DraggingTabsSession::MoveAttachedImpl`):
+                // the strip changes (place and group) only once the pointer moved 16 px
+                // since it last moved the tabs, scaled by the width of the child at the
+                // target against a full tab's. A drag's first look always counts.
+                let anchor = self.reorder_anchor.get();
+                let at = cx.rects.get(to).copied().flatten().map_or(width, |r| r.w);
+                let threshold = (at / self.max_tab_width.get().max(1) as f64 * 16.0).round();
+                if anchor.is_some_and(|a| (pointer.0 - a).abs() <= threshold) {
+                    return Some(cx.moving);
+                }
+                self.set_drag_group(group);
+                let run_items: Vec<AnimatedContainerItem> = selection.iter().map(|&n| cx.items[n].clone()).collect();
+                if anchor.is_none() || crate::runs::run_moved_to(cx.items, &run_items, to) != cx.items {
+                    self.reorder_anchor.set(Some(pointer.0));
+                }
+                return Some(to);
             }
             // Keyboard steps are the strip's own (see `step`).
             None

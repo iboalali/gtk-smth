@@ -2943,6 +2943,97 @@ fn keyboard_moves_like_chrome() {
     }
 }
 
+/// A dragged selection of pinned and other tabs, with the real pointer, as Chrome moves
+/// it (`TabStripModel::MoveSelectedTabsTo` on every move): while it is held, the pinned
+/// one has its gap at the end of the pinned tabs and the other its gap among the others,
+/// where the run is, and both are drawn together at the pointer; dropped, each glides
+/// into its gap. And Chrome's rule against jitter (`DraggingTabsSession::MoveAttachedImpl`)
+/// for every drag: once a tab took another's place, it takes it back only after the
+/// pointer moved 16 px (for a full-width tab) from where that happened. Left to right and
+/// right to left.
+fn mixed_selection_and_the_16_px_rule_like_chrome() {
+    for rtl in [false, true] {
+        let Some(keyboard) = Keyboard::new() else {
+            println!("not in the headless test session: skipping the real pointer");
+            return;
+        };
+        let (s, _entry) = driven_strip(&keyboard, 7, rtl);
+        let pointer = Pointer::new(&keyboard, &s.window);
+        let f = if rtl { -1.0 } else { 1.0 };
+        let sp = 6.0;
+        // Along the row from its start (right to left: from the right edge).
+        let width = s.container.width() as f64;
+        let along = |x: f64, w: f64| if rtl { width - x - w } else { x };
+        let start = |t: &str| {
+            let r = s.rect(&s.tab(t));
+            along(r.x, r.w)
+        };
+        let end = |t: &str| start(t) + s.rect(&s.tab(t)).w;
+        let drawn = |t: &str| along(s.container.position_of(&s.tab(t)).unwrap().0, s.rect(&s.tab(t)).w);
+
+        // Chrome's 16 px: tab 3 dragged on until it takes tab 4's place, then back by
+        // less than the threshold (it stays), then by more (it goes back).
+        let three = s.tab("3");
+        let (x, y) = centre(&s, &three);
+        pointer.move_to(&s.container, (x, y));
+        pointer.button(true);
+        let mut px = x;
+        while s.titles()[3] == "3" {
+            px += f * 2.0;
+            pointer.move_to(&s.container, (px, y + 4.0));
+            frames(&s.container, 1);
+            assert!((px - x).abs() < s.rect(&three).w * 2.0, "took no place");
+        }
+        assert_eq!(s.titles(), ["0", "1", "2", "4", "3", "5", "6"], "rtl {rtl}");
+        // (The child at the place it would take back: tab 4, a full tab.)
+        let threshold = (s.rect(&s.tab("4")).w / 220.0 * 16.0).round();
+        pointer.move_to(&s.container, (px - f * (threshold - 4.0), y + 4.0));
+        s.settle_drag();
+        assert_eq!(s.titles(), ["0", "1", "2", "4", "3", "5", "6"], "within {threshold} px: stays");
+        pointer.move_to(&s.container, (px - f * (threshold + 4.0), y + 4.0));
+        s.settle_drag();
+        assert_eq!(s.titles(), ["0", "1", "2", "3", "4", "5", "6"], "past {threshold} px: back");
+        pointer.button(false);
+        s.settle();
+
+        // Tabs 0, 1 and 2 pinned; pinned tab 0 and tab 5 selected, tab 5 dragged.
+        s.container.set_selection_mode(gtk::SelectionMode::Multiple);
+        for t in ["0", "1", "2"] {
+            s.tabs.set_tab_pinned(&s.tab(t), true);
+        }
+        s.settle();
+        let click = |t: &str, mods: gdk::ModifierType| {
+            let (x, y) = centre(&s, &s.tab(t));
+            s.container.script_click(x, y, 1, mods);
+        };
+        click("5", gdk::ModifierType::empty());
+        click("0", gdk::ModifierType::CONTROL_MASK);
+        s.settle();
+        let (w, p) = (s.rect(&s.tab("4")).w, s.rect(&s.tab("0")).w);
+        let five = s.tab("5");
+        // Back by 1.3 tabs: the run's nearest place is before tab 4.
+        press_and_glide(&s, &pointer, &five, -f * 1.3 * w);
+        assert_eq!(s.titles(), ["1", "2", "3", "0", "5", "4", "6"], "rtl {rtl}: the run together in the order");
+        // Laid out where they would land: a gap at the end of the pinned tabs for tab 0
+        // and one before tab 4 for tab 5.
+        assert!((start("3") - (end("2") + sp + p + sp)).abs() < 0.5, "rtl {rtl}: the pinned gap: {} {}", end("2"), start("3"));
+        assert!((start("4") - (end("3") + sp + w + sp)).abs() < 0.5, "rtl {rtl}: the other gap: {} {}", end("3"), start("4"));
+        // Drawn together at the pointer.
+        assert!((drawn("5") - (drawn("0") + p + sp)).abs() < 0.5, "rtl {rtl}: side by side: {} {}", drawn("0"), drawn("5"));
+        let log = DrawLog::new(&s);
+        pointer.button(false);
+        s.settle();
+        assert_eq!(s.titles(), ["1", "2", "0", "3", "5", "4", "6"], "rtl {rtl}");
+        assert!(s.tabs.is_tab_pinned(&s.tab("0")) && !s.tabs.is_tab_pinned(&five));
+        glides_to(&log.take(), &["0", "5"], &s);
+        assert_eq!(s.container.accessible_position(&five), Some((5, 7)));
+        drop(log);
+        drop(pointer);
+        s.window.destroy();
+        drop(keyboard);
+    }
+}
+
 /// The container's drawing at a point (container coordinates): RGBA, 0 to 1.
 fn colour_at(container: &AnimatedContainer, x: f64, y: f64) -> [f64; 4] {
     let paintable = gtk::WidgetPaintable::new(Some(container));
@@ -3170,7 +3261,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 31] = [
+    let tests: [(&str, fn()); 32] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -3201,6 +3292,7 @@ fn main() {
         ("selection_across_sections_and_groups", selection_across_sections_and_groups),
         ("single_tabs_and_headers_dragged_like_chrome", single_tabs_and_headers_dragged_like_chrome),
         ("keyboard_moves_like_chrome", keyboard_moves_like_chrome),
+        ("mixed_selection_and_the_16_px_rule_like_chrome", mixed_selection_and_the_16_px_rule_like_chrome),
         ("drag_return_parts_crossfade", drag_return_parts_crossfade),
     ];
     let only = std::env::args().nth(1);

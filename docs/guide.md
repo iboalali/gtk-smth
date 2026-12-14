@@ -1073,6 +1073,9 @@ Gotchas:
   dropped. A drag out from a header lists the header and its tabs in
   `drag_out_children`; an app that doesn't move whole groups between windows can ignore
   that `drag-out` (the group stays where the drag left it, open).
+- A drag changes the strip again only once the pointer moved 16 px since the last
+  change (less for narrow tabs), as in Chrome. A dragged selection with pinned and other
+  tabs shows a gap among the pinned tabs and one among the others while it is held.
 - Keyboard moves follow Chrome as well. Ctrl+Shift+Page Up/Down move only the active tab
   (Shift+arrows in the strip: the focused one), even with several selected. At a group's
   edge the first press joins or leaves the group where the tab is, and the next press

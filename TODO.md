@@ -56,14 +56,16 @@ by the owner on 2026-12-10:
       whole; Shift+arrows on a focused tab and on a header (the group moves);
       Ctrl+Shift+Home/End. With Orca: "Tab moved into group …" / "Tab removed from group
       …" at a group's edge, the new position after a move
+- [ ] `tabs` demo, Chrome's drag rules (2026-12-14), left to right and right to left,
+      touchpad and touchscreen: drag a tab past a neighbour and back a little (it stays
+      until the pointer moved about 16 px back, without jitter, also slowly at a
+      neighbour's middle); with pinned and other tabs selected (`SMTH_TABS_MULTIPLE=1`),
+      drag one of the others: a gap opens at the end of the pinned tabs and one under
+      the run, both move smoothly as the run goes, the run stays together at the pointer,
+      and on the drop each tab glides into its gap
 
 Decisions:
 
-- [ ] Tab strip, a dragged selection with pinned and other tabs: it is one block at the
-      pointer with one gap in the strip, and the pinned tabs go back among the pinned
-      when dropped; Chrome moves them live (a gap among the pinned and one among the
-      others) and reorders only after the pointer moved 16 px since the last reorder; the
-      strip reorders on the middle rule
 - [ ] Tab strip, joined tabs: no context menu or "unjoin" gesture of its own (the app
       provides them, as the demo's buttons); a browser has a menu on the tab
 - [ ] Draw what lies under a container transform's scrim from a picture while it doesn't

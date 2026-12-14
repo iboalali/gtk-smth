@@ -6024,3 +6024,43 @@ in Chromium's source (main, December 2026): `chrome/browser/ui/views/tabs/tab_st
     Ctrl+Shift+End, Shift+arrows on a focused tab (screen sides, reversed right to left),
     Shift+Home, and a header's Shift+arrows. It fails before the change at its first
     check. `groups` and `multiple_selection_like_a_browser` now expect Chrome's steps.
+
+- **A dragged selection with pinned and other tabs, and the 16 px rule, like Chrome.**
+  `DraggingTabsSession::MoveAttachedImpl` runs on every drag (a single tab, a selection,
+  a group's header), not only for this case. It asks for an insertion index
+  (`TabDragContextImpl::GetInsertionIndexForDraggedBounds` / `CalculateInsertionIndex`:
+  the place where the dragged views, laid out together, would start nearest to where
+  they are). It changes the model only if the drag just started, or if the pointer is
+  more than a threshold away along the strip from where it last changed the model. The
+  threshold is `kHorizontalMoveThreshold` (16 DIPs) times the width of the tab at that
+  index over `TabStyle::GetStandardWidth` (`kTabWidth` 232 plus two bottom extensions,
+  `tab_style.cc`). The change is `MoveSelectedTabsTo(to, CalculateGroupForDraggedTabs(to))`,
+  so the group is decided only then too. The anchor moves only when the tab's index
+  changed, not for a group change alone. `MoveSelectedTabsTo` puts the selected pinned
+  tabs among the pinned and the others after them, so a mixed selection lands apart in
+  the model while it is dragged. The dragged views stay together at the pointer
+  (`CalculateBoundsForDraggedViews`), with a gap in each section.
+  The strip now does the same. Every drag's place and group change only once the pointer
+  moved past the threshold from where the place last changed; the first look of a drag
+  always counts. The full tab here is `max-tab-width` (220 by default), so the threshold
+  is 16 px for a full-width tab and less for narrow ones. A mixed run stays together in
+  the container's order (its run), and the strip lays out the other children in the
+  order the drop would give (`selection_landing`): one gap at the end of the pinned tabs
+  (or where the run is among them) and one among the others. The run's own children are
+  laid out side by side next to the dragged tab, so the container draws them together
+  at the pointer. Its place is Chrome's insertion rule, the place where the run would
+  start nearest to where it is drawn, never inside joined tabs or a collapsed group. The
+  middle rule could swap back and forth there: passing a tab moves it only by the pinned
+  or the other part of the run, not by the whole run.
+  - **Tests.** `mixed_selection_and_the_16_px_rule_like_chrome` (`tab_strip.rs`) drives the
+    real pointer, left to right and right to left. A tab moved 2 px at a time takes the
+    next place; moved back by 4 px less than the threshold it stays; 4 px more, it gives
+    the place back. Then a pinned tab and another tab are selected and dragged back by
+    1.3 tabs. It checks the order, the pinned gap and the other gap (measured along the
+    row), the run drawn side by side, the landing order and pins, every frame of the
+    glide into the gaps, and the accessible position. On the old code it fails at the
+    threshold check (the tab gave the place back within 13 px). With that part skipped,
+    it fails at the pinned gap (no gap: 24 against 30).
+  - **Differences from Chrome, on purpose.** Other drags keep the middle rule from
+    `AdwTabBox` for their place (with Chrome's threshold now in front of it). The full
+    width the threshold scales by is `max-tab-width`, the strip's own full tab.

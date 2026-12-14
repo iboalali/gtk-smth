@@ -30,6 +30,20 @@ bumps the patch version.
   the next tab or group; before, a header didn't move. A tab that joins or leaves a
   group this way gets `tab-group-changed`, and screen readers hear "Tab moved into group
   Work" or "Tab removed from group Work".
+- `TabStripLayout`: a dragged selection with pinned and other tabs is shown where it
+  would land while it is held, as Chrome moves it live. The pinned tabs leave a gap at
+  the end of the pinned tabs (or where the run is among them), and the others leave a
+  gap where the run is among the other tabs. The whole run stays drawn together at the
+  pointer, and when dropped each tab glides into its gap. Before, the run was one block
+  with one gap, and the pinned tabs went back among the pinned only on the drop. Its
+  place is the one where the run would start nearest to where it is drawn (Chrome's
+  `CalculateInsertionIndex`), not the middle rule.
+- `TabStripLayout`: every drag changes the strip again only once the pointer moved 16 px
+  from where it last changed it (scaled by the width of the tab at the new place against
+  `max-tab-width`), as Chrome's `DraggingTabsSession::MoveAttachedImpl` does against
+  jitter. This applies to the place and to the group it would join. Before, a tab that
+  took another's place gave it back as soon as the pointer moved back past that tab's
+  middle.
 - `AnimatedContainer`: a child of a dragged run that the layout hides while the drag goes
   on (`hides_child`) stays in the run and isn't drawn. Before, it left the run. A child
   that is removed or filtered out still leaves it.
