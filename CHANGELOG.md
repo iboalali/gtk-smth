@@ -4,7 +4,16 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.9 — 2026-12-14
+
+The tab strip drags and moves tabs like Chrome. A single tab joins and leaves groups
+where it is dropped, a group's header drags the whole group, and the keys move only the
+active tab, joining or leaving a group at its edge. A selection of pinned and other tabs
+is shown where it would land while held, and every drag waits for 16 px of movement
+before it changes the strip again. A tab dragged back past a group right after the
+pinned tabs now lands before the group. Text flown back to a row that never flew lands
+at the row's size. Nothing breaks code written for 0.5.8; apps that relied on a tab
+staying inside its group when dragged or moved by the keys see Chrome's behaviour now.
 
 ### Changed
 
