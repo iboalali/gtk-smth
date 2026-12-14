@@ -699,6 +699,10 @@ mod imp {
         /// Known to the layer above while mapped and keyed.
         pub(super) fn register(&self) {
             let obj = self.obj();
+            // (A row built off the screen to be measured is no one's end.)
+            if crate::resolve::in_probe(obj.upcast_ref()) {
+                return;
+            }
             let layer = match self.stand_in.borrow().as_ref() {
                 Some(stand_in) => stand_in.layer.upgrade(),
                 None => TransitionLayer::above(obj.upcast_ref()),

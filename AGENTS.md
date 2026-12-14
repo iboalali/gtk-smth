@@ -135,7 +135,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   set before and after **+1000**, back by Escape, the back button and a swipe, list and
   grid, scale 2 where the monitor can be set to it; `demos/tests/long_list_input.rs`), text flown by its glyphs between a row's number
   and a page's large one (every frame, list and grid, right to left, live and from a
-  picture, scales 1 and 2, back over the list's edge to a row not built; a boxed
+  picture, scales 1 and 2, back over the list's edge to a row not built, the one that
+  opened the page or one the page went on to (built off the screen); a boxed
   number still by its box;
   `demos/tests/shared_nav_text.rs`), and boxes of a canvas (`register_bounds`,
   `element-hidden`: source and target, moved mid-flight, a place without a drawing,

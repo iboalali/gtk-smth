@@ -940,6 +940,8 @@ pub struct FlightInfo {
     /// What its target showed before it took the key is drawn in its place, under the
     /// flights (see `Beneath`).
     pub beneath: bool,
+    /// Text that flies by its glyphs: where they go in this frame (layer coordinates).
+    pub glyphs: Option<Rect>,
 }
 
 /// A key with nowhere to fly to: in its next update the layer asks where it goes (its
@@ -1010,10 +1012,42 @@ const SEEN_TEXT: usize = 64;
 /// another element than `like`'s (the other end) that had the key, in a box that
 /// large.
 fn seen_glyphs(seen: &[SeenText], key: &SharedKey, rect: Rect, like: &End) -> Option<Glyphs> {
-    seen.iter()
-        .rev()
-        .find(|s| &s.key == key && (s.size.0 - rect.w).abs() < 0.5 && (s.size.1 - rect.h).abs() < 0.5 && s.element != like.element)
-        .map(|s| s.glyphs)
+    seen.iter().rev().find(|s| &s.key == key && same_size(s.size, rect) && s.element != like.element).map(|s| s.glyphs)
+}
+
+/// Whether a box of `size` is `rect`'s size (within half a pixel: the same layout).
+fn same_size(size: (f64, f64), rect: Rect) -> bool {
+    (size.0 - rect.w).abs() < 0.5 && (size.1 - rect.h).abs() < 0.5
+}
+
+/// Where the text of `key`'s element would be in its box, in the row at `position` of
+/// `list` that isn't built (a place as large as `rect` stands in for it): the row built
+/// off the screen by the list's own factory for its item ([`resolve::probe_row`]), if
+/// its element there is as large as the place and shows only text. A row's number the
+/// page went on to from another row, or one that was never shown, lands at the row's
+/// size this way, not the other end's text scaled by the place's box.
+fn row_glyphs(layer: &TransitionLayer, list: &gtk::Widget, position: u32, key: &SharedKey, rect: Rect) -> Option<Glyphs> {
+    resolve::probe_row(layer.upcast_ref(), list, position, |probe| {
+        let mut stack = vec![probe.clone()];
+        let element = loop {
+            let w = stack.pop()?;
+            if let Some(e) = w.downcast_ref::<SharedElement>()
+                && e.shared_key().as_ref() == Some(key)
+            {
+                break e.clone();
+            }
+            let mut child = w.last_child();
+            while let Some(c) = child {
+                child = c.prev_sibling();
+                stack.push(c);
+            }
+        };
+        let b = element.compute_bounds(probe)?;
+        if !same_size((b.width() as f64, b.height() as f64), rect) {
+            return None;
+        }
+        element.record()?.text()
+    })
 }
 
 /// A list to scroll to a key's row (`Reveal`, `ScrollTo`), and what then.
@@ -1576,6 +1610,7 @@ impl Shared {
                 clip: f.clip(Rect::new(0.0, 0.0, f64::MAX / 4.0, f64::MAX / 4.0)),
                 in_window: f.in_dialog(),
                 beneath: f.beneath.is_some(),
+                glyphs: glyphs_way(f, f.drawn_rect()).map(|(r, _)| r),
             })
             .collect()
     }
@@ -4456,7 +4491,14 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
         }
         Resolve::Auto | Resolve::ScrollTo { .. } => None,
     };
-    let place = place.or_else(|| find(layer, &request).and_then(|found| found.edge).map(|(rect, view)| (rect, None, Some(view))));
+    // (Where its row would be in a list: the list and the row's position.)
+    let mut row = None;
+    let place = place.or_else(|| {
+        let found = find(layer, &request)?;
+        let (rect, view) = found.edge?;
+        row = Some((found.list, found.position));
+        Some((rect, None, Some(view)))
+    });
     let Some((rect, anchor, clip)) = place else {
         // (A key that an app's own transition named is waited for, as ever.)
         if case != Case::Waiting {
@@ -4464,6 +4506,10 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
         }
         return;
     };
+    // The row that isn't built, built off the screen to see where its text would be,
+    // unless that was seen already (it flew).
+    let seen = imp.shared.borrow().seen_text.iter().any(|s| s.key == request.key && same_size(s.size, rect));
+    let probed = row.filter(|_| !seen).and_then(|(list, position)| row_glyphs(layer, &list, position, &request.key, rect));
     let mut guard = imp.shared.borrow_mut();
     let shared = &mut *guard;
     let now = shared.clock.now();
@@ -4474,7 +4520,7 @@ fn carry_out(layer: &TransitionLayer, request: Request, case: Case, said: Resolv
         // (Where the widget is now.)
         end.measure(&request.key, layer);
         // Text that was where it stands in for: there as it was.
-        if let Some(glyphs) = seen_glyphs(&shared.seen_text, &request.key, end.rect, like) {
+        if let Some(glyphs) = seen_glyphs(&shared.seen_text, &request.key, end.rect, like).or(probed) {
             end.glyphs_at = Some(Some(glyphs));
         }
         end

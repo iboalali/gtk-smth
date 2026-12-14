@@ -614,8 +614,17 @@ An end that is a place without an element (a row not built when the page closes,
 `Resolve` box) takes the glyphs of the element it stands in for, as that element had
 them when a flight of its key last landed (the row that opened the page), if the place
 is as large as that element was; the number then flies back over the list's edge at the
-row's size. A place with no such glyphs (a row that never flew, a place of another
-size) is scaled by its box. With
+row's size. A row that never flew (the page went on to another item, then back over the
+list's edge) is built off the screen for it, once, as the way back begins: the list's
+own factory makes and binds a row for the item in a hidden list view of the same kind,
+classes, direction and width (nothing of it is drawn, under the pointer or seen by
+screen readers, and the layer and a `ListAnimator` don't count it as a row), its text is
+measured, and the row is dropped again. Your factory's `bind` and `unbind` run for it
+as for any row the list builds and drops. What depends on where the list is (styles of
+its ancestors) or on the row's position isn't there; if the element in that row isn't
+as large as the place, or draws more than text, the number is scaled by the box, as is
+a place the app gave (`Resolve::Bounds`, `Resolve::Widget`) or a column view's cell.
+With
 `ScaleFit::FillWidth` (the default) the widths of the glyphs meet exactly at the end; a
 bolder weight at the other end is a little taller for its width (2–3 %).
 

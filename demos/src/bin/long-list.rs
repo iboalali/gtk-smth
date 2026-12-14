@@ -1281,6 +1281,38 @@ fn seamless(samples: &[Sample]) -> Result<(), String> {
     if gaps + twice == 0 { Ok(()) } else { Err(format!("{} frames: {gaps} without it, {twice} with it twice", samples.len())) }
 }
 
+/// How tall the glyphs of a row's number element are drawn (their ink, from the text
+/// node's glyphs and font).
+fn number_height(element: &SharedElement) -> Option<f64> {
+    fn ink(node: &gtk::gsk::RenderNode) -> Option<f64> {
+        use gtk::gsk;
+        if let Some(t) = node.downcast_ref::<gsk::TextNode>() {
+            let infos = t.glyphs();
+            let mut glyphs = gtk::pango::GlyphString::new();
+            glyphs.set_size(infos.len() as i32);
+            glyphs.glyph_info_mut().clone_from_slice(&infos);
+            return Some(glyphs.extents(&t.font()).0.height() as f64 / gtk::pango::SCALE as f64);
+        }
+        if let Some(c) = node.downcast_ref::<gsk::ContainerNode>() {
+            return (0..c.n_children()).find_map(|i| ink(&c.child(i)));
+        }
+        let child = if let Some(n) = node.downcast_ref::<gsk::TransformNode>() {
+            n.child()
+        } else if let Some(n) = node.downcast_ref::<gsk::DebugNode>() {
+            n.child()
+        } else if let Some(n) = node.downcast_ref::<gsk::ClipNode>() {
+            n.child()
+        } else {
+            node.downcast_ref::<gsk::OpacityNode>()?.child()
+        };
+        ink(&child)
+    }
+    let label = element.child()?;
+    let snapshot = gtk::Snapshot::new();
+    element.snapshot_child(&label, &snapshot);
+    ink(&snapshot.to_node()?)
+}
+
 fn near(a: Rect, b: Rect, by: f64) -> bool {
     (a.x - b.x).abs() <= by && (a.y - b.y).abs() <= by && (a.w - b.w).abs() <= by && (a.h - b.h).abs() <= by
 }
@@ -1432,6 +1464,28 @@ fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
             seamless(samples)
         })
     };
+    // A row's number that flew back over the edge lands at a row's number's size (its
+    // glyphs as tall as a built row's: every row's number is as tall), not the page's
+    // number scaled by the place's box.
+    let at_the_rows_size = |judge: Judge| -> Judge {
+        Box::new(move |d, samples| {
+            judge(d, samples)?;
+            if d.open_as.get() != OpenAs::Number {
+                return Ok(());
+            }
+            let flown = flown(samples);
+            let (first, last) = (flown.first().ok_or("nothing flew")?, flown.last().ok_or("nothing flew")?);
+            let (Some(from), Some(to)) = (first.glyphs, last.glyphs) else {
+                return Err(format!("not flown by its glyphs ({} of {} frames)", flown.iter().filter(|f| f.glyphs.is_some()).count(), flown.len()));
+            };
+            let row = d.row_elements().into_iter().filter(|e| e.is_mapped()).find_map(|e| number_height(&e)).ok_or("no row's number to compare")?;
+            let p = last.progress.clamp(0.0, 1.0);
+            if p < 0.97 || (to.h - row).abs() > (1.0 - p) * (from.h - row).abs() + 0.04 * row + 0.5 {
+                return Err(format!("its glyphs end {:.2} px tall at {p:.3}, a row's number's are {row:.2}", to.h));
+            }
+            Ok(())
+        })
+    };
     // Back over an edge of the list: `below` it or above; nothing was scrolled.
     let over_the_edge = |below: bool, still: bool| -> Judge {
         let at = scrolled_to.clone();
@@ -1476,7 +1530,7 @@ fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
     act(after(200), Box::new(|d| d.step(1000)));
     back(after(250));
     landed(after(150), "back on the list", false);
-    judge(after(20), "to a row that isn't built: over the list's bottom edge, nothing scrolled", over_the_edge(true, true));
+    judge(after(20), "to a row that isn't built: over the list's bottom edge, nothing scrolled, at a row's number's size", at_the_rows_size(over_the_edge(true, true)));
 
     // The same with the list scrolled to the row (`Resolve::Reveal`).
     act(after(350), Box::new(|d| d.way_back.set(WayBack::Reveal)));
@@ -1586,7 +1640,7 @@ fn open_tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<
     act(after(200), Box::new(|d| d.step(1000)));
     back(after(250));
     landed(after(150), "back on the grid", false);
-    judge(after(20), "grid: to a cell that isn't built: over the bottom edge", over_the_edge(true, true));
+    judge(after(20), "grid: to a cell that isn't built: over the bottom edge, at a cell's number's size", at_the_rows_size(over_the_edge(true, true)));
 
     // The whole row as a container that opens into the page (unless the run is about
     // one of the two only).

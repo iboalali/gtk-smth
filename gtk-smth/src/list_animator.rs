@@ -1961,6 +1961,11 @@ mod imp {
         }
 
         fn bind(&self, object: &glib::Object, header: bool) {
+            // (A row the factory builds off the screen to be measured is no row of ours.
+            // It may be bound before it is put in the list it is built in.)
+            if crate::resolve::probing() && !child_of(object).is_some_and(|c| self.list.borrow().as_ref().is_some_and(|l| c.is_ancestor(l))) {
+                return;
+            }
             let item = object.property::<Option<glib::Object>>("item");
             let stand_in = !header && item.as_ref().is_some_and(|i| self.is_stand_in(i));
             {

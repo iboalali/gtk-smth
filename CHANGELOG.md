@@ -4,6 +4,22 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- Text flown by its glyphs back over a list's edge to a row that isn't built and never
+  flew (the page went on to another item, then back) lands at the row's size: its
+  number was scaled by the place's box, about 3 times the row's number. The layer builds
+  that row off the screen, once, as the way back begins: the list's own factory makes
+  and binds a row for the item in a hidden `GtkListView` or `GtkGridView` of the same
+  kind, classes, direction and width (not drawn, not under the pointer, hidden from
+  screen readers, no element of the layer's and no row of a `ListAnimator`), measures
+  where its text is, and drops it (about 1.2–1.5 ms in pascal's headless session).
+  Used only when that row's element is as large as the place and shows only text;
+  anything else is scaled by its box as before. The factory's `bind` and `unbind` run
+  for that row as for any row the list builds and drops
+
 ## 0.5.8 — 2026-12-14
 
 A list beside a detail pane can leave a gap where the open row was (`leave-gap`), and an

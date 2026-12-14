@@ -34,11 +34,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
       Next idea, if any: a `GskRenderNode` cache upstream, or the
       picture under the scrim (Needs the owner)
 
-- [ ] Text flown by its glyphs back to a row that isn't built and never flew (the page
-      went on to another item, then back over the list's edge): its number is scaled by
-      the place's box, about 3 times the row's. A row that opened the page is right since
-      2026-12-12 (its glyphs are kept); this one would need the row's glyphs without the
-      row ([findings](findings.md#findings-from-text-that-flies-back-to-a-row-that-isnt-built-2026-12-12))
 - [ ] Keep `arrange`'s targets from frame to frame while nothing they depend on
       changed, instead of working them out again in every frame (deferred by the owner
       from an outside review, 2026-12-12;

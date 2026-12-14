@@ -5792,3 +5792,52 @@ passed by hand that morning on cbb77da, started with `SMTH_RETURN=reveal`.
   `reveal_ahead_of_the_way_back` now expects the second ask, outside any frame.
   `long-list`'s tour (list and grid, 43 checks each) and `drive-long-list.py` (reveal
   list and grid, over the edge) pass.
+
+## Findings from text that flies back to a row that never flew (2026-12-14)
+
+Left from 2026-12-12: text flown by its glyphs back over a list's edge to a row that
+isn't built and never flew (the page went on to another item with **Next** or **+1000**,
+then back) had no glyphs at the place, so its number was scaled by the place's box,
+about 3 times the row's number. Fixed in the library.
+
+- **What could give the row's glyphs.** Three ways were weighed. (1) The glyphs of
+  another built row of the same kind: they are another text (`#12`, not `#1003`), and
+  the target's text can't be had from a drawing (glyph ids of another font), so not
+  exact. (2) An API for the app to give the place's look: every app would write its
+  row twice, once in its factory and once for the layer, and a builder or relm4
+  factory can't be called from outside. (3) The row built the way the list would build
+  it: a `GtkListItem` can't be made or given an item from outside, but a list view of
+  our own can make one. Taken: (3), nothing for the app to do.
+- **The fix** (`resolve.rs` `probe_row`, `shared.rs` `row_glyphs`). When a place over
+  a list's edge is made for a key (the `Auto` answer) and no kept glyphs fit it, the
+  layer builds the row off the screen, once, as the way back begins (in the update
+  phase): a `GtkListView` or `GtkGridView` of the list's kind with the list's own
+  factory, a one-item slice of its model (the item selected if it is), the list's CSS
+  classes, name, direction, orientation, columns and separators, put under the layer
+  (not drawn, not a target, hidden from screen readers), measured at the list's width
+  and allocated. Its element with the key is recorded; if it is as large as the place
+  (within 0.5 px) and shows only text, its glyphs are the place's. Then the probe's
+  model is taken away (the factory's `unbind` runs) and it is unparented. Elements in
+  it don't register with the layer, and a `ListAnimator` on the list ignores the rows
+  bound while a probe is built (they may be bound before they are put in it). The
+  glyphs kept from a row that flew still come first (no probe then). Not for a column
+  view's cells, a `Resolve::Bounds` or `Resolve::Widget` place (the app's box need not
+  be the row's), or content that is more than text.
+- **What it can't see.** Styles that depend on where the list is (a class on an
+  ancestor that sets the font) and a factory that uses the row's position. A row whose
+  element differs in size from the place falls back to the box, as before.
+- **Test** (`demos/tests/shared_nav_text.rs`, `over_the_edge` with the page gone on to
+  the next row): open row 3, the page goes on to row 4, the list scrolls to row 299, go
+  back. Before: the first frame failed (glyphs 46.1 px tall where the parts say 43.3,
+  scaled by the box). After, every frame passes, list and grid, left to right and right
+  to left, `SharedPicture::Never` and `Auto`, scales 1 and 2: 14–16 frames, the last
+  glyphs 10.12–10.25 px tall against row 4's 10.16. The other cases are as before.
+- **The demo** (`long-list`'s tour, its step to a row 1000 further, list and grid): a
+  new check that the number flew by its glyphs and its last glyphs are as tall as a
+  built row's number (within 4 % + 0.5 px, plus what is left of the way). Without the
+  probe it fails in both (41 ok, 2 failed); with it 43 of 43 pass, left to right and
+  right to left, at scale 1 and at scale 2 (the headless monitor set to 2 for the run).
+- **Cost.** The probe runs once per way back in this case only: 1.2–1.5 ms in pascal's
+  headless session (load about 4; up to 4.7 ms once), in the frame the way back
+  begins. Nothing changes for any other flight. `FlightInfo` (doc-hidden, for tests)
+  has where the glyphs go in each frame.

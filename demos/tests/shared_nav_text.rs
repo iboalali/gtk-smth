@@ -5,7 +5,8 @@
 //! start where the source's glyphs are, end where the target's are, at their size, and
 //! go between the two on the way, in a list and in a grid, left to right and right to
 //! left, at scale 1 and (where the test session's monitor can be set to it) 2; also
-//! back over the list's edge to a row that isn't built any more. And a
+//! back over the list's edge to a row that isn't built any more, the row that opened
+//! the page or one the page went on to. And a
 //! number that is part of a card (a label that draws a box of its own) still flies by
 //! its box. GTK runs on the main thread, so this test has its own `main`
 //! (`harness = false`). Without a display it is skipped; it fails on any GTK warning or
@@ -496,15 +497,27 @@ fn list_and_grid() {
 /// showed): the number flies over the list's edge, to where the row would be (a place
 /// without an element, as large as the rows' numbers there). Its glyphs still go to
 /// where the row's number had them, as parts of the box, at the row's size: the row's,
-/// from when it opened the page.
-fn back_over_the_edge(kind: Kind, rtl: bool, picture: SharedPicture) {
-    let what = format!("{kind:?}{}, {picture:?}, over the edge", if rtl { ", right to left" } else { "" });
+/// from when it opened the page. With `went_on` the page went on to the next row's
+/// number (as the demo's **Next** does) before the list was scrolled: that row never
+/// flew, and its glyphs are where the row the list's factory builds for it has them.
+fn back_over_the_edge(kind: Kind, rtl: bool, picture: SharedPicture, went_on: bool) {
+    let what = format!("{kind:?}{}, {picture:?}, over the edge{}", if rtl { ", right to left" } else { "" }, if went_on { ", went on to the next row" } else { "" });
     gtk::Widget::set_default_direction(if rtl { gtk::TextDirection::Rtl } else { gtk::TextDirection::Ltr });
     let s = Scene::new(kind, false, picture);
     let item = s.store.item(3).unwrap();
-    let ends = rest(&s, &item);
+    let next = s.store.item(4).unwrap();
+    // (Where the next row's number and the page's are at rest, measured first.)
+    let ends = if went_on { rest(&s, &next) } else { rest(&s, &item) };
+    if went_on {
+        rest(&s, &item);
+    }
     s.view.push(&s.detail);
     s.settled();
+    if went_on {
+        s.hero.set_key_item(Some(&next));
+        s.hero_label.set_label(&format!("#{}", next.downcast_ref::<gtk::StringObject>().unwrap().string()));
+        frames(&s.view, 2);
+    }
     match s.list.downcast_ref::<gtk::ListView>() {
         Some(list) => list.scroll_to(299, gtk::ListScrollFlags::NONE, None),
         None => s.list.downcast_ref::<gtk::GridView>().unwrap().scroll_to(299, gtk::ListScrollFlags::NONE, None),
@@ -551,7 +564,9 @@ fn over_the_edge() {
     for kind in [Kind::List, Kind::Grid] {
         for rtl in [false, true] {
             for picture in [SharedPicture::Never, SharedPicture::Auto] {
-                back_over_the_edge(kind, rtl, picture);
+                for went_on in [false, true] {
+                    back_over_the_edge(kind, rtl, picture, went_on);
+                }
             }
         }
     }

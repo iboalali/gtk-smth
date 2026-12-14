@@ -235,6 +235,90 @@ pub(crate) fn reveal(list: &gtk::Widget, position: u32) -> bool {
     true
 }
 
+thread_local! {
+    /// The row being built off the screen by [`probe_row`], while it is.
+    static PROBE: std::cell::RefCell<glib::WeakRef<gtk::Widget>> = std::cell::RefCell::default();
+}
+
+/// Whether `widget` is in a row [`probe_row`] is building: no one's end, no row of a
+/// list a [`ListAnimator`] animates.
+pub(crate) fn in_probe(widget: &gtk::Widget) -> bool {
+    PROBE.with_borrow(|p| p.upgrade().is_some_and(|probe| widget == &probe || widget.is_ancestor(&probe)))
+}
+
+/// Whether [`probe_row`] is building a row now.
+pub(crate) fn probing() -> bool {
+    PROBE.with_borrow(|p| p.upgrade().is_some())
+}
+
+/// What `look` finds in the row `list` (a `GtkListView` or a `GtkGridView`) would show
+/// for the item at `position`, a row it hasn't built: built by the list's own factory
+/// for that item, off the screen, in a list view of the same kind, classes, direction
+/// and size as `list` with only that item in it (selected if it is selected in `list`),
+/// under `host` (not drawn there, not under the pointer, hidden from screen readers),
+/// laid out, and dropped again. As the list would build it there, except for what
+/// depends on where the list is (styles of its ancestors) or on the row's position.
+pub(crate) fn probe_row<R>(host: &gtk::Widget, list: &gtk::Widget, position: u32, look: impl FnOnce(&gtk::Widget) -> Option<R>) -> Option<R> {
+    let model = model_of(list)?;
+    if position >= model.n_items() || !host.is_mapped() || list.width() <= 0 || list.height() <= 0 {
+        return None;
+    }
+    // (A column view's cells come from its columns' factories: not built here.)
+    if !(list.is::<gtk::ListView>() || list.is::<gtk::GridView>()) {
+        return None;
+    }
+    let factory = list.property::<Option<gtk::ListItemFactory>>("factory")?;
+    let slice = gtk::SliceListModel::new(Some(model.clone()), position, 1);
+    let selected = model.downcast_ref::<gtk::SelectionModel>().is_some_and(|m| m.is_selected(position));
+    let one: gtk::SelectionModel = if selected {
+        let m = gtk::MultiSelection::new(Some(slice));
+        m.select_item(0, true);
+        m.upcast()
+    } else {
+        gtk::NoSelection::new(Some(slice)).upcast()
+    };
+    let vertical = is_vertical(list);
+    let probe: gtk::Widget = if let Some(l) = list.downcast_ref::<gtk::ListView>() {
+        let p = gtk::ListView::new(None::<gtk::SelectionModel>, Some(factory));
+        p.set_show_separators(l.shows_separators());
+        p.set_single_click_activate(l.is_single_click_activate());
+        p.set_orientation(l.orientation());
+        p.upcast()
+    } else {
+        let g = list.downcast_ref::<gtk::GridView>()?;
+        let p = gtk::GridView::new(None::<gtk::SelectionModel>, Some(factory));
+        p.set_max_columns(g.max_columns());
+        p.set_min_columns(g.min_columns());
+        p.set_single_click_activate(g.is_single_click_activate());
+        p.set_orientation(g.orientation());
+        p.upcast()
+    };
+    probe.set_css_classes(&list.css_classes().iter().map(|c| c.as_str()).collect::<Vec<_>>());
+    probe.set_widget_name(&list.widget_name());
+    probe.set_direction(list.direction());
+    probe.set_can_target(false);
+    probe.set_focusable(false);
+    probe.update_state(&[gtk::accessible::State::Hidden(true)]);
+    let was = PROBE.with_borrow_mut(|p| std::mem::replace(p, probe.downgrade()));
+    probe.set_property("model", &one);
+    probe.set_parent(host);
+    // (The list's size across; along, what the one row needs.)
+    let (w, h) = if vertical {
+        let w = list.width();
+        (w, probe.measure(gtk::Orientation::Vertical, w).1.max(1))
+    } else {
+        let h = list.height();
+        (probe.measure(gtk::Orientation::Horizontal, h).1.max(1), h)
+    };
+    probe.measure(if vertical { gtk::Orientation::Horizontal } else { gtk::Orientation::Vertical }, -1);
+    probe.allocate(w, h, -1, None);
+    let found = look(&probe);
+    probe.set_property("model", None::<gtk::SelectionModel>);
+    probe.unparent();
+    PROBE.with_borrow_mut(|p| *p = was);
+    found
+}
+
 /// Whether a list view runs top to bottom.
 pub(crate) fn is_vertical(list: &gtk::Widget) -> bool {
     list.dynamic_cast_ref::<gtk::Orientable>().is_none_or(|o| o.orientation() == gtk::Orientation::Vertical)
