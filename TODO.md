@@ -41,33 +41,11 @@ by the owner on 2026-12-10:
 
 - [ ] `long-list`: a screen reader on the row after the return (the rest of this check
       passed on 2026-12-14; the ThinkPad's accessibility bus wasn't running then)
-- [ ] `tabs` demo, groups dragged like Chrome (2026-12-14), left to right and right to
-      left (`SMTH_RTL=1`), with the touchpad and with the touchscreen: drag a single tab
-      into a group (dropped between two of its tabs; leaning in at the group's edge by a
-      quarter of a tab) and out of one (past its header, past its end); with a pinned tab
-      and then a group, drag a tab from after the group back over the pinned tab: it
-      passes the group and lands between the pinned tab and the header, in no group; the
-      same with the group's first tab (it leaves), with several tabs selected
-      (`SMTH_TABS_MULTIPLE=1`), with the group collapsed, and with Ctrl+Shift+Page Up and
-      Shift+arrows (2026-12-14); a pinned tab over a group stays pinned and joins none;
-      drag a group's header: the group collapses at
-      once, follows smoothly, passes other groups whole and opens where dropped, and the
-      shown page doesn't change; Escape during a header's drag puts the group back, open.
-      Orca on a dropped tab says its new position and "Part of group …" (or no group)
-- [ ] `tabs` demo, keyboard moves like Chrome (2026-12-14), left to right and right to
-      left: with several tabs selected, Ctrl+Shift+Page Up/Down move only the active tab;
-      at a group's edge one press joins or leaves the group (the group's line grows or
-      shrinks under the tab, smoothly) and the next moves on; a collapsed group is passed
-      whole; Shift+arrows on a focused tab and on a header (the group moves);
-      Ctrl+Shift+Home/End. With Orca: "Tab moved into group …" / "Tab removed from group
-      …" at a group's edge, the new position after a move
-- [ ] `tabs` demo, Chrome's drag rules (2026-12-14), left to right and right to left,
-      touchpad and touchscreen: drag a tab past a neighbour and back a little (it stays
-      until the pointer moved about 16 px back, without jitter, also slowly at a
-      neighbour's middle); with pinned and other tabs selected (`SMTH_TABS_MULTIPLE=1`),
-      drag one of the others: a gap opens at the end of the pinned tabs and one under
-      the run, both move smoothly as the run goes, the run stays together at the pointer,
-      and on the drop each tab glides into its gap
+- [ ] `tabs` demo with Orca (the rest of these checks passed on 2026-12-14; the
+      ThinkPad's accessibility bus wasn't running then): a dropped tab says its new
+      position and "Part of group …" (or no group); Ctrl+Shift+Page Up/Down at a group's
+      edge says "Tab moved into group …" / "Tab removed from group …", and the new
+      position after a move
 
 Decisions:
 

@@ -5644,6 +5644,14 @@ The owner checked these by hand on the ThinkPad (scale 2, GPU) and all passed:
 - `long-list`, **Open: number**, a row, **Next**, **+1000**, back over the edge: the number
   lands at a row's number size, list and grid, LTR and `SMTH_RTL=1` (2026-12-14, on
   205e3e7, the row built off the screen from 5a159d3).
+- `tabs` with `SMTH_TABS_MULTIPLE=1`, LTR and `SMTH_RTL=1`, touchpad and touchscreen
+  (2026-12-14, on bb31812): a single tab dragged into and out of a group; a tab dragged
+  back past a group right after the pinned tabs lands before its header, in no group
+  (found by hand on f48ba9e and fixed in bb31812); a pinned tab joins no group; a
+  header's drag collapses the group, passes others whole and opens where dropped, and
+  Escape puts it back; Ctrl+Shift+Page Up/Down move only the active tab and join or
+  leave a group at its edge; Shift+arrows on a tab and on a header; Ctrl+Shift+Home/End;
+  the 16 px rule; a mixed pinned selection's two gaps and the glide on the drop.
 
 ## Findings from Enter on a row of the split demo (2026-12-14)
 
