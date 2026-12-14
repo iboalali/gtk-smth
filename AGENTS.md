@@ -118,9 +118,10 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   again when the pane has closed into it, switching and switching again mid-way, right
   to left, the rest the same bytes; `gtk-smth/tests/shared_split.rs`; the `split`
   demo's own window opened, switched and opened again with real keys and a real click
-  from the headless shell: Tab to a row, Enter, keypad Enter and Space, Enter on the open
-  row doing nothing, the flight and gap as a click's, the focus and its ring after, left
-  to right and right to left; `demos/tests/split_keys.rs`), out of a
+  from the headless shell, holding only a weak reference to its state as the demo's
+  `main` does: Enter from the window's first focus, the close button clicked, Tab to a
+  row, Enter, keypad Enter and Space, Enter on the open row doing nothing, the flight
+  and gap as a click's, the focus and its ring after, left to right and right to left; `demos/tests/split_keys.rs`), out of a
   source an `AnimatedContainer` or a `ListAnimator` is moving (with its speed: a
   reorder, a resize, a hide or show, a child flying in, rows gliding or flying in,
   nested, right to left, scrolled, gone mid-flight, reduced motion and off; `gtk-smth/tests/shared_moving.rs`), in the

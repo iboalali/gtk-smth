@@ -2,11 +2,11 @@
 //! (a click, Enter or Space on a row: the list's `child-activated`). Its own module so
 //! that `demos/tests/split_keys.rs` drives the same window with real keys.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::gdk;
+use gtk::{gdk, glib};
 use gtk_smth::timed::{Easing, TimedParams};
 use gtk_smth::{AnimatedContainer, AnimatedContainerItem, ChildLayout, ContainerTransform, FadeMode, FitMode, ProgressRange, ProgressRanges, SharedElement, SharedMode, SharedResize, SharedTransition, TransitionLayer};
 
@@ -168,6 +168,15 @@ impl Split {
         }
         let split = Rc::new(Split { window, layer, list, rows, pane, close, shown: Cell::new(None), titles });
         split.show(None);
+        // The window owns the split until it is closed: the handlers below hold it
+        // weakly, and the caller may drop its own (the demo's `build` does). (Not until
+        // `destroy`: GTK emits that when the window's last reference goes, and the
+        // split holds one.)
+        let owner = RefCell::new(Some(split.clone()));
+        split.window.connect_close_request(move |_| {
+            owner.take();
+            glib::Propagation::Proceed
+        });
         let s = Rc::downgrade(&split);
         split.list.connect_child_activated(move |_, item| {
             let Some(s) = s.upgrade() else { return };

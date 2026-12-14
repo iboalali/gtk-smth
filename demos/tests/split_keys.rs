@@ -1,8 +1,10 @@
 //! The `split` demo's window (`demos/src/bin/split/view.rs`, the same code the demo runs)
 //! driven with real keys and a real click through the headless shell's remote desktop,
-//! as a user's: Tab to a row and Enter opens it from the empty pane, Enter on the open
-//! row does nothing, an arrow to another row and keypad Enter, then Space, switch to it,
-//! a click on a row switches the same way; each opening flies as a click's does (nothing
+//! as a user's, holding the window's state only weakly as the demo's `main` holds none
+//! (the window keeps it until it is closed): Enter from the window's first focus opens
+//! the first row and a click on the close button closes it; Tab to a row and Enter
+//! opens it from the empty pane, Enter on the open row does nothing, an arrow to another
+//! row and keypad Enter, then Space, switch to it, a click on a row switches the same way; each opening flies as a click's does (nothing
 //! held back, the row a gap in every frame, the old row drawn again, only the open row a
 //! gap after), the focus stays on the activated row (no ring on its gap, the ring back
 //! when it is no gap), left to right and right to left. As in a stock list with
@@ -16,7 +18,7 @@
 mod view;
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -170,17 +172,21 @@ impl Drop for Remote {
 }
 
 /// The window under the remote desktop's pointer and keys: where its top left corner is
-/// on the screen (read from the pointer), active, watched.
+/// on the screen (read from the pointer), active, watched. It holds the demo's split
+/// weakly, as the demo's `main` holds none: the window keeps it.
 struct Driven {
     remote: Remote,
-    split: Rc<Split>,
+    split: Weak<Split>,
     /// The window's origin on the screen, in the remote desktop's units.
     origin: (f64, f64),
 }
 
 impl Driven {
-    fn new(remote: Remote, split: Rc<Split>) -> Driven {
-        let window = split.window.clone();
+    fn new(remote: Remote, split: Weak<Split>) -> Driven {
+        let (window, pane) = {
+            let split = split.upgrade().expect("the window keeps the demo's split");
+            (split.window.clone(), split.pane.clone())
+        };
         // Where the pointer is in the window.
         let at: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
         let motion = gtk::EventControllerMotion::new();
@@ -222,10 +228,10 @@ impl Driven {
             std::thread::sleep(Duration::from_millis(1));
         }
         let (x, y) = at.get().unwrap();
-        let driven = Driven { remote, split: split.clone(), origin: (700.0 - x, 500.0 - y) };
+        let driven = Driven { remote, split, origin: (700.0 - x, 500.0 - y) };
         // Active: a click on the pane (it does nothing there), then Shift until a key
         // comes (the first keys the remote desktop sends may be lost).
-        driven.click_on(&split.pane);
+        driven.click_on(&pane);
         for _ in 0..20 {
             driven.remote.tap(Remote::SHIFT);
             let sent = Instant::now();
@@ -242,22 +248,28 @@ impl Driven {
         driven
     }
 
+    /// The demo's split, while the window has it.
+    fn split(&self) -> Rc<Split> {
+        self.split.upgrade().expect("the window keeps the demo's split")
+    }
+
     /// A real click in the middle of `widget`.
     fn click_on(&self, widget: &impl IsA<gtk::Widget>) {
-        let b = widget.compute_bounds(&self.split.window).expect("bounds");
+        let b = widget.compute_bounds(&self.split().window).expect("bounds");
         let (x, y) = (b.x() + b.width() / 2.0, b.y() + b.height() / 2.0);
         self.remote.move_to(self.origin.0 + x as f64, self.origin.1 + y as f64);
         self.remote.click();
     }
 
     fn focused(&self) -> Option<gtk::Widget> {
-        gtk::prelude::GtkWindowExt::focus(&self.split.window)
+        gtk::prelude::GtkWindowExt::focus(&self.split().window)
     }
 
     /// The row whose list item has the focus.
     fn focused_row(&self) -> Option<usize> {
         let focus = self.focused()?;
-        (0..ITEMS.len()).find(|&n| self.split.item(n).is_some_and(|i| i.upcast_ref::<gtk::Widget>() == &focus))
+        let split = self.split();
+        (0..ITEMS.len()).find(|&n| split.item(n).is_some_and(|i| i.upcast_ref::<gtk::Widget>() == &focus))
     }
 }
 
@@ -280,7 +292,7 @@ struct Seen {
 /// Do `act` (a key or a click) and watch the opening of row `n` from `old` (or the
 /// empty pane) frame by frame until it has landed.
 fn watch_opening(d: &Driven, n: usize, old: Option<usize>, act: impl FnOnce()) -> Seen {
-    let s = d.split.clone();
+    let s = d.split();
     let seen: Rc<RefCell<Seen>> = Rc::default();
     let begun = Rc::new(Cell::new(false));
     let clock = s.window.frame_clock().expect("realized");
@@ -328,7 +340,7 @@ fn watch_opening(d: &Driven, n: usize, old: Option<usize>, act: impl FnOnce()) -
 /// After row `n` has opened (from `old`): the pane shows it, it is the only gap, every
 /// row is drawn in place, the focus is on its list item without a ring on the gap.
 fn check_open(d: &Driven, n: usize, seen: &Seen, old: Option<usize>, what: &str) {
-    let s = &d.split;
+    let s = &d.split();
     println!("{what}: {seen:?}");
     assert_eq!(s.shown.get(), Some(n), "{what}: the item opens");
     assert_eq!(s.pane.shared_key(), Some(SharedKey::from(format!("row:{}", ITEMS[n].id))), "{what}: the pane takes its key");
@@ -360,8 +372,28 @@ fn keys_and_clicks(rtl: bool) {
     split.window.present();
     wait_for("the window to show", || split.window.is_maximized() && split.rows[9].is_mapped() && split.rows[9].height() > 0);
     frames(&split.layer, 3);
-    let d = Driven::new(remote, split.clone());
-    let s = &d.split;
+    // As the demo's `main`: nothing but the window holds the split while the keys and
+    // clicks come (the handlers hold it weakly; the window owns it).
+    let weak = Rc::downgrade(&split);
+    let close = split.close.clone();
+    drop(split);
+    frames(&close, 2);
+    let d = Driven::new(remote, weak.clone());
+    let shown = |n: Option<usize>| weak.upgrade().is_some_and(|s| s.shown.get() == n);
+    let landed = || weak.upgrade().is_some_and(|s| s.layer.shared_flights().is_empty());
+
+    // From the window's own first focus (the first row, no ring yet), Enter opens the
+    // first row; a real click on the close button closes it.
+    wait_for("the first row to have the window's first focus", || d.focused_row() == Some(0));
+    d.remote.tap(Remote::RETURN);
+    wait_for("Enter from the window's first focus to open the first row", || shown(Some(0)));
+    wait_for("the opening to land", landed);
+    d.click_on(&close);
+    wait_for("a click on the close button to close the pane", || shown(None));
+    wait_for("the closing to land", landed);
+    assert!(weak.upgrade().is_some_and(|s| s.rows.iter().all(|r| !r.is_gap() && !r.is_hidden_in_place())), "closed: no gap");
+
+    let s = d.split();
     let pane_x = s.pane.compute_bounds(&s.window).unwrap().x();
     let row_x = s.rows[0].compute_bounds(&s.window).unwrap().x();
     assert_eq!(rtl, pane_x < row_x, "the list is at the start side");
@@ -425,7 +457,11 @@ fn keys_and_clicks(rtl: bool) {
     assert!(s.rows.iter().all(|r| !r.is_gap() && !r.is_hidden_in_place()));
     assert!((0..ITEMS.len()).all(|k| !s.item(k).unwrap().has_css_class("split-open")));
 
-    s.window.destroy();
+    // Closed, the window lets the split go.
+    s.window.close();
+    drop(s);
+    drop(d);
+    assert!(weak.upgrade().is_none(), "the split goes when its window is closed");
     gtk::Widget::set_default_direction(gtk::TextDirection::Ltr);
 }
 

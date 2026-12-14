@@ -5683,3 +5683,43 @@ Space and keypad Enter as well as a click.
   the focus is on its item and only that item has its ring hidden; closed with the close
   button nothing is a gap. The `split` tour: 19 checks ok LTR and `SMTH_RTL=1`, 18 with
   `SMTH_REDUCED_MOTION=1`.
+
+## Findings from rows of the split demo that opened nothing (2026-12-14)
+
+The owner's check of `split` at cf03f84 on the ThinkPad (release build, GNOME Wayland,
+scale 2, touchpad and touchscreen): no row opened, not with a click, a tap, Enter or
+Space. `demos/tests/split_keys.rs` passed there and here.
+
+- **Cause: the demo's state was dropped, not the input.** cf03f84 moved the window to
+  `split/view.rs`; `Split::new` connects `child-activated` and the close button with
+  weak references to the `Rc<Split>`, and `build` in `split/main.rs` drops its only
+  strong one when it returns. From then on each handler's upgrade fails and it returns:
+  the container's activation runs (the clicked or Entered row takes the focus) but the
+  pane never opens, and the close button does nothing either. Before cf03f84 each row's
+  button and the close button held strong clones, so the split lived. Nothing logs.
+- **Why the test passed.** It holds the `Rc<Split>` for the whole test, and the
+  `SMTH_SPLIT` tour holds clones in its steps: both kept alive what the demo's `main`
+  lets go. Input, scale, renderer and the libinput devices played no part.
+- **Reproduced** with `target/release/split` in the headless shell (1280 × 800, and
+  2560 × 1600 with the GPU and with Cairo), driven with real keys and clicks through
+  the remote desktop and read over AT-SPI: Tab, Enter, Space, keypad Enter and clicks
+  moved the focus between rows, the pane stayed on "Nothing open". With the fix every
+  one opens its row. The window's first focus is the first row (no ring until a key);
+  Enter there opens it, Tab goes on to the second row (one stop per row, as
+  `GtkFlowBox`).
+- **Fix** (`demos/src/bin/split/view.rs`): the window owns the split until it is
+  closed (a strong reference in its `close-request` handler, let go there; the
+  handlers keep their weak ones). Not until `destroy`: GTK 4 emits that only when the
+  window's last reference goes, and the split holds one, so it would never be freed.
+- **Checked** (`split_keys.rs`): the test now drops its own reference after building
+  the window, as `main` does, and drives it holding only a weak one: Enter from the
+  window's first focus opens the first row, a real click on the close button closes
+  it, then the earlier sequence; after the window is closed the split is gone. Against
+  cf03f84's `view.rs` it fails ("the window keeps the demo's split"); with the fix it
+  passes left to right and right to left, at 1280 × 800 and at 2560 × 1600 with the GPU
+  and with Cairo.
+- **Touch** wasn't driven: the remote desktop's touch calls need a screencast stream
+  (PipeWire), which the headless session doesn't have. A tap goes to the same
+  `GestureClick` and `child-activated` as a click; what failed was after the signal.
+- **`both: 0` for the first Enter** in the test's output is expected: that opening is
+  from the empty pane, with no old box to close; `both` counts only switches.
