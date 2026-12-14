@@ -1496,6 +1496,19 @@ impl Shared {
         }
     }
 
+    /// Whether each element registered with `key` leaves a gap now: it has `leave-gap`,
+    /// and another mapped element with the key doesn't (and isn't inside it).
+    fn gaps(&self, key: &SharedKey) -> Vec<(SharedElement, bool)> {
+        let there = self.elements(key);
+        let all = self.elements.get(key).map(|l| l.iter().filter_map(|e| e.upgrade()).collect::<Vec<_>>()).unwrap_or_default();
+        all.into_iter()
+            .map(|e| {
+                let gap = e.leave_gap() && e.is_there() && there.iter().any(|o| o != &e && !o.leave_gap() && !o.is_under(&e));
+                (e, gap)
+            })
+            .collect()
+    }
+
     /// The mapped elements with `key`.
     fn elements(&self, key: &SharedKey) -> Vec<SharedElement> {
         self.elements.get(key).map(|l| l.iter().filter_map(|e| e.upgrade()).filter(|e| e.is_there()).collect()).unwrap_or_default()
@@ -1607,6 +1620,18 @@ impl Shared {
         imp.beneath.borrow_mut().clear();
         let committed = committed.unwrap_or_else(|| imp.committed.get());
         self.events.push(Event::Finished(transition.clone(), committed));
+    }
+}
+
+/// Every element registered with `key` in `layer` leaves a gap or not, as another
+/// element has the key now or not (see `SharedElement`'s `leave-gap`). Asked when an
+/// element with the key comes or goes, takes or leaves it, or its `leave-gap` changes.
+/// (A gap that a flight's target takes over draws nothing until the flight lands: the
+/// row that a pane closes into is drawn again when the pane is there.)
+pub(crate) fn refresh_gaps(layer: &TransitionLayer, key: &SharedKey) {
+    let gaps = layer.imp().shared.borrow().gaps(key);
+    for (element, gap) in gaps {
+        element.set_gap(gap);
     }
 }
 

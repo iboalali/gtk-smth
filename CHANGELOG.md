@@ -6,6 +6,16 @@ bumps the patch version.
 
 ## Unreleased
 
+### Added
+
+- `SharedElement`'s `leave-gap` property (`set_leave_gap`, `is_gap`): while another
+  element in the layer has its key, the element draws nothing in place, an empty gap of
+  its size, and stays in the widget tree (focus, input, accessibility). For a list beside
+  a detail pane: the open item's row is a gap while the pane has its key, the pane
+  closes back into the gap and the row is drawn when it lands, and switching items moves
+  the gap (also mid-way). Elements without it draw the same bytes as before. The `split`
+  demo's rows have it
+
 ### Changed
 
 - With the Cairo renderer, a scaled child (`SizeMode::Scale`) that waited 8 late frames

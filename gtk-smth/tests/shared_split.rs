@@ -11,7 +11,10 @@
 //! new one in the same transition, with nothing held back; text that wraps differently
 //! at its two ends flown as a container transform of its own (each look at a legible
 //! scale); the empty pane (shown while nothing is open) drawn under the box that opens
-//! from it and the one that closes to it. GTK runs on the main thread, so this test has its own `main`
+//! from it and the one that closes to it; a row with `leave-gap` drawn as an empty gap of
+//! its size while its item is open in the pane, and again when the pane has closed into
+//! it, switching items too, the other rows the same bytes as without it. GTK runs on the
+//! main thread, so this test has its own `main`
 //! (`harness = false`). Without a display it is skipped.
 
 use std::cell::{Cell, RefCell};
@@ -789,6 +792,185 @@ fn the_empty_pane_under_interruptions() {
     s.window.destroy();
 }
 
+fn is_grey(p: [u8; 4]) -> bool {
+    p.iter().take(3).all(|&c| (120..=136).contains(&c))
+}
+
+/// Whether the row is drawn in its place (its grey), or left out (none of its colours).
+/// Only while nothing flies.
+fn row_drawn(shot: &Shot, row: Rect) -> Option<bool> {
+    let (grey, all) = shot.count_in(row, is_grey);
+    let parts = shot.count_in(row, |p| is_green(p) || is_red(p)).0;
+    if grey * 2 >= all && parts > 0 {
+        Some(true)
+    } else if grey == 0 && parts == 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The split view with `leave-gap` on its rows.
+fn split_with_gaps() -> Split {
+    let s = Split::new(false);
+    for row in &s.rows {
+        row.set_leave_gap(true);
+    }
+    frames(&s.layer, 2);
+    s
+}
+
+/// Run `t` to its end, checking in every frame that each row in `out` draws nothing in
+/// place, and that each row in `back` draws nothing until its flight has landed and is
+/// drawn from then on.
+fn watch_rows(s: &Split, t: &SharedTransition, out: &[usize], back: &[usize], what: &str) {
+    let mut looked = 0;
+    let mut landed = vec![false; back.len()];
+    let rows_fly = || s.layer.shared_flights().iter().any(|f| f.key.as_name().is_some_and(|k| k.starts_with("row:")));
+    while !t.is_finished() || rows_fly() {
+        frames(&s.layer, 1);
+        for &n in out {
+            let row = &s.rows[n];
+            assert!(row.is_hidden_in_place() || row.is_gap(), "{what}: row {n} draws nothing in place in frame {looked}");
+        }
+        for (i, &n) in back.iter().enumerate() {
+            let row = &s.rows[n];
+            let flies = s.flight(&format!("row:{}", ITEMS[n].id)).is_some();
+            assert!(!row.is_gap(), "{what}: row {n} is no gap once its item is closed (frame {looked})");
+            if flies {
+                assert!(!landed[i], "{what}: row {n} flies again");
+                assert!(row.is_hidden_in_place(), "{what}: row {n} draws nothing until the pane has closed into it (frame {looked})");
+            } else {
+                landed[i] = true;
+                assert!(!row.is_hidden_in_place(), "{what}: row {n} drawn again when the pane lands (frame {looked})");
+            }
+        }
+        looked += 1;
+    }
+    assert!(looked >= 5, "{what}: looked at {looked} frames");
+    s.landed();
+}
+
+/// An item opened into the pane leaves a gap in the list where its row is: the row keeps
+/// its place and size (the other rows don't move) and draws nothing for as long as the
+/// item is open; closing, the pane flies back into the gap and the row is drawn again
+/// when it lands. The row stays in the tree: mapped, with its child, in the accessible
+/// tree. Everything else is drawn the same bytes as without `leave-gap`. Left to right
+/// and right to left.
+fn the_open_row_leaves_a_gap() {
+    for rtl in [false, true] {
+        let what = if rtl { "right to left" } else { "left to right" };
+        gtk::Widget::set_default_direction(if rtl { gtk::TextDirection::Rtl } else { gtk::TextDirection::Ltr });
+        let s = split_with_gaps();
+        let places: Vec<Rect> = s.rows.iter().map(|r| bounds(r, &s.layer)).collect();
+        let shot = Shot::of(&s.layer);
+        for (n, &place) in places.iter().enumerate() {
+            assert_eq!(row_drawn(&shot, place), Some(true), "{what}: row {n} drawn before");
+            assert!(!s.rows[n].is_gap(), "{what}: row {n} no gap before");
+        }
+        let t = s.click(1);
+        watch_rows(&s, &t, &[1], &[], &format!("{what}, opening"));
+        // Open: a gap where the row was, the same size; the other rows where they were.
+        for (n, row) in s.rows.iter().enumerate() {
+            assert!(close(bounds(row, &s.layer), places[n]), "{what}: row {n} keeps its place: {:?} against {:?}", bounds(row, &s.layer), places[n]);
+            assert_eq!(row.is_gap(), n == 1, "{what}: only the open row is a gap");
+        }
+        let row = &s.rows[1];
+        assert!(row.is_mapped() && row.is_visible() && row.child().is_some_and(|c| c.is_mapped()), "{what}: the open row stays in the tree");
+        let list = row.parent().expect("in the list");
+        let mut child = list.first_accessible_child();
+        let mut found = false;
+        while let Some(c) = child {
+            found |= c == *row.upcast_ref::<gtk::Accessible>();
+            child = c.next_accessible_sibling();
+        }
+        assert!(found, "{what}: the open row is in the accessible tree");
+        let gap = Shot::of(&s.layer);
+        for (n, &place) in places.iter().enumerate() {
+            assert_eq!(row_drawn(&gap, place), Some(n != 1), "{what}: row {n} drawn while item 2 is open");
+        }
+        frames(&s.layer, 3);
+        assert_eq!(row_drawn(&Shot::of(&s.layer), places[1]), Some(false), "{what}: still a gap later");
+        // Without `leave-gap` the row is drawn there, and nothing else changes.
+        row.set_leave_gap(false);
+        assert!(!row.is_gap());
+        frames(&s.layer, 2);
+        let drawn = Shot::of(&s.layer);
+        assert_eq!(row_drawn(&drawn, places[1]), Some(true), "{what}: drawn without leave-gap");
+        let r = places[1];
+        let in_row = |x: usize, y: usize| (x as f64) >= r.x - 1.0 && (x as f64) <= r.x + r.w + 1.0 && (y as f64) >= r.y - 1.0 && (y as f64) <= r.y + r.h + 1.0;
+        let mut differ = 0;
+        for y in 0..gap.height {
+            for x in 0..gap.width {
+                if !in_row(x, y) && gap.pixel(x, y) != drawn.pixel(x, y) {
+                    differ += 1;
+                }
+            }
+        }
+        assert_eq!(differ, 0, "{what}: everything but the row the same bytes with and without the gap");
+        row.set_leave_gap(true);
+        assert!(row.is_gap());
+        frames(&s.layer, 2);
+        assert!(Shot::of(&s.layer).data == gap.data, "{what}: the gap again, the same bytes");
+        // Closed: the pane flies back into the gap, and the row is drawn when it lands.
+        let t = s.layer.begin_transition_for(keys_of(2));
+        t.set_curve(TimedParams::new(0.3, Easing::CubicBezier(0.65, 0.0, 0.35, 1.0)));
+        s.show(None);
+        assert!(!row.is_gap(), "{what}: no gap once the item is closed");
+        frames(&s.layer, 1);
+        let f = s.flight("row:2").expect("closes");
+        assert!(f.target.is_some_and(|t| close(t, places[1])), "{what}: the pane closes into the row's gap: {f:?}");
+        watch_rows(&s, &t, &[], &[1], &format!("{what}, closing"));
+        let shot = Shot::of(&s.layer);
+        for (n, &place) in places.iter().enumerate() {
+            assert_eq!(row_drawn(&shot, place), Some(true), "{what}: row {n} drawn after closing");
+            assert!(!s.rows[n].is_gap());
+        }
+        s.window.destroy();
+    }
+    gtk::Widget::set_default_direction(gtk::TextDirection::Ltr);
+}
+
+/// Switching items with `leave-gap`: the open item's pane flies back into its row's gap
+/// (the row is drawn when it lands) while the new row becomes the gap as it flies into
+/// the pane; and switching again mid-way, the row whose opening is cut short is drawn
+/// again when the pane is back in it. Left to right and right to left.
+fn switching_moves_the_gap() {
+    for rtl in [false, true] {
+        let what = if rtl { "right to left" } else { "left to right" };
+        gtk::Widget::set_default_direction(if rtl { gtk::TextDirection::Rtl } else { gtk::TextDirection::Ltr });
+        let s = split_with_gaps();
+        let places: Vec<Rect> = s.rows.iter().map(|r| bounds(r, &s.layer)).collect();
+        let t = s.click(0);
+        watch_rows(&s, &t, &[0], &[], &format!("{what}, A"));
+        // A to B.
+        let t = s.click(1);
+        watch_rows(&s, &t, &[1], &[0], &format!("{what}, A to B"));
+        let shot = Shot::of(&s.layer);
+        for (n, &place) in places.iter().enumerate() {
+            assert_eq!(row_drawn(&shot, place), Some(n != 1), "{what}, A to B: row {n} after");
+            assert_eq!(s.rows[n].is_gap(), n == 1, "{what}, A to B: row {n}");
+        }
+        // B to C, and C to D mid-way.
+        let t = s.click(2);
+        frames(&s.layer, 4);
+        let f = s.flight("row:3").expect("C opens");
+        assert!(f.progress > 0.0 && f.progress < 0.7, "{what}: mid-way: {:.2}", f.progress);
+        assert!(s.rows[2].is_hidden_in_place() || s.rows[2].is_gap());
+        let t2 = s.click(3);
+        watch_rows(&s, &t2, &[3], &[1, 2], &format!("{what}, B to C to D"));
+        let _ = t;
+        let shot = Shot::of(&s.layer);
+        for (n, &place) in places.iter().enumerate() {
+            assert_eq!(row_drawn(&shot, place), Some(n != 3), "{what}, B to C to D: row {n} after");
+            assert_eq!(s.rows[n].is_gap(), n == 3, "{what}, B to C to D: row {n}");
+            assert!(close(bounds(&s.rows[n], &s.layer), places[n]), "{what}: row {n} keeps its place");
+        }
+        s.window.destroy();
+    }
+    gtk::Widget::set_default_direction(gtk::TextDirection::Ltr);
+}
+
 fn close(a: Rect, b: Rect) -> bool {
     (a.x - b.x).abs() <= 1.0 && (a.y - b.y).abs() <= 1.0 && (a.w - b.w).abs() <= 1.0 && (a.h - b.h).abs() <= 1.0
 }
@@ -819,7 +1001,9 @@ fn main() {
     gtk_smth::init();
     let _ = gdk::RGBA::BLACK;
     let only = std::env::args().nth(1);
-    let tests: [(&str, fn()); 6] = [
+    let tests: [(&str, fn()); 8] = [
+        ("the_open_row_leaves_a_gap", the_open_row_leaves_a_gap),
+        ("switching_moves_the_gap", switching_moves_the_gap),
         ("the_empty_pane_stays_under_the_box", the_empty_pane_stays_under_the_box),
         ("the_empty_pane_under_interruptions", the_empty_pane_under_interruptions),
         ("one_element_leaves_one_key_and_takes_another", one_element_leaves_one_key_and_takes_another),

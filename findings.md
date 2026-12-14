@@ -5550,3 +5550,66 @@ approved this batch. Each claim was checked against the code first.
   2.21 → 1.88, `springs` 5.86 → 5.93, all noise. `long-list`'s list and grid weren't
   measured: with the rows' textures left as they were (above), nothing they draw
   changed.
+
+## Findings from a gap where the open row was (2026-12-14)
+
+A hand check of the `split` demo: after opening #104, its row was still drawn in the
+list, which looks wrong after watching it grow and move into the pane. The owner chose
+a gap: the open item's row keeps its place and size but draws nothing while the item is
+open; closing, the pane flies back into the gap and the row is drawn when it lands;
+switching, the old pane flies back into its row's gap while the new row becomes the gap.
+
+- **Library or demo.** The demo couldn't do it cleanly with what the API had. Turning
+  the row's child see-through (opacity 0) is drawn by GTK as nothing, but a transition
+  records an element by snapshotting its child, so the row's look at the click (the
+  source of the opening flight) and its live drawing (the target of the closing one)
+  would be blank unless the app put the opacity back and took it away in exactly the
+  right frames (after the click is recorded, before the row's first frame as a target,
+  at the landing), which it doesn't see. The layer knows all of it: which elements
+  have which key, and which are drawn elsewhere. So it is a library option, general
+  for any list beside a detail pane: `SharedElement`'s `leave-gap`.
+- **The rule.** An element with `leave-gap` draws nothing in place (its `snapshot`
+  returns, as while a flight draws it elsewhere) while another mapped element in the
+  layer has its key and doesn't have `leave-gap` itself and isn't inside it. It is
+  worked out again whenever an element with the key is registered or unregistered (it
+  is mapped or unmapped, or its key changes) or the property changes
+  (`shared::refresh_gaps`), not in a frame. Recordings (`SharedElement::record`) draw the
+  child directly, so a gap is still recorded as the row: the source of the opening
+  flight looks as before, and so does the target of the closing one. A flight's hold
+  is separate: the row that the pane closes into is no gap from the click on (the pane
+  has no key) but is the flight's target, so it draws nothing until the flight lands
+  and then draws itself. The click's rekey and the transition's first frame are in the
+  right order by themselves: the layer resolves the transition at the start of its
+  snapshot, before the rows are drawn.
+- **Kept the same.** Popups anchored in a gap stay as they are (a popover opened on the
+  row points at the gap; while a flight draws it elsewhere they still turn
+  see-through). A box on a canvas (`register_bounds`) gets `element-hidden` for a gap
+  too. Elements without the property: nothing changes, and with it the rest of the
+  window is the same bytes (checked).
+- **Focus and accessibility.** The row stays in the widget tree: mapped, sensitive,
+  focusable, in the accessible tree with its role, name and state, only not drawn. The
+  library doesn't move the focus. A stock list beside a detail pane (libadwaita's split
+  view sidebar, Settings' panel list) keeps the focus on the row that was activated, so
+  the demo does too: after a click or Enter the focus stays on the open row, arrows and
+  Tab go on from it, a screen reader reads it as before. Its focus ring isn't drawn
+  while it is a gap; the pane shows what is focused. Moving the focus into the pane
+  instead would be a choice of the app (the guide says how); not done here, as it
+  isn't what stock does.
+- **Checked** (`gtk-smth/tests/shared_split.rs`): `the_open_row_leaves_a_gap`, left to
+  right and right to left: in every frame of the opening the row draws nothing in
+  place; open, no pixel of the row's colours where it is, its box and every other
+  row's where they were, it is mapped with its child and in the list's accessible
+  children; with `leave-gap` turned off the row is drawn and every other pixel of the
+  layer is the same byte, turned on again the same bytes as before; closing, the pane's
+  flight goes to the gap's box, the row draws nothing until the flight lands and draws
+  itself from that frame on. `switching_moves_the_gap`, both directions: A → B (B the
+  gap in every frame, A drawn again when the pane lands in it), then B → C and C → D 4
+  frames later (B and C drawn again when their flights land, D the gap); afterwards
+  only the open row is a gap and nothing moved. Both fail with the gap not drawn. The
+  `split` tour checks that the opening row draws nothing in place in every frame of
+  each transition and which row is the gap after each (LTR, `SMTH_RTL=1`, reduced
+  motion, `SMTH_SPLIT_TITLE=scale` and `clip`: 18–19 checks ok each).
+- **Suite** (2026-12-14): `cargo test --workspace --all-features --no-fail-fast` in the
+  headless shell passed (`shared_builder`'s every-property check now counts 28 element
+  properties, `leave-gap` set in its `.ui` file); clippy with and without `relm4` and
+  the docs clean.

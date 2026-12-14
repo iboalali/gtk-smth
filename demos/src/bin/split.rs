@@ -8,7 +8,9 @@
 //!
 //! - each row is a `SharedElement` in `Bounds` mode keyed `row:<id>` (no scrim, the
 //!   contents fading through), with `Element`-mode parts inside it keyed `key:<id>`,
-//!   `title:<id>`, `status:<id>` and `type:<id>`;
+//!   `title:<id>`, `status:<id>` and `type:<id>`, and `leave-gap`: while its item is
+//!   open (the pane has its key) the row keeps its place but draws nothing, as it flew
+//!   into the pane;
 //! - the pane is one unkeyed `SharedElement` in `Bounds` mode that takes the key
 //!   `row:<id>` of the item it shows, with the same parts in its header;
 //! - a click begins a transition for the keys of the old and the new item
@@ -21,6 +23,12 @@
 //! (from the click) until the box covers it; closing, the empty page is drawn in place
 //! under the box that shrinks. The app does nothing for that.
 //!
+//! The open item's row is an empty gap in the list (`leave-gap`). Closing, the pane
+//! flies back into the gap and the row is drawn again when it lands; switching, the old
+//! pane flies back into its row's gap while the new row becomes one. The row stays in
+//! the list for the keyboard and a screen reader: the focus stays on it after a click or
+//! Enter, as in a stock list beside a detail pane (the pane shows what it is).
+//!
 //! The titles are one ellipsized line in a row and wrap in the pane. They fly as a
 //! container transform of their own (`SMTH_SPLIT_TITLE=bounds`, the default): both
 //! looks scaled by height, the one fading through the other, so each is legible while
@@ -31,7 +39,8 @@
 //! `SMTH_SPLIT=<file.mp4>` (or `-` for no video) runs a scripted tour: it opens an item,
 //! switches to another, switches again mid-way and closes, checking in every frame that
 //! nothing is held back (every flight on its way from the first frame), the empty page is
-//! drawn under the box that opens from it, and each transition takes its 300 ms; it ends with `checks: N ok, M failed` and the exit status
+//! drawn under the box that opens from it, the open item's row is a gap in every frame
+//! (and only it), and each transition takes its 300 ms; it ends with `checks: N ok, M failed` and the exit status
 //! is 1 if any failed. `SMTH_CAPTURE=<dir>` saves PNGs mid-way. `SMTH_REDUCED_MOTION=1`
 //! and `SMTH_RTL=1` work with it.
 
@@ -241,6 +250,7 @@ fn build(app: &adw::Application) {
             row.set_mode(SharedMode::Bounds);
             row.set_radius(12.0);
             row.set_container(look);
+            row.set_leave_gap(true);
             let line = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             let icon = gtk::Image::from_icon_name(item.icon);
             line.append(&part(format!("type:{}", item.id), &icon));
@@ -309,11 +319,13 @@ struct Seen {
     both: u32,
     /// Frames in which what the pane showed before it took a key was drawn under a box.
     beneath: u32,
+    /// Frames in which the row of the item that opens drew something in place.
+    row_drawn: u32,
 }
 
 /// The transition the tour watches: when it began, and the closing and opening rows'
 /// keys of a switch.
-type Running = (SharedTransition, Instant, Option<(SharedKey, SharedKey)>);
+type Running = (SharedTransition, Instant, Option<(SharedKey, SharedKey)>, Option<usize>);
 
 fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBuf) {
     use gtk_smth_demos::record::Recorder;
@@ -337,7 +349,7 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
             let Some(clock) = window.frame_clock() else { return };
             let (s, seen, running, took) = (s.clone(), seen.clone(), running.clone(), took.clone());
             clock.connect_after_paint(move |_| {
-                let Some((t, begun, pair)) = running.borrow().clone() else { return };
+                let Some((t, begun, pair, opens)) = running.borrow().clone() else { return };
                 if t.is_finished() {
                     took.set(Some(begun.elapsed().as_secs_f64()));
                     running.replace(None);
@@ -352,6 +364,12 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
                 if flights.iter().any(|f| f.beneath) {
                     seen.beneath += 1;
                 }
+                if let Some(row) = opens.map(|n| &s.rows[n])
+                    && !row.is_gap()
+                    && !row.is_hidden_in_place()
+                {
+                    seen.row_drawn += 1;
+                }
                 if let Some((old, new)) = pair {
                     let on_way = |k: &SharedKey| flights.iter().any(|f| &f.key == k && f.stage == "flying" && f.progress > 0.0 && f.progress < 1.0);
                     if on_way(&old) && on_way(&new) {
@@ -363,10 +381,10 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
     }
     let watch = {
         let (seen, running, took) = (seen.clone(), running.clone(), took.clone());
-        move |t: SharedTransition, pair: Option<(SharedKey, SharedKey)>| {
+        move |t: SharedTransition, pair: Option<(SharedKey, SharedKey)>, opens: Option<usize>| {
             seen.replace(Seen::default());
             took.set(None);
-            running.replace(Some((t, Instant::now(), pair)));
+            running.replace(Some((t, Instant::now(), pair, opens)));
         }
     };
     let check_run = |ms: u64, what: &'static str, switching: bool, from_empty: bool| {
@@ -374,8 +392,9 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
         tour.wait_then(ms, what, move || done.get().is_some(), move || {
             let seen = seen.borrow();
             let took = took.get().unwrap_or_default();
-            println!("{what}: {} frames, {} with a flight held, {} with both boxes on their way, {} over the empty page, {took:.3} s", seen.frames, seen.held, seen.both, seen.beneath);
+            println!("{what}: {} frames, {} with a flight held, {} with both boxes on their way, {} over the empty page, {} with the opening row drawn, {took:.3} s", seen.frames, seen.held, seen.both, seen.beneath, seen.row_drawn);
             t.report(&format!("{what}: nothing held back"), seen.held == 0);
+            t.report(&format!("{what}: the opening row draws nothing in place"), seen.row_drawn == 0);
             if from_empty {
                 t.report(&format!("{what}: the empty page is drawn under the box"), seen.frames > 0 && seen.beneath == seen.frames);
             }
@@ -397,20 +416,28 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
 
     // Open the first item.
     let (s, w) = (split.clone(), watch.clone());
-    tour.at(0, move || w(s.open(0), None));
+    tour.at(0, move || w(s.open(0), None, Some(0)));
     shot(150, "1-opening.png");
     check_run(400, "open", false, true);
     // Another item: the pane closes into the first row while the third opens into it.
     let (s, w) = (split.clone(), watch.clone());
     tour.at(900, move || {
         let pair = (SharedKey::from(format!("row:{}", ITEMS[0].id)), SharedKey::from(format!("row:{}", ITEMS[2].id)));
-        w(s.open(2), Some(pair));
+        w(s.open(2), Some(pair), Some(2));
     });
+    {
+        let s = split.clone();
+        tour.check(850, "the open item's row is a gap, the only one", move || s.rows.iter().enumerate().all(|(n, r)| r.is_gap() == (n == 0)));
+    }
     shot(1050, "2-switching.png");
     check_run(1300, "switch", true, false);
     {
         let s = split.clone();
         tour.check(1400, "the pane shows the third item, drawn in place", move || s.pane.shared_key() == Some(SharedKey::from(format!("row:{}", ITEMS[2].id))) && !s.pane.is_hidden_in_place() && s.rows.iter().all(|r| !r.is_hidden_in_place()));
+    }
+    {
+        let s = split.clone();
+        tour.check(1400, "the first row is drawn again, the third is the gap", move || s.rows.iter().enumerate().all(|(n, r)| r.is_gap() == (n == 2)));
     }
     // Switch, and switch again mid-way: everything turns around.
     let s = split.clone();
@@ -420,20 +447,24 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
     let (s, w) = (split.clone(), watch.clone());
     tour.at(1900, move || {
         let pair = (SharedKey::from(format!("row:{}", ITEMS[4].id)), SharedKey::from(format!("row:{}", ITEMS[6].id)));
-        w(s.open(6), Some(pair));
+        w(s.open(6), Some(pair), Some(6));
     });
     check_run(2300, "switch mid-way", false, false);
+    {
+        let s = split.clone();
+        tour.check(2800, "after switching mid-way only the seventh row is a gap", move || s.rows.iter().enumerate().all(|(n, r)| r.is_gap() == (n == 6) && !r.is_hidden_in_place()));
+    }
     // Close.
     let (s, w) = (split.clone(), watch.clone());
     tour.at(2900, move || {
         if let Some(t) = s.close() {
-            w(t, None);
+            w(t, None, None);
         }
     });
     check_run(3300, "close", false, false);
     {
         let s = split.clone();
-        tour.check(3400, "everything drawn in place", move || s.layer.shared_flights().is_empty() && s.rows.iter().all(|r| !r.is_hidden_in_place()) && !s.pane.is_hidden_in_place());
+        tour.check(3400, "everything drawn in place", move || s.layer.shared_flights().is_empty() && s.rows.iter().all(|r| !r.is_hidden_in_place() && !r.is_gap()) && !s.pane.is_hidden_in_place());
     }
 
     let (a, r, w, t) = (app.clone(), recorder.clone(), split.window.clone(), tour.clone());

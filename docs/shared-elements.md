@@ -45,7 +45,9 @@ a GObject property, so a `.ui` file or Blueprint can say all of it).
   usual.
 - **Element** (`SharedElement`): a bin around one end, like `AdwBin`. It has a key. While
   it flies its own place is a hole (`keep-source-visible` to keep it drawn) and the
-  layer draws it moving; it is never laid out again on the way.
+  layer draws it moving; it is never laid out again on the way. With `leave-gap` it
+  stays a hole for as long as another element has its key (a row whose item is open in
+  a detail pane).
 - **Key** (`SharedKey`): what pairs two elements. A name (the `key` property, a string),
   a model item (`key-item`, for list rows) or both. Pairing is by key in every frame,
   never by widget, so a recycled list row never flies the wrong item.
@@ -254,6 +256,7 @@ let look = ContainerTransform::default().with_fade(FadeMode::Through).with_scrim
 let row = SharedElement::new(format!("row:{id}"));
 row.set_mode(SharedMode::Bounds);
 row.set_container(look);
+row.set_leave_gap(true);                         // a gap in the list while it is open
 // The pane: unkeyed until it shows an item.
 let pane = SharedElement::unkeyed();
 pane.set_mode(SharedMode::Bounds);
@@ -290,6 +293,26 @@ build_pane_for(new);                              // …and is built again for t
   the first has opened, or a pane opened again while it closes, keeps the empty page
   under the boxes. Nothing to do in the app; an element in `Element` mode leaves a hole
   as before.
+- **A gap where the open row was.** The row flew into the pane, so drawing it in the
+  list as well looks like a copy. With `leave-gap` on the rows, a row draws nothing in
+  place for as long as another element in the layer has its key (the pane, which takes
+  `row:<id>`): an empty gap of its size, the other rows where they were. Closing, the
+  pane has no key any more and flies back into the gap; the row, the flight's target,
+  is drawn again when it lands. Switching, the old pane flies back into its row's gap
+  (drawn when it lands) while the new row becomes the gap as it flies into the pane;
+  the same switching again mid-way. `is_gap()` tells whether it is one now. Only
+  elements without `leave-gap` count as the other one (two lists showing the same item
+  don't hide each other's rows); set it on the row, not on its parts (a recording of the
+  row draws them). Popups anchored in the row stay as they are (a popover on the row
+  points at its gap); a box on a canvas gets `element-hidden` for the gap too.
+- **Focus and screen readers with a gap.** The row stays in the list: mapped, sensitive,
+  focusable, in the accessible tree with its name and state, only not drawn. The
+  library doesn't move the focus. A stock list beside a detail pane (a split view's
+  sidebar) keeps the focus on the row that was activated, and so does the `split`
+  demo: the focus stays on the row after a click or Enter, arrows and Tab go on from
+  it, and a screen reader reads it as before. Its focus ring isn't drawn while it is a
+  gap: the pane shows what is focused. An app that wants a ring to be seen moves the
+  focus into the pane when an item opens (`pane.child_focus(gtk::DirectionType::TabForward)`).
 - **Order otherwise.** Flights that aren't parts of one another are drawn in the order
   their keys were named in `begin_transition_for` (or began), but a container transform
   that opens (towards its larger end) is drawn above one that closes: the screen that

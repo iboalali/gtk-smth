@@ -89,6 +89,7 @@ const EVERYTHING: &str = r##"<interface>
             <property name="scale-yalign">0.25</property>
             <property name="postponed">true</property>
             <property name="keep-source-visible">true</property>
+            <property name="leave-gap">true</property>
             <property name="ride-page">true</property>
             <child>
               <object class="GtkLabel" id="content"><property name="label">Inside</property></object>
@@ -117,7 +118,7 @@ fn own_properties(type_: glib::Type) -> Vec<String> {
 fn every_property_from_a_ui_file() {
     let builder = gtk::Builder::from_string(EVERYTHING);
     // Every property of both is in the file above: a new one can't be left out of it.
-    for (type_, n) in [(SharedElement::static_type(), 27), (TransitionLayer::static_type(), 5)] {
+    for (type_, n) in [(SharedElement::static_type(), 28), (TransitionLayer::static_type(), 5)] {
         let names = own_properties(type_);
         assert_eq!(names.len(), n, "{}: {names:?}", type_.name());
         // (The container transform as one boxed value is for code; its parts are here.)
@@ -154,7 +155,7 @@ fn every_property_from_a_ui_file() {
     assert_eq!(element.container(), look, "the container transform, from its parts");
     assert_eq!(element.radius(), 12.5);
     assert_eq!((element.resize(), element.scale_fit(), element.scale_xalign(), element.scale_yalign()), (SharedResize::Clip, ScaleFit::Cover, 0.5, 0.25));
-    assert!(element.postponed() && element.keep_source_visible() && element.ride_page());
+    assert!(element.postponed() && element.keep_source_visible() && element.leave_gap() && element.ride_page());
     // `child` as a property, too.
     let plain: SharedElement = builder.object("plain").expect("the other element");
     assert_eq!(plain.child(), builder.object::<gtk::Widget>("plain-content"));

@@ -267,6 +267,13 @@ mod imp {
         /// (by default the source leaves a hole).
         #[property(get, set = Self::set_keep_source_visible, explicit_notify)]
         pub(super) keep_source_visible: Cell<bool>,
+        /// While another element in the layer has its key, draw nothing in place: an
+        /// empty gap of its size. For a row of a list whose item is open in a detail pane
+        /// beside it (the pane takes the row's key): the row flew into the pane, so it
+        /// isn't drawn twice. It stays in the widget tree (focus, input, accessibility).
+        /// Elements that have it too don't count as the other one.
+        #[property(get, set = Self::set_leave_gap, explicit_notify)]
+        pub(super) leave_gap: Cell<bool>,
         /// On a navigation page that slides in or out (the layer's `navigation-view`):
         /// fly to and from where the element is on the sliding page, instead of its
         /// resting place on the page (the default: the direct path, while the pages
@@ -282,6 +289,8 @@ mod imp {
         pub(super) unkeyed_in: glib::WeakRef<TransitionLayer>,
         /// In a flight that draws it elsewhere: nothing is drawn in place.
         pub(super) hidden: Cell<bool>,
+        /// With `leave-gap`, another element has its key: nothing is drawn in place.
+        pub(super) gap: Cell<bool>,
         pub(super) in_flight: Cell<bool>,
         /// The popups anchored inside it that were turned see-through while it draws
         /// nothing in place, with the opacity each had (see
@@ -314,11 +323,13 @@ mod imp {
                 picture: Cell::new(SharedPicture::Auto),
                 postponed: Cell::new(false),
                 keep_source_visible: Cell::new(false),
+                leave_gap: Cell::new(false),
                 ride_page: Cell::new(false),
                 layer: glib::WeakRef::new(),
                 registered: RefCell::default(),
                 unkeyed_in: glib::WeakRef::new(),
                 hidden: Cell::new(false),
+                gap: Cell::new(false),
                 in_flight: Cell::new(false),
                 popups: RefCell::default(),
                 taken: RefCell::default(),
@@ -364,8 +375,9 @@ mod imp {
     impl WidgetImpl for SharedElement {
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             // In flight, the layer above draws the content where the flight is; the
-            // child stays where it is in the tree (input, focus, accessibility).
-            if self.hidden.get() {
+            // child stays where it is in the tree (input, focus, accessibility). So does
+            // one that leaves a gap while another element has its key.
+            if self.hidden.get() || self.gap.get() {
                 return;
             }
             if let Some(child) = self.child.borrow().as_ref() {
@@ -669,6 +681,17 @@ mod imp {
             }
         }
 
+        fn set_leave_gap(&self, value: bool) {
+            if self.leave_gap.replace(value) != value {
+                // (Whether it is a gap now, and whether it makes another one with its key
+                // a gap: asked again for every element with its key.)
+                if let (Some(layer), Some(key)) = (self.layer.upgrade(), self.registered.borrow().clone()) {
+                    crate::shared::refresh_gaps(&layer, &key);
+                }
+                self.obj().notify_leave_gap();
+            }
+        }
+
         pub(super) fn shared_key(&self) -> Option<SharedKey> {
             SharedKey::from_parts(self.key.borrow().clone(), self.key_item.borrow().clone())
         }
@@ -692,7 +715,9 @@ mod imp {
             };
             layer.imp().shared.borrow_mut().register(&key, &obj);
             self.layer.set(Some(&layer));
-            self.registered.replace(Some(key));
+            self.registered.replace(Some(key.clone()));
+            // (It may leave a gap now, or make one with its key leave one.)
+            crate::shared::refresh_gaps(&layer, &key);
             crate::shared::picture_policy_changed(&layer, &obj);
             // (In a dialog: the layer follows it as it opens and closes.)
             crate::shared::watch_dialog(&layer, &obj);
@@ -703,11 +728,14 @@ mod imp {
                 layer.imp().shared.borrow_mut().list_unkeyed(&self.obj(), false);
             }
             self.unkeyed_in.set(None);
+            // (Without its key it is no gap; one it made a gap may not be one any more.)
+            self.obj().set_gap(false);
             let key = self.registered.take();
             let layer = self.layer.upgrade();
             self.layer.set(None);
             if let (Some(key), Some(layer)) = (key, layer) {
                 layer.imp().shared.borrow_mut().unregister(&key, &self.obj());
+                crate::shared::refresh_gaps(&layer, &key);
             }
         }
 
@@ -951,8 +979,9 @@ impl SharedElement {
                 if hidden && let Some(accessible) = imp.stand_in.borrow().as_ref().map(|s| s.accessible.clone()) {
                     accessible.set_current(true);
                 }
-                if let (Some(layer), Some(key)) = (imp.layer.upgrade(), imp.registered.borrow().clone()) {
-                    layer.emit_by_name::<()>("element-hidden", &[&key, &hidden]);
+                // (A gap is drawn nothing either way.)
+                if !imp.gap.get() {
+                    self.emit_hidden(hidden);
                 }
             } else {
                 if hidden {
@@ -963,6 +992,36 @@ impl SharedElement {
                 self.queue_draw();
             }
         }
+    }
+
+    /// With `leave-gap`: whether another element has its key now (see
+    /// `shared::refresh_gaps`). The popups anchored in it stay as they
+    /// are: it is still a place (a popover opened on the row points at its gap).
+    pub(crate) fn set_gap(&self, gap: bool) {
+        let imp = self.imp();
+        if imp.gap.replace(gap) == gap || imp.hidden.get() {
+            return;
+        }
+        if imp.stand_in.borrow().is_some() {
+            self.emit_hidden(gap);
+        } else {
+            self.queue_draw();
+        }
+    }
+
+    /// `element-hidden` for one that stands in for a box.
+    fn emit_hidden(&self, hidden: bool) {
+        let imp = self.imp();
+        if let (Some(layer), Some(key)) = (imp.layer.upgrade(), imp.registered.borrow().clone()) {
+            layer.emit_by_name::<()>("element-hidden", &[&key, &hidden]);
+        }
+    }
+
+    /// Whether it draws nothing in place now because another element has its key (with
+    /// [`leave-gap`](Self::set_leave_gap); a flight that draws it elsewhere doesn't
+    /// count).
+    pub fn is_gap(&self) -> bool {
+        self.imp().gap.get()
     }
 
     /// Turn the popups anchored inside it see-through while the layer draws it
@@ -1571,12 +1630,12 @@ impl SharedBounds {
     /// Whether the layer draws it elsewhere now: the widget leaves it out of its drawing
     /// (what [`element-hidden`](TransitionLayer::connect_element_hidden) said last).
     pub fn is_hidden(&self) -> bool {
-        self.element.is_hidden_in_place()
+        self.element.is_hidden_in_place() || self.element.is_gap()
     }
 
     /// The element that stands in for the box, to set its look: `mode` (a box that opens
     /// into a page as a container transform: [`SharedMode::Bounds`]), `radius`, the
-    /// container transform, `resize`, `postponed`, `keep-source-visible`. It isn't in the
+    /// container transform, `resize`, `postponed`, `keep-source-visible`, `leave-gap`. It isn't in the
     /// widget tree: don't give it a child or put it in a container.
     pub fn element(&self) -> &SharedElement {
         &self.element
