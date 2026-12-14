@@ -5641,6 +5641,9 @@ The owner checked these by hand on the ThinkPad (scale 2, GPU) and all passed:
   way and back, a flick; **Back: scroll to the row** picked after +1000 (eb3a3ab); the
   grid; Tab, Enter and Escape back with the focus on the row; LTR and `SMTH_RTL=1`
   (2026-12-14, on 8f401e9).
+- `long-list`, **Open: number**, a row, **Next**, **+1000**, back over the edge: the number
+  lands at a row's number size, list and grid, LTR and `SMTH_RTL=1` (2026-12-14, on
+  205e3e7, the row built off the screen from 5a159d3).
 
 ## Findings from Enter on a row of the split demo (2026-12-14)
 
