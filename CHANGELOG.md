@@ -4,7 +4,18 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.8 — 2026-12-14
+
+A list beside a detail pane can leave a gap where the open row was (`leave-gap`), and an
+empty pane stays under the box that opens into it. Shared elements fly text by its
+glyphs, hide popups that are open or appear during a flight, lay a source out before
+recording it, and take a late frame after a turn where frames on time would be. With a
+navigation view, `resolve` is asked again when the way back begins, so an answer that
+changed while the page rested is followed (a regression since 0.5.4). With Cairo, more
+of what a container transform covers is left out, scaled children get their textures
+inside a frame after waiting too long, and less work is done in every frame, all
+drawing the same bytes as before. Nothing breaks code written for 0.5.7; `resolve` may
+now be called twice for a key (at rest and when the way back begins).
 
 ### Added
 
