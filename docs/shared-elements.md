@@ -310,9 +310,22 @@ build_pane_for(new);                              // …and is built again for t
   library doesn't move the focus. A stock list beside a detail pane (a split view's
   sidebar) keeps the focus on the row that was activated, and so does the `split`
   demo: the focus stays on the row after a click or Enter, arrows and Tab go on from
-  it, and a screen reader reads it as before. Its focus ring isn't drawn while it is a
-  gap: the pane shows what is focused. An app that wants a ring to be seen moves the
-  focus into the pane when an item opens (`pane.child_focus(gtk::DirectionType::TabForward)`).
+  it, and a screen reader reads it as before. The ring of a widget inside the gap isn't
+  drawn; a focusable row around the element (an `AnimatedContainerItem`, a
+  `GtkListBoxRow`) draws its own, around the gap. The demo hides that one with a CSS
+  class on the open row's item (`animatedcontaineritem.split-open:focus-visible {
+  outline-color: transparent; }`): the pane shows what is focused. An app that wants a
+  ring to be seen moves the focus into the pane when an item opens
+  (`pane.child_focus(gtk::DirectionType::TabForward)`).
+- **Open from the list's activation, not a button's click.** Open an item where the
+  list says a row was activated: `AnimatedContainer`'s `child-activated`,
+  `GtkListBox`'s `row-activated`, `GtkListView`'s `activate`. Those come from a click
+  and from Enter, Space and keypad Enter on the focused row, as in a stock list beside a
+  detail pane. A row's content wrapped in a `GtkButton` whose `clicked` opens the item
+  opens on a click only: Tab lands on the list's row first (it is focusable) and its
+  Enter activates the row, which nothing listens to; the button is a second stop. With the selection off
+  (`set_selection_mode(gtk::SelectionMode::None)`), the open row is marked by its gap
+  and the pane, and an arrow key moves only the focus.
 - **Order otherwise.** Flights that aren't parts of one another are drawn in the order
   their keys were named in `begin_transition_for` (or began), but a container transform
   that opens (towards its larger end) is drawn above one that closes: the screen that

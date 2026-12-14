@@ -5633,3 +5633,53 @@ The owner checked these by hand on the ThinkPad (scale 2, GPU) and all passed:
 - `split`: the "Nothing open" page stays under the box as it grows and shrinks, and
   under an interrupted open (2026-12-14). The owner then asked for the open row to leave
   a gap (f1173f7, `leave-gap`).
+
+## Findings from Enter on a row of the split demo (2026-12-14)
+
+The owner's hand check of `split` after `leave-gap` (f1173f7): Tab to a row and Enter
+opened nothing; a click did. A stock list beside a detail pane (`GtkListBox` with
+activatable rows, a split view's sidebar, Settings' panel list) opens a row with Enter,
+Space and keypad Enter as well as a click.
+
+- **Cause: the demo, not the library.** Each row's content was a flat `GtkButton` and
+  the item opened on its `clicked`. The row is a child of an `AnimatedContainer`, which
+  holds it in an `AnimatedContainerItem`: focusable, with Enter, Space, keypad Enter
+  (and `ISO_Enter`, `KP_Space`) bound to its `activate`, which makes the container emit
+  `child-activated`, as `GtkFlowBoxChild` does. Tab from the header lands on that item
+  first (GTK focuses a focusable widget before its children), and its Enter emitted
+  `child-activated`, which the demo didn't connect. Nothing in the gap, the shared
+  element or the layer takes the key or the focus: the same keys open the row once the
+  demo listens (and opened it before when the button itself had the focus, a second
+  Tab stop per row, or after a click, which focused the button). Shown by the new test
+  against the old wiring: it times out waiting for the opening after Enter.
+- **Fix** (`demos/src/bin/split/`): the rows open from the list's `child-activated` (a
+  click, Enter, Space, keypad Enter on the focused row), the button is gone (the row's
+  look is on its box, one Tab stop per row like a stock row), the list's selection is
+  off (the open row is marked by its gap and the pane; arrows move only the focus, as
+  the selection would otherwise sit on a gap or on a row that isn't open). The open
+  row's item keeps the focus; its focus ring is drawn by the item, outside the shared
+  element, so it would be drawn around the gap: the demo hides it with a CSS class on
+  the open row's item (`split-open`), as the guide says the gap has none. Another row
+  focused with an arrow has its ring as usual. The window is built in
+  `demos/src/bin/split/view.rs` (the binary is `split/main.rs`), so the test drives the
+  demo's own code.
+- **The guide** (`docs/shared-elements.md`, a list and a detail pane): open from the
+  list's activation (`child-activated`, `row-activated`, a list view's `activate`), not
+  a button's `clicked` inside the row; the ring of a focusable row around a gap is the
+  row's own and the app decides about it.
+- **Other demos.** None opens an item from a click only: `gallery` opens from the grid's
+  `child-activated` (its details dialog from a right click, a long press or the info
+  button), `mail` from `row-activated`, `long-list` and `columns` from the views'
+  `activate`, `springs` from a click or the keys 1 to 6 (its canvas boxes are checked
+  over AT-SPI), `board`'s buttons move a card (with Ctrl+arrows as well).
+- **Checked** (`demos/tests/split_keys.rs`, real keys and a real click through the
+  headless shell's remote desktop, left to right and right to left): Tab from the close
+  button lands on the first row with its ring; Enter opens it from the empty pane;
+  Enter on the open row begins nothing and the focus stays; Down then keypad Enter, Down
+  then Space, a click on another row and Up then Enter each switch; in every frame of
+  each opening nothing is held back, the opening row is a gap and no other row is one,
+  the row's box is on its way and, switching, the old pane's box too (17–18 of 18–19
+  frames, the same with keys as with the click); after each only the open row is a gap,
+  the focus is on its item and only that item has its ring hidden; closed with the close
+  button nothing is a gap. The `split` tour: 19 checks ok LTR and `SMTH_RTL=1`, 18 with
+  `SMTH_REDUCED_MOTION=1`.

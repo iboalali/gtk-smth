@@ -60,3 +60,7 @@ harness = false
 [[test]]
 name = "shared_nav_text"
 harness = false
+
+[[test]]
+name = "split_keys"
+harness = false

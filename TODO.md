@@ -62,7 +62,9 @@ by the owner on 2026-12-10:
       an empty gap while it is open (nothing else moves), the pane flies back into the
       gap and the row shows when it lands, switching moves the gap (`leave-gap`, added
       2026-12-14), LTR, `SMTH_RTL=1` and each `SMTH_SPLIT_TITLE`; Tab and Enter on a row
-      and where the focus ring is (none on the gap: the focus stays on the open row) (the titles were
+      and where the focus ring is (none on the gap: the focus stays on the open row; Enter
+      didn't open a row before 2026-12-14's fix, also check Space, keypad Enter and an
+      arrow to another row then Enter, [findings](findings.md#findings-from-enter-on-a-row-of-the-split-demo-2026-12-14)) (the titles were
       compared on 2026-12-12: the default and `SMTH_SPLIT_TITLE=scale` look right, `clip`
       the worst of the three; the default stays). The app that reported the
       list and detail pane problems confirmed the fixes on v0.5.5
