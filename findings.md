@@ -5613,3 +5613,23 @@ switching, the old pane flies back into its row's gap while the new row becomes 
   headless shell passed (`shared_builder`'s every-property check now counts 28 element
   properties, `leave-gap` set in its `.ui` file); clippy with and without `relm4` and
   the docs clean.
+
+## Hand checks on the ThinkPad (2026-12-11 and 2026-12-14)
+
+The owner checked these by hand on the ThinkPad (scale 2, GPU) and all passed:
+
+- `gallery`: the touchpad swipe back (slowly, half way and back, a flick), the
+  touchscreen edge swipe, and `SMTH_RTL=1` (2026-12-11).
+- `mail`: the swipes back, quick turns and `SMTH_RTL=1` (2026-12-11);
+  `SMTH_MAIL_EXPLICIT=1` works with clicks (it has no navigation view, so no swipe).
+- `mail` on the touchscreen: the touch caret is hidden while the editor shrinks and
+  shows again when it comes back, half way and all the way, LTR and `SMTH_RTL=1`
+  (2026-12-14, on cbb77da).
+- `long-list`, **Open: number**, list and grid, LTR and `SMTH_RTL=1`, by click, Escape
+  and a swipe back: the number lands at the row's number's size and place (2026-12-14).
+- `long-list` with `SMTH_RETURN=reveal`: after **+1000** and a pause, a pop and a swipe
+  back find the list already at the row, with no pause at the start, list and grid
+  (2026-12-14).
+- `split`: the "Nothing open" page stays under the box as it grows and shrinks, and
+  under an interrupted open (2026-12-14). The owner then asked for the open row to leave
+  a gap (f1173f7, `leave-gap`).

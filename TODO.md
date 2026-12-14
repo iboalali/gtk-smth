@@ -52,23 +52,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
 Hand checks on the ThinkPad (the headless shell has no touchpad or touchscreen), deferred
 by the owner on 2026-12-10:
 
-- [ ] `gallery`: the touchpad swipe back (slowly, half way and back, a flick), the
-      touchscreen edge swipe, and the same right to left (`SMTH_RTL=1`). On the ThinkPad
-      the touchpad back swipe goes right to left, most likely because natural scrolling
-      is off there (libadwaita's swipe follows the scroll direction); compare with a stock
-      libadwaita app's back swipe
-- [ ] `mail`: touchpad swipe back slowly, half way and back, a flick; the touchscreen edge
-      swipe; `SMTH_RTL=1`; opening and going back quickly in turn; `SMTH_MAIL_EXPLICIT=1`;
-      and how the turn in the middle looks on Material's motion (it is fast at its start,
-      so a turn early on goes on opening for a moment: about 0.4 of the way in the tour)
-- [ ] `mail` on the touchscreen: tap into the editor's body (the touch caret shows), swipe
-      back half way and let go, then all the way, left to right and `SMTH_RTL=1`: the
-      caret is gone while the editor shrinks and shows again where it was if the editor
-      comes back (fixed 2026-12-11; the headless test emulates the touch with
-      `GTK_DEBUG=touch-ui`)
-- [ ] `long-list`, **Open: number**, list and grid, `SMTH_RTL=1`, by click, Escape and a
-      swipe back: the number shrinks into the row's number and lands at its size and
-      place (fixed 2026-12-11; checked from the render nodes in the headless shell)
 - [ ] `long-list`: open a row with its arrow, **+1000**, swipe back slowly, half way and
       back, a flick; **Back: scroll to the row**; **Open: row**; the grid; `SMTH_RTL=1`;
       Tab and Enter on a row, Escape back, and where the focus is; a screen reader on the
@@ -84,9 +67,6 @@ by the owner on 2026-12-10:
       the worst of the three; the default stays). The app that reported the
       list and detail pane problems confirmed the fixes on v0.5.5
       ([findings](findings.md#findings-from-a-list-and-a-detail-pane))
-- [ ] `Resolve::Reveal` ahead of the way back: re-check on the ThinkPad (the pop's first
-      frame after an idle moment is slower on a slow CPU clock, as stock's is)
-
 Decisions:
 
 - [ ] Tab strip, groups: dragging a group header moves the whole group; dragging a single
