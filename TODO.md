@@ -56,19 +56,7 @@ by the owner on 2026-12-10:
       back, a flick; **Back: scroll to the row**; **Open: row**; the grid; `SMTH_RTL=1`;
       Tab and Enter on a row, Escape back, and where the focus is; a screen reader on the
       row after the return
-- [ ] `split`, by eye: open from the empty pane (the "Nothing open" page stays under the
-      box as it grows, fixed 2026-12-12) and close back to it, LTR and `SMTH_RTL=1`;
-      open, switch while one is open, switch again mid-way, close; the open item's row is
-      an empty gap while it is open (nothing else moves), the pane flies back into the
-      gap and the row shows when it lands, switching moves the gap (`leave-gap`, added
-      2026-12-14), LTR, `SMTH_RTL=1` and each `SMTH_SPLIT_TITLE`; Tab and Enter on a row
-      and where the focus ring is (none on the gap: the focus stays on the open row; Enter
-      didn't open a row before 2026-12-14's fix, also check Space, keypad Enter and an
-      arrow to another row then Enter, [findings](findings.md#findings-from-enter-on-a-row-of-the-split-demo-2026-12-14)) (the titles were
-      compared on 2026-12-12: the default and `SMTH_SPLIT_TITLE=scale` look right, `clip`
-      the worst of the three; the default stays). The app that reported the
-      list and detail pane problems confirmed the fixes on v0.5.5
-      ([findings](findings.md#findings-from-a-list-and-a-detail-pane))
+
 Decisions:
 
 - [ ] Tab strip, groups: dragging a group header moves the whole group; dragging a single

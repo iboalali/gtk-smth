@@ -5723,3 +5723,7 @@ Space. `demos/tests/split_keys.rs` passed there and here.
   `GestureClick` and `child-activated` as a click; what failed was after the signal.
 - **`both: 0` for the first Enter** in the test's output is expected: that opening is
   from the empty pane, with no old box to close; `both` counts only switches.
+- `split` with `leave-gap` (f1173f7) and the keys (cf03f84, 5b1dd13): the open row is an
+  empty gap and nothing else moves, the pane flies back into it on close and switch and
+  the row shows when it lands, switching mid-way, Enter right after the start, Down and
+  Space, LTR and `SMTH_RTL=1` (2026-12-14). The titles were compared on 2026-12-12.
