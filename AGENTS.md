@@ -128,9 +128,12 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   cells of a stock column view (over the edge below the header, sorted by a header,
   cut off by the header and the columns; `gtk-smth/tests/shared_columns.rs`), the same
   following a navigation view, with the interruptions, `Reveal` asked and laid out
-  ahead of the way back while the page rests, or before the pop starts, a frame that comes late just before a turn, what is under the scrim after a turn and the focus after the return
+  ahead of the way back while the page rests, or before the pop starts, an answer that changed while the page rested, a frame that comes late just before a turn, what is under the scrim after a turn and the focus after the return
   compared with stock
-  (`demos/tests/shared_nav_lists.rs`), text flown by its glyphs between a row's number
+  (`demos/tests/shared_nav_lists.rs`; the `long-list` demo's own window driven with
+  real clicks, keys and a touchpad swipe from the headless shell: its **Back** drop-down
+  set before and after **+1000**, back by Escape, the back button and a swipe, list and
+  grid, scale 2 where the monitor can be set to it; `demos/tests/long_list_input.rs`), text flown by its glyphs between a row's number
   and a page's large one (every frame, list and grid, right to left, live and from a
   picture, scales 1 and 2, back over the list's edge to a row not built; a boxed
   number still by its box;

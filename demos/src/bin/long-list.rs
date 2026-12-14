@@ -647,7 +647,8 @@ fn header_factory() -> gtk::SignalListItemFactory {
     factory
 }
 
-fn build_ui(app: &adw::Application) {
+/// The demo's window (`demos/tests/long_list_input.rs` builds it the same way).
+pub(crate) fn build_ui(app: &adw::Application) {
     let animate = std::env::var("SMTH_ANIMATE").map_or(true, |v| v != "0");
     let n: u32 = std::env::var("SMTH_ITEMS").ok().and_then(|s| s.parse().ok()).unwrap_or(5000);
     let store = gio::ListStore::new::<RowObject>();
@@ -1765,20 +1766,23 @@ fn log_swipe(d: &Rc<Demo>, stats: &FrameStats) {
     stats.log_frames(move || d.pages_busy().then(|| format!("swipe {:.3} {:3} rows", d.page_shown().unwrap_or(0.0), BOUND.swap(0, std::sync::atomic::Ordering::Relaxed))));
 }
 
+/// The demo's style and direction, when the application starts.
+pub(crate) fn startup() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CSS);
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
+    if std::env::var_os("SMTH_RTL").is_some() {
+        gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
+    }
+}
+
 fn main() -> glib::ExitCode {
     let scripted = ["SMTH_BENCH", "SMTH_DEMO", "SMTH_OPEN_BENCH", "SMTH_LIST_TOUR", "SMTH_LIST_PROBE"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.LongList").flags(flags).build();
-    app.connect_startup(|_| {
-        let provider = gtk::CssProvider::new();
-        provider.load_from_string(CSS);
-        if let Some(display) = gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        }
-        if std::env::var_os("SMTH_RTL").is_some() {
-            gtk::Widget::set_default_direction(gtk::TextDirection::Rtl);
-        }
-    });
+    app.connect_startup(|_| startup());
     app.connect_activate(build_ui);
     let code = app.run_with_args::<&str>(&[]);
     if FAILED.get() { glib::ExitCode::FAILURE } else { code }

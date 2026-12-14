@@ -5727,3 +5727,64 @@ Space. `demos/tests/split_keys.rs` passed there and here.
   `GestureClick` and `child-activated` as a click; what failed was after the signal.
 - **`both: 0` for the first Enter** in the test's output is expected: that opening is
   from the empty pane, with no old box to close; `both` counts only switches.
+
+## Findings from long-list's "Back: scroll to the row" set on the page (2026-12-14)
+
+The owner's hand check of `long-list` on the ThinkPad (release build of 5b1dd13, GNOME
+Wayland, scale 2, GPU): with the page's **Back** drop-down on "Back: scroll to the row",
+open a row, **+1000**, go back: the list wasn't scrolled to the row. The same flow had
+passed by hand that morning on cbb77da, started with `SMTH_RETURN=reveal`.
+
+- **What failed, exactly.** Reproduced in the headless shell with the demo's own window
+  (its `build_ui`) and real input: the element flew over the list's edge in every frame
+  (`to_place`, cut off by the list), nothing was scrolled, and the list didn't show the
+  row after; never lost, never a fade. Only when the drop-down was set **after**
+  **+1000**, while the page rested: set before it, the way back went to the row. The
+  other way round too: "Back: scroll to the row" before **+1000** and "Back: over the
+  edge" or "Back: fade" after it still scrolled the list and flew into the row. The
+  same by Escape, the back button and a swipe, list and grid, scales 1 and 2, GPU and
+  Cairo. Whatever the drop-down said when **+1000** was pressed was what happened.
+  `SMTH_RETURN=reveal` sets the answer before the page is opened, which is why the
+  earlier hand check (and `drive-long-list.py`, and the tour, which sets the way back
+  before **+1000**) never saw it: the in-app drop-down set after **+1000** was never
+  exercised.
+- **Breaking commit: 0884b1f** ("scroll and lay out a Reveal list ahead of the way
+  back", 2026-12-10, first in 0.5.4), older than cbb77da: its parent passes every case
+  of the new test, list and grid; 0884b1f fails the same cases as 5b1dd13. Nothing
+  since cbb77da (`leave-gap`, the split demo) is involved.
+- **Cause.** Since 0884b1f the layer asks `resolve` while the page rests, right after
+  it goes on to another item (the registry changes), scrolls the hidden list for
+  `Reveal` and keeps the answer for the first way back, "which doesn't ask again". The
+  demo's `resolve` returns what the drop-down says at that moment; a drop-down changed
+  afterwards was never asked about. With `Auto` kept, the way back pairs nothing and
+  goes over the edge; with `Reveal` kept, the row is built and the element pairs with
+  it, whatever the app would say now.
+- **Fix (library, `shared.rs`).** When a way back begins (the leaving page's `hiding`,
+  which libadwaita emits for a pop and at the start of a swipe, outside any frame), the
+  keys asked about ahead are asked again (`nav_recheck`). The same answer: nothing more
+  is done, what was done ahead stands. Another: it replaces the kept one, so a
+  `Reveal` or `ScrollTo` now goes the way it went before 0884b1f (the list laid out
+  before a pop starts, between two frames of a swipe); and a list the first answer
+  scrolled while hidden is scrolled back where it was and the page laid out again, so
+  `Auto` leaves over the edge and `Lost` stays with the page. The scroll is put back
+  only if nobody scrolled the list since: the hidden page is laid out first (a
+  `scroll_to` of the app's on a hidden list reaches its adjustment only then), and the
+  adjustments must still read what the look ahead left. `resolve` is now called twice
+  for such a key, at rest and when the way back begins; `Wait` said ahead is asked
+  again then as before. Cost when nothing changed: one signal emission per key at the
+  start of the way back.
+- **Tests.** `demos/tests/long_list_input.rs` (new): the demo's own window, built by
+  `build_ui` and held by nothing but itself, driven through the headless shell's
+  remote desktop as the owner does: a click on a row's arrow, the drop-down opened with
+  a click and picked with Home, the arrows and Enter, **+1000** clicked, then Escape, a
+  click on the back button or a touchpad swipe (finger scroll events); every frame read from the layer; list
+  and grid, and at scale 2 when the shell's monitor can be set to it (`-s 2560x1600`).
+  On 5b1dd13's library 11 of its checks fail in the list (the drop-down set after
+  **+1000**, three ways back, and set back to the edge or to fade); with the fix all pass, also with
+  `GSK_RENDERER=cairo` at scales 1 and 2. `demos/tests/shared_nav_lists.rs`
+  `an_answer_changed_while_the_page_rests` (list and grid: `Auto` ahead then `Reveal`,
+  `Reveal` ahead then `Auto` and `Lost`, and a list the app scrolled after the look
+  ahead left where it put it) fails without the fix ("into the row in every frame");
+  `reveal_ahead_of_the_way_back` now expects the second ask, outside any frame.
+  `long-list`'s tour (list and grid, 43 checks each) and `drive-long-list.py` (reveal
+  list and grid, over the edge) pass.
