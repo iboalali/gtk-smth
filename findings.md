@@ -6075,3 +6075,58 @@ in Chromium's source (main, December 2026): `chrome/browser/ui/views/tabs/tab_st
   the menu opened over the strip (124 × 70) and its action took the unit apart. A popover
   parented to the container must be unparented when the container goes (the example
   does it on `destroy`), or GTK warns that a child is left at finalization.
+
+## Findings from a tab that couldn't get before a group after the pinned tabs (2026-12-14)
+
+The owner found by hand on the ThinkPad (`tabs` demo, left to right,
+`SMTH_TABS_MULTIPLE=1`): with a pinned tab, then a group, then other tabs, a tab dragged
+back could not be dropped between the pinned tab and the group's header. In Chrome it
+passes the group and lands right before the header, after the pinned tabs.
+
+- **Cause: the group's stickiness, against the pinned wall.** Chrome's
+  `DraggingTabsSession::CalculateGroupForDraggedTabs` (`dragging_tabs_session.cc`) keeps
+  dragged tabs in the group on their right a little longer: it moves the edge back by a
+  buffer (a quarter of the dragged tab), so they leave only once drawn left of the edge
+  itself. It does that only `if (... left_edge > tab_left_inset)`, past the start of the
+  strip, where they can't be drawn further left and could never leave.
+  `DraggingTabsSession::GetAttachedDragPoint` clamps the dragged tabs to
+  `[0, max_x]`, the whole strip: an unpinned tab is drawn over the pinned tabs, so a
+  group right after them has its edge well past where the tab can go, and the tab
+  leaves it there. The strip here holds unpinned tabs out from under the pinned ones
+  (`drag_position`, as `AdwTabBox` does). Their first place is at the group's edge, and
+  so the edge moved back put the tab in the group however far it was dragged:
+  `x >= edge - buffer + buffer` held at the wall. The place itself was right (before the
+  header), but joining the group sent the tab after the header. Read with a debug print
+  in the headless session: the drawn x stopped at 15 (the header's start), the edge 15,
+  the start of the strip 0.
+- **Not the cause.** The 16 px rule (the place changed, the group didn't), the closest-fit
+  insertion rule (used only for mixed runs), the gap layout. A collapsed group is
+  never joined, and keyboard moves have rules of their own (`step`): both already
+  reached the place, left to right and right to left.
+- **The fix.** Where unpinned tabs alone are dragged, the lean rule's start is where
+  they can be drawn first: the end of the pinned tabs (their section's start), not the
+  start of the scrolling area. At the wall the edge is not moved back, as Chrome doesn't
+  move it back at the strip's start, so the tab drawn against the pinned tabs leans out
+  of the group (by more than a quarter of a tab, the buffer). With no pinned tabs
+  nothing changes. (`lean_group` now compares with half a pixel to spare: the boxes are
+  rounded.)
+  - **Difference from Chrome, on purpose (kept).** The dragged tab still isn't drawn over
+    the pinned tabs; the pinned tabs stay where they are while the others scroll under
+    them, and a tab dragged over them would be drawn above sticky tabs it never goes
+    among. Leaving the group happens at the end of the pinned tabs instead.
+- **Touch.** A touch drag goes through the same `GtkGestureDrag` and the same
+  `reorder_drag_update` as the pointer (only a long press first, in a scrolled
+  window), so it has the same rule and the same fix. No real touch was driven: the
+  remote desktop's touch events (`NotifyTouchDown`) take a screen cast stream, which the
+  tests don't set up. The ThinkPad hand check covers the touchscreen.
+- **Tests.** `before_a_group_after_the_pinned_tabs_like_chrome` (`tab_strip.rs`) drives
+  the real pointer and keys through Mutter's remote desktop, left to right and right to
+  left: a pinned tab, a group of two, then other tabs; a tab from after the group
+  dragged back over the pinned tab (held before the header, landed there in no group, its
+  accessible position), the group's first tab (it leaves, `tab-group-changed`), two
+  selected tabs, the group collapsed, then Ctrl+Shift+Page Up four times (join, pass
+  two, leave before the header; the pinned tab a wall) and Shift+arrows on a focused
+  tab. On the old code it fails at its first check, left to right and right to left
+  (held after the header, in the group); its pointer cases each fail there, the
+  collapsed group and the keys pass. Unit test: `a_selection_leans_into_a_group_as_in_chrome`
+  (the edge at the start isn't moved back).

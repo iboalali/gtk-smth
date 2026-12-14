@@ -50,6 +50,14 @@ bumps the patch version.
 
 ### Fixed
 
+- `TabStripLayout`: a tab dragged back past the header of a group that comes right after
+  the pinned tabs now lands between the pinned tabs and the header, out of the group, as
+  in Chrome. Before, it always joined the group and landed after its header, and so did
+  a tab of the group and several selected tabs. A dragged
+  tab is held out from under the pinned tabs, so it could never lean out of the group
+  by the quarter of a tab it stays in its group for. That allowance now stops where the
+  dragged tab can be drawn first (the end of the pinned tabs), as Chrome stops it at the
+  strip's start. Keyboard moves and a collapsed group already reached that place.
 - `TabStripLayout`: a drag held still no longer swaps a tab back and forth with its
   neighbour. The dragged box took a place once it covered a neighbour's middle, widened
   by a whole spacing on each side, which is more than the room a passed tab moves by.

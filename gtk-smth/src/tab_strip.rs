@@ -383,7 +383,8 @@ pub(crate) type Neighbour<G> = Option<(Option<G>, bool)>;
 /// next to them there (group headers left out), `left_edge` where a tab right after the
 /// left one starts (`start` without one), `x` where the first of them is drawn and `buffer` a quarter of
 /// its width; `current` is the group they are in now (they stay in it a little longer,
-/// so a group's edge doesn't flicker). A collapsed group is never joined, and with the
+/// so a group's edge doesn't flicker, but not past `start`, where they can be drawn
+/// first: they could never leave). A collapsed group is never joined, and with the
 /// run pushed to the end of the strip (`at_end`) they leave the group on their left.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn lean_group<G: PartialEq + Clone>(left: Neighbour<G>, left_edge: f64, right: Neighbour<G>, current: Option<&G>, x: f64, buffer: f64, start: f64, at_end: bool) -> Option<G> {
@@ -396,7 +397,8 @@ pub(crate) fn lean_group<G: PartialEq + Clone>(left: Neighbour<G>, left_edge: f6
     if left_group.is_some() && left_group.as_ref() == current {
         edge += buffer;
     }
-    if right_group.is_some() && right_group.as_ref() == current && edge > start {
+    // (Half a pixel: boxes are rounded.)
+    if right_group.is_some() && right_group.as_ref() == current && edge > start + 0.5 {
         edge -= buffer;
     }
     if let Some(g) = left_group.filter(|_| !left_collapsed) {
@@ -1604,8 +1606,8 @@ mod imp {
 
         /// The group a dragged selection's unpinned tabs would join with the run moved to
         /// `to` (Chrome's rule, see [`lean_group`]): `run` its children's indices,
-        /// `drawn_x` where the run starts on screen, `area_end` the end of where it can
-        /// be dragged. Not for a run with whole groups (its loose tabs join none).
+        /// `drawn_x` where the run starts on screen, `area` the start and end of where it
+        /// can be dragged. Not for a run with whole groups (its loose tabs join none).
         fn selection_group(&self, cx: &ReorderContext, run: &[usize], to: usize, drawn_x: f64, area: (f64, f64)) -> Option<TabGroup> {
             let items = cx.items;
             let run_items: Vec<AnimatedContainerItem> = run.iter().map(|&n| items[n].clone()).collect();
@@ -1682,7 +1684,20 @@ mod imp {
                 drag_target(&units, &centres, run, drawn, self.spacing.get() as f64).unwrap_or(cx.moving)
             };
             let area = if makeup.0 { cx.visible } else { cx.scroll_area };
-            let group = if makeup.2 { None } else { self.selection_group(cx, selection, to, drawn.x, (area.x, area.x + area.w)) };
+            let (mut area_lo, mut area_hi) = (area.x, area.x + area.w);
+            // Unpinned tabs alone are held out from under the pinned tabs (see
+            // `drag_position`): where they can go starts after them. (Chrome draws them
+            // over the pinned tabs, from the strip's start, `GetAttachedDragPoint`.)
+            if !makeup.0
+                && let Some((lo, hi)) = self.pinned_extent(cx, false)
+            {
+                if cx.rtl {
+                    area_hi = area_hi.min(hi);
+                } else {
+                    area_lo = area_lo.max(lo);
+                }
+            }
+            let group = if makeup.2 { None } else { self.selection_group(cx, selection, to, drawn.x, (area_lo, area_hi)) };
             (self.landing_target(cx, selection, to, group.as_ref()), group)
         }
 
@@ -3865,5 +3880,10 @@ mod tests {
         assert_eq!(lean_group(Some((Some('x'), true)), 100.0, none, None, 10.0, 25.0, 0.0, false), None);
         assert_eq!(lean_group(none, 100.0, Some((Some('y'), true)), None, 300.0, 25.0, 0.0, false), None);
         assert_eq!(lean_group(g('x'), 100.0, None, None, 10.0, 25.0, 0.0, true), None);
+        // In the group on the right, it stays in it back to the edge (sticky), unless the
+        // edge is where it can be drawn first (the strip's start, or the end of the pinned
+        // tabs): it could never get past it, so there it leaves.
+        assert_eq!(lean_group(none, 100.0, g('y'), Some(&'y'), 105.0, 25.0, 0.0, false), Some('y'));
+        assert_eq!(lean_group(none, 100.0, g('y'), Some(&'y'), 105.0, 25.0, 100.0, false), None);
     }
 }

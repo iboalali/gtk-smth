@@ -1,6 +1,7 @@
 //! `TabStripLayout` in a real container: widths and scrolling, closing with the pointer,
 //! opening and closing sideways, pinned tabs, drag to reorder (on the row, past groups,
-//! dragged out), groups that collapse, the selection passing on, keyboard moves, smooth
+//! before a group after the pinned tabs, dragged out), groups that collapse, the
+//! selection passing on, keyboard moves, smooth
 //! scrolling to the selected tab, accessible roles, right to left, the window-wide shortcuts
 //! one by one and Escape ending a drag with the focus elsewhere (real keys, in the
 //! headless session), joined tabs, a browser's multiple
@@ -3034,6 +3035,135 @@ fn mixed_selection_and_the_16_px_rule_like_chrome() {
     }
 }
 
+/// The place between the pinned tabs and a group's header, with the real pointer and
+/// keys, as Chrome reaches it: a tab dragged back past the header of the group right
+/// after the pinned tabs leaves the group (or passes it) and lands before the header,
+/// after the pinned tabs (`DraggingTabsSession::CalculateGroupForDraggedTabs`: the
+/// dragged tab is drawn over the pinned tabs, so it gets past the group's edge); a
+/// single tab, one from inside the group, several selected tabs, a collapsed group,
+/// and Ctrl+Shift+Page Up and Shift+arrows. Left to right and right to left.
+fn before_a_group_after_the_pinned_tabs_like_chrome() {
+    for rtl in [false, true] {
+        let Some(keyboard) = Keyboard::new() else {
+            println!("not in the headless test session: skipping the real pointer");
+            return;
+        };
+        let (s, _entry) = driven_strip(&keyboard, 7, rtl);
+        s.container.set_selection_mode(gtk::SelectionMode::Multiple);
+        let pointer = Pointer::new(&keyboard, &s.window);
+        let x_group = TabGroup::new("X", &gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+        let header = gtk::Label::builder().label("X").height_request(30).build();
+        s.container.insert(&header, 1, ChildLayout::default());
+        s.tabs.set_group_header(&header, Some(&x_group));
+        s.tabs.set_tab_group(&s.tab("1"), Some(&x_group));
+        s.tabs.set_tab_group(&s.tab("2"), Some(&x_group));
+        s.tabs.set_tab_pinned(&s.tab("0"), true);
+        s.settle();
+        let start = ["0", "X", "1", "2", "3", "4", "5", "6"];
+        assert_eq!(s.titles(), start);
+        let changed: Rc<RefCell<Vec<String>>> = Rc::default();
+        let c = changed.clone();
+        s.tabs.connect_tab_group_changed(move |_, item| c.borrow_mut().push(item.child().and_downcast::<gtk::Label>().unwrap().label().to_string()));
+        let group_of = |t: &str| s.tabs.tab_group(&s.tab(t)).map(|g| g.title().to_string());
+        let click = |t: &str, mods: gdk::ModifierType| {
+            let (x, y) = centre(&s, &s.tab(t));
+            s.container.script_click(x, y, 1, mods);
+        };
+        // Back to the strip's start (over the pinned tab), held there, let go.
+        let width = s.container.width() as f64;
+        let far_back = |t: &str| {
+            let item = s.tab(t);
+            let to = if rtl { width - 4.0 } else { 4.0 };
+            press_and_glide(&s, &pointer, &item, to - centre(&s, &item).0);
+            let held = s.titles();
+            pointer.button(false);
+            s.settle();
+            held
+        };
+        // (Put back: the tab dragged to after the group, by the API.)
+        let put_back = |order: &[&str]| {
+            for (n, t) in order.iter().enumerate() {
+                let item = if *t == "X" { s.container.item_for(&header).unwrap() } else { s.tab(t) };
+                if s.items()[n] != item {
+                    s.container.move_to(&item.child().unwrap(), n);
+                }
+            }
+            s.settle();
+            assert_eq!(s.titles(), order);
+        };
+
+        // A single tab from after the group: passes it, lands before its header.
+        click("3", gdk::ModifierType::empty());
+        let held = far_back("3");
+        assert_eq!(held, ["0", "3", "X", "1", "2", "4", "5", "6"], "rtl {rtl}: held before the header");
+        assert_eq!(s.titles(), ["0", "3", "X", "1", "2", "4", "5", "6"], "rtl {rtl}: a single tab");
+        assert_eq!(group_of("3"), None);
+        assert!(changed.take().is_empty());
+        assert_eq!(s.container.accessible_position(&s.tab("3")), Some((2, 7)));
+        put_back(&start);
+
+        // The group's first tab: out of it, before the header.
+        click("1", gdk::ModifierType::empty());
+        far_back("1");
+        assert_eq!(s.titles(), ["0", "1", "X", "2", "3", "4", "5", "6"], "rtl {rtl}: out of the group");
+        assert_eq!(group_of("1"), None);
+        assert_eq!(changed.take(), ["1"]);
+        s.tabs.set_tab_group(&s.tab("1"), Some(&x_group));
+        changed.take();
+        put_back(&start);
+
+        // Several selected tabs: tabs 3 and 4, tab 4 dragged.
+        click("3", gdk::ModifierType::empty());
+        click("4", gdk::ModifierType::CONTROL_MASK);
+        far_back("4");
+        assert_eq!(s.titles(), ["0", "3", "4", "X", "1", "2", "5", "6"], "rtl {rtl}: a selection");
+        assert_eq!((group_of("3"), group_of("4")), (None, None));
+        assert!(changed.take().is_empty());
+        put_back(&start);
+
+        // A collapsed group: passed whole, the tab before its header.
+        x_group.set_collapsed(true);
+        s.settle();
+        click("3", gdk::ModifierType::empty());
+        far_back("3");
+        assert_eq!(s.titles(), ["0", "3", "X", "1", "2", "4", "5", "6"], "rtl {rtl}: a collapsed group");
+        assert_eq!(group_of("3"), None);
+        assert!(changed.take().is_empty());
+        x_group.set_collapsed(false);
+        s.settle();
+        put_back(&start);
+
+        // The keys: Ctrl+Shift+Page Up from after the group joins it, passes its tabs,
+        // leaves it before the header; the pinned tab is a wall.
+        click("3", gdk::ModifierType::empty());
+        s.settle();
+        for _ in 0..4 {
+            keyboard.chord(&[Keyboard::CONTROL, Keyboard::SHIFT], Keyboard::PAGE_UP);
+            s.settle();
+        }
+        assert_eq!(s.titles(), ["0", "3", "X", "1", "2", "4", "5", "6"], "rtl {rtl}: Ctrl+Shift+Page Up");
+        assert_eq!(group_of("3"), None);
+        assert_eq!(changed.take(), ["3", "3"]);
+        keyboard.chord(&[Keyboard::CONTROL, Keyboard::SHIFT], Keyboard::PAGE_UP);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "3", "X", "1", "2", "4", "5", "6"], "the pinned tab is a wall");
+        put_back(&start);
+        // Shift+arrows on the focused tab (screen sides: reversed right to left).
+        let back = if rtl { Keyboard::RIGHT } else { Keyboard::LEFT };
+        s.tab("4").grab_focus();
+        for _ in 0..5 {
+            keyboard.chord(&[Keyboard::SHIFT], back);
+            s.settle();
+        }
+        assert_eq!(s.titles(), ["0", "4", "X", "1", "2", "3", "5", "6"], "rtl {rtl}: Shift+arrows");
+        assert_eq!(group_of("4"), None);
+        assert_eq!(changed.take(), ["4", "4"]);
+        drop(pointer);
+        s.window.destroy();
+        drop(keyboard);
+    }
+}
+
 /// The container's drawing at a point (container coordinates): RGBA, 0 to 1.
 fn colour_at(container: &AnimatedContainer, x: f64, y: f64) -> [f64; 4] {
     let paintable = gtk::WidgetPaintable::new(Some(container));
@@ -3261,7 +3391,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 32] = [
+    let tests: [(&str, fn()); 33] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -3293,6 +3423,7 @@ fn main() {
         ("single_tabs_and_headers_dragged_like_chrome", single_tabs_and_headers_dragged_like_chrome),
         ("keyboard_moves_like_chrome", keyboard_moves_like_chrome),
         ("mixed_selection_and_the_16_px_rule_like_chrome", mixed_selection_and_the_16_px_rule_like_chrome),
+        ("before_a_group_after_the_pinned_tabs_like_chrome", before_a_group_after_the_pinned_tabs_like_chrome),
         ("drag_return_parts_crossfade", drag_return_parts_crossfade),
     ];
     let only = std::env::args().nth(1);

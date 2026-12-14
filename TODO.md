@@ -44,8 +44,13 @@ by the owner on 2026-12-10:
 - [ ] `tabs` demo, groups dragged like Chrome (2026-12-14), left to right and right to
       left (`SMTH_RTL=1`), with the touchpad and with the touchscreen: drag a single tab
       into a group (dropped between two of its tabs; leaning in at the group's edge by a
-      quarter of a tab) and out of one (past its header, past its end); a pinned tab over
-      a group stays pinned and joins none; drag a group's header: the group collapses at
+      quarter of a tab) and out of one (past its header, past its end); with a pinned tab
+      and then a group, drag a tab from after the group back over the pinned tab: it
+      passes the group and lands between the pinned tab and the header, in no group; the
+      same with the group's first tab (it leaves), with several tabs selected
+      (`SMTH_TABS_MULTIPLE=1`), with the group collapsed, and with Ctrl+Shift+Page Up and
+      Shift+arrows (2026-12-14); a pinned tab over a group stays pinned and joins none;
+      drag a group's header: the group collapses at
       once, follows smoothly, passes other groups whole and opens where dropped, and the
       shown page doesn't change; Escape during a header's drag puts the group back, open.
       Orca on a dropped tab says its new position and "Part of group …" (or no group)
