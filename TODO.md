@@ -34,10 +34,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
       Next idea, if any: a `GskRenderNode` cache upstream, or the
       picture under the scrim (Needs the owner)
 
-- [ ] Keep `arrange`'s targets from frame to frame while nothing they depend on
-      changed, instead of working them out again in every frame (deferred by the owner
-      from an outside review, 2026-12-12;
-      [findings](findings.md#findings-from-an-outside-reviews-bugs-and-quick-wins-2026-12-12))
 - [ ] Draw a blurred shadow once and slice it for the pieces that need it, instead of
       drawing it for each (deferred by the owner from the same review;
       [findings](findings.md#findings-from-an-outside-reviews-bugs-and-quick-wins-2026-12-12))
@@ -208,6 +204,11 @@ explain every line, and reject comments that read as AI-written; I can collect f
 - [ ] relm4: a `SharedTransition` can't travel in a message (relm4 wants messages that
       cross threads; GObjects of the main thread aren't `Send`); kept in the model, its end
       reported by `connect_finished`. A helper only if apps ask
+
+- [ ] Keeping `arrange`'s targets from frame to frame: dropped on 2026-12-14. At most
+      about 1 % of a frame, and the public layouts' `allocate` may depend on more than
+      the container can see. Revisit only if a profile shows `arrange` large
+      ([findings](findings.md#findings-from-keeping-arranges-targets-from-frame-to-frame-2026-12-14))
 
 ## Then
 

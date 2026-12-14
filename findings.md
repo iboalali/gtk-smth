@@ -5841,3 +5841,40 @@ about 3 times the row's number. Fixed in the library.
   headless session (load about 4; up to 4.7 ms once), in the frame the way back
   begins. Nothing changes for any other flight. `FlightInfo` (doc-hidden, for tests)
   has where the glyphs go in each frame.
+
+## Findings from keeping `arrange`'s targets from frame to frame (2026-12-14)
+
+From the outside review (deferred then, approved now): while children move,
+`AnimatedContainer` asks its layout for every child's final place in every frame (the
+tick queues an allocation, `size_allocate` calls `arrange`), though the answer only
+changes when something it depends on does. Dropped: the most it could save is about 1 %
+of a frame, and it can't be made safe for every layout. The library is unchanged.
+
+- **What it costs** (an instrumented build, not kept; pascal's headless session, load
+  1.4–2.5; `arrange` timed in the real frames of each benchmark, about one call a
+  frame): `tiles-prototype` (`SMTH_BENCH`, 34 tiles) 42–56 µs a call, of it 15 µs the
+  children's measuring, in frames of 5.5–6.5 ms CPU (layout phase 0.76–0.86 ms);
+  `board` (`SMTH_BACKLOG_BENCH`, 5 cards) 20 µs, 4 µs measuring, frames of 2.3 ms;
+  `expensive` (`SMTH_BENCH`) 19 µs against frames of 28.6 ms; `springs`' canvas
+  (`SMTH_CANVAS_BENCH`) doesn't call it. A cache that stays exact still has to measure
+  the children again each frame to know their sizes held (a child's size can change
+  without the container being told before its next allocation), so it could save at
+  most 40 µs of 5.5–6.5 ms in `tiles-prototype` and 16 µs of 2.3 ms in `board`: 0.7 %
+  of a frame. Three runs of `tiles-prototype` without any change already spread over
+  0.8 ms (5.7–6.5 ms CPU a frame), and the review batch's savings of this size were
+  not measurable in any demo (see the findings of 2026-12-12). A microbench of
+  `arrange` alone would only show a cache hit against a call, which says nothing about
+  frames: the calls timed inside the frames are the upper bound.
+- **What it depends on.** The size, the direction, the children and their order, who
+  is laid out (hidden, filtered, hidden by the layout), spans and `featured`, the
+  children's sizes for any size the layout asks about, and the layout's own state. That
+  last part is open: `AnimatedLayoutManager` is public, and `allocate` gets the
+  container and the app's widgets. Built-in layouts already read more than their
+  properties: `PaneLayout` the scrolled window's extent (it changes without the
+  container's size changing), `FlowLayout` the container's alignment, and
+  `TabStripLayout`'s `allocate` keeps its own state across calls (which tabs were there,
+  widths held while the pointer is over the strip, the container's drop child), so
+  skipping a call changes what it does next. An app layout (`tiles-prototype`'s
+  `RadialLayout`) watches the container itself. A safe cache would need every layout to
+  declare its inputs, or an opt-in for layouts whose `allocate` depends on nothing else:
+  a new contract for the public API, for at most 0.7 % of a frame.
