@@ -552,10 +552,17 @@ fn groups() {
     s.container.request_reorder(&s.tab("0"), 3);
     s.settle();
     assert_eq!(s.titles(), ["Work", "2", "1", "0", "3", "4"]);
-    // A tab in the group moves within it only.
+    // A keyboard step, as Chrome's: in the group a tab passes the next one; at the
+    // group's end it first leaves the group where it is, and coming back it joins again
+    // where it is (see `keyboard_moves_like_chrome`).
     assert!(s.container.reorder_step(&s.tab("2"), Navigation::Right));
     assert_eq!(s.titles(), ["Work", "1", "2", "0", "3", "4"]);
-    assert!(!s.container.reorder_step(&s.tab("2"), Navigation::Right), "the group's end");
+    assert!(s.container.reorder_step(&s.tab("2"), Navigation::Right), "out of the group");
+    assert_eq!(s.titles(), ["Work", "1", "2", "0", "3", "4"]);
+    assert_eq!(s.tabs.tab_group(&s.tab("2")), None);
+    assert!(s.container.reorder_step(&s.tab("2"), Navigation::Left), "into it again");
+    assert_eq!(s.titles(), ["Work", "1", "2", "0", "3", "4"]);
+    assert_eq!(s.tabs.tab_group(&s.tab("2")).as_ref(), Some(&group));
     // Collapsing hides the tabs (they narrow away) and passes the selection on.
     s.container.select_child(&s.tab("1"));
     group.set_collapsed(true);
@@ -577,6 +584,13 @@ fn groups() {
     s.settle();
     assert!(!s.tab("1").is_hidden_by_layout());
     assert!(s.container.final_rects()[2].is_some());
+    // The header's steps take the group past the next tab (Chrome's
+    // `TabStrip::ShiftGroupRelative`).
+    assert!(s.container.reorder_step(&header_item, Navigation::Right));
+    assert_eq!(s.titles(), ["0", "3", "Work", "1", "2", "4"]);
+    assert!(s.container.reorder_step(&header_item, Navigation::Left));
+    assert_eq!(s.titles(), ["0", "Work", "1", "2", "3", "4"]);
+    assert!(!s.container.reorder_step(&header_item, Navigation::End), "no Home / End for a group");
     s.window.destroy();
 }
 
@@ -1209,6 +1223,9 @@ impl Keyboard {
     const HOME: u32 = 0xff50;
     const END: u32 = 0xff57;
     const PAGE_DOWN: u32 = 0xff56;
+    const PAGE_UP: u32 = 0xff55;
+    const LEFT: u32 = 0xff51;
+    const RIGHT: u32 = 0xff53;
     const ONE: u32 = 0x31;
     const ESCAPE: u32 = 0xff1b;
 
@@ -1780,11 +1797,13 @@ fn multiple_selection_like_a_browser() {
     assert_eq!(s.container.dragged_children(), [s.tab("2")]);
     s.container.script_drag_end(false);
     s.settle();
-    // Keyboard: the selection moves together, gathered.
+    // Keyboard: only the tab moves, whatever else is selected, as Chrome's
+    // `TabStripModel::MoveTabRelative`.
     click("1", none);
     click("3", ctrl);
     assert!(s.container.reorder_step(&s.tab("3"), Navigation::Right));
-    assert_eq!(s.titles(), ["0", "2", "4", "1", "3", "5"]);
+    assert_eq!(s.titles(), ["0", "1", "2", "4", "3", "5"]);
+    assert_eq!(selected(), ["1", "3"], "still selected");
     // Joined tabs count whole: with tab 5 joined to 0, selecting 0 drags 5 as well.
     s.settle();
     s.tabs.link_tabs(&[s.tab("0"), s.tab("5")]).unwrap();
@@ -2788,6 +2807,142 @@ fn single_tabs_and_headers_dragged_like_chrome() {
     }
 }
 
+/// Keyboard moves with the real keys, as Chrome's: Ctrl+Shift+Page Up/Down move only the
+/// active tab, whatever else is selected (`TabStripModel::MoveTabRelative`); at a
+/// group's edge one press joins the group or leaves it where the tab is, the next moves
+/// on; a collapsed group is passed whole; a pinned tab is a wall; Ctrl+Shift+End takes
+/// the tab to the end, out of its group (`TabStrip::MoveTabLast`). Shift+arrows in the
+/// strip do the same for the focused tab (screen sides: reversed right to left), and on
+/// a group's header move the group past the next tab (`TabStrip::ShiftGroupRelative`).
+/// Left to right and right to left.
+fn keyboard_moves_like_chrome() {
+    for rtl in [false, true] {
+        let Some(keyboard) = Keyboard::new() else {
+            println!("not in the headless test session: skipping the real keys");
+            return;
+        };
+        let (s, _entry) = driven_strip(&keyboard, 7, rtl);
+        s.container.set_selection_mode(gtk::SelectionMode::Multiple);
+        let x_group = TabGroup::new("X", &gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+        let header = gtk::Label::builder().label("X").height_request(30).build();
+        s.container.insert(&header, 2, ChildLayout::default());
+        s.tabs.set_group_header(&header, Some(&x_group));
+        let header_item = s.container.item_for(&header).unwrap();
+        s.tabs.set_tab_group(&s.tab("2"), Some(&x_group));
+        s.tabs.set_tab_group(&s.tab("3"), Some(&x_group));
+        s.settle();
+        assert_eq!(s.titles(), ["0", "1", "X", "2", "3", "4", "5", "6"]);
+        let changed: Rc<RefCell<Vec<String>>> = Rc::default();
+        let c = changed.clone();
+        s.tabs.connect_tab_group_changed(move |_, item| c.borrow_mut().push(item.child().and_downcast::<gtk::Label>().unwrap().label().to_string()));
+        let group_of = |t: &str| s.tabs.tab_group(&s.tab(t)).map(|g| g.title().to_string());
+        let title = |i: &AnimatedContainerItem| i.child().and_downcast::<gtk::Label>().unwrap().label().to_string();
+        let selected = || s.tabs.selected_tabs().iter().map(title).collect::<Vec<_>>();
+        let click = |t: &str, mods: gdk::ModifierType| {
+            let (x, y) = centre(&s, &s.tab(t));
+            s.container.script_click(x, y, 1, mods);
+        };
+        let (ctrl, shift) = (Keyboard::CONTROL, Keyboard::SHIFT);
+        let next = || {
+            keyboard.chord(&[ctrl, shift], Keyboard::PAGE_DOWN);
+            s.settle();
+        };
+        let previous = || {
+            keyboard.chord(&[ctrl, shift], Keyboard::PAGE_UP);
+            s.settle();
+        };
+        // Shift+arrow towards the end of the order (the screen's left, right to left).
+        let (on, back) = if rtl { (Keyboard::LEFT, Keyboard::RIGHT) } else { (Keyboard::RIGHT, Keyboard::LEFT) };
+
+        // Tab 1 active, tabs 4 and 6 selected too: only tab 1 moves.
+        click("4", gdk::ModifierType::empty());
+        click("6", gdk::ModifierType::CONTROL_MASK);
+        click("1", gdk::ModifierType::CONTROL_MASK);
+        s.settle();
+        assert_eq!(selected(), ["1", "4", "6"]);
+        assert_eq!(s.tabs.active_tab().as_ref(), Some(&s.tab("1")));
+        // At the group's start: into it, where it is (after the header).
+        next();
+        assert_eq!(s.titles(), ["0", "X", "1", "2", "3", "4", "5", "6"], "rtl {rtl}");
+        assert_eq!(group_of("1").as_deref(), Some("X"));
+        assert_eq!(changed.take(), ["1"]);
+        assert_eq!(selected(), ["1", "4", "6"], "the selection stays");
+        // Through the group.
+        next();
+        next();
+        assert_eq!(s.titles(), ["0", "X", "2", "3", "1", "4", "5", "6"]);
+        assert!(changed.take().is_empty());
+        // At its end: out of it, where it is; then on past tab 4.
+        next();
+        assert_eq!(s.titles(), ["0", "X", "2", "3", "1", "4", "5", "6"]);
+        assert_eq!(group_of("1"), None);
+        assert_eq!(changed.take(), ["1"]);
+        next();
+        assert_eq!(s.titles(), ["0", "X", "2", "3", "4", "1", "5", "6"]);
+        assert_eq!(s.container.accessible_position(&s.tab("1")), Some((5, 7)));
+        // Back: past tab 4, into the group at its end where it is.
+        previous();
+        previous();
+        assert_eq!(s.titles(), ["0", "X", "2", "3", "1", "4", "5", "6"]);
+        assert_eq!(group_of("1").as_deref(), Some("X"));
+        assert_eq!(changed.take(), ["1"]);
+        assert_eq!(selected(), ["1", "4", "6"]);
+
+        // A collapsed group is passed whole: tab 4 goes before its header.
+        click("4", gdk::ModifierType::empty());
+        x_group.set_collapsed(true);
+        s.settle();
+        previous();
+        assert_eq!(s.titles(), ["0", "4", "X", "2", "3", "1", "5", "6"], "rtl {rtl}");
+        assert_eq!(group_of("4"), None);
+        assert!(changed.take().is_empty());
+        // A pinned tab is a wall: nothing moves.
+        s.tabs.set_tab_pinned(&s.tab("0"), true);
+        s.settle();
+        previous();
+        assert_eq!(s.titles(), ["0", "4", "X", "2", "3", "1", "5", "6"]);
+        // Ctrl+Shift+End: to the end.
+        keyboard.chord(&[ctrl, shift], Keyboard::END);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "X", "2", "3", "1", "5", "6", "4"]);
+        x_group.set_collapsed(false);
+        s.settle();
+
+        // Shift+arrows on the focused tab: tab 3 (in the group, not the active tab).
+        s.tab("3").grab_focus();
+        keyboard.chord(&[shift], on);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "X", "2", "1", "3", "5", "6", "4"], "rtl {rtl}");
+        keyboard.chord(&[shift], on);
+        s.settle();
+        assert_eq!(group_of("3"), None, "out at the group's end");
+        assert_eq!(changed.take(), ["3"]);
+        keyboard.chord(&[shift], back);
+        s.settle();
+        assert_eq!(group_of("3").as_deref(), Some("X"), "and in again");
+        assert_eq!(changed.take(), ["3"]);
+        assert_eq!(s.titles(), ["0", "X", "2", "1", "3", "5", "6", "4"]);
+        // Shift+Home: the start of the unpinned tabs, out of the group.
+        keyboard.chord(&[shift], Keyboard::HOME);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "3", "X", "2", "1", "5", "6", "4"]);
+        assert_eq!(group_of("3"), None);
+        assert_eq!(changed.take(), ["3"]);
+        // The header: the group passes tab 5, then back.
+        header_item.grab_focus();
+        keyboard.chord(&[shift], on);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "3", "5", "X", "2", "1", "6", "4"], "rtl {rtl}");
+        keyboard.chord(&[shift], back);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "3", "X", "2", "1", "5", "6", "4"]);
+        assert!(changed.take().is_empty());
+        assert_eq!(s.container.accessible_position(&s.tab("2")), Some((3, 7)));
+        s.window.destroy();
+        drop(keyboard);
+    }
+}
+
 /// The container's drawing at a point (container coordinates): RGBA, 0 to 1.
 fn colour_at(container: &AnimatedContainer, x: f64, y: f64) -> [f64; 4] {
     let paintable = gtk::WidgetPaintable::new(Some(container));
@@ -3015,7 +3170,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 30] = [
+    let tests: [(&str, fn()); 31] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -3045,6 +3200,7 @@ fn main() {
         ("joined_tabs_never_shown_apart_with_a_model", joined_tabs_never_shown_apart_with_a_model),
         ("selection_across_sections_and_groups", selection_across_sections_and_groups),
         ("single_tabs_and_headers_dragged_like_chrome", single_tabs_and_headers_dragged_like_chrome),
+        ("keyboard_moves_like_chrome", keyboard_moves_like_chrome),
         ("drag_return_parts_crossfade", drag_return_parts_crossfade),
     ];
     let only = std::env::args().nth(1);

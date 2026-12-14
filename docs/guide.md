@@ -1073,6 +1073,10 @@ Gotchas:
   dropped. A drag out from a header lists the header and its tabs in
   `drag_out_children`; an app that doesn't move whole groups between windows can ignore
   that `drag-out` (the group stays where the drag left it, open).
+- Keyboard moves follow Chrome as well. Ctrl+Shift+Page Up/Down move only the active tab
+  (Shift+arrows in the strip: the focused one), even with several selected. At a group's
+  edge the first press joins or leaves the group where the tab is, and the next press
+  moves it on. Shift+arrows on a header move the whole group.
 - The strip doesn't tell screen readers which group a tab is in; the tab's name and
   description are the app's. Chrome's tab names end in "Part of group Work". To do the
   same, set it in `tab-group-changed` (as in the example below).

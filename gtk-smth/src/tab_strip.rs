@@ -74,9 +74,8 @@
 //!   pinned tabs). Those not in a group taken whole join or leave groups as a single
 //!   tab does (see **Drag to reorder**).
 //!   Escape puts each back where it was, in its group; a drag out (with a tab that isn't
-//!   pinned) carries all of them, as they were. Keyboard moves take the selected tabs of
-//!   the active tab's section and group (Chrome's Ctrl+Shift+Page Up/Down moves only the
-//!   active tab).
+//!   pinned) carries all of them, as they were. Keyboard moves take only the active
+//!   (or focused) tab, as Chrome's (see **Keyboard**).
 //! - **Drag to reorder** (the container's `reorderable`): the tab stays on the row, inside
 //!   the visible part of the strip, and takes another's place once it covers that one's
 //!   middle: single tabs (joined tabs whole), inside groups too, a group's header alone
@@ -98,7 +97,17 @@
 //!   Shift+Home/End move the focused tab; window-wide (`enabled-shortcuts`): Ctrl+Page
 //!   Up/Down and Ctrl+(Shift+)Tab select the previous or next tab (wrapping), Ctrl+Home/End
 //!   the first or last, Alt+1…9 and Alt+0 the first ten, Ctrl+Shift+Page Up/Down and
-//!   Ctrl+Shift+Home/End move the active tab (with its unit, or the selected tabs). As
+//!   Ctrl+Shift+Home/End move the active tab. A keyboard move is Chrome's
+//!   (`TabStripModel::MoveTabRelative`, `TabStrip::ShiftTabRelative`): only that tab
+//!   moves (with its joined tabs), whatever else is selected; it passes the next tab in
+//!   its section, and at a group's edge one press joins the open group it meets or
+//!   leaves its own where it is (the next press moves on); a collapsed group is passed
+//!   whole. Home and End take it to its section's start or end, out of its group
+//!   (`TabStrip::MoveTabFirst`, `MoveTabLast`). On a group's header, Shift+arrows move the
+//!   group past the next tab or group (`TabStrip::ShiftGroupRelative`). A tab that joins
+//!   or leaves a group gets `tab-group-changed`, and screen readers hear it ("Tab moved
+//!   into group Work", "Tab removed from group Work"); a tab that moved, its new
+//!   position. As
 //!   with `AdwTabView`, these are caught before the focused widget sees them (with two
 //!   tabs or more), Ctrl+Home/End in a text entry included. Each has a flag in [`TabStripShortcuts`], as in
 //!   `AdwTabViewShortcuts`: [`remove_shortcuts`](TabStripLayout::remove_shortcuts) (or the
@@ -600,13 +609,13 @@ glib::bitflags::bitflags! {
         const CONTROL_HOME = 1 << 4;
         /// Ctrl+End: select the last tab.
         const CONTROL_END = 1 << 5;
-        /// Ctrl+Shift+Page Up: move the selected tab back.
+        /// Ctrl+Shift+Page Up: move the active tab back (into or out of a group first, at its edge).
         const CONTROL_SHIFT_PAGE_UP = 1 << 6;
-        /// Ctrl+Shift+Page Down: move the selected tab forward.
+        /// Ctrl+Shift+Page Down: move the active tab forward (into or out of a group first, at its edge).
         const CONTROL_SHIFT_PAGE_DOWN = 1 << 7;
-        /// Ctrl+Shift+Home: move the selected tab to the start (of its section).
+        /// Ctrl+Shift+Home: move the active tab to the start (of its section), out of its group.
         const CONTROL_SHIFT_HOME = 1 << 8;
-        /// Ctrl+Shift+End: move the selected tab to the end (of its section).
+        /// Ctrl+Shift+End: move the active tab to the end (of its section), out of its group.
         const CONTROL_SHIFT_END = 1 << 9;
         /// Alt+1…9: select the first nine tabs.
         const ALT_DIGITS = 1 << 10;
@@ -1367,73 +1376,6 @@ mod imp {
                 .collect()
         }
 
-        /// The groups, joined tabs and tabs a moving tab (or run, `moving`: its first and
-        /// last index) passes as a whole, in its section (and group): indices into
-        /// `items`.
-        fn units(&self, items: &[AnimatedContainerItem], moving: (usize, usize)) -> Vec<Unit> {
-            let info = self.info(&items[moving.0]);
-            let kinds: Vec<(Kind, TabInfo)> = items.iter().map(|i| (self.kind(i), self.info(i))).collect();
-            let overlaps = |u: &Unit| u.first <= moving.1 && u.last >= moving.0;
-            // Joined tabs side by side are one unit.
-            let joined_end = |k: usize| {
-                let mut last = k;
-                if let Some(link) = kinds[k].1.link.as_ref().filter(|_| kinds[k].0 != Kind::Header) {
-                    while last + 1 < items.len() && kinds[last + 1].1.link.as_ref() == Some(link) && kinds[last + 1].0 != Kind::Header {
-                        last += 1;
-                    }
-                }
-                last
-            };
-            // A tab in a group with a header moves among its group's tabs only.
-            if !info.pinned
-                && let Some(group) = info.group.as_ref()
-                && items.iter().any(|i| self.info(i).header_of.as_ref() == Some(group))
-            {
-                let in_group = |n: usize| kinds[n].0 == Kind::Tab && kinds[n].1.group.as_ref() == Some(group);
-                let mut members = Vec::new();
-                let mut k = 0;
-                while k < items.len() {
-                    if !in_group(k) {
-                        k += 1;
-                        continue;
-                    }
-                    let last = joined_end(k);
-                    let unit = Unit { first: k, last };
-                    k = last + 1;
-                    if !overlaps(&unit) {
-                        members.push(unit);
-                    }
-                }
-                return members;
-            }
-            let mut units = Vec::new();
-            let mut k = 0;
-            while k < items.len() {
-                let (kind, ref i) = kinds[k];
-                let mut last = k;
-                if kind == Kind::Header {
-                    let group = i.header_of.clone();
-                    while last + 1 < items.len() && kinds[last + 1].0 == Kind::Tab && kinds[last + 1].1.group == group {
-                        last += 1;
-                    }
-                } else {
-                    last = joined_end(k);
-                }
-                let unit = Unit { first: k, last };
-                k = last + 1;
-                let same_section = match (info.pinned, kind) {
-                    (true, Kind::Pinned) => true,
-                    (true, _) | (false, Kind::Pinned) => false,
-                    (false, _) => true,
-                };
-                if !same_section || overlaps(&unit) {
-                    continue;
-                }
-                units.push(unit);
-            }
-            units
-        }
-
         /// What moves with `cx.moving` (see `drag_companions`): its first and last index,
         /// and its box along the row from the moving tab's (`offset`: how far the run starts
         /// before it; `width`: the run's width).
@@ -1450,11 +1392,9 @@ mod imp {
             if lo > hi { (range, 0.0, slot.w) } else { (range, slot.x - lo, hi - lo) }
         }
 
-        /// The tabs that move with `cx.moving`: its joined tabs, and with multiple
-        /// selection, when it is selected, the other selected tabs (and theirs). Dragged,
-        /// that is every selected tab, as a browser drags them (see `selection_set`);
-        /// moved with the keyboard, those in its section and group. Indices, in order;
-        /// empty when it moves alone.
+        /// The children that a drag of `cx.moving` takes along, as a browser's (see
+        /// `drag_set`). Indices, in order; empty when it moves alone. (Keyboard moves are
+        /// the strip's own, see `step`.)
         pub(super) fn companions(&self, cx: &ReorderContext) -> Vec<usize> {
             let items = cx.items;
             let lead = &items[cx.moving];
@@ -1487,30 +1427,7 @@ mod imp {
                 }
                 return if set.len() > 1 { set } else { Vec::new() };
             }
-            if info.header_of.is_some() {
-                return Vec::new();
-            }
-            let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
-            let mut set = vec![cx.moving];
-            let unit_of = |n: usize| -> Vec<usize> {
-                match infos[n].link.as_ref() {
-                    Some(link) => (0..items.len()).filter(|&m| infos[m].link.as_ref() == Some(link) && infos[m].header_of.is_none()).collect(),
-                    None => vec![n],
-                }
-            };
-            set.extend(unit_of(cx.moving));
-            let multiple = self.obj().container().is_some_and(|c| c.selection_mode() == gtk::SelectionMode::Multiple);
-            if multiple && lead.is_selected() {
-                for n in 0..items.len() {
-                    let i = &infos[n];
-                    if items[n].is_selected() && i.header_of.is_none() && i.pinned == info.pinned && i.group == info.group && !items[n].is_hidden_by_layout() {
-                        set.extend(unit_of(n));
-                    }
-                }
-            }
-            set.sort_unstable();
-            set.dedup();
-            if set.len() < 2 { Vec::new() } else { set }
+            Vec::new()
         }
 
         /// What a drag of the tab at `lead` takes as a browser does (multiple selection,
@@ -1982,6 +1899,14 @@ mod imp {
                 layout.imp().click(&container, item, press, ctrl, shift)
             })));
 
+            // Keyboard moves, as a browser's (into and out of groups).
+            let hook_weak = weak.clone();
+            container.set_step_hook(Some(std::rc::Rc::new(move |item: &AnimatedContainerItem, step: Navigation| {
+                let layout = hook_weak.upgrade()?;
+                let container = layout.container()?;
+                Some(layout.imp().step(&container, item, step))
+            })));
+
             // A browser's selection dragged: its tabs land where a browser puts them.
             let hook_weak = weak.clone();
             container.set_drag_end_hook(Some(std::rc::Rc::new(move |_: &AnimatedContainerItem, members: &[AnimatedContainerItem], dropped: bool| {
@@ -2029,10 +1954,183 @@ mod imp {
             }
             container.set_click_hook(None);
             container.set_drag_end_hook(None);
+            container.set_step_hook(None);
             self.selection_run.take();
             self.drag_group.take();
             self.expand_after_drag();
             self.attention.take();
+        }
+
+        /// A keyboard move of `item` one step (see `StepHook`), as Chrome's: only `item`
+        /// (with its joined tabs), whatever else is selected. A tab passes the next tab
+        /// (joined tabs whole) in its section; at a group's edge it first leaves the group,
+        /// or joins the open group it meets, where it is (`TabStripModel::MoveTabRelative`,
+        /// `TabStrip::ShiftTabRelative`), and passes a collapsed group whole. Start and End
+        /// take it to its section's start or end, out of its group (`TabStrip::MoveTabFirst`
+        /// and `MoveTabLast`). A group's header takes its group past the next tab or group
+        /// (`TabStrip::ShiftGroupRelative`), never among the pinned tabs. False: nothing
+        /// could change.
+        pub(super) fn step(&self, container: &AnimatedContainer, item: &AnimatedContainerItem, step: Navigation) -> bool {
+            let items = container.layout_children_items();
+            // Left / Right are screen sides; Page Up / Down and Home / End the order.
+            let rtl = container.direction() == gtk::TextDirection::Rtl;
+            let forward = match step {
+                Navigation::Right => !rtl,
+                Navigation::Left => rtl,
+                Navigation::PageForward | Navigation::End => true,
+                Navigation::PageBackward | Navigation::Start => false,
+                _ => return false,
+            };
+            let to_end = matches!(step, Navigation::Start | Navigation::End);
+            let info = self.info(item);
+            if let Some(group) = info.header_of {
+                return !to_end && self.shift_group(container, &items, item, &group, forward);
+            }
+            let unit = self.unit_of(container, item);
+            let (Some(first), Some(last)) = (items.iter().position(|i| i == &unit[0]), items.iter().position(|i| Some(i) == unit.last())) else { return false };
+            let others: Vec<AnimatedContainerItem> = items.iter().filter(|i| !unit.contains(i)).cloned().collect();
+            // The order with the unit put at `at` among the others.
+            let with_unit_at = |at: usize| {
+                let mut order = others[..at].to_vec();
+                order.extend(unit.iter().cloned());
+                order.extend_from_slice(&others[at..]);
+                order
+            };
+            let index_in_others = |i: &AnimatedContainerItem| others.iter().position(|o| o == i);
+            let current = info.group.clone();
+            if to_end {
+                let pinned_count = others.iter().take_while(|i| self.info(i).pinned).count();
+                let at = match (forward, info.pinned) {
+                    (true, true) => pinned_count,
+                    (true, false) => others.len(),
+                    (false, true) => 0,
+                    (false, false) => pinned_count,
+                };
+                let order = with_unit_at(at);
+                let moved = order != items;
+                if moved {
+                    container.step_moved(item, first);
+                    self.move_items(container, &order, &unit);
+                }
+                if let Some(group) = current.as_ref() {
+                    self.set_unit_group(&unit, None);
+                    if !moved {
+                        self.announce_group(container, group, false);
+                    }
+                }
+                return moved || current.is_some();
+            }
+            // The next tab that way in the section (group headers aren't tabs).
+            let is_tab = |n: &usize| self.info(&items[*n]).header_of.is_none();
+            let neighbour = if forward { (last + 1..items.len()).find(is_tab) } else { (0..first).rev().find(is_tab) };
+            let neighbour = neighbour.filter(|&n| self.info(&items[n]).pinned == info.pinned);
+            let target = neighbour.and_then(|n| self.info(&items[n]).group);
+            if current != target {
+                if let Some(group) = current.as_ref() {
+                    // Out of its group where it is (going back: before the header).
+                    if !forward && let Some(header) = items[..first].iter().rev().find(|i| self.info(i).header_of.as_ref() == Some(group)) {
+                        let at = index_in_others(header).unwrap_or(0);
+                        self.move_items(container, &with_unit_at(at), &unit);
+                    }
+                    self.set_unit_group(&unit, None);
+                    self.announce_group(container, group, false);
+                    return true;
+                }
+                let Some(group) = target else { return false };
+                let header = items.iter().find(|i| self.info(i).header_of.as_ref() == Some(&group));
+                if !group.collapsed() {
+                    // Into the open group where it is (going on: after the header).
+                    if forward && let Some(at) = header.and_then(index_in_others) {
+                        self.move_items(container, &with_unit_at(at + 1), &unit);
+                    }
+                    self.set_unit_group(&unit, Some(&group));
+                    self.announce_group(container, &group, true);
+                    return true;
+                }
+                // Past the collapsed group whole.
+                let in_group = |i: &AnimatedContainerItem| {
+                    let info = self.info(i);
+                    info.group.as_ref() == Some(&group) || info.header_of.as_ref() == Some(&group)
+                };
+                let at = if forward { others.iter().rposition(in_group).map(|k| k + 1) } else { others.iter().position(in_group) };
+                let Some(at) = at else { return false };
+                container.step_moved(item, first);
+                self.move_items(container, &with_unit_at(at), &unit);
+                return true;
+            }
+            // Past the next tab (joined tabs whole).
+            let Some(n) = neighbour else { return false };
+            let passed = self.unit_of(container, &items[n]);
+            let at = if forward {
+                passed.last().and_then(index_in_others).map(|k| k + 1)
+            } else {
+                passed.first().and_then(index_in_others)
+            };
+            let Some(at) = at else { return false };
+            container.step_moved(item, first);
+            self.move_items(container, &with_unit_at(at), &unit);
+            true
+        }
+
+        /// A group's header takes the group (`group`: header and tabs) past the next tab
+        /// that way (joined tabs whole) or the next group whole, never among the pinned
+        /// tabs, as Chrome's `TabStrip::ShiftGroupRelative`.
+        fn shift_group(&self, container: &AnimatedContainer, items: &[AnimatedContainerItem], header: &AnimatedContainerItem, group: &TabGroup, forward: bool) -> bool {
+            let in_group = |i: &AnimatedContainerItem, g: &TabGroup| {
+                let info = self.info(i);
+                info.group.as_ref() == Some(g) || info.header_of.as_ref() == Some(g)
+            };
+            let block: Vec<AnimatedContainerItem> = items.iter().filter(|i| in_group(i, group)).cloned().collect();
+            let (Some(first), Some(last)) = (items.iter().position(|i| in_group(i, group)), items.iter().rposition(|i| in_group(i, group))) else { return false };
+            let is_tab = |n: &usize| self.info(&items[*n]).header_of.is_none();
+            let next = if forward { (last + 1..items.len()).find(is_tab) } else { (0..first).rev().find(is_tab) };
+            let Some(next) = next.filter(|&n| !self.info(&items[n]).pinned) else { return false };
+            let passed: Vec<AnimatedContainerItem> = match self.info(&items[next]).group {
+                Some(other) => items.iter().filter(|i| in_group(i, &other)).cloned().collect(),
+                None => self.unit_of(container, &items[next]),
+            };
+            let others: Vec<AnimatedContainerItem> = items.iter().filter(|i| !block.contains(i)).cloned().collect();
+            let at = if forward {
+                passed.last().and_then(|p| others.iter().position(|o| o == p)).map(|k| k + 1)
+            } else {
+                passed.first().and_then(|p| others.iter().position(|o| o == p))
+            };
+            let Some(at) = at else { return false };
+            let mut order = others[..at].to_vec();
+            order.extend(block.iter().cloned());
+            order.extend_from_slice(&others[at..]);
+            if let Some(from) = items.iter().position(|i| i == header) {
+                container.step_moved(header, from);
+            }
+            self.move_items(container, &order, &block);
+            true
+        }
+
+        /// Put the tabs of a unit in `group` (or none) where they are, and tell the app.
+        fn set_unit_group(&self, unit: &[AnimatedContainerItem], group: Option<&TabGroup>) {
+            let changed: Vec<AnimatedContainerItem> = unit.iter().filter(|t| self.info(t).group.as_ref() != group).cloned().collect();
+            for tab in unit {
+                self.update_info(tab, |info| info.group = group.cloned());
+            }
+            self.sync_groups();
+            let obj = self.obj();
+            obj.layout_changed();
+            for tab in &changed {
+                obj.emit_by_name::<()>("tab-group-changed", &[tab]);
+            }
+        }
+
+        /// Say that a tab moved into `group` or out of it, as Chrome does
+        /// (`TabStrip::AnnounceTabAddedToGroup`, `AnnounceTabRemovedFromGroup`).
+        fn announce_group(&self, container: &AnimatedContainer, group: &TabGroup, added: bool) {
+            let title = group.title();
+            let text = match (added, title.is_empty()) {
+                (true, false) => format!("Tab moved into group {title}"),
+                (true, true) => "Tab moved into unnamed group".to_string(),
+                (false, false) => format!("Tab removed from group {title}"),
+                (false, true) => "Tab removed from unnamed group".to_string(),
+            };
+            container.announce(&text, gtk::AccessibleAnnouncementPriority::Medium);
         }
 
         /// A drag ended (see `DragEndHook`). What was dropped (a tab, joined tabs, a
@@ -2626,32 +2724,8 @@ mod imp {
                 let selection = self.selection_run_of(cx)?;
                 return Some(self.selection_target(cx, &selection, run, Rect { x: drawn.x - offset, w: width, ..drawn }));
             }
-            if self.info(&cx.items[cx.moving]).header_of.is_some() {
-                return None;
-            }
-            let units = self.units(cx.items, run);
-            match cx.kind {
-                ReorderKind::Drag { .. } => None,
-                ReorderKind::Step { step, .. } => {
-                    // Left / Right are screen sides; Page Up / Down the order.
-                    let forward = match step {
-                        Navigation::Right | Navigation::PageForward | Navigation::End => {
-                            !(cx.rtl && matches!(step, Navigation::Right))
-                        }
-                        Navigation::Left | Navigation::PageBackward | Navigation::Start => cx.rtl && matches!(step, Navigation::Left),
-                        _ => return None,
-                    };
-                    let to_end = matches!(step, Navigation::Start | Navigation::End);
-                    let unit = if forward {
-                        let after = units.iter().filter(|u| u.first > run.1);
-                        if to_end { after.max_by_key(|u| u.first) } else { after.min_by_key(|u| u.first) }
-                    } else {
-                        let before = units.iter().filter(|u| u.last < run.0);
-                        if to_end { before.min_by_key(|u| u.first) } else { before.max_by_key(|u| u.first) }
-                    }?;
-                    Some(if forward { unit.last } else { unit.first })
-                }
-            }
+            // Keyboard steps are the strip's own (see `step`).
+            None
         }
 
         fn drag_companions(&self, cx: &ReorderContext) -> Vec<usize> {

@@ -49,14 +49,16 @@ by the owner on 2026-12-10:
       once, follows smoothly, passes other groups whole and opens where dropped, and the
       shown page doesn't change; Escape during a header's drag puts the group back, open.
       Orca on a dropped tab says its new position and "Part of group …" (or no group)
+- [ ] `tabs` demo, keyboard moves like Chrome (2026-12-14), left to right and right to
+      left: with several tabs selected, Ctrl+Shift+Page Up/Down move only the active tab;
+      at a group's edge one press joins or leaves the group (the group's line grows or
+      shrinks under the tab, smoothly) and the next moves on; a collapsed group is passed
+      whole; Shift+arrows on a focused tab and on a header (the group moves);
+      Ctrl+Shift+Home/End. With Orca: "Tab moved into group …" / "Tab removed from group
+      …" at a group's edge, the new position after a move
 
 Decisions:
 
-- [ ] Tab strip, keyboard with several selected: Ctrl+Shift+Page Up/Down (and
-      Shift+arrows) move the selected tabs of the active tab's section and group together;
-      Chrome's `TabStripModel::MoveTabRelative` moves only the active tab (with its split)
-      and at a group's edge joins or leaves the group first. Follow it or not, and whether
-      single tabs join and leave groups with the keyboard
 - [ ] Tab strip, a dragged selection with pinned and other tabs: it is one block at the
       pointer with one gap in the strip, and the pinned tabs go back among the pinned
       when dropped; Chrome moves them live (a gap among the pinned and one among the

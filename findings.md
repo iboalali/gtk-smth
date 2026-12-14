@@ -5988,3 +5988,39 @@ in Chromium's source (main, December 2026): `chrome/browser/ui/views/tabs/tab_st
     tabs (`drag_out_children`), where Chrome tears the group off into a new window.
     Taking a group to another window is up to the app; the `tabs` demo doesn't, and
     leaves the group where the drag left it, open.
+
+- **Keyboard moves like Chrome.** `TabStripModel::MoveTabRelative` (`tab_strip_model.cc`,
+  Ctrl+Shift+Page Up/Down) moves only the active tab, or the split it is in, whatever
+  else is selected. It passes the neighbouring tab (a split whole) in its section; a
+  pinned neighbour is a wall. When the neighbour's group differs from the tab's, the tab
+  doesn't move: a tab in a group leaves it, and a tab outside one joins the neighbour's
+  open group. A collapsed group is passed whole. `TabStrip::ShiftTabRelative` (the
+  focused tab's keys in `tab.cc`) does the same and announces "Tab moved into group …"
+  or "Tab removed from group …". `TabStrip::MoveTabFirst` and `MoveTabLast` take the
+  tab to its section's start or end and out of its group. `TabStrip::ShiftGroupRelative`
+  moves a group (keys on its header) past the next tab, or the next group whole, never
+  among the pinned tabs.
+  The strip now does the same. Ctrl+Shift+Page Up/Down and Ctrl+Shift+Home/End act on
+  the active tab, and Shift+arrows and Shift+Home/End in the strip on the focused tab or
+  header; the container's Alt+Shift+arrows and `reorder_step` go the same way. Before,
+  the selected tabs of the active tab's section and group moved together, a tab in a
+  group moved only inside it, and a header didn't move.
+  The container's step goes through the layout's `reorder_target`, which can only move a
+  child. Joining or leaving where the tab is changes no order, or only moves the tab past
+  the header, which Chrome's model doesn't have. So the container takes a crate-private
+  hook, as for clicks and the end of a drag: the strip does the whole step itself,
+  through `reorder` (a bound model follows), and the container still announces and
+  scrolls to a tab that moved. Joining going forward puts the tab after the header, and
+  leaving going back puts it before the header, so the header stays right before its
+  group's tabs.
+  - **Screen readers.** Chrome's announcements, without the group's contents ("Google
+    Search and 3 other tabs"): a tab's name is the app's. A tab that moved is announced
+    with the container's "Moved to position …", as before, where Chrome says "Tab moved
+    right".
+  - **Tests.** `keyboard_moves_like_chrome` (`tab_strip.rs`) presses the real keys through
+    Mutter's remote desktop, left to right and right to left. It covers the active tab
+    with others selected (only it moves, the selection stays), joining and leaving at both
+    edges with `tab-group-changed`, a collapsed group passed whole, a pinned wall,
+    Ctrl+Shift+End, Shift+arrows on a focused tab (screen sides, reversed right to left),
+    Shift+Home, and a header's Shift+arrows. It fails before the change at its first
+    check. `groups` and `multiple_selection_like_a_browser` now expect Chrome's steps.

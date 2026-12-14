@@ -19,6 +19,17 @@ bumps the patch version.
   is dropped (or where it was, with Escape), as in Chrome. The active tab stays active.
   A tab dropped in from another strip follows the same rules. `tab-group-changed` is
   emitted for each tab whose group changed.
+- `TabStripLayout`: keyboard moves follow Chrome (`TabStripModel::MoveTabRelative`).
+  Ctrl+Shift+Page Up/Down, and Shift+arrows in the strip, move only the active (or
+  focused) tab with its joined tabs, even with several selected. Before, the selected
+  tabs of its section and group moved together. At a group's edge one press joins the
+  open group the tab meets, or leaves its own, without moving; the next press moves it
+  on. Before, a tab in a group stayed inside it. A collapsed group is passed whole.
+  Home/End (Ctrl+Shift+Home/End, Shift+Home/End) take the tab to its section's start
+  or end, out of its group. Shift+arrows on a group's header move the whole group past
+  the next tab or group; before, a header didn't move. A tab that joins or leaves a
+  group this way gets `tab-group-changed`, and screen readers hear "Tab moved into group
+  Work" or "Tab removed from group Work".
 - `AnimatedContainer`: a child of a dragged run that the layout hides while the drag goes
   on (`hides_child`) stays in the run and isn't drawn. Before, it left the run. A child
   that is removed or filtered out still leaves it.

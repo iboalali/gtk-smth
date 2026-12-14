@@ -792,6 +792,12 @@ pub(crate) type ClickHook = std::rc::Rc<dyn Fn(&AnimatedContainerItem, bool, boo
 /// browser's selection where it lands).
 pub(crate) type DragEndHook = std::rc::Rc<dyn Fn(&AnimatedContainerItem, &[AnimatedContainerItem], bool)>;
 
+/// A layout's own keyboard move of a child one step (a tab strip's moves into and out of
+/// groups, as a browser's): the child and the step. `Some` when the layout took it (true:
+/// something changed, false: nothing could; the container rings the bell), `None` for
+/// the container's own (the layout's `reorder_target`).
+pub(crate) type StepHook = std::rc::Rc<dyn Fn(&AnimatedContainerItem, Navigation) -> Option<bool>>;
+
 struct Binding {
     model: gio::ListModel,
     handler: glib::SignalHandlerId,
@@ -1227,6 +1233,7 @@ mod imp {
         pub(super) click_hook: RefCell<Option<ClickHook>>,
         /// A layout's word on a drag that ended (see `DragEndHook`).
         pub(super) drag_end_hook: RefCell<Option<DragEndHook>>,
+        pub(super) step_hook: RefCell<Option<StepHook>>,
         /// A drag to reorder is ending because it was dragged out (not dropped).
         pub(super) ending_out: Cell<bool>,
         pub(super) rubberband: RefCell<Option<RubberBand>>,
@@ -1418,6 +1425,7 @@ mod imp {
                 dragged_out_run: RefCell::default(),
                 click_hook: RefCell::default(),
                 drag_end_hook: RefCell::default(),
+                step_hook: RefCell::default(),
                 ending_out: Cell::new(false),
                 dragged_out_hotspot: Cell::new(None),
                 adding_stand_in: Cell::new(false),
@@ -4714,6 +4722,10 @@ mod imp {
         /// Move `item` one keyboard step (where the layout's `reorder_target` says), through
         /// `reorder`; announced and scrolled to once it lands. False if it can't move.
         pub(super) fn reorder_step(&self, item: &AnimatedContainerItem, direction: Navigation) -> bool {
+            let hook = self.step_hook.borrow().clone();
+            if let Some(done) = hook.and_then(|hook| hook(item, direction)) {
+                return done;
+            }
             let obj = self.obj();
             let Some(from) = self.index_of(item.upcast_ref()) else { return false };
             let navigated = self.navigate(from, direction, 1, &|_| false);
@@ -6855,6 +6867,17 @@ impl AnimatedContainer {
     /// For a layout's own rules where a drag's children land (see `DragEndHook`).
     pub(crate) fn set_drag_end_hook(&self, hook: Option<DragEndHook>) {
         self.imp().drag_end_hook.replace(hook);
+    }
+
+    /// For a layout's own keyboard moves (see `StepHook`).
+    pub(crate) fn set_step_hook(&self, hook: Option<StepHook>) {
+        self.imp().step_hook.replace(hook);
+    }
+
+    /// A layout moved `item` by a keyboard step from index `from` (into all children): it
+    /// is announced and scrolled to once it lands, as a step of the container's own.
+    pub(crate) fn step_moved(&self, item: &AnimatedContainerItem, from: usize) {
+        self.imp().pending_move.replace(Some((item.clone(), from)));
     }
 
     /// Select exactly `items` (the selectable ones), with `anchor` where Shift extends
