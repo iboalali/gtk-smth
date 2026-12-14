@@ -34,10 +34,6 @@ found are in [findings.md](findings.md); numbers live there, not here.
       Next idea, if any: a `GskRenderNode` cache upstream, or the
       picture under the scrim (Needs the owner)
 
-- [ ] Draw a blurred shadow once and slice it for the pieces that need it, instead of
-      drawing it for each (deferred by the owner from the same review;
-      [findings](findings.md#findings-from-an-outside-reviews-bugs-and-quick-wins-2026-12-12))
-
 ## Needs the owner
 
 Hand checks on the ThinkPad (the headless shell has no touchpad or touchscreen), deferred
@@ -209,6 +205,10 @@ explain every line, and reject comments that read as AI-written; I can collect f
       about 1 % of a frame, and the public layouts' `allocate` may depend on more than
       the container can see. Revisit only if a profile shows `arrange` large
       ([findings](findings.md#findings-from-keeping-arranges-targets-from-frame-to-frame-2026-12-14))
+- [ ] Drawing a shadow image's run of shadows once and cutting its strips from it:
+      dropped on 2026-12-14, not the same bytes (GSK's drawing depends on the surface it
+      draws into; up to 1 of 255 at zoom 3) and no faster for large blurs
+      ([findings](findings.md#findings-from-drawing-a-shadow-image-once-and-cutting-its-strips-from-it-2026-12-14))
 
 ## Then
 

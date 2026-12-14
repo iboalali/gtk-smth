@@ -5878,3 +5878,38 @@ of a frame, and it can't be made safe for every layout. The library is unchanged
   `RadialLayout`) watches the container itself. A safe cache would need every layout to
   declare its inputs, or an opt-in for layouts whose `allocate` depends on nothing else:
   a new contract for the public API, for at most 0.7 % of a frame.
+
+## Findings from drawing a shadow image once and cutting its strips from it (2026-12-14)
+
+From the outside review (deferred then, approved now): `shadow_image` (`scaled_cache.rs`,
+the blurred shadows of scaled children and, with `shadows_on_grid`, of the page under a
+container transform's scrim, with Cairo) draws its run of shadows into each of its
+eight strips' own surfaces, so GSK draws the shadows eight times. Drawing them once over
+their bounds and copying each strip out of that was tried. Dropped: it isn't the same
+bytes. The library is unchanged.
+
+- **Exactness** (an ignored test, not kept, hashed what each image draws: 96 runs (4
+  box sizes, radii 0, 6, 12 and 24, on whole units and at 0.3, 0.6; a card's two
+  shadows, a large one, a coloured one moved sideways) made at 12 (zoom, scale) pairs
+  from zoom 1 at 0.3 to zoom 4 at 4.0, each drawn at its scale and its zoom at three
+  places between device pixels: 6912 hashes). Before and after differ in 636, the same
+  in a fresh process for each case (GSK's corner masks kept from earlier cases don't
+  matter). Compared strip by strip: at most 1 of 255, on 228 283 of 499 million bytes,
+  in 692 strips at zoom 3 and 1, 4 and 6 strips at zooms 1, 2 and 4 (small boxes).
+- **Why** (GSK 4.22.4, `gsk/gskcairoshadow.c`): what GSK draws depends on the surface
+  it draws into, not only on the shadow. Its blur surfaces and the masks for the sides
+  are laid out from the clip's extents in units, floored and ceiled
+  (`gsk_cairo_blur_start_drawing`), so at zoom 3 a strip starting at a device pixel
+  that isn't on a whole unit gets them at another phase than the whole drawing; and
+  corners that run into each other (a small box, a large blur) take the generic path
+  sized by the clip. A strip cut from a larger drawing is GSK's drawing of the larger
+  surface, not of the strip's. Exact only where the two can be shown to agree, which
+  would mean copying GSK's rules (they could change with GTK).
+- **Cost** (`shadow_image` alone, no image kept, least of 30, 3 interleaved rounds of
+  two builds, load 1.05): a libadwaita card's two shadows (210 × 130) 527–616 → 217–302
+  µs at zoom 1, 847–934 → 632–646 at 2, 1277–1406 → 1040–1063 at 3; a large blur
+  (28 px) no faster: 411–442 → 314–321 at zoom 1, 1640–1665 → 1641–1699 at 2, 3305–3345
+  → 3551–3731 at 3 (slower: the whole drawing covers the inside of the box too); a 400
+  × 300 box with a large blur 445–460 at 1, the same at 2, 4532–4805 → 4782–4946 at 3.
+  An image is made once for its zoom and kept, so in the demos this was a saving in the
+  frames that meet a new zoom only, a few hundred µs once.
