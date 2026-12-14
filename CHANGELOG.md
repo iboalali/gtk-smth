@@ -6,7 +6,31 @@ bumps the patch version.
 
 ## Unreleased
 
+### Changed
+
+- `TabStripLayout`: a single dragged tab joins and leaves groups as in Chrome, as a
+  dragged selection already did. Dropped between two tabs of a group it joins that group;
+  dragged out past the group's header or end it leaves. At a group's edge it joins by
+  leaning in by a quarter of a tab and stays in its own group a little longer. A pinned
+  tab never joins a group, and a collapsed group is passed whole. Before, a tab in a
+  group was dragged only inside it, and a tab outside one passed every group whole.
+  Dragging a group's header now drags the whole group (it couldn't be dragged before).
+  The group collapses while dragged, passes other groups whole, and opens again where it
+  is dropped (or where it was, with Escape), as in Chrome. The active tab stays active.
+  A tab dropped in from another strip follows the same rules. `tab-group-changed` is
+  emitted for each tab whose group changed.
+- `AnimatedContainer`: a child of a dragged run that the layout hides while the drag goes
+  on (`hides_child`) stays in the run and isn't drawn. Before, it left the run. A child
+  that is removed or filtered out still leaves it.
+
 ### Fixed
+
+- `TabStripLayout`: a drag held still no longer swaps a tab back and forth with its
+  neighbour. The dragged box took a place once it covered a neighbour's middle, widened
+  by a whole spacing on each side, which is more than the room a passed tab moves by.
+  It is now widened by half the spacing, the room the dragged tab's place takes. This
+  showed with a narrow collapsed header over a wide tab: the drag gets the same pointer
+  position again after each layout, so the swap repeated in every frame.
 
 - Text flown by its glyphs back over a list's edge to a row that isn't built and never
   flew (the page went on to another item, then back) lands at the row's size: its

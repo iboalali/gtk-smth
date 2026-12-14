@@ -41,14 +41,17 @@ by the owner on 2026-12-10:
 
 - [ ] `long-list`: a screen reader on the row after the return (the rest of this check
       passed on 2026-12-14; the ThinkPad's accessibility bus wasn't running then)
+- [ ] `tabs` demo, groups dragged like Chrome (2026-12-14), left to right and right to
+      left (`SMTH_RTL=1`), with the touchpad and with the touchscreen: drag a single tab
+      into a group (dropped between two of its tabs; leaning in at the group's edge by a
+      quarter of a tab) and out of one (past its header, past its end); a pinned tab over
+      a group stays pinned and joins none; drag a group's header: the group collapses at
+      once, follows smoothly, passes other groups whole and opens where dropped, and the
+      shown page doesn't change; Escape during a header's drag puts the group back, open.
+      Orca on a dropped tab says its new position and "Part of group …" (or no group)
 
 Decisions:
 
-- [ ] Tab strip, groups: dragging a group header moves the whole group; dragging a single
-      tab into or out of a group (today it drags inside its group and joins or leaves
-      through the API). Not wanted for now (2026-12-03), but a dragged selection of several
-      tabs does join and leave groups since 2026-12-09 (as in Chrome), so a single tab is
-      now the odd one out
 - [ ] Tab strip, keyboard with several selected: Ctrl+Shift+Page Up/Down (and
       Shift+arrows) move the selected tabs of the active tab's section and group together;
       Chrome's `TabStripModel::MoveTabRelative` moves only the active tab (with its split)

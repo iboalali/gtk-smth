@@ -36,10 +36,12 @@
 //!   a spring or timed curve on the container gets its own).
 //! - **Groups** ([`TabGroup`]): a header (any widget: a chip with the group's name) and the
 //!   tabs after it, with a line in the group's colour under them. Collapsing a group hides
-//!   its tabs (they narrow away, leave keyboard navigation and the accessibility tree); a
-//!   tab in a group is dragged within it, a tab outside one passes a group as a whole (a
-//!   selection of tabs dragged together joins and leaves groups, below).
-//!   `tab-group-changed` tells the app when a tab's group changed.
+//!   its tabs (they narrow away, leave keyboard navigation and the accessibility tree). A
+//!   dragged tab joins and leaves groups as in Chrome (see **Drag to reorder**). Dragging
+//!   a header drags its whole group, as in Chrome: the group collapses while it is dragged
+//!   (the active tab stays active), passes other groups whole, and opens again where it is
+//!   dropped (or where it was, with Escape). `tab-group-changed` tells the app when a
+//!   tab's group changed.
 //! - **Joined tabs** ([`TabLink`], [`link_tabs`](TabStripLayout::link_tabs)): two tabs or
 //!   more joined into one unit, each still a tab of its own (close button, selection,
 //!   screen readers). They sit 1 px apart with no separator between them, under a tint
@@ -65,24 +67,27 @@
 //!   classes `tab-active` and `tab-selected`). Dragging a selected tab drags every
 //!   selected tab, as Chrome does: pinned or not, from any group, joined tabs whole, and a
 //!   group whose tabs are all selected whole, with its header. They gather beside it and
-//!   move as one run in their order, past single tabs (into groups too; a collapsed group,
-//!   or any group when whole groups go with it, as a whole), and land as Chrome's
-//!   `TabStripModel::MoveSelectedTabsTo` puts them: the pinned tabs stay pinned, at the
-//!   end of the pinned tabs (or where they were dropped among them), the others where
-//!   they were dropped (at the start of the others if that was among the pinned tabs).
-//!   Those not in a group taken whole join the group they are dropped into, or leave
-//!   theirs: by Chrome's rule, the group on both sides, else the one they lean towards
-//!   by a quarter of a tab (they stay in their own group a little longer), never a
-//!   collapsed one; they are drawn with that group's line while dragged, and land after
-//!   its header (out of a group: before it). Each tab whose group changed gets
-//!   `tab-group-changed`; the moves go through `reorder`, so a bound model follows.
+//!   move as one run in their order (past any group whole when whole groups go with it),
+//!   and land as Chrome's `TabStripModel::MoveSelectedTabsTo` puts them: the pinned tabs
+//!   stay pinned, at the end of the pinned tabs (or where they were dropped among them),
+//!   the others where they were dropped (at the start of the others if that was among the
+//!   pinned tabs). Those not in a group taken whole join or leave groups as a single
+//!   tab does (see **Drag to reorder**).
 //!   Escape puts each back where it was, in its group; a drag out (with a tab that isn't
 //!   pinned) carries all of them, as they were. Keyboard moves take the selected tabs of
 //!   the active tab's section and group (Chrome's Ctrl+Shift+Page Up/Down moves only the
 //!   active tab).
 //! - **Drag to reorder** (the container's `reorderable`): the tab stays on the row, inside
 //!   the visible part of the strip, and takes another's place once it covers that one's
-//!   middle; with the container's `can-drag-out` a drag well off the strip (four times
+//!   middle: single tabs (joined tabs whole), inside groups too, a group's header alone
+//!   while the group is open, a collapsed group whole. Where it goes decides its group, by
+//!   Chrome's rule (`DraggingTabsSession::CalculateGroupForDraggedTabs`): the group on
+//!   both sides of it, else the one it leans towards by a quarter of a tab (it stays in
+//!   its own group a little longer), never a collapsed one, never for a pinned tab. While
+//!   dragged it is drawn with that group's line, and it lands after that group's header
+//!   (out of a group: before it). Each tab whose group changed gets `tab-group-changed`;
+//!   the moves go through `reorder`, so a bound model follows. With the container's
+//!   `can-drag-out` a drag well off the strip (four times
 //!   the drag threshold; never a pinned tab alone, nor only pinned tabs) ends in the container's `drag-out` signal, for the app to start a drag and drop or open a window. As in
 //!   `AdwTabBox`, the strip then scrolls back by half the tab and holds the widths, as for
 //!   a close under the pointer, when the app takes the tab away; put back (the drag was
@@ -329,13 +334,15 @@ pub(crate) struct Unit {
 }
 
 /// Where a dragged child (or run of children) goes: the farthest unit on either side whose
-/// middle the dragged box (`drawn`, the whole run's, widened by the spacing) covers.
+/// middle the dragged box (`drawn`, the whole run's, widened by half the spacing on each
+/// side: the room its place takes) covers. (No wider: a unit passed moves by just that
+/// room, so its middle leaves the box and the pointer held still doesn't swap it back.)
 /// `centres[u]` is unit `u`'s middle along the row, `None` when it isn't shown. `moving`
 /// is the first and last index of what is dragged; units are in child order and don't
 /// overlap it. The answer is the place the run's last child takes going forward, or its
 /// first child going back (for one child, its place).
 pub(crate) fn drag_target(units: &[Unit], centres: &[Option<f64>], moving: (usize, usize), drawn: Rect, spacing: f64) -> Option<usize> {
-    let (lo, hi) = (drawn.x - spacing, drawn.x + drawn.w + spacing);
+    let (lo, hi) = (drawn.x - spacing / 2.0, drawn.x + drawn.w + spacing / 2.0);
     let covered = |u: usize| centres[u].is_some_and(|c| c > lo && c < hi);
     let after = (0..units.len()).filter(|&u| units[u].first > moving.1 && covered(u)).max_by_key(|&u| units[u].first);
     let before = (0..units.len()).filter(|&u| units[u].last < moving.0 && covered(u)).min_by_key(|&u| units[u].first);
@@ -353,8 +360,8 @@ pub(crate) type Neighbour<G> = Option<(Option<G>, bool)>;
 /// Which group the unpinned tabs of a dragged selection join, by Chrome's rule
 /// (`DraggingTabsSession::CalculateGroupForDraggedTabs`): the group on both sides of
 /// where they land, or else the one they lean towards. `left` and `right` are the tabs
-/// next to them there (group headers left out), `left_edge` where the left one ends
-/// (`start` without one), `x` where the first of them is drawn and `buffer` a quarter of
+/// next to them there (group headers left out), `left_edge` where a tab right after the
+/// left one starts (`start` without one), `x` where the first of them is drawn and `buffer` a quarter of
 /// its width; `current` is the group they are in now (they stay in it a little longer,
 /// so a group's edge doesn't flicker). A collapsed group is never joined, and with the
 /// run pushed to the end of the strip (`at_end`) they leave the group on their left.
@@ -818,6 +825,8 @@ mod imp {
         /// While such a drag is under way, once it has moved: the group its unpinned
         /// tabs would join where they are now (`None` inside: none), drawn so.
         pub(super) drag_group: RefCell<Option<Option<TabGroup>>>,
+        /// The group collapsed while its header is dragged (opened again at the end).
+        drag_collapsed: RefCell<Option<TabGroup>>,
     }
 
     impl Default for TabStripLayout {
@@ -855,6 +864,7 @@ mod imp {
                 attention: RefCell::default(),
                 selection_run: RefCell::default(),
                 drag_group: RefCell::default(),
+                drag_collapsed: RefCell::default(),
             }
         }
     }
@@ -1111,9 +1121,13 @@ mod imp {
                     item.update_state(&[gtk::accessible::State::Expanded(Some(!group.collapsed()))]);
                 }
             }
-            // A collapsing group gives the selection to the next shown tab.
+            // A collapsing group gives the selection to the next shown tab (not one
+            // collapsed only while its header is dragged, as in Chrome).
             let selected = self.active_tab();
             obj.layout_changed();
+            if self.drag_collapsed.borrow().as_ref() == Some(group) {
+                return;
+            }
             if group.collapsed() {
                 // Selected tabs it hides leave the selection.
                 let hidden: Vec<AnimatedContainerItem> = container.selected_children().into_iter().filter(|i| self.info(i).group.as_ref() == Some(group)).collect();
@@ -1445,25 +1459,36 @@ mod imp {
             let items = cx.items;
             let lead = &items[cx.moving];
             let info = self.info(lead);
-            if info.header_of.is_some() {
-                return Vec::new();
-            }
-            // A drag under way keeps the run it started with (or was dropped in with).
-            if let Some(container) = self.obj().container() {
-                let dragged = container.dragged_children();
-                if dragged.len() > 1 && container.dragged_child().as_ref() == Some(lead) {
+            if let ReorderKind::Drag { .. } = cx.kind {
+                let container = self.obj().container();
+                let dragged = container.as_ref().map(|c| c.dragged_children()).unwrap_or_default();
+                let lead_dragged = container.as_ref().is_some_and(|c| c.dragged_child().as_ref() == Some(lead));
+                // A drag under way keeps the run it started with (or was dropped in with).
+                if lead_dragged && dragged.len() > 1 {
                     let mut run: Vec<usize> = dragged.iter().filter_map(|d| items.iter().position(|i| i == d)).collect();
                     run.sort_unstable();
                     return run;
                 }
-            }
-            if matches!(cx.kind, ReorderKind::Drag { .. }) {
-                let set = self.selection_set(items, cx.moving);
-                self.drag_group.replace(None);
-                self.selection_run.replace(set.iter().flatten().map(|&n| items[n].downgrade()).collect());
-                if let Some(set) = set {
-                    return set;
+                let stored: Vec<AnimatedContainerItem> = self.selection_run.borrow().iter().filter_map(|w| w.upgrade()).collect();
+                if lead_dragged && stored == dragged {
+                    return Vec::new();
                 }
+                // What a drag of it takes, as Chrome's `TabDragContextImpl::MaybeStartDrag`
+                // (`tab_strip.cc`): a group's header takes the whole group, a selected tab
+                // the selection, any other tab its unit of joined tabs.
+                let set = self.drag_set(items, cx.moving);
+                if lead_dragged {
+                    // The drag starts now.
+                    self.drag_group.replace(None);
+                    self.selection_run.replace(set.iter().map(|&n| items[n].downgrade()).collect());
+                    if info.header_of.is_some() {
+                        self.collapse_for_drag(lead);
+                    }
+                }
+                return if set.len() > 1 { set } else { Vec::new() };
+            }
+            if info.header_of.is_some() {
+                return Vec::new();
             }
             let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
             let mut set = vec![cx.moving];
@@ -1532,9 +1557,30 @@ mod imp {
             Some(set)
         }
 
-        /// The run of the selection drag `cx` is about (see `selection_set`): the drag
-        /// under way, if it is one, or the one a drag of `cx.moving` would start. `None`
-        /// for a keyboard step or any other drag.
+        /// What a drag of the child at `lead` takes, as Chrome's
+        /// `TabDragContextImpl::MaybeStartDrag`: a group's header with every tab of its
+        /// group (the group goes whole); a selected tab with the selection (see
+        /// `selection_set`); any other tab with its unit of joined tabs. Indices, in order.
+        pub(super) fn drag_set(&self, items: &[AnimatedContainerItem], lead: usize) -> Vec<usize> {
+            let infos: Vec<TabInfo> = items.iter().map(|i| self.info(i)).collect();
+            if let Some(group) = infos[lead].header_of.as_ref() {
+                let mut set = vec![lead];
+                set.extend((0..items.len()).filter(|&n| infos[n].header_of.is_none() && infos[n].group.as_ref() == Some(group)));
+                set.sort_unstable();
+                return set;
+            }
+            if let Some(set) = self.selection_set(items, lead) {
+                return set;
+            }
+            match infos[lead].link.as_ref() {
+                Some(link) => (0..items.len()).filter(|&m| infos[m].link.as_ref() == Some(link) && infos[m].header_of.is_none()).collect(),
+                None => vec![lead],
+            }
+        }
+
+        /// The run of the drag `cx` is about (see `drag_set`): the drag under way, if it
+        /// is one (dropped in from outside too), or the one a drag of `cx.moving` would
+        /// start. `None` for a keyboard step.
         fn selection_run_of(&self, cx: &ReorderContext) -> Option<Vec<usize>> {
             if !matches!(cx.kind, ReorderKind::Drag { .. }) {
                 return None;
@@ -1542,15 +1588,38 @@ mod imp {
             let container = self.obj().container()?;
             let dragged = container.dragged_children();
             if container.dragged_child().as_ref() == Some(&cx.items[cx.moving]) && !dragged.is_empty() {
-                let stored: Vec<AnimatedContainerItem> = self.selection_run.borrow().iter().filter_map(|w| w.upgrade()).collect();
-                if dragged.len() < 2 || stored.len() != dragged.len() || !dragged.iter().all(|d| stored.contains(d)) {
-                    return None;
-                }
                 let mut run: Vec<usize> = dragged.iter().filter_map(|d| cx.items.iter().position(|i| i == d)).collect();
                 run.sort_unstable();
                 return Some(run);
             }
-            self.selection_set(cx.items, cx.moving)
+            Some(self.drag_set(cx.items, cx.moving))
+        }
+
+        /// A drag of `header` starts: its group collapses for the drag if it is open, and
+        /// opens again when the drag ends (dropped, cancelled or dragged out), as Chrome's
+        /// `TabDragContextImpl::StartedDragging` / `StoppedDragging` (`tab_strip.cc`) do.
+        /// The active tab stays the active tab meanwhile (Chrome sets the group's visual
+        /// data directly, which doesn't select another tab).
+        fn collapse_for_drag(&self, header: &AnimatedContainerItem) {
+            let Some(group) = self.info(header).header_of else { return };
+            if group.collapsed() {
+                return;
+            }
+            self.drag_collapsed.replace(Some(group.clone()));
+            // (Not from inside the container's question; not if the drag ended meanwhile.)
+            let weak = self.obj().downgrade();
+            glib::idle_add_local_once(move || {
+                if weak.upgrade().is_some_and(|l| l.imp().drag_collapsed.borrow().as_ref() == Some(&group)) {
+                    group.set_collapsed(true);
+                }
+            });
+        }
+
+        /// A drag ended: a group collapsed for it opens again.
+        fn expand_after_drag(&self) {
+            if let Some(group) = self.drag_collapsed.take() {
+                group.set_collapsed(false);
+            }
         }
 
         /// What a selection's run holds: (pinned tabs, other tabs, group headers).
@@ -1631,7 +1700,10 @@ mod imp {
             let left = others[..place].iter().rev().find(|i| self.info(i).header_of.is_none());
             let right = others[place..].iter().find(|i| self.info(i).header_of.is_none());
             let rect_of = |i: &AnimatedContainerItem| items.iter().position(|j| j == i).and_then(|n| cx.rects[n]);
-            let left_edge = left.and_then(|i| rect_of(i)).map_or(start, |r| along(r.x, r.w) + r.w);
+            // (Chrome's tabs touch: a tab at rest starts where the one before ends. Here
+            // the spacing lies between them, so the edge is where a tab at rest starts.)
+            let sp = self.spacing.get() as f64;
+            let left_edge = left.and_then(|i| rect_of(i)).map_or(start, |r| along(r.x, r.w) + r.w + sp);
             let current = match self.drag_group.borrow().as_ref() {
                 Some(g) => g.clone(),
                 None => self.info(&items[first_loose]).group,
@@ -1650,26 +1722,6 @@ mod imp {
                     (!shown.is_empty()).then_some((lo + hi) / 2.0)
                 })
                 .collect()
-        }
-
-        /// The extent along the row of `moving`'s section (pinned or not), for keeping a
-        /// dragged tab in it.
-        fn section_extent(&self, cx: &ReorderContext) -> Option<(f64, f64)> {
-            let pinned = self.info(&cx.items[cx.moving]).pinned;
-            let group = self.info(&cx.items[cx.moving]).group.filter(|g| cx.items.iter().any(|i| self.info(i).header_of.as_ref() == Some(g)));
-            let rects: Vec<Rect> = (0..cx.items.len())
-                .filter(|&n| {
-                    let info = self.info(&cx.items[n]);
-                    match &group {
-                        Some(g) if !pinned => info.group.as_ref() == Some(g) && info.header_of.is_none(),
-                        _ => info.pinned == pinned,
-                    }
-                })
-                .filter_map(|n| cx.rects[n])
-                .collect();
-            let lo = rects.iter().map(|r| r.x).fold(f64::INFINITY, f64::min);
-            let hi = rects.iter().map(|r| r.x + r.w).fold(f64::NEG_INFINITY, f64::max);
-            (lo <= hi).then_some((lo, hi))
         }
 
         /// The extent along the row of the pinned tabs (`pinned`) or of the others.
@@ -1979,25 +2031,31 @@ mod imp {
             container.set_drag_end_hook(None);
             self.selection_run.take();
             self.drag_group.take();
+            self.expand_after_drag();
             self.attention.take();
         }
 
-        /// A drag ended (see `DragEndHook`). A browser's selection dropped lands as a
-        /// browser puts it (see [`selection_landing`]): its pinned tabs stay pinned, at
-        /// the end of the pinned tabs unless dropped among them, the others where it was
-        /// dropped, joining the group it leant towards (or none), through `reorder`, and
-        /// `tab-group-changed` for every tab whose group changed. Cancelled, or another
-        /// drag: nothing (the container put them back).
+        /// A drag ended (see `DragEndHook`). What was dropped (a tab, joined tabs, a
+        /// browser's selection, a group by its header, tabs dropped in from another strip)
+        /// lands as Chrome puts it (see [`selection_landing`]): pinned tabs stay pinned, at
+        /// the end of the pinned tabs unless dropped among them, the others where they were
+        /// dropped, joining the group they leant towards (or none), through `reorder`, and
+        /// `tab-group-changed` for every tab whose group changed. Cancelled or dragged out:
+        /// nothing (the container put them back, or the app takes them). A group collapsed
+        /// for the drag opens again either way.
         pub(super) fn drag_ended(&self, members: &[AnimatedContainerItem], dropped: bool) {
-            let stored: Vec<AnimatedContainerItem> = self.selection_run.take().iter().filter_map(|w| w.upgrade()).collect();
+            self.selection_run.take();
             let group = self.drag_group.take();
+            self.expand_after_drag();
             let Some(container) = self.obj().container() else { return };
             container.queue_draw();
-            let ours = members.len() > 1 && stored.len() == members.len() && members.iter().all(|m| stored.contains(m));
-            if !dropped || !ours {
+            if !dropped || members.is_empty() {
                 return;
             }
             let items = container.layout_children_items();
+            if !members.iter().all(|m| items.contains(m)) {
+                return;
+            }
             let run: Vec<AnimatedContainerItem> = items.iter().filter(|i| members.contains(i)).cloned().collect();
             let whole: Vec<TabGroup> = run.iter().filter_map(|i| self.info(i).header_of).collect();
             let loose: Vec<AnimatedContainerItem> = run.iter().filter(|i| self.kind(i) == Kind::Tab && !self.info(i).group.is_some_and(|g| whole.contains(&g))).cloned().collect();
@@ -2535,38 +2593,23 @@ mod imp {
 
         fn drag_position(&self, cx: &ReorderContext) -> DragPosition {
             let ReorderKind::Drag { drawn, .. } = cx.kind else { return DragPosition::Refuse };
-            let item = &cx.items[cx.moving];
-            let info = self.info(item);
-            if info.header_of.is_some() {
-                return DragPosition::Refuse;
-            }
             let Some(slot) = cx.rects[cx.moving] else { return DragPosition::Refuse };
             let sp = self.spacing.get() as f64;
-            let selection = self.selection_run_of(cx);
+            let Some(run) = self.selection_run_of(cx) else { return DragPosition::Refuse };
             // A browser's selection may hold pinned tabs and others: dragged across both.
-            let (has_pinned, has_other) = match &selection {
-                Some(run) => {
-                    let (p, o, _) = self.run_makeup(cx.items, run);
-                    (p, o)
-                }
-                None => (info.pinned, !info.pinned),
-            };
+            let (has_pinned, has_other, _) = self.run_makeup(cx.items, &run);
             // Well off the strip: dragged out (with a tab that isn't pinned).
             if has_other && cx.is_dragged_out() {
                 return DragPosition::Out;
             }
             // On the row, inside the visible part (out from under the pinned tabs, unless it
-            // holds one) and inside its section (or group; a selection: its sections): the
-            // whole run it drags.
+            // holds one) and inside its section (a selection: its sections): the whole run
+            // it drags.
             let (_, offset, width) = self.run_extent(cx);
             let area = if has_pinned { cx.visible } else { cx.scroll_area };
             let mut lo = area.x + sp;
             let mut hi = area.x + area.w - width - sp;
-            let extent = match &selection {
-                Some(_) if has_pinned && has_other => None,
-                Some(_) => self.pinned_extent(cx, has_pinned),
-                None => self.section_extent(cx),
-            };
+            let extent = if has_pinned && has_other { None } else { self.pinned_extent(cx, has_pinned) };
             if let Some((s_lo, s_hi)) = extent {
                 lo = lo.max(s_lo);
                 hi = hi.min(s_hi - width);
@@ -2577,22 +2620,18 @@ mod imp {
         }
 
         fn reorder_target(&self, cx: &ReorderContext) -> Option<usize> {
+            let (run, offset, width) = self.run_extent(cx);
+            if let ReorderKind::Drag { drawn, .. } = cx.kind {
+                // Every drag by Chrome's rules (a single tab is a selection of one there).
+                let selection = self.selection_run_of(cx)?;
+                return Some(self.selection_target(cx, &selection, run, Rect { x: drawn.x - offset, w: width, ..drawn }));
+            }
             if self.info(&cx.items[cx.moving]).header_of.is_some() {
                 return None;
             }
-            let (run, offset, width) = self.run_extent(cx);
-            if let ReorderKind::Drag { drawn, .. } = cx.kind
-                && let Some(selection) = self.selection_run_of(cx)
-            {
-                return Some(self.selection_target(cx, &selection, run, Rect { x: drawn.x - offset, w: width, ..drawn }));
-            }
             let units = self.units(cx.items, run);
             match cx.kind {
-                ReorderKind::Drag { drawn, .. } => {
-                    let centres = Self::centres(&units, cx.rects);
-                    let drawn = Rect { x: drawn.x - offset, w: width, ..drawn };
-                    drag_target(&units, &centres, run, drawn, self.spacing.get() as f64).or(Some(cx.moving))
-                }
+                ReorderKind::Drag { .. } => None,
                 ReorderKind::Step { step, .. } => {
                     // Left / Right are screen sides; Page Up / Down the order.
                     let forward = match step {
@@ -2739,7 +2778,7 @@ mod imp {
             // (its unpinned tabs; those of a group it takes whole stay in theirs), and
             // doesn't cut the line of a group it left.
             let dragged: Vec<AnimatedContainerItem> = match self.drag_group.borrow().as_ref() {
-                Some(_) => self.selection_run.borrow().iter().filter_map(|w| w.upgrade()).collect(),
+                Some(_) => container.dragged_children(),
                 None => Vec::new(),
             };
             let whole: Vec<TabGroup> = dragged.iter().filter_map(|i| self.info(i).header_of).collect();
@@ -3396,8 +3435,9 @@ impl TabStripLayout {
     /// `tab-group-changed`: a tab joined a group or left it ([`tab_group`](Self::tab_group)
     /// says which): through [`set_tab_group`](Self::set_tab_group), pinned (a pinned tab
     /// leaves its group), joined to tabs of another group, or dragged in or out of one
-    /// with a selection of tabs (see the module docs). Emitted after the move it comes
-    /// with was asked for.
+    /// (see the module docs). Emitted after the move it comes with was asked for. The
+    /// strip doesn't name a tab's group for screen readers: the app can, e.g. in the
+    /// tab's description ("Part of group Work", as Chrome's tab names end).
     pub fn connect_tab_group_changed<F: Fn(&Self, &AnimatedContainerItem) + 'static>(&self, f: F) -> glib::SignalHandlerId {
         self.connect_closure(
             "tab-group-changed",
@@ -3497,6 +3537,16 @@ mod tests {
         assert_eq!(at(160.0), Some(2), "covers it: takes its place");
         assert_eq!(at(270.0), Some(3), "past tab 2 in one step: tab 3's place");
         assert_eq!(at(-50.0), Some(0), "covers tab 0's middle on the left");
+    }
+
+    #[test]
+    fn a_pointer_held_still_does_not_swap_back() {
+        // A group header 10 wide, 6 from the tabs, held still at 376 over tab 0 (243 wide).
+        // Before tab 0 (at 266, middle 387.5): covered, it goes after; then tab 0 is at
+        // 250 (middle 371.5), left of the box: it stays.
+        let drawn = Rect::new(376.0, 0.0, 10.0, 30.0);
+        assert_eq!(drag_target(&units(&[(2, 2)]), &[Some(387.5)], (1, 1), drawn, 6.0), Some(2));
+        assert_eq!(drag_target(&units(&[(1, 1)]), &[Some(371.5)], (2, 2), drawn, 6.0), None);
     }
 
     #[test]

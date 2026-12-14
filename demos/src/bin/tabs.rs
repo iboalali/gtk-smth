@@ -922,6 +922,11 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
             me.show_pinned();
         }
     });
+    // Which group a tab is in, for screen readers, as Chrome's tab names say it.
+    tabs.connect_tab_group_changed(|tabs, item| {
+        let text = tabs.tab_group(item).map(|g| format!("Part of group {}", g.title())).unwrap_or_default();
+        item.update_property(&[gtk::accessible::Property::Description(&text)]);
+    });
     // A group header collapses or opens its group.
     let m = Rc::downgrade(&me);
     container.connect_child_activated(move |_, item| {

@@ -5916,3 +5916,75 @@ bytes. The library is unchanged.
   × 300 box with a large blur 445–460 at 1, the same at 2, 4532–4805 → 4782–4946 at 3.
   An image is made once for its zoom and kept, so in the demos this was a saving in the
   frames that meet a new zoom only, a few hundred µs once.
+
+## Findings from the tab strip's open decisions, done like Chrome (2026-12-14)
+
+The owner decided the four open tab strip questions on 2026-12-14: follow Chrome. Read
+in Chromium's source (main, December 2026): `chrome/browser/ui/views/tabs/tab_strip.cc`,
+`chrome/browser/ui/views/tabs/dragging/tab_drag_controller.cc` and
+`dragging_tabs_session.cc`, `chrome/browser/ui/tabs/tab_strip_model.cc` and
+`tab_style.cc`.
+
+- **Single tabs and group headers dragged like Chrome.** `TabDragContextImpl::MaybeStartDrag`
+  (`tab_strip.cc`): pressing a group's header drags the header and every tab of the
+  group; pressing a tab drags the selection (a tab alone is a selection of one) and the
+  header of every group whose tabs are all selected. `StartedDragging` collapses an open
+  group whose header is dragged (`SetGroupHeaderWasCollapsedFromDrag`), and
+  `StoppedDragging` opens it again; changing a group's look doesn't change the active
+  tab. `DraggingTabsSession::MoveAttachedImpl` moves a header's drag with
+  `TabStripModel::MoveGroupTo` (its `ConstrainMoveIndex` keeps the group after the pinned
+  tabs), and any other drag with `MoveSelectedTabsTo(to, CalculateGroupForDraggedTabs(to))`.
+  `CalculateGroupForDraggedTabs` gives no group when a header is dragged and none to a
+  pinned tab. `IsValidInsertionIndex` puts no header inside another group and nothing
+  inside a collapsed group or a split (joined tabs).
+  The strip now does the same for every drag: a single tab, a selection, a header, and
+  tabs dropped in from another strip. A single tab passes single tabs, also inside
+  groups. It joins the group on both sides of where it lands, else the one it leans
+  towards by a quarter of a tab, never a collapsed one. It is drawn with that group's
+  line and lands after its header. Leaving a group, it lands before the header. Each
+  tab whose group changed gets `tab-group-changed`. Before, a tab in a group was dragged
+  only inside it, and a tab outside one passed every group whole.
+  A header's drag collapses its group from an idle after the drag starts, not from
+  inside the container's question. The group's tabs are then hidden but stay in the
+  container's run. That needed a container change: a run member that the layout hides
+  stays in the run and isn't drawn, where before it left the run. A removed or
+  filtered-out child still leaves. The group passes other groups whole and opens again
+  when the drag ends, whichever way: drop, Escape, drag out, or the layout taken off.
+  This collapse skips the passing on of the selection that a collapse by the user does,
+  so the active tab stays active.
+  - **The group's edge.** In Chrome the left edge is the left tab's right end minus
+    `tab_left_inset`: tabs overlap there, so a tab at rest starts exactly at the edge.
+    Here the spacing lies between tabs, so the edge is now where a tab right after the
+    left one starts. Before, it was the left tab's right end. A group's last tab that
+    was picked up and held still then counted as leaning out by the spacing and left
+    its group (a dragged selection's tabs did too, before this change).
+  - **A swap back and forth.** With the pointer held still, a narrow collapsed header
+    over a wide tab swapped places with it on every frame. The drag gets the same pointer
+    position again after each layout. The middle rule widened the dragged box by a whole
+    spacing on each side, but a passed unit moves by the run's width plus one spacing.
+    A neighbour's middle within one spacing of the box's edge was therefore covered both
+    before and after the swap. The box is now widened by half a spacing on each side, the
+    room its place takes. Unit test: `a_pointer_held_still_does_not_swap_back`.
+  - **Screen readers.** Positions in the set follow every drop (the test reads them).
+    Chrome names a tab's group in its accessible name ("Mail - Part of group Work",
+    `IDS_TAB_AX_LABEL_NAMED_GROUP_FORMAT`). It announces a group change only for a
+    keyboard move (`TabStrip::ShiftTabRelative`), not for a drag. Here a tab's name and
+    description are the app's, so the strip doesn't set them. The `tabs` demo and the
+    guide set the description to "Part of group …" in `tab-group-changed`.
+  - **Tests.** `single_tabs_and_headers_dragged_like_chrome` (`tab_strip.rs`) drives the
+    real pointer through Mutter's remote desktop, left to right and right to left. The
+    pointer is moved in window coordinates and checked against what the window receives.
+    Covered: a tab dropped into a group (gliding to its place, accessible position),
+    dragged out past the header, and joining and leaving by leaning at the edge; a pinned
+    tab never joining; a collapsed group passed whole; a header's drag (the group
+    collapsed, its tabs in the run, the active tab kept, the group landing open and
+    whole, the accessible positions); and Escape on a header's drag (a real key). It
+    fails before the change at its first check: the tab passed the group whole. The
+    `groups` test drags a header now and glides a tab out of its group to the strip's end.
+    The `tabs` tour passes, left to right and right to left.
+  - **Differences from Chrome, on purpose.** The place a drag takes is still the middle
+    rule, from `AdwTabBox`; Chrome picks the index nearest the dragged tab's ideal
+    position. A header dragged out of the strip emits `drag-out` with the header and its
+    tabs (`drag_out_children`), where Chrome tears the group off into a new window.
+    Taking a group to another window is up to the app; the `tabs` demo doesn't, and
+    leaves the group where the drag left it, open.

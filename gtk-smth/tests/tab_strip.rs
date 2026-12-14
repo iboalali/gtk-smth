@@ -532,24 +532,26 @@ fn groups() {
     assert_eq!(s.container.accessible_position(&s.tab("0")), Some((1, 5)));
     assert_eq!(s.container.accessible_position(&s.tab("2")), Some((2, 5)));
     assert_eq!(s.container.accessible_position(&s.tab("4")), Some((5, 5)));
-    // The header can't be dragged, and can't be selected.
-    let (hx, hy) = centre(&s, &header_item);
-    assert!(!s.container.script_drag_begin((hx, hy)));
+    // The header can't be selected (dragged, it takes its group: see
+    // `single_tabs_and_headers_dragged_like_chrome`).
     s.container.select_child(&header_item);
     assert!(!header_item.is_selected());
-    // Tab 0 dragged right passes the group as a whole.
+    // Tab 0 dragged right to the end of the strip passes the group (and leaves no group
+    // there, as in Chrome).
     let zero = s.tab("0");
     let (x, y) = centre(&s, &zero);
-    let group_end = s.rect(&s.tab("1"));
     assert!(s.container.script_drag_begin((x, y)));
-    let w = s.rect(&zero).w;
-    // Far enough that the dragged box covers the group's middle.
-    let group_mid = (s.rect(&header_item).x + group_end.x + group_end.w) / 2.0;
-    s.container.script_drag_to((group_mid - w / 2.0 + 10.0 + (x - s.rect(&zero).x), y));
-    frames(&s.container, 2);
+    for step in 1..=60 {
+        s.container.script_drag_to((x + step as f64 * 20.0, y));
+        frames(&s.container, 1);
+    }
     s.container.script_drag_end(true);
     s.settle();
-    assert_eq!(s.titles(), ["Work", "2", "1", "0", "3", "4"], "after the group's last tab");
+    assert_eq!(s.titles(), ["Work", "2", "1", "3", "4", "0"]);
+    assert_eq!(s.tabs.tab_group(&s.tab("0")), None);
+    s.container.request_reorder(&s.tab("0"), 3);
+    s.settle();
+    assert_eq!(s.titles(), ["Work", "2", "1", "0", "3", "4"]);
     // A tab in the group moves within it only.
     assert!(s.container.reorder_step(&s.tab("2"), Navigation::Right));
     assert_eq!(s.titles(), ["Work", "1", "2", "0", "3", "4"]);
@@ -2470,6 +2472,322 @@ fn selection_across_sections_and_groups() {
     s.window.destroy();
 }
 
+/// A real pointer through the remote desktop session of a [`Keyboard`]. Each move is
+/// sent as a relative motion and checked against where the window says the pointer is
+/// (and corrected, should the motion have been scaled), and each move and button waits
+/// until the window has it (the keyboard must watch the window, see
+/// [`Keyboard::activate`]).
+struct Pointer<'a> {
+    keyboard: &'a Keyboard,
+    window: gtk::Window,
+    /// The last motion the window saw (window coordinates).
+    seen: Rc<Cell<Option<(f64, f64)>>>,
+}
+
+impl<'a> Pointer<'a> {
+    fn new(keyboard: &'a Keyboard, window: &gtk::Window) -> Self {
+        let seen: Rc<Cell<Option<(f64, f64)>>> = Rc::default();
+        let events = gtk::EventControllerLegacy::new();
+        events.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (s, w) = (seen.clone(), window.clone());
+        events.connect_event(move |_, event| {
+            if matches!(event.event_type(), gdk::EventType::MotionNotify | gdk::EventType::ButtonPress | gdk::EventType::ButtonRelease)
+                && let Some((x, y)) = event.position()
+            {
+                let (tx, ty) = w.surface_transform();
+                s.set(Some((x - tx, y - ty)));
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(events);
+        // (The first motions the remote desktop sends may be lost: again until one comes.)
+        for _ in 0..40 {
+            keyboard.send("NotifyPointerMotionRelative", &(-5000.0f64, -5000.0f64).to_variant(), false);
+            keyboard.send("NotifyPointerMotionRelative", &(600.0f64, 400.0f64).to_variant(), false);
+            let sent = Instant::now();
+            while seen.get().is_none() && sent.elapsed() < Duration::from_millis(50) {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if seen.get().is_some() {
+                break;
+            }
+        }
+        assert!(seen.get().is_some(), "the pointer never came over the window");
+        Pointer { keyboard, window: window.clone(), seen }
+    }
+
+    /// Move to `to` (window coordinates): until the window has a motion there.
+    fn move_in_window(&self, to: (f64, f64)) {
+        for _ in 0..20 {
+            let at = self.seen.get().expect("the pointer over the window");
+            let (dx, dy) = (to.0 - at.0, to.1 - at.1);
+            if dx.abs() < 0.75 && dy.abs() < 0.75 {
+                return;
+            }
+            self.seen.set(None);
+            self.keyboard.send("NotifyPointerMotionRelative", &(dx, dy).to_variant(), false);
+            wait_for("the pointer to move", || self.seen.get().is_some());
+        }
+        panic!("the pointer didn't get to {to:?}: {:?}", self.seen.get());
+    }
+
+    /// Move to `p` in `widget`'s coordinates.
+    fn move_to(&self, widget: &impl IsA<gtk::Widget>, p: (f64, f64)) {
+        let q = widget.compute_point(&self.window, &gtk::graphene::Point::new(p.0 as f32, p.1 as f32)).expect("in the window");
+        self.move_in_window((q.x() as f64, q.y() as f64));
+    }
+
+    fn button(&self, down: bool) {
+        self.keyboard.send("NotifyPointerButton", &(0x110i32, down).to_variant(), true);
+    }
+
+    /// Glide to `p` in `widget`'s coordinates in steps of about 12 px, a frame of
+    /// `frames_of` between them, as a hand does.
+    fn glide(&self, widget: &impl IsA<gtk::Widget>, p: (f64, f64), frames_of: &impl IsA<gtk::Widget>) {
+        let q = widget.compute_point(&self.window, &gtk::graphene::Point::new(p.0 as f32, p.1 as f32)).expect("in the window");
+        let (from, to) = (self.seen.get().expect("the pointer over the window"), (q.x() as f64, q.y() as f64));
+        let steps = ((to.0 - from.0).hypot(to.1 - from.1) / 12.0).ceil().max(1.0) as usize;
+        for k in 1..=steps {
+            let t = k as f64 / steps as f64;
+            self.move_in_window((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+            frames(frames_of, 1);
+        }
+    }
+
+    /// A hand that stops doesn't stop dead: a pixel there and back.
+    fn linger(&self, frames_of: &impl IsA<gtk::Widget>) {
+        let (x, y) = self.seen.get().expect("the pointer over the window");
+        for dx in [1.0, 0.0] {
+            self.move_in_window((x + dx, y));
+            frames(frames_of, 1);
+        }
+    }
+}
+
+/// A strip of `n` tabs in a maximized window above an entry, with real input from the
+/// headless shell's remote desktop: `None` outside the test session.
+fn driven_strip(keyboard: &Keyboard, n: usize, rtl: bool) -> (Strip, gtk::Entry) {
+    let container = AnimatedContainer::new();
+    let tabs = TabStripLayout::new();
+    container.set_layout(tabs.upcast_ref::<AnimatedLayoutManager>());
+    container.set_selection_mode(gtk::SelectionMode::Browse);
+    container.set_reorderable(true);
+    if rtl {
+        container.set_direction(gtk::TextDirection::Rtl);
+    }
+    for k in 0..n {
+        container.append(&gtk::Label::builder().label(k.to_string()).height_request(30).build(), ChildLayout::default());
+    }
+    let scrolled = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::External)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&container)
+        .build();
+    scrolled.child().and_downcast::<gtk::Viewport>().unwrap().set_scroll_to_focus(false);
+    let entry = gtk::Entry::builder().text("some text").build();
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    column.append(&scrolled);
+    column.append(&entry);
+    let window = gtk::Window::builder().child(&column).default_width(1000).default_height(300).build();
+    let any_key = Rc::new(Cell::new(false));
+    let keys = gtk::EventControllerKey::new();
+    let any = any_key.clone();
+    keys.connect_key_pressed(move |_, _, _, _| {
+        any.set(true);
+        glib::Propagation::Proceed
+    });
+    window.add_controller(keys);
+    window.maximize();
+    window.present();
+    wait_for("the window to show", || window.is_maximized() && container.width() > 0);
+    keyboard.activate(&window, &entry, &any_key);
+    let s = Strip { window, container, tabs, scrolled };
+    s.settle();
+    (s, entry)
+}
+
+/// A drag with the real pointer: pressed at the middle of `item`, glided by `dx` along
+/// the row (and a little down, as a hand does), lingering there; the button still held.
+fn press_and_glide(s: &Strip, pointer: &Pointer, item: &AnimatedContainerItem, dx: f64) -> (f64, f64) {
+    let (x, y) = centre(s, item);
+    pointer.move_to(&s.container, (x, y));
+    pointer.button(true);
+    pointer.glide(&s.container, (x + dx, y + 4.0), &s.container);
+    pointer.linger(&s.container);
+    s.settle_drag();
+    (x, y)
+}
+
+/// A single tab (not a selection) dragged with the real pointer joins and leaves groups
+/// as in Chrome (`DraggingTabsSession::CalculateGroupForDraggedTabs`): dropped between
+/// two tabs of a group it joins it, dragged out past the header it leaves, at a group's
+/// edge it joins by leaning in by a quarter of a tab; a pinned tab never joins one, a
+/// collapsed group is passed whole. A group's header drags the whole group: it collapses
+/// while dragged and opens again where it is dropped (Chrome's
+/// `TabDragContextImpl::StartedDragging` / `StoppedDragging`), the active tab staying
+/// the active tab; Escape puts it back. Left to right and right to left.
+fn single_tabs_and_headers_dragged_like_chrome() {
+    for rtl in [false, true] {
+        // (A remote desktop session per window: it watches one window.)
+        let Some(keyboard) = Keyboard::new() else {
+            println!("not in the headless test session: skipping the real pointer");
+            return;
+        };
+        let (s, _entry) = driven_strip(&keyboard, 7, rtl);
+        let pointer = Pointer::new(&keyboard, &s.window);
+        let x_group = TabGroup::new("X", &gdk::RGBA::new(0.2, 0.5, 0.9, 1.0));
+        let header = gtk::Label::builder().label("X").height_request(30).build();
+        s.container.insert(&header, 2, ChildLayout::default());
+        s.tabs.set_group_header(&header, Some(&x_group));
+        let header_item = s.container.item_for(&header).unwrap();
+        s.tabs.set_tab_group(&s.tab("2"), Some(&x_group));
+        s.tabs.set_tab_group(&s.tab("3"), Some(&x_group));
+        s.settle();
+        assert_eq!(s.titles(), ["0", "1", "X", "2", "3", "4", "5", "6"]);
+        let changed: Rc<RefCell<Vec<String>>> = Rc::default();
+        let c = changed.clone();
+        s.tabs.connect_tab_group_changed(move |_, item| c.borrow_mut().push(item.child().and_downcast::<gtk::Label>().unwrap().label().to_string()));
+        let group_of = |t: &str| s.tabs.tab_group(&s.tab(t)).map(|g| g.title().to_string());
+        let w = s.rect(&s.tab("4")).w;
+        let sp = 6.0;
+        // Along the row: right to left, forward is to the left.
+        let f = if rtl { -1.0 } else { 1.0 };
+
+        // Tab 1 dropped a fifth of a tab past where tab 2 is (between 2 and 3): into
+        // group X, every frame gliding into its place.
+        let log = DrawLog::new(&s);
+        let one = s.tab("1");
+        let dx = s.rect(&s.tab("2")).x - s.rect(&one).x + f * w / 5.0;
+        press_and_glide(&s, &pointer, &one, dx);
+        assert_eq!(s.titles(), ["0", "X", "2", "1", "3", "4", "5", "6"], "rtl {rtl}");
+        log.take();
+        pointer.button(false);
+        s.settle();
+        glides_to(&log.take(), &["1"], &s);
+        assert_eq!(group_of("1").as_deref(), Some("X"), "between two of its tabs: joined");
+        assert_eq!(changed.take(), ["1"]);
+        assert_eq!(s.container.accessible_position(&s.tab("1")), Some((3, 7)), "positions count tabs only");
+        assert_eq!(s.container.accessible_position(&header_item), None);
+
+        // Tab 2 dragged out past the header, its start over tab 0's end (not its middle):
+        // out of the group, before the header.
+        let two = s.tab("2");
+        let zero = s.rect(&s.tab("0"));
+        let start_of = |r: gtk_smth::Rect| if rtl { r.x + r.w } else { r.x };
+        // (Where tab 2's start goes: 0.3 of a tab back from tab 0's end.)
+        let target = start_of(zero) + f * (0.7 * w);
+        let dx = target - start_of(s.rect(&two));
+        press_and_glide(&s, &pointer, &two, dx);
+        pointer.button(false);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "2", "X", "1", "3", "4", "5", "6"], "rtl {rtl}");
+        assert_eq!(group_of("2"), None, "out of the group");
+        assert_eq!(changed.take(), ["2"]);
+
+        // Tab 4, right after the group, leaning into it by a third of a tab: joins at its end.
+        let four = s.tab("4");
+        press_and_glide(&s, &pointer, &four, -f * w / 3.0);
+        pointer.button(false);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "2", "X", "1", "3", "4", "5", "6"]);
+        assert_eq!(group_of("4").as_deref(), Some("X"), "leaning in at the edge: joined");
+        assert_eq!(changed.take(), ["4"]);
+        // Leaning out again, not as far as tab 5's middle: out of the group, in place.
+        press_and_glide(&s, &pointer, &four, f * w * 0.45);
+        pointer.button(false);
+        s.settle();
+        assert_eq!(s.titles(), ["0", "2", "X", "1", "3", "4", "5", "6"]);
+        assert_eq!(group_of("4"), None, "leaning out: left");
+        assert_eq!(changed.take(), ["4"]);
+
+        // A pinned tab dragged over the group never joins it (it stays among the pinned).
+        s.tabs.set_tab_pinned(&s.tab("5"), true);
+        s.settle();
+        assert_eq!(s.titles(), ["5", "0", "2", "X", "1", "3", "4", "6"]);
+        let five = s.tab("5");
+        press_and_glide(&s, &pointer, &five, f * 3.0 * w);
+        pointer.button(false);
+        s.settle();
+        assert_eq!(s.titles(), ["5", "0", "2", "X", "1", "3", "4", "6"], "kept among the pinned");
+        assert!(s.tabs.is_tab_pinned(&five) && group_of("5").is_none());
+        s.tabs.set_tab_pinned(&five, false);
+        s.settle();
+        assert_eq!(s.titles(), ["5", "0", "2", "X", "1", "3", "4", "6"]);
+        assert!(changed.take().is_empty());
+
+        // A collapsed group is passed whole: tab 2 dragged over its header lands after
+        // it, in no group.
+        x_group.set_collapsed(true);
+        s.settle();
+        let two = s.tab("2");
+        let hw = s.rect(&header_item).w;
+        press_and_glide(&s, &pointer, &two, f * (hw + sp + 0.25 * w));
+        pointer.button(false);
+        s.settle();
+        assert_eq!(s.titles(), ["5", "0", "X", "1", "3", "2", "4", "6"], "rtl {rtl}");
+        assert_eq!(group_of("2"), None);
+        assert!(changed.take().is_empty());
+        x_group.set_collapsed(false);
+        s.settle();
+
+        // The header drags its group: collapsed while dragged, the active tab (in the
+        // group) staying active; dropped past tab 4, header and tabs land there, open.
+        s.tabs.set_active_tab(&s.tab("3"));
+        s.settle();
+        let collapses = Rc::new(Cell::new(0));
+        let c = collapses.clone();
+        let handler = x_group.connect_collapsed_notify(move |_| c.set(c.get() + 1));
+        let (x, y) = centre(&s, &header_item);
+        pointer.move_to(&s.container, (x, y));
+        pointer.button(true);
+        pointer.glide(&s.container, (x + f * 20.0, y + 4.0), &s.container);
+        wait_for("the group to collapse", || x_group.collapsed());
+        s.settle_drag();
+        assert!(s.tab("1").is_hidden_by_layout() && s.tab("3").is_hidden_by_layout(), "its tabs hidden while dragged");
+        assert_eq!(s.container.dragged_children().len(), 3, "the header and its two tabs");
+        assert_eq!(s.tabs.active_tab().as_ref(), Some(&s.tab("3")), "the active tab stays");
+        // (The header's middle over tab 4's, the strip as it is with the group collapsed;
+        // it was held by its middle.)
+        let (to, _) = centre(&s, &s.tab("4"));
+        pointer.glide(&s.container, (to, y + 4.0), &s.container);
+        pointer.linger(&s.container);
+        s.settle_drag();
+        assert_eq!(s.titles(), ["5", "0", "2", "4", "X", "1", "3", "6"], "rtl {rtl}");
+        pointer.button(false);
+        s.settle();
+        assert!(!x_group.collapsed(), "open again");
+        assert_eq!(collapses.get(), 2);
+        assert_eq!(s.titles(), ["5", "0", "2", "4", "X", "1", "3", "6"]);
+        assert_eq!((group_of("1").as_deref(), group_of("3").as_deref()), (Some("X"), Some("X")));
+        assert!(!s.tab("1").is_hidden_by_layout());
+        assert_eq!(s.tabs.active_tab().as_ref(), Some(&s.tab("3")));
+        assert_eq!(s.container.accessible_position(&s.tab("1")), Some((5, 7)));
+        assert!(changed.take().is_empty(), "no tab changed group");
+
+        // Escape puts the group back, open.
+        let (x, y) = centre(&s, &header_item);
+        pointer.move_to(&s.container, (x, y));
+        pointer.button(true);
+        pointer.glide(&s.container, (x - f * 2.5 * w, y + 4.0), &s.container);
+        wait_for("the group to collapse", || x_group.collapsed());
+        s.settle_drag();
+        assert_ne!(s.titles(), ["5", "0", "2", "4", "X", "1", "3", "6"]);
+        keyboard.send("NotifyKeyboardKeysym", &(Keyboard::ESCAPE, true).to_variant(), false);
+        keyboard.key(Keyboard::ESCAPE, false);
+        wait_for("Escape to end the drag", || s.container.dragged_child().is_none());
+        pointer.button(false);
+        s.settle();
+        assert_eq!(s.titles(), ["5", "0", "2", "4", "X", "1", "3", "6"]);
+        assert!(!x_group.collapsed());
+        x_group.disconnect(handler);
+        drop(log);
+        drop(pointer);
+        s.window.destroy();
+        drop(keyboard);
+    }
+}
+
 /// The container's drawing at a point (container coordinates): RGBA, 0 to 1.
 fn colour_at(container: &AnimatedContainer, x: f64, y: f64) -> [f64; 4] {
     let paintable = gtk::WidgetPaintable::new(Some(container));
@@ -2697,7 +3015,7 @@ fn main() {
         assert!(complaints.is_empty(), "GTK complained: {complaints:?}");
         return;
     }
-    let tests: [(&str, fn()); 29] = [
+    let tests: [(&str, fn()); 30] = [
         ("widths_and_scrolling", widths_and_scrolling),
         ("open_and_close_sideways", open_and_close_sideways),
         ("close_with_pointer_keeps_widths", close_with_pointer_keeps_widths),
@@ -2726,6 +3044,7 @@ fn main() {
         ("joined_tabs_never_shown_apart", joined_tabs_never_shown_apart),
         ("joined_tabs_never_shown_apart_with_a_model", joined_tabs_never_shown_apart_with_a_model),
         ("selection_across_sections_and_groups", selection_across_sections_and_groups),
+        ("single_tabs_and_headers_dragged_like_chrome", single_tabs_and_headers_dragged_like_chrome),
         ("drag_return_parts_crossfade", drag_return_parts_crossfade),
     ];
     let only = std::env::args().nth(1);

@@ -4199,7 +4199,13 @@ mod imp {
                     glib::clone!(#[weak(rename_to = obj)] self.obj(), #[upgrade_or] glib::ControlFlow::Break, move || {
                         for item in hidden_dragged.iter().filter(|i| !i.is_laid_out()) {
                             let imp = obj.imp();
-                            imp.leave_drag(item);
+                            // One of a run hidden by the layout (a tab strip's group collapsed
+                            // while its header is dragged) stays in the run, moved with it and
+                            // not drawn; the dragged child itself, or one the app hid, leaves.
+                            let lead = imp.reorder_drag.borrow().as_ref().is_some_and(|d| &d.item == item);
+                            if lead || !item.is_hidden_by_layout() || item.is_filtered_out() {
+                                imp.leave_drag(item);
+                            }
                             // Still a child: back in its slot when it shows again.
                             imp.unpin_run_member(item);
                             if let Some(slot) = imp.slots.borrow_mut().iter_mut().find(|s| &s.item == item) {

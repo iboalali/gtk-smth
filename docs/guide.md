@@ -1065,6 +1065,17 @@ Gotchas:
   tabs): the `_many` variants.
 - To size the attention mark like `AdwTab`, name each tab's middle with
   `set_tab_content`.
+- Groups follow Chrome's strip when tabs are dragged. A tab dropped between two tabs of a
+  group joins it, and one dragged past the group's edge leaves it (at the edge it takes
+  leaning in by a quarter of a tab). A pinned tab never joins a group. A collapsed group
+  is passed whole. `tab-group-changed` says which tab changed group. Dragging a header
+  drags the whole group: the group collapses while dragged and opens again where it is
+  dropped. A drag out from a header lists the header and its tabs in
+  `drag_out_children`; an app that doesn't move whole groups between windows can ignore
+  that `drag-out` (the group stays where the drag left it, open).
+- The strip doesn't tell screen readers which group a tab is in; the tab's name and
+  description are the app's. Chrome's tab names end in "Part of group Work". To do the
+  same, set it in `tab-group-changed` (as in the example below).
 
 #### Joined tabs and multiple selection
 
@@ -1081,7 +1092,7 @@ into or leaving theirs; `tab-group-changed` says which tabs changed group:
 
 ```rust
 use gtk::{glib, prelude::*};
-use gtk_smth::{AnimatedContainer, TabStripLayout};
+use gtk_smth::{AnimatedContainer, AnimatedContainerItem, TabStripLayout};
 
 pub fn joined_and_selected(strip: &AnimatedContainer, tabs: &TabStripLayout, pages: &gtk::Stack) {
     strip.set_selection_mode(gtk::SelectionMode::Multiple);
@@ -1097,16 +1108,21 @@ pub fn joined_and_selected(strip: &AnimatedContainer, tabs: &TabStripLayout, pag
     if (2..=4).contains(&selected.len()) {
         tabs.link_tabs(&selected);
     }
-    // A unit left with one tab (the others closed) comes apart by itself.
-    tabs.connect_tab_link_changed(|tabs, item| {
-        let joined = tabs.tab_link(item).is_some();
-        item.update_property(&[gtk::accessible::Property::Description(if joined { "Joined" } else { "" })]);
-    });
-    // Selected tabs dragged into a group (or out of one): keep the app's record.
-    tabs.connect_tab_group_changed(|tabs, item| {
-        let group = tabs.tab_group(item).map(|g| g.title());
-        println!("{:?} is now in {group:?}", item.child().map(|c| c.widget_name()));
-    });
+    // What screen readers hear besides a tab's name: joined, and its group (Chrome's
+    // tab names end in "Part of group Work"). A unit left with one tab (the others
+    // closed) comes apart by itself; a drag or the keyboard moves tabs into groups.
+    fn describe(tabs: &TabStripLayout, item: &AnimatedContainerItem) {
+        let mut parts = Vec::new();
+        if tabs.tab_link(item).is_some() {
+            parts.push("Joined".to_string());
+        }
+        if let Some(group) = tabs.tab_group(item) {
+            parts.push(format!("Part of group {}", group.title()));
+        }
+        item.update_property(&[gtk::accessible::Property::Description(&parts.join(", "))]);
+    }
+    tabs.connect_tab_link_changed(describe);
+    tabs.connect_tab_group_changed(describe);
 }
 ```
 

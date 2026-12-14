@@ -1067,7 +1067,9 @@ pub trait AnimatedLayoutManagerImpl: ObjectImpl + ObjectSubclass<Type: IsA<Anima
     /// stands for the run (a target past the run's end puts its last child there, one
     /// before its start its first child; the layout keeps the whole run in place). Escape
     /// puts every one back, and `drag-out` hands over all of them
-    /// ([`AnimatedContainer::drag_out_children`]). Default: none (an empty list, or just
+    /// ([`AnimatedContainer::drag_out_children`]). One the layout hides while the drag
+    /// goes on ([`hides_child`](Self::hides_child)) stays in the run, not drawn (one
+    /// removed or filtered out leaves it). Default: none (an empty list, or just
     /// `cx.moving`, moves the child alone).
     fn drag_companions(&self, cx: &ReorderContext) -> Vec<usize> {
         self.parent_drag_companions(cx)
