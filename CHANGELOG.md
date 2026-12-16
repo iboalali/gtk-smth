@@ -4,7 +4,9 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.10 — 2026-12-16
+
+A child moved into a container that is hidden at the moment of the move and shown in the same main-loop turn no longer leaves a fading copy at its old place while it flies, and moved back before that flight ends it flies back from where it is drawn instead of growing in at its old place. This holds for children from another `AnimatedContainer` and from a `ListAnimator` list. Nothing breaks code written for 0.5.9.
 
 ### Fixed
 
