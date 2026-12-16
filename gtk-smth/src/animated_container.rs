@@ -401,6 +401,9 @@ struct Slot {
     /// The picture of its row a list it left gave (`content-fade` crossfades from it: the
     /// row is another widget, which looks different).
     arrival_picture: Option<gdk::Paintable>,
+    /// The place it came from stopped drawing it (`take_source_picture`), when it came
+    /// in or when the first mapped layout pass flew it.
+    source_taken: bool,
     /// Flying in from another container: drawn above everything (through the
     /// `TransitionLayer`, if there is one) until it settles, clipped to the box from where
     /// it left to the visible part of this container (container coordinates).
@@ -538,6 +541,7 @@ impl Slot {
             size_steady: true,
             arrival: None,
             arrival_picture: None,
+            source_taken: false,
             flying: None,
             drawing: RefCell::new(None),
             crossfade: RefCell::new(None),
@@ -2501,8 +2505,7 @@ mod imp {
             if let Some(departure) = explicit.or(by_key) {
                 let from_here = departure.left(obj.upcast_ref());
                 if !adopted && !from_here {
-                    let picture = self.take_source_picture(&departure);
-                    slot.arrival_picture = picture.filter(|_| matches!(departure.source, Some(crate::departure::Source::List(..))));
+                    self.take_source_picture(&mut slot, &departure);
                     slot.arrival = Some(departure);
                 }
             }
@@ -2847,15 +2850,20 @@ mod imp {
             self.departure_of_slot(slot)
         }
 
-        /// A child arrives from another container that left a fading picture of it: when it
-        /// will fly from there (full motion, this container can see where it was), the
-        /// picture goes; otherwise it stays, for the crossfade.
-        fn take_source_picture(&self, departure: &Departure) -> Option<gdk::Paintable> {
+        /// A child arrives from another container or list that left a fading picture of it:
+        /// when it will fly from there (full motion, this container can see where it was),
+        /// the picture goes, once; otherwise it stays, for the crossfade. A list's picture
+        /// of its row is kept for `content-fade`.
+        fn take_source_picture(&self, slot: &mut Slot, departure: &Departure) {
             let obj = self.obj();
-            if self.level() != MotionLevel::Full || !departure.usable_for(obj.upcast_ref()) {
-                return None;
+            if slot.source_taken || self.level() != MotionLevel::Full || !departure.usable_for(obj.upcast_ref()) {
+                return;
             }
-            departure.take_source_picture()
+            slot.source_taken = true;
+            let picture = departure.take_source_picture();
+            if matches!(departure.source, Some(crate::departure::Source::List(..))) {
+                slot.arrival_picture = picture;
+            }
         }
 
         /// Take the fading picture of `widget` away, for a receiver that flies it
@@ -3943,6 +3951,9 @@ mod imp {
                     match (level, from) {
                         (MotionLevel::Off, _) => {}
                         (MotionLevel::Full, Some(from)) => {
+                            // Hidden when it came in and shown in the same turn: the place
+                            // it left stops drawing it only now.
+                            self.take_source_picture(slot, &departure);
                             slot.placed = true;
                             slot.snap_to(&placement);
                             let start = Rect { x: from.x - offset.0, y: from.y - offset.1, ..from };

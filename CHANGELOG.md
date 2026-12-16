@@ -4,6 +4,12 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Fixed
+
+- `AnimatedContainer`: a child moved into a container that is hidden at the moment of the move and shown in the same main-loop turn no longer leaves a fading picture where it was. The container it left (or the `ListAnimator` list it left) stopped drawing it only when the receiver was shown at the moment of the move, so its picture stayed on screen at the old place while the child flew. Moved back there before that flight ended, the child took up the fading picture and grew in at its old place instead of flying back from where it was drawn. The place it left now stops drawing it when the receiver starts the flight, once. A child from a list's row also crossfades from the row's look on the way (`content-fade`), as it does into a container that was shown.
+
 ## 0.5.9 — 2026-12-14
 
 The tab strip drags and moves tabs like Chrome. A single tab joins and leaves groups

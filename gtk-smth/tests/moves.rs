@@ -1109,6 +1109,42 @@ fn retarget_mid_flight_keeps_speed() {
     window.destroy();
 }
 
+/// Into a container shown in the same turn (a view switch that moves children into a
+/// pane it shows): it flies when that container shows, the picture it left goes, and sent
+/// back mid-flight it flies back from where it is drawn instead of growing in.
+fn shown_later_and_back_mid_flight() {
+    if !animations() {
+        return;
+    }
+    let board = board(3, true);
+    let (a, window) = (&board.a, &board.window);
+    let hidden = column();
+    let sh = gtk::ScrolledWindow::builder().child(&hidden).hexpand(true).visible(false).build();
+    let row = board.layer.as_ref().unwrap().child().unwrap().downcast::<gtk::Box>().unwrap();
+    row.append(&sh);
+    frames(a, 2);
+    let w = board.cards[0].clone();
+    let from = in_window(a, &w, window);
+    a.move_child_to(&w, &hidden, 0).unwrap();
+    assert_eq!(a.n_fading(), 1, "the receiver isn't shown: the old place keeps its picture");
+    sh.set_visible(true);
+    starts_near(&hidden, &w, window, from);
+    assert!(hidden.is_flying(&w));
+    assert_eq!(a.n_fading(), 0, "flown: no picture left behind");
+
+    frames(&hidden, 2);
+    let p0 = in_window(&hidden, &w, window);
+    hidden.move_child_to(&w, a, 0).unwrap();
+    assert!(a.is_flying(&w), "flies back");
+    frames(a, 1);
+    let p1 = in_window(a, &w, window);
+    let target = final_in_window(a, &w, window);
+    assert!(dist(p1, p0) < dist(p0, target) * 0.5, "from where it was drawn: {p0:?} -> {p1:?}, goes to {target:?}");
+    wait_for("settled", || !a.is_animating() && !hidden.is_animating());
+    assert!(dist(in_window(a, &w, window), target) < 1.0);
+    window.destroy();
+}
+
 fn from_a_plain_container_and_models() {
     if !animations() {
         return;
@@ -1338,7 +1374,7 @@ fn main() {
         }
         glib::log_writer_default(level, fields)
     });
-    let tests: [(&str, fn()); 17] = [
+    let tests: [(&str, fn()); 18] = [
         ("scale_lays_out_once", scale_lays_out_once),
         ("per_child_size_mode", per_child_size_mode),
         ("move_as_picture_draws_a_texture", move_as_picture_draws_a_texture),
@@ -1350,6 +1386,7 @@ fn main() {
         ("drop_stand_in_is_hidden_from_screen_readers", drop_stand_in_is_hidden_from_screen_readers),
         ("drop_in_settles_from_the_pointer", drop_in_settles_from_the_pointer),
         ("retarget_mid_flight_keeps_speed", retarget_mid_flight_keeps_speed),
+        ("shown_later_and_back_mid_flight", shown_later_and_back_mid_flight),
         ("from_a_plain_container_and_models", from_a_plain_container_and_models),
         ("scrolled_and_right_to_left", scrolled_and_right_to_left),
         ("without_a_layer_and_in_another_window", without_a_layer_and_in_another_window),

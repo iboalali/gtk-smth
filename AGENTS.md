@@ -36,7 +36,7 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   on a frame clock, reduced motion and slow first frames (`gtk-smth/tests/widget.rs`),
   `ListAnimator` on real list and grid views (`gtk-smth/tests/list_animator.rs`), items
   flying into and out of them (to and from an `AnimatedContainer` and another list, sent
-  on mid-flight, to rows not built or scrolled away, the opt-outs, a drop, reduced motion
+  on mid-flight, into a container shown in the same turn and back, to rows not built or scrolled away, the opt-outs, a drop, reduced motion
   and off, drawn once in every frame; `gtk-smth/tests/list_moves.rs`), drops with a live
   gap over them, and the gap's row from a stand-in factory of the animator's own
   (`gtk-smth/tests/list_drop.rs`), how a row flying in is sized and drawn
@@ -44,7 +44,7 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   `gtk-smth/tests/list_sizes.rs`),
   `TabStripLayout` in a real container (joined tabs, never drawn apart in any frame, with and without a bound model, multiple selection, a selection dragged across pinned tabs and groups as in Chrome, every frame, a tab dragged before a group right after the pinned tabs, several tabs dropped in), its window-wide shortcuts one by one with real keys from the headless shell, and Escape ending its drag, a column's and a rubber band with the focus outside them (`gtk-smth/tests/tab_strip.rs`), the scale size
   mode, pictures while moving, children flying between containers and the receiver's
-  opt-out (`accept-arrivals`, `Departure::forget`), drag out of every built-in layout
+  opt-out (`accept-arrivals`, `Departure::forget`), into a container shown in the same turn and back mid-flight, drag out of every built-in layout
   (the container's `can-drag-out`, left to right and right to left, kept across layout
   swaps) and drop in with a live placeholder hidden from screen readers, with and without
   a bound model, and a cancelled drag flying back (`DragReturn`, reduced motion and off,

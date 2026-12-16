@@ -237,6 +237,36 @@ fn list_to_container(s: &Scene) {
     assert_eq!(s.layer.n_flights(), 0);
 }
 
+fn list_to_container_shown_later(s: &Scene) {
+    // Into the column while it is hidden, shown in the same turn: it flies from the row
+    // when the column shows, and the list leaves no picture. Sent back before it lands,
+    // it flies back from where it is drawn.
+    let item = s.left_items.item(4).unwrap();
+    let from = row_in_window(&s.left, &item, &s.window).unwrap();
+    s.column.set_visible(false);
+    s.left_items.remove(4);
+    s.cards.insert(0, &item);
+    s.column.set_visible(true);
+    let widget = card_widget(&s.column, &text(&item));
+    frames(&s.window, 1);
+    assert!(s.column.is_flying(&widget), "flies when the column shows");
+    assert_eq!(s.left.n_ghosts(), 0, "no picture left in the list");
+    let at = card_in_window(&s.column, &widget, &s.window);
+    assert!(dist(at, from) < 60.0, "starts at the row: {at:?} vs {from:?}");
+
+    frames(&s.window, 2);
+    let mid = card_in_window(&s.column, &widget, &s.window);
+    let n = s.cards.find(&item).unwrap();
+    s.cards.remove(n);
+    s.left_items.insert(4, &item);
+    assert_eq!(s.column.n_fading(), 0, "no picture left in the column");
+    frames(&s.window, 1);
+    let (r, _) = arrival_in_window(&s.left, &item, &s.window).expect("flies back");
+    assert!(dist(r, mid) < 40.0, "from where it was drawn: {r:?} vs {mid:?}");
+    follow_arrival(s, &s.left, &item, r);
+    wait_for("settled", || !s.left.is_animating() && !s.column.is_animating());
+}
+
 fn list_to_list(s: &Scene) {
     // From the list into the grid: both glide, one flight, no picture left.
     let item = s.left_items.item(1).unwrap();
@@ -539,9 +569,10 @@ fn main() {
         return;
     }
     type Test = (&'static str, fn(&Scene));
-    let tests: [Test; 6] = [
+    let tests: [Test; 7] = [
         ("container_to_list", container_to_list),
         ("list_to_container", list_to_container),
+        ("list_to_container_shown_later", list_to_container_shown_later),
         ("list_to_list", list_to_list),
         ("sent_on_mid_flight", sent_on_mid_flight),
         ("off_screen_and_recycled", off_screen_and_recycled),
