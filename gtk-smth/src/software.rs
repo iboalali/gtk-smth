@@ -83,7 +83,7 @@ pub(crate) fn pixels_of(widget: &gtk::Widget) -> (Option<f64>, Option<Device>, O
     let device = place.filter(|_| cairo);
     // (On a whole device pixel within a thousandth, either way: the offset is the
     // fraction of where the widget's origin is on the surface's device pixels.)
-    let whole = |f: f64| f < 1e-3 || f > 1.0 - 1e-3;
+    let whole = |f: f64| !f.is_nan() && !(1e-3..=1.0 - 1e-3).contains(&f);
     let grid = device.filter(|d| ON.load(Ordering::Relaxed) && exact(d.scale) && whole(d.offset.0) && whole(d.offset.1)).map(|d| d.scale);
     (grid, device, place)
 }
