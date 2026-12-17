@@ -34,6 +34,7 @@ More here:
 | `mail` | Container transforms: a mail row or the Compose button opens into a page. `SMTH_MAIL_EXPLICIT=1` runs it without a navigation view. |
 | `split` | A list and a detail pane side by side: a row opens into the pane (a click, or Enter or Space on the focused row) with its parts flying to the pane's header, and another row while one is open closes the pane into its row as the new one opens. |
 | `long-list` | 5000 rows in a stock `GtkListView` or `GtkGridView`, animated by `ListAnimator`; rows open into pages and fly back to where their row is now. |
+| `controls` | Stock widgets in one window for the agent's actions (`gtk-smth-agent`): buttons, a disabled one, toggles, a switch, a slider, a spin button, an entry, a text view, an expander, a revealer, a drop-down, a menu, a tree list, a canvas with its own gesture and a long scrolled column. `SMTH_RTL=1` lays it out right to left. |
 | `columns` | Shared elements in a sortable `GtkColumnView` of 3000 files. |
 | `springs` | Springs on a cairo canvas (boxes that open into pages through `register_bounds`, a springy zoom) and a page plotting every easing curve. |
 | `declarative` | One photo app built three ways, the same on screen: a `.ui` template (`SMTH_BUILD=ui`, the default), relm4 (`relm4`) and plain Rust (`rust`). |
