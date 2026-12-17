@@ -222,8 +222,9 @@ explain every line, and reject comments that read as AI-written; I can collect f
         agents. It could replace some of the hand-written `drive-*.py` scripts in tests.
       - A separate `gtk-smth-agent` crate in this workspace, released with the same tag,
         over a small read-only introspection API in `gtk-smth` (decided by the owner on
-        2026-12-17: keeps the library lean, the agent's dependencies its own). Later,
-        not started.
+        2026-12-17: keeps the library lean, the agent's dependencies its own).
+      - Designed in [docs/agent-design.md](docs/agent-design.md) (2026-12-17; open
+        questions at its end, for the owner's review). Not started.
 
 - [ ] Decide what goes into libadwaita (an animated layout container, a multi-value spring)
       and whether anything needs GTK itself
