@@ -4,6 +4,27 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Added
+
+- The `introspect` cargo feature: a `#[doc(hidden)]`, read-only module for
+  `gtk-smth-agent` that says what gtk-smth is moving in a window (`motions`), whether
+  anything of it still ticks or waits (`is_idle`), and what it knows of a widget that GTK
+  can't say (`widget_facts`: selection in a container, the model item a list row shows,
+  shared element keys, canvas boxes). Off by default; without it nothing is compiled in
+  and nothing public changes.
+- `gtk-smth-agent`, a new crate in the workspace (not published yet): an app that calls
+  `gtk_smth_agent::start()` and is started with `GTK_SMTH_AGENT=1` (or a socket path) in
+  a debug build serves its windows over a Unix socket, one JSON request and reply per
+  line. Commands: `hello`, `windows`, `tree` (compact text or JSON: roles, GTK's own
+  accessible names and states, boxes in window coordinates, values, what moves and where
+  it lands), `node`, `find`, `motion` and `wait` (until settled, or until a node is
+  present, enabled, focused, selected, checked or shows a text). Ids stay with a widget
+  while it moves, and follow the model item for rows under a `ListAnimator`. Release
+  builds and an unset switch open nothing. Every demo calls `start()`. Actions, the
+  annotated picture and the MCP server follow (see `docs/agent-design.md`).
+
 ## 0.5.10 — 2026-12-16
 
 A child moved into a container that is hidden at the moment of the move and shown in the same main-loop turn no longer leaves a fading copy at its old place while it flies, and moved back before that flight ends it flies back from where it is drawn instead of growing in at its old place. This holds for children from another `AnimatedContainer` and from a `ListAnimator` list. Nothing breaks code written for 0.5.9.

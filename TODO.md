@@ -233,7 +233,11 @@ explain every line, and reject comments that read as AI-written; I can collect f
         guidance (a guide chapter, the command reference, the tree format, a short guide
         for AI agents on the read, act, wait loop and saving tokens, the headless tests,
         wiring the MCP server into Claude Code and other clients, README, crate docs,
-        CHANGELOG). Not started.
+        CHANGELOG).
+      - Phase 1 done (2026-12-17): the `introspect` feature, the `gtk-smth-agent` crate
+        with the read-only commands and `wait`, the demos opted in, the tests in
+        `demos/tests/agent.rs` and the AT-SPI comparison (findings in `findings.md`).
+        Next: phase 2, the picture.
 
 - [ ] Decide what goes into libadwaita (an animated layout container, a multi-value spring)
       and whether anything needs GTK itself

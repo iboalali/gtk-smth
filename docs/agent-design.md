@@ -3,8 +3,10 @@
 A way for an AI agent, a headless test or a person to read and act on an open window of
 an app built with gtk-smth: structured state instead of guessing from screenshots, a
 picture with numbered boxes when a picture helps, and actions by id instead of
-coordinates. This is the design only; nothing is implemented yet. The item in
-[TODO.md](../TODO.md) ("An agent interface") is the request.
+coordinates. Phase 1, the read-only tree and settled, is built (2026-12-17); the rest is
+the design. Where phase 1 went another way than first designed, the sections below say
+what was built, and [What phase 1 changed](#what-phase-1-changed-2026-12-17) says why.
+The item in [TODO.md](../TODO.md) ("An agent interface") is the request.
 
 ## Goals
 
@@ -61,12 +63,17 @@ coordinates. This is the design only; nothing is implemented yet. The item in
   bounds and, from 4.22, `gtk_accessible_get_accessible_id()` (a widget's `.ui` id)
   ([a11y]). There is **no public getter for accessible properties, states or relations**:
   not the label, the description, checked, selected, expanded or labelled-by
-  (`gtk_at_context_get_name()` is private). `a11y.rs` already notes this. So the agent
-  takes the role from GTK and works the name and states out from the widgets, following
-  GTK's own name rules (labelled-by, the label property, text of text boxes and values of
-  ranges, the content, then the tooltip; [a11y] `gtkatcontext.c`). States come from the
-  widget state flags (`SELECTED`, `CHECKED`, `ACTIVE`, `INSENSITIVE`, `FOCUSED`, which
-  GTK sets on list rows and check buttons too) and from the widgets' own properties.
+  (`gtk_at_context_get_name()` is private). `a11y.rs` already notes this. **Built:** GTK's
+  public test functions read them all the same: `gtk_test_accessible_has_property` (and
+  `_state`, `_relation`) says whether one is set, and `gtk_test_accessible_check_property`
+  (and `_state`, `_relation`) compares it with a value and returns the real value as text
+  when they differ, so a value it can't have always returns the real one; a reference
+  list comes back as `GtkLabel<0x…>`, matched against the window's widgets by address.
+  The agent reads the real attributes this way and follows GTK's own name rules over them
+  step by step (the role's naming table, the nested-button rule, hidden, labelled-by, the
+  label property, text of text boxes and values of ranges, the content, then the tooltip;
+  [a11y] `gtkatcontext.c`). States come from the same attributes, from the widget state
+  flags and from the widgets' own properties.
 - **Boxes.** `gtk_widget_compute_bounds()` and `compute_point()` work in logical units,
   the same at any fractional scale; with a transform they give the axis-aligned bounds
   of the transformed box. They don't check that a widget is mapped, so the walk skips
@@ -110,20 +117,26 @@ one main-loop turn, except waits, which reply later.
 ```
 gtk-smth-agent/                 (workspace member; version and tag = gtk-smth's)
   Cargo.toml                    deps: gtk-smth (features = ["introspect"]), gtk4 (v4_14),
-                                serde, serde_json; features: `release` (phase 6)
-  src/lib.rs                    start(), the switch, gating
-  src/server.rs                 socket, JSON lines, peer check, token
+                                serde_json; features: `release` (phase 6)
+  src/lib.rs                    start(), the crate docs (protocol, tree, ids, errors)
+  src/server.rs                 the switch, socket, JSON lines, peer check (token: phase 6)
+  src/commands.rs               hello, windows, tree, node, find, motion, wait; errors
+  src/a11y.rs                   GTK's accessible attributes through its test functions
   src/ids.rs                    id registry
-  src/tree.rs                   walk, roles, names, states, values, scroll
-  src/name.rs                   GTK's name rules over widget properties
-  src/format.rs                 compact text, JSON, diff
-  src/settle.rs                 settled, waits
-  src/picture.rs                rendering, marks
-  src/act.rs, src/keys.rs       actions, key → shortcut/action/focus move
-  src/bin/gtk-smth-mcp.rs       MCP server over stdio (talks to the socket only)
-  tests/agent.rs                harness = false, through headless.sh
-demos/scripts/smth_agent.py     stdlib-only Python client for the drive scripts
+  src/tree.rs                   walk, roles, GTK's name rules, states, values, pruning
+  src/query.rs                  targets: ids and `role "glob" > …` queries
+  src/format.rs                 compact text, JSON (diff: phase 3)
+  src/settle.rs                 settled: frame clocks, stock transitions
+  src/picture.rs                rendering, marks (phase 2)
+  src/act.rs, src/keys.rs       actions, key → shortcut/action/focus move (phase 3)
+  src/bin/gtk-smth-mcp.rs       MCP server over stdio, talks to the socket only (phase 4)
+demos/tests/agent.rs            harness = false, through headless.sh: launches the demos
+demos/scripts/check-agent-atspi.py  the names and boxes compared with AT-SPI's
+demos/scripts/smth_agent.py     stdlib-only Python client for the drive scripts (phase 3)
 ```
+
+The tests live in the demos crate because they launch the demo binaries, which the
+agent crate can't build.
 
 The demos depend on `gtk-smth-agent` and call `start()` from one helper in
 `demos/src/lib.rs`. The library stays lean: without the `introspect` feature nothing
@@ -133,7 +146,7 @@ below is compiled into gtk-smth.
 
 Read-only, behind a cargo feature, `#[doc(hidden)]` (only the agent uses it; it may
 change in any release, like `__private`). Boxes are in the coordinates of the given
-root (window logical pixels).
+root (window logical pixels). As built (`gtk-smth/src/introspect.rs`):
 
 ```rust
 // gtk-smth/Cargo.toml: [features] introspect = []
@@ -144,24 +157,29 @@ pub mod introspect {
     #[derive(Clone, Debug)]
     pub struct Motion {
         pub kind: MotionKind,
-        /// What moves: a container's child, a list row, a shared element's end
-        /// (`None` for a removed child's picture or a free spring).
+        /// What moves: a container's child (its `AnimatedContainerItem`), a list row, a
+        /// shared element's source (`None` for a removed child's picture, a row not
+        /// built, or a free spring's widget, which is in `owner`).
         pub widget: Option<gtk::Widget>,
-        /// What animates it: the `AnimatedContainer`, the list view of a
-        /// `ListAnimator`, the `TransitionLayer`.
+        /// The model item a list row (or a bound container's child) shows.
+        pub model_item: Option<glib::Object>,
+        /// What animates it: the `AnimatedContainer`, the `ListAnimator`, the
+        /// `TransitionLayer`, or the widget whose frame clock drives a free animation.
         pub owner: Option<gtk::Widget>,
         /// Where it was drawn in the last frame, transforms included.
         pub drawn: Option<graphene::Rect>,
         /// Where it lands, where that is known.
         pub target: Option<graphene::Rect>,
-        /// 0 to 1 where the animation knows it (timed curves, flights; not springs).
+        /// 0 to 1 where the animation knows it (flights; not springs).
         pub progress: Option<f64>,
         pub opacity: f64,
-        /// A shared element's key, as text.
+        /// A shared element's key: its name, and its object (a model item) if it has one.
         pub key: Option<String>,
-        /// A flight's or an arrival's two ends, while they are alive.
-        pub from: Option<gtk::Widget>,
-        pub to: Option<gtk::Widget>,
+        pub key_item: Option<glib::Object>,
+        /// A flight's two ends while they are alive: a widget, or a canvas box's
+        /// accessible object (`TransitionLayer::register_bounds`).
+        pub from: Option<glib::Object>,
+        pub to: Option<glib::Object>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,42 +187,56 @@ pub mod introspect {
     pub enum MotionKind {
         Glide,       // AnimatedContainer: to its layout's place (reorder, resize, filter, swap)
         Enter,       // shown or added, growing or fading in
-        Leave,       // a removed or hidden child's picture going away
-        Arrive,      // flying in from another container or list (`Departure`)
-        Dragged,     // under the pointer in a reorder drag, or a live drop gap
-        DragReturn,  // a cancelled drag flying back
+        Leave,       // a removed or hidden child's (or row's) picture going away
+        Arrive,      // flying in from another container or list (`Departure`), or a
+                     // cancelled drag flying back (`DragReturn` hands over a `Departure`)
+        Dragged,     // under the pointer in a reorder drag, following one, or a drop gap
         Row,         // ListAnimator: a row gliding or fading
         RowArrive,   // ListAnimator: a row flying in
         Flight { stage: FlightStage, container_transform: bool, openness: f64 },
-        ContentFade, // `content-fade` crossfade
-        Free,        // a SpringAnimation / TimedAnimation the app drives itself: no box
+        ContentFade, // `content-fade` crossfade, in place
+        Free,        // a SpringAnimation / TimedAnimation on a frame clock: no box
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum FlightStage { Waiting, Flying, Fading }
 
     /// Everything of gtk-smth moving in `root`'s window, popovers included.
-    pub fn motions(root: &gtk::Root) -> Vec<Motion>;
+    pub fn motions(root: &impl IsA<gtk::Root>) -> Vec<Motion>;
 
     /// Nothing of gtk-smth ticking, waiting (a flight waiting for a postponed or
     /// late target) or queued (a transition begun but not drawn yet) in `root`.
-    pub fn is_idle(root: &gtk::Root) -> bool;
+    pub fn is_idle(root: &impl IsA<gtk::Root>) -> bool;
 
     /// What gtk-smth knows of one widget that GTK can't say (`None`: nothing).
-    pub fn widget_facts(widget: &gtk::Widget) -> Option<WidgetFacts>;
+    pub fn widget_facts(widget: &impl IsA<gtk::Widget>) -> Option<WidgetFacts>;
 
     #[derive(Clone, Debug, Default)]
     pub struct WidgetFacts {
-        /// A child of an `AnimatedContainer`: selected, position in set, set size.
-        pub item: Option<(bool, i32, i32)>,
+        /// A child of an `AnimatedContainer`: selected, and position in set and set
+        /// size where the layout has list semantics.
+        pub item: Option<(bool, Option<(i32, i32)>)>,
         /// The model item a row under a `ListAnimator` (or a bound container's child)
         /// shows, and its position: ids follow the item, not the recycled widget.
         pub model_item: Option<(glib::Object, u32)>,
-        /// A `SharedElement`'s key.
-        pub shared_key: Option<String>,
-        /// Boxes of a canvas (`TransitionLayer::register_bounds`): children that
-        /// aren't widgets, with their accessible object, key and box.
-        pub bounds: Vec<(gtk::Accessible, String, graphene::Rect)>,
+        /// A row of a stock list or grid view under no `ListAnimator` (decision 6).
+        pub recycled: bool,
+        /// A `SharedElement`'s key (its name, and its object).
+        pub shared_key: Option<(Option<String>, Option<glib::Object>)>,
+        /// Boxes of a canvas (`TransitionLayer::register_bounds`).
+        pub bounds: Vec<CanvasBox>,
+    }
+
+    /// A canvas box: its accessible object, role, key, box, and whether the layer
+    /// draws it elsewhere now (it flies).
+    #[derive(Clone, Debug)]
+    pub struct CanvasBox {
+        pub accessible: gtk::Accessible,
+        pub role: gtk::AccessibleRole,
+        pub key: Option<String>,
+        pub key_item: Option<glib::Object>,
+        pub rect: graphene::Rect,
+        pub hidden: bool,
     }
 }
 ```
@@ -216,7 +248,10 @@ its row ↔ item map), `TransitionLayer` (`shared_flights()`, i.e. `FlightInfo`,
 `shared_ticking`), and `driver.rs` for free springs and timed curves (a thread-local
 count of ticking drivers per root, the one addition outside these widgets).
 `motions()` and `is_idle()` walk the root's tree for these widget types; nothing is
-added to a frame's work when the agent is off.
+added to a frame's work when the agent is off. Built: `driver.rs` keeps a thread-local
+map of ticking drivers to their widgets, filled only with the feature (an empty inline
+function without it); each widget type got a `#[cfg(feature = "introspect")]` impl block
+that reads its own state.
 
 Actions need nothing new: they use the public API (`select_child`, `scroll_to`,
 `ListAnimator::row_widget`) and the existing `#[doc(hidden)]` scripted paths
@@ -308,8 +343,8 @@ that matches more than one node is an error that lists them.
 |---|---|---|
 | `hello` | `token` (phase 6) | protocol version, app id, pid, GTK and gtk-smth versions, windows |
 | `windows` | – | one line per window: id, title, size, scale, active, modal |
-| `tree` | `root`, `depth`, `all`, `offscreen`, `format: text\|json` | the tree |
-| `node` | `target` | every fact of one node: type name, `.ui` id, CSS classes, role, name and where it came from, states, value, actions it can run (`gtk_widget_class_query_action` and its action groups), its shortcuts, gtk-smth facts |
+| `tree` | `root`, `depth`, `all`, `offscreen`, `format: text\|json`, `quiet_ms` | the tree, `settled`, `ms` (the walk's time) |
+| `node` | `target` | every fact of one node: type name, `.ui` id, CSS classes, role, name and where it came from, states, value, the raw accessible attributes (label, description, labelled-by, described-by), gtk-smth facts; from phase 3 also the actions it can run (`gtk_widget_class_query_action` and its action groups) and its shortcuts |
 | `find` | `query` | matching ids, one line each |
 | `motion` | – | what moves (also in the tree) |
 | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | see Waiting |
@@ -327,59 +362,72 @@ One line per node:
 - Two spaces of indentation per level. Boxes are window logical pixels, rounded, after
   transforms (axis-aligned). The header gives the window's size, its scale and whether
   it has settled.
-- Roles are GTK's accessible role nicks (`button`, `toggle-button`, `check-box`,
+- Roles are GTK's accessible role nicks (`button`, `toggle-button`, `checkbox`,
   `switch`, `search-box`, `text-box`, `combo-box`, `list`, `list-item`, `grid-cell`,
   `tab-list`, `tab`, `slider`, `label`, `heading`, `img`, `dialog`, …).
 - **Pruned by default:** unmapped or child-invisible widgets; `generic`, `group` and
   `none` nodes without a name or an action (their children move up); labels whose text
-  is already their parent's name. `all` keeps everything. Nodes outside the window or
-  their scrolled window's viewport are left out, or marked `offscreen` with `offscreen`.
+  is already their parent's name (or placeholder); a node repeating its parent's name in
+  the same box, or as a plain role (a menu button's inner toggle, a tab's content);
+  images without a name (decoration). `all` keeps everything. Nodes outside the window
+  or their scrolled window's viewport, and nodes of no size with nothing of size inside
+  (a closed search bar), are left out, or marked `offscreen` with `offscreen`.
 - States only when not the default: `focused disabled checked mixed pressed selected
-  expanded collapsed default modal`. Values: `text="…"` (40 characters at most;
+  expanded collapsed busy invalid default modal recycled`. Values: `text="…"` (40 characters at most;
   `text=•••` for a hidden password), `placeholder=`, `value=0.4/0..1`, `scroll=y
   0/219956 page 724`, `icon=` for an icon-only control. `unlabeled` marks an interactive
   node with no name (a free accessibility check).
 - Moving nodes end with `~kind progress → @x,y w×h`; flights, pictures of removed
   children and free springs are listed after the tree under `moving:`.
 
-The `long-list` demo at rest, as it would come out (boxes and row texts illustrative):
+The `long-list` demo at rest, as it comes out (rows 5 to 13 cut here; the whole tree is 78
+lines and takes 3.7 ms to walk):
 
 ```
-window [1] "Long list" 1280×800 scale 1 · settled
-  [2] button "Insert a row near the top" @6,7 34×34
-  [3] button "Remove the selected rows" @44,7 34×34 disabled
-  [4] button "Shuffle" @82,7 34×34
-  [5] toggle-button "Live" @120,7 47×34
-  [6] search-box "Filter" @524,7 232×34 text=""
-  [7] combo-box "Store order" @786,7 128×34
-  [8] combo-box "List" @918,7 70×34
-  [9] toggle-button "Sections" @992,7 80×34
-  [10] toggle-button "Animate" @1076,7 80×34 pressed
-  [11] toggle-button "Slow" @1160,7 50×34
-  [12] combo-box "Open: number" @1214,7 60×34
-  [13] list @0,47 1280×724 scroll=y 0/219956 page 724 rows=5000
-    [14] list-item "1 Amber falcon" @0,47 1280×44
-      [15] button @1196,53 32×32 icon=window-close-symbolic unlabeled
-      [16] button "Open" @1236,53 32×32
-    [17] list-item "2 Quiet harbour" @0,91 1280×44 selected
-      [18] button @1196,97 32×32 icon=window-close-symbolic unlabeled
-      [19] button "Open" @1236,97 32×32
-    … (one line per built row)
-  [65] label "5000 rows · 1 selected" @12,775 160×19
-```
-
-About 30 lines, roughly 600 tokens, for the whole window; a screenshot of it costs more
-and carries no ids. (The `unlabeled` ✕ is real: `long-list` gives only the open button
-an accessible label.) Mid-shuffle, after **Open** on row 2:
-
-```
-window [1] "Long list" 1280×800 scale 1 · moving 18
-  [13] list @0,47 1280×724 …
-    [14] list-item "1 Amber falcon" @0,309 1280×44 ~row → @0,575 1280×44
+window [1] "Long list" 1280×768 scale 1 · settled
+  [12] list @0,46 1280×692 scroll=y 0/255000 page 692 rows=5000
+    [13] list-item "Row 0: stone garden paper orbit" @0,46 1280×51
+      [16] label "#0" @14,54 59×34
+      [18] button "Open" @1192,54 34×34
+      [20] button "Remove" @1238,54 34×34
+    [22] list-item "Row 1: garden garden orbit garden" @0,97 1280×51
+      [25] label "#1" @14,105 59×34
+      [27] button "Open" @1192,105 34×34
+      [29] button "Remove" @1238,105 34×34
     …
-moving:
-  flight "row:2" [17]→[70] flying 42% @402,160 88×52 → @560,140 160×96
+  [139] scrollbar @1269,46 11×692 value=0/0..255000 page 692
+  [143] separator @0,738 1280×1
+  [144] label "5000 items · 5000 shown · 0 selected · …" @12,745 1256×17
+  [153] button "Insert a row near the top" @6,6 34×34
+  [155] button "Remove the selected rows" @46,6 34×34
+  [157] button "Shuffle" @86,6 34×34
+  [159] toggle-button "Live" @126,6 63×34
+  [162] search-box @329,6 212×34 unlabeled text="" placeholder="Filter"
+  [168] combo-box "Store order" @547,6 122×34 collapsed
+  [176] combo-box "List" @675,6 68×34 collapsed
+  [184] combo-box "Open: number" @749,6 140×34 collapsed
+  [192] toggle-button "Sections" @895,6 93×34
+  [194] toggle-button "Animate" @994,6 93×34 pressed
+  [196] toggle-button "Slow" @1093,6 67×34
+  [199] button "Minimize" @1166,6 34×34
+  [201] button "Maximize" @1203,6 34×34
+  [203] button "Close" @1240,6 34×34
 ```
+
+A screenshot of it costs more and carries no ids. (The `unlabeled` search box is real:
+its placeholder is not a name, and AT-SPI reads it unnamed too.) A shared element flight
+in `long-list`'s tour, and a card of the `board` demo flying to another column:
+
+```
+window [1] "Long list" 1280×768 scale 1 · moving 1
+  …
+moving:
+  flight item[40] [40]→[210] flying 46% @19,144 74×58 → @24,70 91×87
+```
+
+In the board's tree the moving card's own line ends with its motion and where it lands
+(`[92] … ~arrive → @607,246 331×120`), and keeps id 92 from the column it left to the
+one it lands in.
 
 ## Ids
 
@@ -392,6 +440,11 @@ moving:
   that item's id. A stock list view without the animator can't tell which item a row
   shows (GTK has no public way from the row widget to its `GtkListItem`); there the id
   follows the widget and the line says `recycled` (decision 6).
+- **A container's child:** an `AnimatedContainer` wraps each child in an
+  `AnimatedContainerItem`; the item and the widget it wraps are one node with the
+  widget's id, since the widget is what the app moves to another container, where a new
+  item wraps it. (Built this way after the board test showed a card's id change on a
+  move between columns.)
 - Flights have no id of their own (nothing can be done to a flight); they name their
   ends by id. The picture of a removed child keeps the removed widget's id while it
   fades.
@@ -473,9 +526,10 @@ guard); on the desktop it needs the owner's approval every session.
      catches everything else that animates (libadwaita's navigation slides and dialogs,
      kinetic scrolling, a queued layout, since every one of them asks for frames). The
      agent watches `after-paint` on each window's frame clock.
-- `wait {until: "settled"}` checks after every paint and on a 50 ms timer while nothing
-  paints (a flight waiting for a postponed target paints nothing). No fixed sleeps, as in
-  the tours.
+- `wait {until: "settled"}` checks after every paint and on a timer while nothing paints
+  (a flight waiting for a postponed target paints nothing): built as the time left until
+  the window has been quiet for `quiet_ms` (at most 50 ms), or 16 ms while something of
+  gtk-smth moves. No fixed sleeps, as in the tours. The default timeout is 10 s.
 - Something that animates forever (a spinner; a focused entry's caret, for the 10 s of
   `gtk-cursor-blink-timeout`, [blink]) keeps frames coming. Then `wait` ends at its
   timeout with `settled: false`, `smth_idle: true` and what is still asking for frames
@@ -489,7 +543,9 @@ guard); on the desktop it needs the owner's approval every session.
 ## Errors
 
 Every failure is `{"ok": false, "error": {"code", "message", "hint"}}`, the message
-naming the node by its line:
+naming the node by its line (phase 1 uses `bad-request`, `unknown`, `gone`, `not-found`,
+`ambiguous` and `timeout`; a `timeout` of `wait` adds `settled`, `smth_idle` and `still`,
+what still moves):
 
 | Code | When | Hint given |
 |---|---|---|
@@ -529,9 +585,10 @@ which can ptrace the app or preload code into it anyway.
 
 ## Tests
 
-The headless tests use the agent from outside, through `headless.sh`, with a stdlib-only
-client (`demos/scripts/smth_agent.py`: launch with a socket path, `tree`, `find`, `act`,
-`wait`, `picture`). The in-process tours and widget tests stay as they are: they check
+The headless tests use the agent from outside, through `headless.sh`: in phase 1 from
+Rust (`demos/tests/agent.rs`), from phase 3 also with a stdlib-only client
+(`demos/scripts/smth_agent.py`: launch with a socket path, `tree`, `find`, `act`, `wait`,
+`picture`). The in-process tours and widget tests stay as they are: they check
 frames and pixels from inside, which the agent doesn't replace.
 
 ```python
@@ -559,22 +616,33 @@ with launch([sys.argv[1]], options='quiet') as app:
   `drive-long-list`, `drive-springs`) keep their real gestures but take their
   coordinates from `tree` and their waits from `wait`, instead of the demos'
   `SMTH_*_PROBE` lines.
-- The agent crate's own tests (`gtk-smth-agent/tests/agent.rs`, `harness = false`):
-  the tree of a test window (roles, names, states, boxes against `compute_bounds`), ids
-  stable across a shuffle, a flight and a row recycled under `ListAnimator`, settled
-  after a glide, a flight and a navigation slide, every action on stock widgets, the
-  picture's marks against the tree, and the error codes.
+- The agent's tests (`demos/tests/agent.rs`, `harness = false`, built in phase 1):
+  they launch the demos with a socket path in a temporary directory and check, over the
+  socket, the tree of `long-list` and `tabs` at rest (roles, names, states, rows stacked
+  in window coordinates, `find`, `node`, every error code), at scale 1 and, in a
+  `headless.sh -s 2560x1600` session where the monitor can be set to scale 2, at scale 2
+  (the test re-runs itself there); ids stable while rows glide and while a `board` card
+  moves to another column; a flight listed under `moving:` while it runs, `wait`
+  answering `settled` after it and not during it; and that an unset or `0` switch opens
+  no socket while `1` opens one in a 0700 directory, mode 0600. Phase 3 adds every
+  action on stock widgets and the picture's marks against the tree.
+- `demos/scripts/check-agent-atspi.py <demo>…` (phase 1) starts each demo with the
+  agent, reads the same window over AT-SPI and pairs the nodes by role and size: it
+  prints the names that differ, nodes AT-SPI doesn't have and objects only AT-SPI has.
+  Results in `findings.md`.
 
 ## Phases
 
-1. **Read-only tree and settled.** `introspect` in gtk-smth; the agent crate with
-   `start()`, the switch, the socket, `hello`, `windows`, `tree`, `node`, `find`,
-   `motion`, `wait`; the compact format and JSON; ids; the Python client; the demos opt
-   in. Measure a tree walk on `long-list` and `tabs`.
+1. **Read-only tree and settled.** Done (2026-12-17). `introspect` in gtk-smth; the
+   agent crate with `start()`, the switch, the socket, `hello`, `windows`, `tree`,
+   `node`, `find`, `motion`, `wait`; the compact format and JSON; ids; the demos opt in;
+   the tests in `demos/tests/agent.rs` and the AT-SPI comparison. A tree walk takes
+   about 3 ms on `long-list` and 2 ms on `tabs` and `board`.
 2. **Picture.** `picture` with marks, popovers, `scale`, `clip`, `max_side`; its cost
    with the GPU and the Cairo renderer.
 3. **Actions.** Everything in the table except drags; settle and diff after actions;
-   errors. `drive-dialog.py` and a new `agent-long-list.py` on top of it.
+   errors. The Python client (`demos/scripts/smth_agent.py`), `drive-dialog.py` and a
+   new `agent-long-list.py` on top of it.
 4. **MCP server.** `gtk-smth-mcp`: the six tools, attach and launch, images. A scripted
    stdio session in the tests, then a real agent session on the demos.
 5. **Drags and real input.** Reorder drags and rubber bands through the scripted paths;
@@ -601,6 +669,33 @@ with launch([sys.argv[1]], options='quiet') as app:
 
 Each phase keeps the repo's rules: clippy at zero warnings for the new crate too, its
 docs clean with `-D warnings`, a `CHANGELOG.md` entry, tests through `headless.sh`.
+
+## What phase 1 changed (2026-12-17)
+
+- **Names read through GTK's test functions.** The design had the agent work names and
+  states out from widget properties. GTK's public `gtk_test_accessible_*` functions read
+  the real accessible attributes in-process (see "What GTK gives in-process"), so the
+  agent reads them and runs GTK's name steps over them, and labels an app set with
+  `update_property` come out as GTK says them. The AT-SPI comparison agrees on 926 of 927
+  names over the 15 demos (the one left is a live label that changed between reads).
+- **GTK's naming table, not ARIA's in general.** GTK names `list-item`, `toggle-button`
+  and others only from their author, not their content, and a menu button's or drop-down's
+  inner toggle is named as its wrapper (`gtk_at_context_is_nested_button`); the agent
+  follows the table in `gtkatcontext.c`.
+- **The tests are Rust,** in `demos/tests/agent.rs`, next to the demos they launch; the
+  Python client moved to phase 3, where the drive scripts start using it.
+- **`node` lists no actions yet:** actions are phase 3, so the list of what a node can run
+  comes with them.
+- **The introspection types grew:** `Motion` has `model_item` and `key_item`, and its
+  `from`/`to` are objects (a flight's end can be a canvas box's accessible object);
+  `WidgetFacts` has `recycled` and `CanvasBox`es; `DragReturn` is folded into `Arrive`,
+  since a cancelled drag hands the container a `Departure` like any arrival.
+- **A container's child and its item are one node** with the widget's id (see Ids).
+- **No cleanup on signals.** glib 0.22 moved `unix_signal_add_local` out of the crate, so
+  a killed app leaves its socket file. The next agent removes dead `.sock` files in its
+  default directory, and refuses a path where an app still listens; launchers use fresh
+  paths.
+- **`wait` times out after 10 s** by default (the design left it open).
 
 ## Decisions (2026-12-17)
 
