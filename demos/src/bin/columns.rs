@@ -628,6 +628,7 @@ fn tour(app: &adw::Application, window: &adw::ApplicationWindow, demo: &Rc<Demo>
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = std::env::var_os("SMTH_COLUMNS_TOUR").is_some() || std::env::var_os("SMTH_OPEN_BENCH").is_some();
     let flags = if scripted { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Columns").flags(flags).build();

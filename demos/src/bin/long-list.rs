@@ -1833,6 +1833,7 @@ pub(crate) fn startup() {
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = ["SMTH_BENCH", "SMTH_DEMO", "SMTH_OPEN_BENCH", "SMTH_LIST_TOUR", "SMTH_LIST_PROBE"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.LongList").flags(flags).build();

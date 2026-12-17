@@ -997,6 +997,7 @@ fn probe(mail: &Rc<Mail>) {
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = std::env::var_os("SMTH_MAIL").is_some() || std::env::var_os("SMTH_BENCH").is_some() || std::env::var_os("SMTH_MAIL_PROBE").is_some();
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Mail").flags(flags).build();

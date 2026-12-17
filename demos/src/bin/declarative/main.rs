@@ -614,6 +614,7 @@ fn tour(app: &adw::Application, handles: &Rc<Handles>, which: Build, path_out: s
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = ["SMTH_TOUR", "SMTH_BENCH", "SMTH_IDLE_BENCH"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Declarative").flags(flags).build();

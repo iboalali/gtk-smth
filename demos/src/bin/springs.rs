@@ -611,6 +611,7 @@ thread_local! {
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = ["SMTH_SPRINGS", "SMTH_CURVES", "SMTH_SPRINGS_TOUR", "SMTH_SPRINGS_PROBE", "SMTH_OPEN_BENCH", "SMTH_CANVAS_BENCH"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Springs").flags(flags).build();

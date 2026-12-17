@@ -8,3 +8,10 @@ pub mod toggles;
 pub mod stats;
 pub mod render_profile;
 pub mod tour;
+
+/// Starts the agent interface (`gtk-smth-agent`) if the demo was started with
+/// `GTK_SMTH_AGENT` set; every demo calls it first thing in `main`. Debug builds only: in a
+/// release build it does nothing.
+pub fn start_agent() {
+    gtk_smth_agent::start();
+}

@@ -1057,6 +1057,7 @@ fn new_window(app: &adw::Application, windows: &Rc<RefCell<Vec<Rc<Window>>>>, fi
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = std::env::var_os("SMTH_TABS").is_some();
     SCRIPTED.set(scripted);
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };

@@ -1690,6 +1690,7 @@ fn dialog_probe(gallery: &Rc<Gallery>) {
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = ["SMTH_GALLERY", "SMTH_BENCH", "SMTH_DIALOG_BENCH", "SMTH_GALLERY_DIALOG", "SMTH_GALLERY_DIALOG_PROBE", "SMTH_GALLERY_PROBE"].iter().any(|v| std::env::var_os(v).is_some());
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Gallery").flags(flags).build();

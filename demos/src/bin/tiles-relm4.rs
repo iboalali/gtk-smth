@@ -765,6 +765,7 @@ fn find_layout(widget: &gtk::Widget) -> Option<AnimatedContainer> {
 }
 
 fn main() {
+    gtk_smth_demos::start_agent();
     let scripted = std::env::var_os("SMTH_SHOWCASE").is_some();
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.TilesRelm4").flags(flags).build();

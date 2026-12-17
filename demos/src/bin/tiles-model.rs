@@ -634,6 +634,7 @@ fn drag(d: &Rc<Demo>, index: usize, step: (f64, f64), frames: u32) {
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = std::env::var_os("SMTH_FEATURES").is_some();
     let flags = if scripted { gio::ApplicationFlags::NON_UNIQUE } else { gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.TilesModel").flags(flags).build();

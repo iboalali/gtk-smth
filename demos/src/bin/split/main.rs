@@ -249,6 +249,7 @@ fn script(app: &adw::Application, split: &Rc<Split>, path_out: std::path::PathBu
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = std::env::var_os("SMTH_SPLIT").is_some();
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Split").flags(flags).build();

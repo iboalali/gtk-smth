@@ -7,6 +7,7 @@ mod radial;
 use gtk::prelude::*;
 
 fn main() -> gtk::glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let extra = vec![("Ring (app's own)".to_string(), radial::RadialLayout::new().upcast())];
     gtk_smth_demos::demo::run_with_layouts(gtk_smth_demos::demo::Variant::Prototype, extra)
 }

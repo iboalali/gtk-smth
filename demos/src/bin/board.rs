@@ -1125,6 +1125,7 @@ fn backlog_bench(app: &adw::Application, board: &Rc<Board>, seconds: u64) {
 }
 
 fn main() -> glib::ExitCode {
+    gtk_smth_demos::start_agent();
     let scripted = std::env::var_os("SMTH_BOARD").is_some() || std::env::var_os("SMTH_BACKLOG_BENCH").is_some();
     let flags = if scripted { gtk::gio::ApplicationFlags::NON_UNIQUE } else { gtk::gio::ApplicationFlags::empty() };
     let app = adw::Application::builder().application_id("org.example.Board").flags(flags).build();
