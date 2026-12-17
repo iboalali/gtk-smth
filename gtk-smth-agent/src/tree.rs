@@ -585,7 +585,20 @@ fn states(
     facts: Option<&WidgetFacts>,
 ) -> Vec<&'static str> {
     let mut s = Vec::new();
-    if w.has_focus() {
+    // The window's focus widget, also while the window isn't the active one (GTK's
+    // `has-focus` is false then): keys the agent presses go to it. A text box whose
+    // inner text widget has it is focused, as GTK tells assistive technologies
+    // (`gtk_editable_delegate_get_accessible_platform_state`).
+    let focus = w.root().and_then(|r| gtk::prelude::RootExt::focus(&r));
+    let delegate = w
+        .dynamic_cast_ref::<gtk::Editable>()
+        .and_then(|e| e.delegate())
+        .and_then(|d| d.dynamic_cast::<gtk::Widget>().ok())
+        .filter(|d| d != w);
+    if w.has_focus()
+        || focus.as_ref().is_some_and(|f| f == w)
+        || delegate.is_some_and(|d| d.has_focus() || focus.is_some_and(|f| f == d))
+    {
         s.push("focused");
     }
     if !w.is_sensitive() || a11y::state_on(w, gtk::AccessibleState::Disabled) == Some(true) {
