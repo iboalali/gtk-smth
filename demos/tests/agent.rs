@@ -33,6 +33,9 @@ use serde_json::{Value, json};
 #[path = "agent/picture.rs"]
 mod picture;
 
+#[path = "agent/act.rs"]
+mod act;
+
 /// A directory of this test's own, removed afterwards.
 struct TempDir(PathBuf);
 
@@ -174,6 +177,8 @@ fn binary(name: &str) -> &'static str {
         "long-list" => env!("CARGO_BIN_EXE_long-list"),
         "board" => env!("CARGO_BIN_EXE_board"),
         "tabs" => env!("CARGO_BIN_EXE_tabs"),
+        "controls" => env!("CARGO_BIN_EXE_controls"),
+        "gallery" => env!("CARGO_BIN_EXE_gallery"),
         _ => unreachable!("{name}"),
     }
 }
@@ -927,6 +932,35 @@ fn pictures(scale: f64, wanted: &dyn Fn(&str) -> bool) {
     });
 }
 
+/// The `act` tests at the session's scale (1, or 2 in the second run), those whose names
+/// `wanted` takes.
+fn actions(scale: f64, wanted: &dyn Fn(&str) -> bool) {
+    let s = if scale == 1.0 { "" } else { " (scale 2)" };
+    let go = |name: String, f: &dyn Fn()| {
+        if wanted(&name) {
+            run(&name, f);
+        }
+    };
+    go(format!("act_controls{s}"), &|| act::controls(false));
+    go(format!("act_tabs{s}"), &|| act::tabs(false));
+    go(
+        format!("act_real_input_compare{s}"),
+        &act::real_input_compare,
+    );
+    if scale != 1.0 {
+        return;
+    }
+    go("act_controls_rtl".into(), &|| act::controls(true));
+    go("act_tabs_rtl".into(), &|| act::tabs(true));
+    go("act_board".into(), &act::board);
+    go(
+        "act_long_list_end_to_end".into(),
+        &act::long_list_end_to_end,
+    );
+    go("act_mid_animation".into(), &act::mid_animation);
+    go("act_python_client".into(), &act::python_client);
+}
+
 fn run(name: &str, f: impl FnOnce()) {
     println!("test {name} ...");
     f();
@@ -960,6 +994,7 @@ fn main() {
             );
         }
         pictures(2.0, &wanted);
+        actions(2.0, &wanted);
         return;
     }
     let mut sizes = None;
@@ -984,6 +1019,7 @@ fn main() {
         run("switch_off_and_default_path", switch_off_and_default_path);
     }
     pictures(1.0, &wanted);
+    actions(1.0, &wanted);
     if let Some(dir) = std::env::var_os("SMTH_AGENT_PICTURE_TO") {
         picture::save_example(Path::new(&dir));
     }
