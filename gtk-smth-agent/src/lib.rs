@@ -8,9 +8,25 @@
 //! It is off unless the app calls [`start`] **and** is started with the
 //! `GTK_SMTH_AGENT` environment variable set, and only in debug builds (in a build
 //! without `debug_assertions`, [`start`] does nothing and the server isn't compiled in).
-//! The design, the phases still to come (an MCP server, real input, a guard for release
-//! builds) and the decisions behind it are in `docs/agent-design.md` in the repository.
-//! A client in Python (standard library only) is `demos/scripts/smth_agent.py`.
+//! The design, the phases still to come (real input, a guard for release builds) and
+//! the decisions behind it are in `docs/agent-design.md` in the repository. A client in
+//! Python (standard library only) is `demos/scripts/smth_agent.py`.
+//!
+//! # For AI agents: the MCP server
+//!
+//! The crate's binary, `gtk-smth-mcp`, is an MCP server over stdio that passes an AI
+//! agent's tool calls on to an app's socket: `smth_apps` (the apps running with the
+//! switch, attach one), `smth_launch` (start a program with the switch on), `smth_tree`,
+//! `smth_find`, `smth_node`, `smth_wait`, `smth_picture` (an image, with the marks as
+//! text) and `smth_act` (answered with the diff). It speaks MCP 2026-07-28 and, after
+//! `initialize`, 2025-11-25, 2025-06-18 and 2025-03-26. Being a plain client of the
+//! socket, it reaches only debug builds started with the switch. Its options and the
+//! protocol are in its own docs (`src/bin/gtk-smth-mcp/main.rs`); a client's
+//! configuration, as for Claude Code:
+//!
+//! ```text
+//! claude mcp add gtk-smth -- /path/to/gtk-smth/target/debug/gtk-smth-mcp
+//! ```
 //!
 //! ```no_run
 //! use gtk::prelude::*;

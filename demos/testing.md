@@ -217,6 +217,47 @@ demos/scripts/headless.sh demos/scripts/agent-long-list.py target/debug/long-lis
 demos/scripts/headless.sh demos/scripts/agent-dialog.py target/debug/gallery
 ```
 
+### The MCP server, for AI agents
+
+`gtk-smth-mcp` (built with the workspace: `target/debug/gtk-smth-mcp`) is an MCP server
+over stdio for the agent: an AI agent's client starts it, and it passes the tool calls
+on to an app's socket (`smth_apps`, `smth_launch`, `smth_tree`, `smth_find`,
+`smth_node`, `smth_wait`, `smth_picture`, `smth_act`; see the `gtk-smth-agent` crate
+docs and `docs/agent-design.md`). It reaches only debug builds started with
+`GTK_SMTH_AGENT`. Its tests run the demos through it:
+
+```sh
+cargo test -p gtk-smth-agent --test mcp_protocol         # the protocol, no display needed
+demos/scripts/headless.sh cargo test -p gtk-smth-demos --test agent_mcp
+```
+
+A client's configuration, as an example only (the full chapter comes with phase 7).
+For Claude Code, a command line, or the same as a project's `.mcp.json`:
+
+```sh
+claude mcp add gtk-smth -- /path/to/gtk-smth/target/debug/gtk-smth-mcp
+# or attached to one app, or with an app of its own started and stopped with it:
+claude mcp add gtk-smth -- /path/to/gtk-smth/target/debug/gtk-smth-mcp --app org.example.LongList
+claude mcp add long-list -- /path/to/gtk-smth/target/debug/gtk-smth-mcp --launch /path/to/gtk-smth/target/debug/long-list
+```
+
+```json
+{
+  "mcpServers": {
+    "gtk-smth": {
+      "type": "stdio",
+      "command": "/path/to/gtk-smth/target/debug/gtk-smth-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+With no option it attaches to the one app running with `GTK_SMTH_AGENT=1`, or lets the
+agent pick with `smth_apps` or start one with `smth_launch`. Apps it launches inherit
+its environment: started from a shell inside `demos/scripts/headless.sh`, they open in
+that headless session, not on the desktop.
+
 [scripts/drive-long-list.py](scripts/drive-long-list.py) swipes back the page of a row
 of `long-list` (`SMTH_LIST_PROBE`): half way and back (the element returns to the
 page), then all the way: the row's number lands in its row, or, with `SMTH_OPEN_FAR=1`,

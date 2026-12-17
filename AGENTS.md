@@ -71,7 +71,7 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   `TypedListView`, with a drop's live gap (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
   (`demos/tests/relm4_moves.rs`), the agent's socket, tree, ids and `wait` on the demos, its pictures against the screen cast with the GPU and Cairo renderers, their marks, crops, popovers, pictures during flights and the frame pacing with them, and its actions on stock widgets, tab strips and board columns, left to right and right to left, mid-animation, through the Python client and against real keys
-  (`demos/tests/agent.rs`, `demos/tests/agent/picture.rs`, `demos/tests/agent/act.rs`; scale 2 only in a `headless.sh -s 2560x1600` session), and moving children drawn from cached images with the
+  (`demos/tests/agent.rs`, `demos/tests/agent/picture.rs`, `demos/tests/agent/act.rs`; scale 2 only in a `headless.sh -s 2560x1600` session), the MCP server `gtk-smth-mcp` over its stdio, its protocol alone (`gtk-smth-agent/tests/mcp_protocol.rs`) and against the demos: every tool, apps that quit mid-call, launch and attach, several apps at once (`demos/tests/agent_mcp.rs`), and moving children drawn from cached images with the
   Cairo renderer, live again when they change, and shared element flights drawn the
   cheaper way with it, their shadow mixed from the renderer's drawings kept from frame
   to frame (`gtk-smth/tests/raster_cache.rs`; against GSK's live drawing at scales 1 and

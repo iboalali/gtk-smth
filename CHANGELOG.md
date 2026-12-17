@@ -8,6 +8,18 @@ bumps the patch version.
 
 ### Added
 
+- `gtk-smth-agent`: `gtk-smth-mcp`, an MCP server over stdio for AI agents (phase 4 of
+  `docs/agent-design.md`). It passes tool calls on to an app's agent socket:
+  `smth_apps` lists the apps running with the switch and attaches one, `smth_launch`
+  starts exactly the program given with the switch on and attaches, and `smth_tree`,
+  `smth_find`, `smth_node`, `smth_wait`, `smth_picture` (MCP image content, with the
+  marks as text) and `smth_act` (every action, answered with the diff) work on the
+  current app or the one named by `app`, so several apps can be driven at once. It
+  speaks MCP 2026-07-28 and, after `initialize`, 2025-11-25, 2025-06-18 and 2025-03-26.
+  An app that quits or crashes is a tool error, not the server's end; the next call
+  reconnects. Launched apps stop with the server. A plain client of the socket with
+  `serde_json` and std only: it reaches only debug builds started with
+  `GTK_SMTH_AGENT`. An example configuration for Claude Code is in `demos/testing.md`.
 - `gtk-smth-agent`: actions by id, the `act` command (phase 3 of
   `docs/agent-design.md`). `click`, `activate`, `focus`, `type`, `key`, `toggle`,
   `check`, `uncheck`, `expand`, `collapse`, `select`, `unselect`, `set_value`,

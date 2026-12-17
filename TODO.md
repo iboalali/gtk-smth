@@ -254,6 +254,13 @@ explain every line, and reject comments that read as AI-written; I can collect f
         `agent-long-list.py` and `agent-dialog.py`; the `controls` demo; the tests in
         `demos/tests/agent/act.rs`, one against real keys through the shell (findings
         in `findings.md`). Next: phase 4, the MCP server.
+      - Phase 4 done (2026-12-17): `gtk-smth-mcp`, an MCP server over stdio with eight
+        tools (apps, launch, tree, find, node, wait, picture, act), several apps at
+        once, MCP 2026-07-28 and the three revisions before it; the tests in
+        `gtk-smth-agent/tests/mcp_protocol.rs` and `demos/tests/agent_mcp.rs` (findings
+        in `findings.md`). Next: phase 5, real input. Open: a real agent session on the
+        demos through a client (Claude Code), which this machine's configuration was
+        not to be changed for.
 
 - [ ] `long-list` sorted by "Number ↓" shows a blank list until it is scrolled (also with
       `SMTH_ANIMATE=0`, a stock list view; found with the agent on 2026-12-17). Find

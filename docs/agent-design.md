@@ -3,11 +3,13 @@
 A way for an AI agent, a headless test or a person to read and act on an open window of
 an app built with gtk-smth: structured state instead of guessing from screenshots, a
 picture with numbered boxes when a picture helps, and actions by id instead of
-coordinates. Phases 1 and 2, the read-only tree and settled and the annotated picture,
-are built (2026-12-17); the rest is the design. Where they went another way than first
-designed, the sections below say what was built, and
-[What phase 1 changed](#what-phase-1-changed-2026-12-17) and
-[What phase 2 changed](#what-phase-2-changed-2026-12-17) say why.
+coordinates. Phases 1 to 4, the read-only tree and settled, the annotated picture, the
+actions and the MCP server, are built (2026-12-17); the rest is the design. Where they
+went another way than first designed, the sections below say what was built, and
+[What phase 1 changed](#what-phase-1-changed-2026-12-17),
+[What phase 2 changed](#what-phase-2-changed-2026-12-17),
+[What phase 3 changed](#what-phase-3-changed-2026-12-17) and
+[What phase 4 changed](#what-phase-4-changed-2026-12-17) say why.
 The item in [TODO.md](../TODO.md) ("An agent interface") is the request.
 
 ## Goals
@@ -135,8 +137,13 @@ gtk-smth-agent/                 (workspace member; version and tag = gtk-smth's)
   src/settle.rs                 settled: frame clocks, stock transitions
   src/picture.rs                rendering, marks (phase 2)
   src/act.rs, src/keys.rs       actions, key → shortcut/action/focus move (phase 3)
-  src/bin/gtk-smth-mcp.rs       MCP server over stdio, talks to the socket only (phase 4)
+  src/bin/gtk-smth-mcp/         MCP server over stdio, talks to the socket only (phase 4):
+    main.rs                     the JSON-RPC lines, both MCP lifecycles, the tool calls' threads
+    apps.rs                     finding, attaching, launching; connections matched by id
+    tools.rs                    the tools' schemas, requests to the socket, replies as content
+  tests/mcp_protocol.rs         the MCP server's protocol, without an app (any machine)
 demos/tests/agent.rs            harness = false, through headless.sh: launches the demos
+demos/tests/agent_mcp.rs        the MCP server against the demos, through headless.sh
 demos/scripts/check-agent-atspi.py  the names and boxes compared with AT-SPI's
 demos/scripts/smth_agent.py     stdlib-only Python client for the drive scripts (phase 3)
 ```
@@ -318,25 +325,53 @@ costs no thread; the peer's uid comes from `gio::Socket::credentials()` (`SO_PEE
 
 ### The MCP server
 
-A separate binary, `gtk-smth-mcp`, speaking MCP over stdio (newline-delimited JSON-RPC
-on stdin and stdout, logs on stderr; [mcp]). It holds no GTK state: it relays to the
-app's socket, turns `picture` replies into MCP image content (base64 PNG) next to the
-marks as text, and returns trees as text content (and `structuredContent` with the JSON
-form when asked; [mcp]). An MCP endpoint inside the app is not recommended: it would put
-an HTTP server and its auth into every app, while stdio needs a process the client
-launches anyway.
+As built (phase 4): a separate binary, `gtk-smth-mcp`, speaking MCP over stdio
+(newline-delimited JSON-RPC on stdin and stdout, logs on stderr; [mcp]). It holds no GTK
+state and links no GTK: it relays to the app's socket, turns `picture` replies into MCP
+image content (base64 PNG, `image/png`) next to the marks as text, and returns trees,
+lines and diffs as text content. An MCP endpoint inside the app is not recommended: it
+would put an HTTP server and its auth into every app, while stdio needs a process the
+client launches anyway.
 
-- **Finding the app:** `--socket <path>`, `--pid <pid>`, `--app-id <id>`, or none: the
-  live sockets in `$XDG_RUNTIME_DIR/gtk-smth-agent/` (dead ones are skipped); with one,
-  it attaches; with several, the `smth_apps` tool lists them to choose.
-- **Launching:** `--launch <command…>` starts the app with `GTK_SMTH_AGENT` set to a fresh
-  path (and a token, phase 6), waits for the socket and stops the app on exit. Under
-  `headless.sh` this gives an agent its own invisible session.
+- **Protocol:** MCP 2026-07-28 ([mcp]), the current revision, and the three before it.
+  2026-07-28 has no handshake: every request carries
+  `_meta["io.modelcontextprotocol/protocolVersion"]` and `…/clientCapabilities`, and
+  `server/discover` answers what `initialize` used to (versions, capabilities,
+  `instructions`). A client of 2025-11-25, 2025-06-18 or 2025-03-26 sends `initialize`
+  first; the server answers with the revision asked for, or 2025-11-25 for any other,
+  and serves that client's later requests (without `_meta`) as that revision, with
+  `ping` and, for 2025-03-26, JSON-RPC batches. Errors: -32700, -32600, -32601,
+  -32602 (an unknown tool; a request with neither `_meta` nor `initialize` before it),
+  -32022 (a version it doesn't serve, with the ones it does). Each tool call runs on a
+  thread of its own, so a long `smth_wait` doesn't hold up the next call;
+  `notifications/cancelled` drops a running call's answer.
+- **Finding the app:** `--socket <path>`, `--app <app id | its last part | pid>`, or
+  none: the live sockets in `$XDG_RUNTIME_DIR/gtk-smth-agent/` (dead ones are skipped),
+  each asked `hello`; with one, it attaches; with several, a call without `app` lists
+  them, and `smth_apps` picks one (`attach`). Every app tool takes `app` to go to
+  another app for that call: several apps at once.
+- **Launching:** `smth_launch` (or `--launch <command…>` at start) runs exactly the
+  command given, without a shell, with `GTK_SMTH_AGENT` set to a fresh socket in the
+  default directory, waits for the socket (30 s), attaches and makes it the current app.
+  What the app prints goes to the server's stderr, never its stdout. A program that ends
+  first, or never listens (a release build, an app without `start()`), is a tool error
+  saying so. Launched apps are stopped when stdin closes, by `smth_apps` `stop`, and,
+  through `PR_SET_PDEATHSIG`, when the server is killed. Under `headless.sh` this gives
+  an agent its own invisible session.
 - **Tools (few, since every tool's schema costs tokens on every turn):** `smth_apps`,
-  `smth_tree`, `smth_node`, `smth_picture`, `smth_wait`, `smth_act`.
-- **Implementation:** hand-rolled JSON-RPC (a line reader, `tools/list`, `tools/call`,
-  the handshake), with `serde_json`; `rmcp` ([mcp]) would bring an async runtime for
-  little.
+  `smth_launch`, `smth_tree`, `smth_find`, `smth_node`, `smth_wait`, `smth_picture`,
+  `smth_act`. The loop and the token tips are in the server's `instructions`, once,
+  rather than in every description.
+- **Failures:** an agent's `ok: false` is a tool result with `isError` and the text
+  `code: message`, its `hint` and what else it said (a wait's `still`); wrong arguments
+  too, so the model can correct them. An app that quits or crashes ends the call under
+  way with `app-gone: …` (the exit status or signal if the server launched it); the next
+  call reconnects if the app listens again (an app attached by its app id is found again
+  under its new pid). The server never exits on an app's failure.
+- **Implementation:** hand-rolled JSON-RPC (a line reader, the two lifecycles,
+  `tools/list`, `tools/call`) with `serde_json` and std threads; `rmcp` ([mcp]) would
+  bring an async runtime for little. A connection to an app has a reader thread that
+  hands each reply to the call waiting for its id.
 
 ## Commands
 
@@ -685,7 +720,15 @@ with launch([sys.argv[1]], options='quiet') as app:
   actions while rows glide, a page flies back and a tab strip moves; the Python client's
   scripts; and the same steps done with real keys through the shell's remote desktop
   against the agent's, compared node by node. At scale 1 and, for the controls, the tab
-  strip and the real-input comparison, at scale 2.
+  strip and the real-input comparison, at scale 2. Phase 4 added the MCP server's:
+  its protocol without an app (`gtk-smth-agent/tests/mcp_protocol.rs`, on any
+  machine: both lifecycles, version negotiation, the JSON-RPC errors, batches,
+  cancellation, tool errors, launches that never listen) and against the demos
+  (`demos/tests/agent_mcp.rs`, through `headless.sh`: every tool, a PNG that decodes,
+  large replies, calls under way at once, an app killed mid-call and between calls and
+  started again, launch and attach, three apps at once, a launched app killed, `stop`,
+  and the launched apps stopped with the server), every answer checked against the
+  spec's shapes.
 - `demos/scripts/check-agent-atspi.py <demo>…` (phase 1) starts each demo with the
   agent, reads the same window over AT-SPI and pairs the nodes by role and size: it
   prints the names that differ, nodes AT-SPI doesn't have and objects only AT-SPI has.
@@ -705,8 +748,10 @@ with launch([sys.argv[1]], options='quiet') as app:
    settle and diff after actions; the refusals; `node`'s actions and shortcuts. The
    Python client (`demos/scripts/smth_agent.py`) with `agent-long-list.py` and
    `agent-dialog.py` on top of it; the `controls` demo.
-4. **MCP server.** `gtk-smth-mcp`: the six tools, attach and launch, images. A scripted
-   stdio session in the tests, then a real agent session on the demos.
+4. **MCP server.** Done (2026-12-17). `gtk-smth-mcp`: eight tools, attach and launch,
+   several apps, images; MCP 2026-07-28 and the three revisions before it. Scripted
+   stdio sessions in the tests (`gtk-smth-agent/tests/mcp_protocol.rs`,
+   `demos/tests/agent_mcp.rs`).
 5. **Real input.** Rubber bands through the scripted path; `input: "real"` through
    Mutter in the headless shell; drags out of containers and swipes; the `drive-*.py`
    scripts take coordinates from the agent. (Reorder drags came in phase 3.)
@@ -846,6 +891,30 @@ docs clean with `-D warnings`, a `CHANGELOG.md` entry, tests through `headless.s
 - **`drive-dialog.py` stays;** `agent-dialog.py` beside it does its keyboard and button
   part through the agent (real input is that script's point).
 
+## What phase 4 changed (2026-12-17)
+
+- **Two MCP lifecycles, not one.** The design (and the request) had the `initialize`
+  handshake. The current revision, 2026-07-28 ([mcp]), removed it, along with `ping`:
+  each request carries its version and the client's capabilities in `_meta`, the
+  server must answer `server/discover`, and results carry `resultType` (and `tools/list`
+  `ttlMs` and `cacheScope`). Clients in use today still send `initialize`, so the server
+  serves both, as the revision allows a server to: a request with `_meta` statelessly,
+  `initialize` and what follows it as 2025-11-25, 2025-06-18 or 2025-03-26.
+- **Eight tools, not six.** Launching runs a program, so it is a tool of its own
+  (`smth_launch`), never an argument of another; `smth_find` is apart from `smth_tree`
+  because it is the cheap read the loop starts with. `motion` and `windows` have no
+  tools: the tree lists what moves, and `smth_apps` lists each app's windows.
+- **`--app` instead of `--pid` and `--app-id`:** one option takes an app id, its last
+  part (`LongList`) or a pid, as the tools' `app` does.
+- **No `structuredContent`.** The design had the JSON tree there "when asked". The
+  spec asks a tool that returns it to return the same JSON as text too, and a client
+  that shows the model both pays for the tree twice; `format: "json"` returns it as
+  text only.
+- **The timings are left out** of a picture's text (`walk_ms`, `render_ms`, …): they
+  are for tuning the agent, not for an agent's next step. The socket still has them.
+- **Launched apps' sockets go in the default directory** (`<program>-mcp<pid>-<n>.sock`),
+  not a private one, so `smth_apps` of another server sees them too.
+
 ## Decisions (2026-12-17)
 
 The design ended with twelve open questions; the owner accepted every recommendation:
@@ -916,8 +985,20 @@ The design ended with twelve open questions; the owner accepted every recommenda
   [gsocket.c](https://gitlab.gnome.org/GNOME/glib/-/blob/main/gio/gsocket.c) (`SO_PEERCRED`).
 - [mutter] [org.gnome.Mutter.RemoteDesktop.xml](https://gitlab.gnome.org/GNOME/mutter/-/blob/main/data/dbus-interfaces/org.gnome.Mutter.RemoteDesktop.xml),
   [org.gnome.Mutter.ScreenCast.xml](https://gitlab.gnome.org/GNOME/mutter/-/blob/main/data/dbus-interfaces/org.gnome.Mutter.ScreenCast.xml).
-- [mcp] [MCP specification](https://modelcontextprotocol.io/specification/latest) (stdio
-  transport, tools, image content, structured content), [rmcp](https://crates.io/crates/rmcp).
+- [mcp] The MCP specification, revision
+  [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) (the
+  [versioning and compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/lifecycle)
+  page: `_meta` on every request, -32022, serving both eras;
+  [`server/discover`](https://modelcontextprotocol.io/specification/2026-07-28/server/discover);
+  the [stdio transport](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio);
+  [tools](https://modelcontextprotocol.io/specification/2026-07-28/server/tools): names,
+  `isError` for input errors, image content;
+  the [changelog](https://modelcontextprotocol.io/specification/2026-07-28/changelog)),
+  and the handshake of [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
+  and [2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle)
+  (`initialize`, version negotiation, [`ping`](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/ping));
+  batches in [2025-03-26](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports);
+  [rmcp](https://crates.io/crates/rmcp).
 - [playwright] [ARIA snapshots](https://playwright.dev/docs/aria-snapshots),
   [Playwright MCP](https://github.com/microsoft/playwright-mcp).
 - [som] Yang et al., [Set-of-Mark Prompting](https://arxiv.org/abs/2310.11441), 2023.
