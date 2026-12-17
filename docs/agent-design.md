@@ -342,8 +342,9 @@ launches anyway.
 
 Every command takes an optional `window` (a window id; default the active window, else
 the newest). A `target` is an id (`17`) or a query: `button "Open"`, `"Open"`, a glob
-(`list-item "17 *"`), `>` for "inside" (`list-item "17 *" > button "Open"`). A query
-that matches more than one node is an error that lists them.
+(`list-item "17 *"`), `>` for "inside" (`list-item "17 *" > button "Open"`), an id as a
+part (`[22] > button "Open"`). A query that matches more than one node is an error that
+lists them.
 
 | Command | Input | Output |
 |---|---|---|
@@ -507,36 +508,45 @@ As built (`picture.rs`):
 ## Actions
 
 `act` with `action`, `target` and the action's arguments. Common options: `settle`
-(default true: wait until settled, up to 5 s), `result` (`diff` by default, `tree`,
-`none`), `input` (`app` by default, `real` from phase 5). Like AT-SPI's `DoAction`, an
-action refuses a target that is disabled or hidden (decision 9).
+(default true: wait until settled, up to `timeout_ms`, 5 s), `result` (`diff` by default,
+`tree`, `picture` with `picture`'s options, `none`), `input` (`app`; `real` from phase 5
+answers `bad-request` until then). Like AT-SPI's `DoAction`, an action refuses a target
+that is disabled or hidden (decision 9); `scroll_to` and `scroll` only read where a
+node is, so they take disabled ones.
 
 | Action | Carried out in-process |
 |---|---|
-| `click` / `activate` | `gtk_widget_activate()` (what AT-SPI's click does); a list row: the list's `list.activate-item` action with its position; an `AnimatedContainer` child: `script_click` at its centre (twice unless `activate-on-single-click`); else `not-actionable` (a bare gesture needs real input) |
-| `focus` | `grab_focus()`; fails if it didn't take it |
-| `type` | focus, then `GtkEditable`: delete the selection and `insert_text` at the cursor (`replace: true`: `set_text`); `GtkTextView`: `insert_interactive_at_cursor`. Key controllers and input methods don't see it |
-| `key` | `"Escape"`, `"ctrl+a"`, `"shift+Tab"` (parsed with `gtk::accelerator_parse`): 1. the shortcuts of the focus widget and its ancestors up to the window (their `GtkShortcutController`s, found with `observe_controllers`, include the widget classes' key bindings), matched on keyval and modifiers and run with `ShortcutAction::activate`; 2. the application's accelerators (`actions_for_accel`); 3. Tab and arrows: `child_focus` from the focus widget; Return and space: activate it; 4. else `needs-real-input` |
-| `scroll_to` | `AnimatedContainer::scroll_to`; a list row: `ListView`/`GridView::scroll_to(position)`; else `GtkViewport::scroll_to(descendant)` |
-| `scroll` | `dx`, `dy` (pixels) on the nearest scrollable's adjustments, clamped |
-| `select` | container: `select_child` (`extend` keeps the others); list: the `SelectionModel`'s `select_item(position, !extend)`; tab: select it; `unselect` too |
-| `toggle` | `set_active(!active)` on check, toggle and switch; `set_expanded` on expanders; `on: bool` to set rather than flip |
-| `set_value` | `Range`, `SpinButton`, `Scale` |
-| `choose` | `DropDown`: the item whose string matches, `set_selected` |
-| `action` | `activate_action(name, param)` from the target (or the window): `win.…`, `app.…`, `list.…` |
+| `click` | what a pointer click does without the pointer: the focus first if the widget takes it on a click (`focus-on-click`), then `activate` |
+| `activate` | the widget's activate signal through `gtk_widget_activate()` (what Enter and AT-SPI's click do; a button shows pressed and emits `clicked` 250 ms later, which the action waits for); an `AnimatedContainer` child: its item's activation (`child-activated`); a node in a list or tree row (a `TreeExpander`), a list box or flow box row: the row's activation; else `needs-real-input` if it has a gesture of its own, `not-actionable` if not |
+| `focus` | `grab_focus()`; refused if the focus didn't go there |
+| `type` | the focus moved in as a click moves it (`gtk_text_grab_focus_without_selecting`), then `GtkEditable`: delete the selection and `insert_text` at the cursor (`replace: true`: `set_text`); `GtkTextView`: `insert_interactive_at_cursor` in a user action. A search box's `search-delay` is waited for. Key controllers and input methods don't see it |
+| `key` | a sequence (`"Escape"`, `"ctrl+a Delete"`, `"<Control>s"`, `"shift+Tab"`), optionally after focusing `target`: 1. the `GtkShortcutController`s of the focus widget and its ancestors up to the window (the widget classes' key bindings among them; found with `observe_controllers`), capture phase from the window down, then bubble phase up, as GTK runs them; 2. the managed and global controllers (a window's application accelerators, a navigation view's Escape), at their manager. The first that matches runs with `ShortcutAction::activate`. Tab, the arrows, Return and space go through the same bindings (`move-focus`, `activate-default`, …). A key no shortcut takes: `needs-real-input` if a key controller on the way would have seen it (a text box's typing, a canvas's own keys), else nothing happens, as for a real key; `keys` says what each key ran |
+| `toggle` / `check` / `uncheck` | check, toggle and switch buttons, expanders: their activation (the state's own handlers run); tree rows: `listitem.expand` and `listitem.collapse`; revealers: `reveal-child`; menu buttons and drop-downs: their popup (`popup`, `popdown`); an `expanded` property; `on: bool` sets rather than flips |
+| `expand` / `collapse` | the same, for whatever opens and closes |
+| `select` / `unselect` | a list or grid row: `listitem.select` (`extend`: add to it); an `AnimatedContainer` child (a tab): `select_child`, the others unselected in multiple mode unless `extend`; list box and flow box rows; a drop-down's option (`option`: its string, or `index`): the popup's row selected and activated through `list.activate-item`, as a click on it, else `selected` |
+| `set_value` | `Range` (`Scale`): `change-value` with `GTK_SCROLL_JUMP`, as a key on it (the range's rounding and the app's handler apply); `SpinButton`: `set_value`; else a `value` property. Clamped by the widget |
+| `scroll_to` | `AnimatedContainer::scroll_to`; a list row: `listitem.scroll-to`, else `ListView`/`GridView::scroll_to(position)`; else `GtkViewport::scroll_to(descendant)`, else the nearest scrollable's adjustments |
+| `scroll` | `dx`, `dy` (pixels) on the target's nearest scrollable's adjustments, clamped |
+| `action` | `activate_action(name, param)` from the target (or the window): `win.…`, `app.…`, `list.…`; the parameter converted to the action's type; a disabled action refused |
 | `drag` | see Drags |
+
+Every action answers with `via`, the entry point it used, and the action's own facts
+(`value`, `selected`, `keys`, `scrolled`, `activated`, `focused`).
 
 ### Drags
 
 - **Within an `AnimatedContainer`** (reorder, a tab strip): `script_drag_begin` at the
   child's centre, `script_drag_to` once per frame (on the frame clock, `steps` default
-  12) towards `to` (an id: that child's centre; or `{x, y}` in window coordinates), then
-  `script_drag_end(drop)`. The gestures' own code runs: the live gap, springs, the
-  layout's `reorder_target`. `drop: false` cancels like Escape.
-- **Rubber band:** `select` with `from` and `to` points runs `script_rubberband_*`.
+  12) towards `to` (an id or query of a child of the same container: its centre; or
+  `{x, y}` in window coordinates inside the container), then `script_drag_end(drop)`.
+  The gestures' own code runs: the live gap, springs, the layout's `reorder_target`.
+  `drop: false` cancels like Escape. A child out of view is refused (`offscreen`:
+  `scroll_to` first), a second drag on the same window while one runs is `busy`.
+- **Rubber band:** `select` with `from` and `to` points through `script_rubberband_*`
+  (phase 5).
 - **Out of the container, into another container, list or window:** these are real
-  `gdk::Drag`s and need a real device on Wayland: `input: "real"` (phase 5) or
-  `needs-real-input`.
+  `gdk::Drag`s and need a real device on Wayland: `input: "real"` (phase 5);
+  `needs-real-input` until then.
 
 ### Real input (optional)
 
@@ -590,8 +600,8 @@ what still moves):
 | `offscreen` | outside its viewport for an action that needs it seen | `scroll_to` |
 | `not-actionable` | the action doesn't apply to this widget | the actions it has |
 | `needs-real-input` | only a real device can do it (a key controller, a gesture, a drag out) | `input: "real"` |
-| `timeout` | a wait or a settle ran out | what still moves or paints |
-| `busy` | a picture or a drag is in progress on this window | – |
+| `timeout` | a wait ran out (an action that doesn't settle in time answers `ok` with `settled: false` and `still`) | what still moves or paints |
+| `busy` | a drag is in progress on this window | – |
 | `denied` | the peer or the token failed the guard | – |
 
 ## Security for later release builds
@@ -627,28 +637,32 @@ frames and pixels from inside, which the agent doesn't replace.
 
 ```python
 #!/usr/bin/env python3
-# demos/scripts/agent-long-list.py: a row's page opened and closed by id.
+# demos/scripts/agent-long-list.py (shortened): filter, open a row, back, clear.
 #   demos/scripts/headless.sh demos/scripts/agent-long-list.py target/debug/long-list
 import sys
 from smth_agent import launch
 
 with launch([sys.argv[1]], options='quiet') as app:
-    app.wait('settled')
-    open2 = app.find('list-item "2 *" > button "Open"')
-    app.act('click', open2, settle=False)
-    assert any(m.startswith('flight') for m in app.motion()), 'no flight'
-    app.wait('settled')
-    app.wait('present', 'button "Back"')
-    app.act('key', 'Escape')                      # the navigation view's shortcut
-    assert 'focused' in app.node('list-item "2 *"'), 'focus not back on the row'
-    app.check()                                   # prints `checks: N ok, M failed`, exits 1 on a failure
+    app.wait()                                       # until settled
+    app.type('search-box', 'garden')                 # waits for the search delay too
+    rows = app.lines('list-item')
+    app.check('the filter leaves rows with "garden"', rows and all('garden' in l for l in rows))
+    first = app.find('list-item')[0]
+    r = app.click(f'[{first}] > button "Open"')      # settled; r['diff'] says what changed
+    app.check('Open: a page with a Back button', app.find('button "Back"'))
+    app.key('Escape')                                # the navigation view's shortcut
+    app.check('the focus back on Open', 'focused' in app.lines(f'[{first}] > button "Open"')[0])
+    app.type('search-box', '', replace=True)
+# prints `checks: N ok, M failed`, exits 1 on a failure
 ```
 
-- `drive-dialog.py` (Escape on the gallery's details dialog) becomes a few lines like
-  this one, with `input: "real"` where the real key is the point.
+- `agent-dialog.py` does the first part of `drive-dialog.py` (the gallery's details
+  dialog closed by Escape and by its close button, the demo checking every frame)
+  through the agent in a few lines. `drive-dialog.py` stays: its real keys and pointer
+  are the point there, and only real input swipes a bottom sheet down.
 - The swipe and pointer scripts (`drive-board`, `drive-gallery`, `drive-mail`,
-  `drive-long-list`, `drive-springs`) keep their real gestures but take their
-  coordinates from `tree` and their waits from `wait`, instead of the demos'
+  `drive-long-list`, `drive-springs`) keep their real gestures; in phase 5 they take
+  their coordinates from `tree` and their waits from `wait`, instead of the demos'
   `SMTH_*_PROBE` lines.
 - The agent's tests (`demos/tests/agent.rs`, `harness = false`, built in phase 1):
   they launch the demos with a socket path in a temporary directory and check, over the
@@ -663,8 +677,15 @@ with launch([sys.argv[1]], options='quiet') as app:
   at scale 1 and 2 with the GPU and the Cairo renderer, the marks against the tree, a
   node's crop, a drop-down's popover opened with a real click, pictures during flights
   (the tour's own checks still pass, `wait` still settles), the app's frame pacing with
-  pictures taken every 100 ms against without, and the size caps. Phase 3 adds every
-  action on stock widgets.
+  pictures taken every 100 ms against without, and the size caps. Phase 3 added the
+  actions (`demos/tests/agent/act.rs`): every action on the stock widgets of a new
+  `controls` demo, left to right and right to left, with its diff, its refusals and the
+  keys' routes; select, click, keys and reorder drags in the `tabs` strip (both
+  directions) and in a `board` column; `long-list` driven only through the agent;
+  actions while rows glide, a page flies back and a tab strip moves; the Python client's
+  scripts; and the same steps done with real keys through the shell's remote desktop
+  against the agent's, compared node by node. At scale 1 and, for the controls, the tab
+  strip and the real-input comparison, at scale 2.
 - `demos/scripts/check-agent-atspi.py <demo>…` (phase 1) starts each demo with the
   agent, reads the same window over AT-SPI and pairs the nodes by role and size: it
   prints the names that differ, nodes AT-SPI doesn't have and objects only AT-SPI has.
@@ -680,14 +701,15 @@ with launch([sys.argv[1]], options='quiet') as app:
 2. **Picture.** Done (2026-12-17). `picture` with marks, popovers, `scale`, `clip`,
    `max_side`, `path`, `tree`; the same bytes as the screen at scale 1 and 2 with the
    GPU and the Cairo renderer; its cost in `findings.md`.
-3. **Actions.** Everything in the table except drags; settle and diff after actions;
-   errors. The Python client (`demos/scripts/smth_agent.py`), `drive-dialog.py` and a
-   new `agent-long-list.py` on top of it.
+3. **Actions.** Done (2026-12-17). Everything in the table, reorder drags included;
+   settle and diff after actions; the refusals; `node`'s actions and shortcuts. The
+   Python client (`demos/scripts/smth_agent.py`) with `agent-long-list.py` and
+   `agent-dialog.py` on top of it; the `controls` demo.
 4. **MCP server.** `gtk-smth-mcp`: the six tools, attach and launch, images. A scripted
    stdio session in the tests, then a real agent session on the demos.
-5. **Drags and real input.** Reorder drags and rubber bands through the scripted paths;
-   `input: "real"` through Mutter in the headless shell; drags out of containers and
-   swipes; the `drive-*.py` scripts take coordinates from the agent.
+5. **Real input.** Rubber bands through the scripted path; `input: "real"` through
+   Mutter in the headless shell; drags out of containers and swipes; the `drive-*.py`
+   scripts take coordinates from the agent. (Reorder drags came in phase 3.)
 6. **Release-build guard.** The `release` feature, the token, the permission and peer
    checks, and tests that a missing or wrong token, a loose directory and a late
    connection are refused.
@@ -777,6 +799,52 @@ docs clean with `-D warnings`, a `CHANGELOG.md` entry, tests through `headless.s
   (`org.gnome.Shell.Screenshot`) refuses other programs, so the tests take one frame of
   the headless monitor through `org.gnome.Mutter.ScreenCast` and PipeWire
   (`gst-launch-1.0 pipewiresrc`).
+
+## What phase 3 changed (2026-12-17)
+
+- **Reorder drags came in phase 3,** not 5: the scripted drag paths of `AnimatedContainer`
+  were there already and need no real input, and `tabs` and `board` reorder through them.
+  `to` is a child of the same container or a point; anything else is
+  `needs-real-input`. Rubber bands stay in phase 5.
+- **`click` and `activate` differ:** `activate` is AT-SPI's click (the activate signal);
+  `click` first moves the focus where a pointer click would (`focus-on-click`), so the
+  focus after an agent's click is the focus after a user's.
+- **An `AnimatedContainer` child is activated through its item** (`child-activated`),
+  not with `script_click` at its centre: the same handler runs, without a press and
+  release that a moving child could miss. A node inside a list row with no activation of
+  its own (a `TreeExpander`'s row) activates the row.
+- **A drop-down's option through its popup:** `select` with `option` selects the popup's
+  row and runs `list.activate-item`, as a click on it does, so the drop-down's own
+  handler closes the popup and sets `selected`; there is no separate `choose`.
+- **`set_value` on a slider emits `change-value`** (`GTK_SCROLL_JUMP`), what a key on it
+  does, instead of `set_value`: the range's `round-digits` and an app's
+  `change-value` handler apply, as for a user.
+- **`type` doesn't select what it focuses.** `grab_focus()` on a text box selects all of
+  it (`gtk-entry-select-on-focus`), so a `type` after a `focus` would have replaced the
+  text instead of adding to it. The focus moves in as a click moves it.
+- **`key` follows GTK's shortcut phases** (capture from the window down, then bubble
+  up, then the managed and global controllers) instead of a fixed list (the
+  application's accelerators, `child_focus` for Tab, activation for Return): the
+  window's own bindings already do Tab, the arrows and Return, and the application's
+  accelerators are one of the window's global controllers. A key nothing takes does
+  nothing, as a real one; `needs-real-input` only when a key controller would have seen
+  it. A small parser takes `ctrl+a` as well as GTK's `<Control>a`.
+- **`focused` is the window's focus widget.** The headless shell gives a window the
+  keyboard only after a real click, and GTK's `has-focus` and `is-active` stay false
+  until then (`is-active` even after it, there). The tree marks the root's focus widget,
+  and a text box whose inner text has it, as GTK tells AT-SPI.
+- **A settle that runs out is not an error:** the action happened, so the reply is `ok`
+  with `settled: false` and what is `still` moving; the client decides whether to wait.
+- **Query parts by id:** `[22] > button "Open"` (an id inside a query), to name one row's
+  button when rows share names.
+- **`node` lists actions:** the `actions` the node takes, its class's `widget_actions`,
+  an actionable's `action_name` and `action_target`, and its own shortcuts.
+- **A `controls` demo** for the stock widgets the other demos don't have (switch,
+  slider, spin button, entry, text view, expander, revealer, drop-down, menu, tree list,
+  a canvas with its own gesture, a long scrolled column), left to right or right to left
+  (`SMTH_RTL`).
+- **`drive-dialog.py` stays;** `agent-dialog.py` beside it does its keyboard and button
+  part through the agent (real input is that script's point).
 
 ## Decisions (2026-12-17)
 

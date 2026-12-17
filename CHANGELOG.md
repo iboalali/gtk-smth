@@ -8,6 +8,22 @@ bumps the patch version.
 
 ### Added
 
+- `gtk-smth-agent`: actions by id, the `act` command (phase 3 of
+  `docs/agent-design.md`). `click`, `activate`, `focus`, `type`, `key`, `toggle`,
+  `check`, `uncheck`, `expand`, `collapse`, `select`, `unselect`, `set_value`,
+  `scroll_to`, `scroll`, `drag` (a reorder inside an `AnimatedContainer`, through its
+  scripted drag) and `action` (a `GAction` by name), done in the app's process through
+  the entry points the widgets' own handlers and GTK's accessibility use: activate
+  signals, the list rows' class actions, `GtkEditable`, and keys through the shortcut
+  controllers on the focus chain and the window's managed and global ones, in GTK's
+  order. Each action waits until the window has settled and answers with a diff of its
+  tree (or the whole tree, a picture, or nothing). Disabled targets are refused, and so
+  is what only a real pointer or keyboard can do (`needs-real-input`: a canvas's own
+  gesture or key handler, a drag out of its container). `node` lists a node's actions,
+  its class's actions and its shortcuts; a query part can be an id
+  (`[22] > button "Open"`). A stdlib-only Python client, `demos/scripts/smth_agent.py`,
+  with two scripts on it, and a `controls` demo of stock widgets. Debug builds only,
+  like the rest of the agent.
 - `gtk-smth-agent`: the `picture` command (phase 2 of `docs/agent-design.md`). The app
   renders its own window, with no screen capture: the window's last frame and each
   popover or popup it has open where it is, rendered by the window's own renderer (GPU

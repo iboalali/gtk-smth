@@ -248,7 +248,16 @@ explain every line, and reject comments that read as AI-written; I can collect f
         Open: on a scale 2 screen, full-size pictures taken every 100 ms drop 0 to 5
         frames in 6 s that their turns of the main loop don't account for (16 px ones
         drop none); find what off the main loop does it (the read-back, the PNG).
-        Next: phase 3, actions.
+      - Phase 3 done (2026-12-17): `act`, every action of the design's table, reorder
+        drags included, settled and answered with a diff; `node`'s actions and
+        shortcuts; the Python client `demos/scripts/smth_agent.py` with
+        `agent-long-list.py` and `agent-dialog.py`; the `controls` demo; the tests in
+        `demos/tests/agent/act.rs`, one against real keys through the shell (findings
+        in `findings.md`). Next: phase 4, the MCP server.
+
+- [ ] `long-list` sorted by "Number ↓" shows a blank list until it is scrolled (also with
+      `SMTH_ANIMATE=0`, a stock list view; found with the agent on 2026-12-17). Find
+      whether it is the demo's sorter change or GTK's list view.
 
 - [ ] Decide what goes into libadwaita (an animated layout container, a multi-value spring)
       and whether anything needs GTK itself

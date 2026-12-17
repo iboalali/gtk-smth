@@ -190,12 +190,31 @@ part of `cargo test --workspace`; they compare the agent's pictures with one fra
 the headless shell's screen cast (`org.gnome.Mutter.ScreenCast` read with
 `gst-launch-1.0 pipewiresrc`), and run once more at scale 2 in a
 `headless.sh -s 2560x1600` session. `SMTH_AGENT_PICTURE_TO=<dir>` saves a marked picture
-of `long-list` there. A filter after `--` picks tests by part of their names, with `|`
-between alternatives; the scale 2 run needs `at_rest` among them:
+of `long-list` there. The actions' tests (`demos/tests/agent/act.rs`, names starting
+with `act_`) drive the `controls`, `tabs`, `board`, `long-list` and `gallery` demos
+through `act`, run the Python client's scripts, and do the same steps once with real
+keys through the shell's remote desktop and once through the agent, comparing the trees
+after. A filter after `--` picks tests by part of their names, with `|` between
+alternatives; the scale 2 run needs `at_rest` among them:
 
 ```sh
 demos/scripts/headless.sh demos/scripts/check-agent-atspi.py target/debug/long-list target/debug/tabs
 demos/scripts/headless.sh -s 2560x1600 cargo test -p gtk-smth-demos --test agent -- 'at_rest|during_flight'
+demos/scripts/headless.sh cargo test -p gtk-smth-demos --test agent -- act_
+```
+
+[scripts/smth_agent.py](scripts/smth_agent.py) is a client for the agent in Python's
+standard library: `launch` starts a demo with a socket of its own, and the methods are
+the commands and actions (`tree`, `find`, `wait`, `picture`, `click`, `type`, `key`,
+`select`, …), each raising `AgentError` on a refusal. The scripts on it,
+[scripts/agent-long-list.py](scripts/agent-long-list.py) (filter, open a row, back,
+clear) and [scripts/agent-dialog.py](scripts/agent-dialog.py) (the first part of
+`drive-dialog.py`: the gallery's details dialog closed by Escape and its close button,
+the demo checking every frame), need debug builds:
+
+```sh
+demos/scripts/headless.sh demos/scripts/agent-long-list.py target/debug/long-list
+demos/scripts/headless.sh demos/scripts/agent-dialog.py target/debug/gallery
 ```
 
 [scripts/drive-long-list.py](scripts/drive-long-list.py) swipes back the page of a row
