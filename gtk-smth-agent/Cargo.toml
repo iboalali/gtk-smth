@@ -1,0 +1,19 @@
+[package]
+name = "gtk-smth-agent"
+version = "0.5.10"
+description = "Lets an AI agent, a test or a person read an open window of a gtk-smth app over a local socket: the widget tree with boxes, names and states, what is moving, and when it has settled"
+edition.workspace = true
+rust-version = "1.92"
+license.workspace = true
+repository.workspace = true
+publish = false
+readme = "../README.md"
+keywords = ["gtk", "gtk4", "accessibility", "testing", "agent"]
+categories = ["gui", "development-tools::testing"]
+
+[dependencies]
+# What only gtk-smth knows (what moves, whether it has settled), read-only.
+gtk-smth = { path = "../gtk-smth", features = ["introspect"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+# The protocol is JSON lines; the tree is built as `serde_json::Value`s, without derives.
+serde_json = "1"

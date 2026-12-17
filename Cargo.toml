@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["gtk-smth", "demos"]
+members = ["gtk-smth", "gtk-smth-agent", "demos"]
 
 [workspace.package]
 edition = "2024"
