@@ -81,3 +81,7 @@ harness = false
 [[test]]
 name = "agent"
 harness = false
+
+[[test]]
+name = "agent_mcp"
+harness = false
