@@ -223,8 +223,17 @@ explain every line, and reject comments that read as AI-written; I can collect f
       - A separate `gtk-smth-agent` crate in this workspace, released with the same tag,
         over a small read-only introspection API in `gtk-smth` (decided by the owner on
         2026-12-17: keeps the library lean, the agent's dependencies its own).
-      - Designed in [docs/agent-design.md](docs/agent-design.md) (2026-12-17; open
-        questions at its end, for the owner's review). Not started.
+      - Designed in [docs/agent-design.md](docs/agent-design.md) (2026-12-17); the owner
+        accepted all twelve recommendations the same day (its "Decisions" section: a Unix
+        socket with JSON lines, `GTK_SMTH_AGENT`, the `introspect` feature, opt-in with
+        `gtk_smth_agent::start()`, names worked out in-process and compared with AT-SPI,
+        a hand-written MCP layer, real input only in the headless shell for now).
+      - Seven phases: 1. read-only tree and settled, 2. picture, 3. actions, 4. MCP
+        server, 5. drags and real input, 6. release-build guard, 7. documentation and
+        guidance (a guide chapter, the command reference, the tree format, a short guide
+        for AI agents on the read, act, wait loop and saving tokens, the headless tests,
+        wiring the MCP server into Claude Code and other clients, README, crate docs,
+        CHANGELOG). Not started.
 
 - [ ] Decide what goes into libadwaita (an animated layout container, a multi-value spring)
       and whether anything needs GTK itself

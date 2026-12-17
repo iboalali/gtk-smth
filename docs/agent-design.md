@@ -391,7 +391,7 @@ moving:
   item** (`widget_facts().model_item`), so a row widget rebound to another item shows
   that item's id. A stock list view without the animator can't tell which item a row
   shows (GTK has no public way from the row widget to its `GtkListItem`); there the id
-  follows the widget and the line says `recycled` (open question 6).
+  follows the widget and the line says `recycled` (decision 6).
 - Flights have no id of their own (nothing can be done to a flight); they name their
   ends by id. The picture of a removed child keeps the removed widget's id while it
   fades.
@@ -422,7 +422,7 @@ moving:
 `act` with `action`, `target` and the action's arguments. Common options: `settle`
 (default true: wait until settled, up to 5 s), `result` (`diff` by default, `tree`,
 `none`), `input` (`app` by default, `real` from phase 5). Like AT-SPI's `DoAction`, an
-action refuses a target that is disabled or hidden (open question 9).
+action refuses a target that is disabled or hidden (decision 9).
 
 | Action | Carried out in-process |
 |---|---|
@@ -519,7 +519,7 @@ is the whole guard there. Release builds, only with the `release` feature, add:
    directory created 0700 and refused if another user owns it or its mode is looser;
    the socket 0600. No abstract sockets, no TCP, no session bus.
 3. **Peer credentials.** `SO_PEERCRED`: the peer's uid must be the app's.
-   Optionally the peer's pid must be the launcher's (open question 10).
+   The peer is not pinned to the launcher's pid (decision 10).
 4. **Visible.** A warning on stderr when it starts.
 
 What this stops: other users, and sandboxed apps (a Flatpak doesn't see the host's
@@ -584,47 +584,59 @@ with launch([sys.argv[1]], options='quiet') as app:
    checks, and tests that a missing or wrong token, a loose directory and a late
    connection are refused.
 
+7. **Documentation and guidance.**
+   - A chapter in [docs/guide.md](guide.md) on enabling it in an app: the dependency,
+     `start()`, the switch and its options, keeping it out of release builds.
+   - The command reference: every command, its arguments, its replies and errors.
+   - The tree format: the compact text line by line, the JSON form, ids, pruning.
+   - How an agent should use it, a short guide written for AI agents: the read, act,
+     wait loop (read the tree, act by id, let the action settle and read the diff),
+     when a picture is worth its tokens, and token tips (`depth`, `root`, the pruned
+     tree, `find` before `tree`, diffs instead of new trees).
+   - How the headless tests use it: `headless.sh`, launching with a socket path, the
+     Python client, waits instead of sleeps.
+   - Wiring the MCP server into Claude Code (`claude mcp add`) and other MCP clients
+     (their JSON config for a stdio server), attach and launch.
+   - A mention in the README, the crate docs, a `CHANGELOG.md` entry.
+
 Each phase keeps the repo's rules: clippy at zero warnings for the new crate too, its
 docs clean with `-D warnings`, a `CHANGELOG.md` entry, tests through `headless.sh`.
 
-## Open questions for the owner
+## Decisions (2026-12-17)
 
-1. **Transport.** Unix socket with JSON lines, D-Bus peer-to-peer, or the session bus?
-   *Recommended: the socket with JSON lines* (stdlib clients, the MCP server a
+The design ended with twelve open questions; the owner accepted every recommendation:
+
+1. **Transport:** a Unix socket with JSON lines (stdlib clients, the MCP server a
    pass-through; D-Bus types gain nothing for a text tree; the session bus is too open).
-2. **The switch's name.** `GTK_SMTH_AGENT` or `SMTH_AGENT`? *Recommended:
-   `GTK_SMTH_AGENT`*: it is a library switch other people's apps carry; the `SMTH_*`
-   variables are the demos'.
-3. **Exposing the introspection API.** A cargo feature with a `#[doc(hidden)]` module, or
-   inside `__private`? *Recommended: the feature `introspect` with a `#[doc(hidden)]`
-   module*: nothing compiled into apps that don't use the agent, and free to change since
+2. **The switch's name:** `GTK_SMTH_AGENT`: it is a library switch other people's apps
+   carry; the `SMTH_*` variables are the demos'.
+3. **The introspection API:** the cargo feature `introspect` with a `#[doc(hidden)]`
+   module: nothing compiled into apps that don't use the agent, and free to change since
    both crates ship under one tag.
-4. **Opting in.** gtk-smth can't start the agent itself (it can't depend on it), so an
-   app calls `gtk_smth_agent::start()`. *Recommended: that one call*, from a helper in
-   the demos; apps keep it out of release builds with a feature of their own.
-5. **Names.** GTK has no getter for accessible labels, so names are worked out from the
-   widgets by GTK's rules; a label an app sets only with `update_property` is missed.
-   *Recommended: in-process names, with a test that compares them with AT-SPI's on the
-   demos.* Whether to ask GTK for getters: collect the cases in `findings.md` first; any
-   upstream note would be written by hand, as for Pango.
-6. **Stock list views without `ListAnimator`.** Their row ids follow recycled widgets.
-   *Recommended: accept it and mark such rows `recycled`*; every list in gtk-smth apps
-   that animates has the animator anyway.
-7. **Actions settle and answer with a diff by default?** *Recommended: yes*: the agent's
-   next step usually needs both, and a diff is the cheapest answer.
-8. **Caret blinking and endless animations.** *Recommended: `wait` reports them and
-   times out; the `quiet` option turns blinking off for tests only*, never by default,
-   so an agent sees the app as a user does.
-9. **Disabled targets.** Refuse, as AT-SPI does, or act anyway? *Recommended: refuse*
-   with `disabled`; a test that wants to prove a disabled control does nothing checks
-   the state instead.
-10. **Release guard: pin the peer to the launcher's pid?** *Recommended: no for now*:
-    the token already ties the socket to the launcher; pid pinning breaks a client that
-    reconnects from a helper process.
-11. **MCP library.** *Recommended: hand-rolled* over `serde_json` (no async runtime);
-    switch to `rmcp` if keeping up with the protocol becomes work.
-12. **Real input on the desktop.** *Recommended: headless shell only* until there is a
-    reason; on the desktop each session needs the owner's approval.
+4. **Opting in:** an app calls `gtk_smth_agent::start()` (gtk-smth can't start the agent
+   itself, it can't depend on it); the demos call it from one helper; apps keep it out of
+   release builds with a feature of their own.
+5. **Names:** worked out in-process by GTK's rules, with a test that compares them with
+   AT-SPI's on the demos; the differences are collected in `findings.md`. Whether to ask
+   GTK for getters is decided from those cases; any upstream note would be written by
+   hand, as for Pango.
+6. **Stock list views without `ListAnimator`:** their row ids follow recycled widgets,
+   and such rows are marked `recycled`; every list in gtk-smth apps that animates has the
+   animator anyway.
+7. **Actions settle and answer with a diff by default:** the agent's next step usually
+   needs both, and a diff is the cheapest answer.
+8. **Caret blinking and endless animations:** `wait` reports them and times out; the
+   `quiet` option turns blinking off for tests only, never by default, so an agent sees
+   the app as a user does.
+9. **Disabled targets:** refused with `disabled`, as AT-SPI does; a test that wants to
+   prove a disabled control does nothing checks the state instead.
+10. **Release guard:** no pinning of the peer to the launcher's pid; the token already
+    ties the socket to the launcher, and pid pinning breaks a client that reconnects from
+    a helper process.
+11. **MCP library:** hand-written JSON-RPC over `serde_json`, no `rmcp` (no async
+    runtime); switch only if keeping up with the protocol becomes work.
+12. **Real input:** in the headless shell only for now; on the desktop each session
+    would need the owner's approval.
 
 ## Sources
 
