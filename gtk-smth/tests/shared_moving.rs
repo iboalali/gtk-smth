@@ -219,6 +219,8 @@ impl Scene {
         let followed = tile.is_mapped() && tile.width() > 0;
         let first = if followed { step(b, c) } else { step(b, Stamped(c.0, b.1)) };
         for side in 0..4 {
+            // (A side that stood still stays where the tile is drawn: no step at all.)
+            assert!(pace[side] != 0.0 || first[side].abs() <= 0.5, "{what}: the flight starts where the tile is drawn (side {side}): {pace:?} then {first:?} ({a:?}, {b:?}, {c:?})");
             assert!(
                 (first[side] - pace[side]).abs() <= 0.3 * pace[side].abs() + 0.1 * largest(pace) + 1.5,
                 "{what}: the flight goes on at the tile's pace (side {side}): {pace:?} then {first:?} ({a:?}, {b:?}, {c:?})"

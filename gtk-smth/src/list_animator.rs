@@ -166,6 +166,9 @@ struct Bound {
     /// Where the row's content origin and a second point ended up after we last moved it,
     /// to tell whether the list view has laid it out again since.
     applied: Option<[f32; 4]>,
+    /// How far GTK puts the row's origin from where we place it (its CSS margin, border
+    /// and padding), as of when we last moved it.
+    inset: (f64, f64),
     /// We changed its transform or opacity.
     touched: bool,
     /// The list view's row widget, once found (it owns the list item, so it never
@@ -1977,6 +1980,7 @@ mod imp {
                     seen: 0,
                     base: None,
                     applied: None,
+                    inset: (0.0, 0.0),
                     touched: false,
                     row: OnceCell::new(),
                     stand_in: None,
@@ -2304,10 +2308,10 @@ mod imp {
             if row.parent().as_ref() != Some(&list) || motion::level(&*self.obj()) == MotionLevel::Off {
                 return None;
             }
-            let (key, base) = {
+            let (key, base, inset) = {
                 let bound = self.bound.borrow();
                 let b = bound.values().find(|b| b.widget().as_ref() == Some(row))?;
-                (b.key()?, b.base?)
+                (b.key()?, b.base?, b.inset)
             };
             let now = self.now();
             let later = now + ahead;
@@ -2342,7 +2346,7 @@ mod imp {
             }
             let at = |t: f64| {
                 let (dx, dy) = anim.offset(t);
-                gsk::Transform::new().translate(&graphene::Point::new((base.x + dx) as f32, (base.y + dy) as f32))
+                gsk::Transform::new().translate(&graphene::Point::new((base.x + dx + inset.0) as f32, (base.y + dy + inset.1) as f32))
             };
             Some((at(now), at(later), (1.0, 1.0), since))
         }
@@ -2988,6 +2992,9 @@ mod imp {
                         place(&widget, base, dx, dy);
                         widget.set_opacity(fade(anim.shown.value(now)));
                         b.applied = points(&widget, list);
+                        if let Some(p) = b.applied {
+                            b.inset = (p[0] as f64 - (base.x + dx), p[1] as f64 - (base.y + dy));
+                        }
                         b.touched = true;
                     }
                     None if b.touched => {
