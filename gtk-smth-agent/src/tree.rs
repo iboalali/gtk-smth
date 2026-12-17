@@ -90,7 +90,7 @@ fn is_plain(role: &str) -> bool {
 }
 
 /// Roles a user acts on: one without a name is `unlabeled`.
-fn is_interactive(role: &str) -> bool {
+pub fn is_interactive(role: &str) -> bool {
     matches!(
         role,
         "button"
@@ -232,9 +232,7 @@ impl Ctx {
     }
 
     fn bounds(&self, w: &gtk::Widget) -> [f64; 4] {
-        let b = w
-            .compute_bounds(&self.root)
-            .unwrap_or_else(|| graphene::Rect::new(0.0, 0.0, 0.0, 0.0));
+        let b = bounds_in(w, &self.root).unwrap_or_else(|| graphene::Rect::new(0.0, 0.0, 0.0, 0.0));
         rect(&b)
     }
 
@@ -793,6 +791,47 @@ fn rect(b: &graphene::Rect) -> [f64; 4] {
         b.width() as f64,
         b.height() as f64,
     ]
+}
+
+/// `w`'s bounds in `root`'s coordinates (`root` a window), popups included.
+///
+/// For a widget in a popover (another native, with a surface of its own)
+/// `gtk_widget_compute_bounds` against the window leaves out the popover's surface
+/// transform (where its widget sits in its surface: the arrow's and shadow's room), so
+/// it comes out that far off (6 px up for a drop-down's popover in Adwaita). So such a
+/// widget is measured in its own native, placed where the popup's surface is
+/// (`gdk_popup_get_position_x`/`_y`, relative to its parent surface) and its widget in it.
+pub fn bounds_in(w: &gtk::Widget, root: &gtk::Widget) -> Option<graphene::Rect> {
+    let native = w.native()?;
+    let root_native = root.dynamic_cast_ref::<gtk::Native>()?;
+    if native.upcast_ref::<gtk::Widget>() == root {
+        return w.compute_bounds(root);
+    }
+    let b = w.compute_bounds(&native)?;
+    let (x, y) = native_origin(&native, root_native)?;
+    Some(graphene::Rect::new(
+        b.x() + x as f32,
+        b.y() + y as f32,
+        b.width(),
+        b.height(),
+    ))
+}
+
+/// Where `native`'s widget origin is in `root`'s coordinates: its surface's place in
+/// the root's surface (through the popups' parents) and each one's surface transform.
+fn native_origin(native: &gtk::Native, root: &gtk::Native) -> Option<(f64, f64)> {
+    fn surface_in(s: &gtk::gdk::Surface, root: &gtk::gdk::Surface) -> Option<(f64, f64)> {
+        if s == root {
+            return Some((0.0, 0.0));
+        }
+        let popup = s.dynamic_cast_ref::<gtk::gdk::Popup>()?;
+        let (x, y) = surface_in(&popup.parent()?, root)?;
+        Some((x + popup.position_x() as f64, y + popup.position_y() as f64))
+    }
+    let (sx, sy) = surface_in(&native.surface()?, &root.surface()?)?;
+    let (nx, ny) = native.surface_transform();
+    let (rx, ry) = root.surface_transform();
+    Some((sx + nx - rx, sy + ny - ry))
 }
 
 fn intersect(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
