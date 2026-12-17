@@ -270,6 +270,7 @@ fn serve(connection: &gio::SocketConnection) {
         let _ = connection.close(gio::Cancellable::NONE);
         return;
     }
+    crate::picture::warm_up();
     let writer = Rc::new(Writer {
         connection: connection.clone(),
         queue: RefCell::default(),

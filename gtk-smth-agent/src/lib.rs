@@ -2,14 +2,15 @@
 //! person reads an open window of the app over a local socket, as structured text
 //! instead of a screenshot. The widget tree with each widget's box in window
 //! coordinates, its role, name and states, what gtk-smth is moving and where it lands,
-//! and whether the window has settled.
+//! and whether the window has settled; and, when a picture helps, the window as the app
+//! draws it, with numbered boxes matching the tree's ids.
 //!
 //! It is off unless the app calls [`start`] **and** is started with the
 //! `GTK_SMTH_AGENT` environment variable set, and only in debug builds (in a build
 //! without `debug_assertions`, [`start`] does nothing and the server isn't compiled in).
-//! The design, the phases still to come (a picture with numbered boxes, actions by id,
-//! an MCP server, a guard for release builds) and the decisions behind it are in
-//! `docs/agent-design.md` in the repository.
+//! The design, the phases still to come (actions by id, an MCP server, a guard for
+//! release builds) and the decisions behind it are in `docs/agent-design.md` in the
+//! repository.
 //!
 //! ```no_run
 //! use gtk::prelude::*;
@@ -60,6 +61,7 @@
 //! | `find` | `query` | `ids` and one `line` per match |
 //! | `motion` | – | `moving`: what moves, one line each |
 //! | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | `ms`, and the node's `line` |
+//! | `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | `png` (base64) or `path`, `size`, `scale`, `marks`; see [The picture](#the-picture) |
 //!
 //! A `target` is an id (`17`) or a query: `button "Open"`, `"Open"`, a glob in the name
 //! (`list-item "17 *"`), `>` for "inside" (`list-item "17 *" > button "Open"`). A query
@@ -112,10 +114,48 @@
 //! keeps the window from settling: `wait` then answers `timeout` with what it found
 //! still moving, and `until: "smth-idle"` waits for gtk-smth alone.
 //!
+//! # The picture
+//!
+//! ```text
+//! → {"id":3,"cmd":"picture","max_side":800,"tree":true}
+//! ← {"id":3,"ok":true,"png":"iVBORw0KGgo…","size":[800,480],"scale":0.625,
+//!    "marks":"[13] @0,46 1280×51\n[18] @1192,54 34×34\n…",
+//!    "tree":"[13] list-item \"Row 0: …\" @0,46 1280×51\n[18] button \"Open\" @1192,54 34×34\n…",
+//!    "frame":412,"renderer":"GskVulkanRenderer","walk_ms":3.1,"snapshot_ms":3.9,
+//!    "render_ms":4.4,"main_ms":8.3,"encode_ms":31.0,"ms":41.2}
+//! ```
+//!
+//! The app draws the picture itself, with no screen capture: the window's last frame
+//! (its render node, through `GtkWidgetPaintable`; without the client-side shadow), each
+//! popover or other popup it has open drawn where it is, rendered by the window's own
+//! renderer (GPU or Cairo). At the screen's scale it is the same bytes as the screen
+//! (see `findings.md`). Mid-animation it is the frame on screen then.
+//!
+//! - `scale`: image pixels per window pixel, 1 by default; `"device"` for the screen's.
+//! - `max_side`: the longer side at most this many pixels (16 or more): the scale is
+//!   lowered to fit, to save tokens.
+//! - `clip`: a target: only that node's box (`origin` then says where it is in the window).
+//! - `marks` (true by default): numbered boxes over what can be acted on (buttons,
+//!   toggles, text and search boxes, drop-downs, sliders, rows, tabs, …, and whatever
+//!   moves), their numbers the tree's ids, listed in `marks` as `[id] @x,y w×h` (window
+//!   pixels, as in the tree; `→ @…` where a moving node lands, drawn dashed). `ids`: mark
+//!   these instead (`unmarked` lists those not shown). `tree`: the tree's line of each
+//!   marked node, in the same order. The marks are drawn in image pixels, magenta with a
+//!   white edge, each number in a tag at the first free place around its box.
+//! - `path`: an absolute path to write the PNG to, instead of returning it inline.
+//!
+//! The reply also has `popups` (the popups' boxes) and what the picture cost: `walk_ms`
+//! (the tree), `snapshot_ms`, `render_ms`, `main_ms` (the main loop's time in all),
+//! `encode_ms` (reading the texture back and the PNG, on a worker thread) and `ms`. While
+//! the window animates, the snapshot is taken right after a frame and the render right
+//! after the next, each in its own turn of the main loop; then `frame_gaps_ms` says how
+//! long the frame after each took, against `typical_gap_ms`.
+//!
 //! # Errors
 //!
 //! `{"ok":false,"error":{"code":…,"message":…,"hint":…}}` with the codes `bad-request`,
-//! `unknown`, `gone`, `not-found`, `ambiguous` and `timeout`.
+//! `unknown`, `gone`, `not-found`, `ambiguous`, `timeout`, `hidden` (a window not shown)
+//! and `offscreen` (a `clip` outside the window).
 
 #![warn(missing_docs)]
 
@@ -127,6 +167,8 @@ mod commands;
 mod format;
 #[cfg(debug_assertions)]
 mod ids;
+#[cfg(debug_assertions)]
+mod picture;
 #[cfg(debug_assertions)]
 mod query;
 #[cfg(debug_assertions)]

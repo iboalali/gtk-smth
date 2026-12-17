@@ -3,7 +3,7 @@
 //! catches every other animation: each one asks for frames).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use gtk::{gdk, glib, prelude::*};
@@ -12,7 +12,13 @@ thread_local! {
     /// When each window (by address) or one of its popovers last painted, or when the
     /// agent began watching it.
     static LAST_PAINT: RefCell<HashMap<usize, Instant>> = RefCell::default();
+    /// When each window (by address) painted its last frames: its own frame clock only,
+    /// not its popovers' (a picture compares the gaps between them).
+    static PAINTS: RefCell<HashMap<usize, VecDeque<Instant>>> = RefCell::default();
 }
+
+/// Frames kept in `PAINTS` per window.
+const PAINTS_KEPT: usize = 64;
 
 const HOOKED: &str = "gtk-smth-agent-hooked";
 
@@ -31,7 +37,7 @@ fn mark(o: &impl IsA<glib::Object>) -> bool {
     true
 }
 
-fn hook_clock(clock: &gdk::FrameClock, window: usize) {
+fn hook_clock(clock: &gdk::FrameClock, window: usize, own: bool) {
     if !mark(clock) {
         return;
     }
@@ -39,8 +45,27 @@ fn hook_clock(clock: &gdk::FrameClock, window: usize) {
         m.entry(window).or_insert_with(Instant::now);
     });
     clock.connect_after_paint(move |_| {
-        LAST_PAINT.with_borrow_mut(|m| m.insert(window, Instant::now()));
+        let now = Instant::now();
+        LAST_PAINT.with_borrow_mut(|m| m.insert(window, now));
+        if own {
+            PAINTS.with_borrow_mut(|m| {
+                let log = m.entry(window).or_default();
+                if log.len() == PAINTS_KEPT {
+                    log.pop_front();
+                }
+                log.push_back(now);
+            });
+        }
     });
+}
+
+/// When `window` itself painted its last frames (at most 64), oldest first.
+pub fn paints(window: &gtk::Window) -> Vec<Instant> {
+    PAINTS.with_borrow(|m| {
+        m.get(&addr(window))
+            .map(|l| l.iter().copied().collect())
+            .unwrap_or_default()
+    })
 }
 
 /// Watch `window`'s paints (from now on, and again whenever it is realized anew).
@@ -50,12 +75,12 @@ pub fn hook(window: &gtk::Window) {
         LAST_PAINT.with_borrow_mut(|m| m.insert(key, Instant::now()));
         window.connect_realize(move |w| {
             if let Some(clock) = w.frame_clock() {
-                hook_clock(&clock, key);
+                hook_clock(&clock, key, true);
             }
         });
     }
     if let Some(clock) = window.frame_clock() {
-        hook_clock(&clock, key);
+        hook_clock(&clock, key, true);
     }
 }
 
@@ -72,7 +97,7 @@ pub fn hook_popovers(window: &gtk::Window) {
             if child.is::<gtk::Native>()
                 && let Some(clock) = child.frame_clock()
             {
-                hook_clock(&clock, key);
+                hook_clock(&clock, key, false);
             }
             go(&child, key);
         }

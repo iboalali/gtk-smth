@@ -1,4 +1,5 @@
-//! The commands: `hello`, `windows`, `tree`, `node`, `find`, `motion`, `wait`.
+//! The commands: `hello`, `windows`, `tree`, `node`, `find`, `motion`, `wait` (and
+//! `picture`, in `picture.rs`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -16,7 +17,7 @@ use crate::tree::{self, Node, Options, Snapshot};
 /// The protocol's version: it changes with the commands and replies.
 pub const PROTOCOL: u32 = 1;
 
-const QUIET_MS: u64 = 64;
+pub(crate) const QUIET_MS: u64 = 64;
 const WAIT_TIMEOUT_MS: u64 = 10_000;
 
 /// A failed request.
@@ -28,7 +29,7 @@ pub struct Error {
     extra: Map<String, Value>,
 }
 
-fn error(code: &'static str, message: impl Into<String>) -> Error {
+pub(crate) fn error(code: &'static str, message: impl Into<String>) -> Error {
     Error {
         code,
         message: message.into(),
@@ -38,7 +39,7 @@ fn error(code: &'static str, message: impl Into<String>) -> Error {
 }
 
 impl Error {
-    fn hint(mut self, hint: impl Into<String>) -> Self {
+    pub(crate) fn hint(mut self, hint: impl Into<String>) -> Self {
         self.hint = Some(hint.into());
         self
     }
@@ -61,7 +62,7 @@ pub fn bad_request(message: impl Into<String>) -> Error {
     error("bad-request", message)
 }
 
-type Done = Box<dyn FnOnce(Result<Map<String, Value>, Error>)>;
+pub(crate) type Done = Box<dyn FnOnce(Result<Map<String, Value>, Error>)>;
 
 /// Runs `request` and calls `done` with its reply: at once, or later for `wait`.
 pub fn dispatch(request: &Value, done: Done) {
@@ -77,20 +78,21 @@ pub fn dispatch(request: &Value, done: Done) {
         "find" => find_cmd(request),
         "motion" => motion_cmd(request),
         "wait" => return wait(request, done),
+        "picture" => return crate::picture::picture(request, done),
         other => Err(bad_request(format!("unknown command {other:?}"))
-            .hint("hello, windows, tree, node, find, motion, wait")),
+            .hint("hello, windows, tree, node, find, motion, wait, picture")),
     };
     done(result);
 }
 
-fn obj(v: Value) -> Map<String, Value> {
+pub(crate) fn obj(v: Value) -> Map<String, Value> {
     match v {
         Value::Object(m) => m,
         _ => Map::new(),
     }
 }
 
-fn arg_bool(r: &Value, k: &str) -> Result<bool, Error> {
+pub(crate) fn arg_bool(r: &Value, k: &str) -> Result<bool, Error> {
     match r.get(k) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -98,7 +100,7 @@ fn arg_bool(r: &Value, k: &str) -> Result<bool, Error> {
     }
 }
 
-fn arg_u64(r: &Value, k: &str) -> Result<Option<u64>, Error> {
+pub(crate) fn arg_u64(r: &Value, k: &str) -> Result<Option<u64>, Error> {
     match r.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -108,7 +110,7 @@ fn arg_u64(r: &Value, k: &str) -> Result<Option<u64>, Error> {
     }
 }
 
-fn arg_str<'a>(r: &'a Value, k: &str) -> Result<Option<&'a str>, Error> {
+pub(crate) fn arg_str<'a>(r: &'a Value, k: &str) -> Result<Option<&'a str>, Error> {
     match r.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s)),
@@ -117,7 +119,7 @@ fn arg_str<'a>(r: &'a Value, k: &str) -> Result<Option<&'a str>, Error> {
 }
 
 /// A target: an id as a number or a string, or a query.
-fn arg_target(r: &Value, k: &str) -> Result<Option<Target>, Error> {
+pub(crate) fn arg_target(r: &Value, k: &str) -> Result<Option<Target>, Error> {
     match r.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => n
@@ -141,7 +143,7 @@ fn toplevels() -> Vec<gtk::Window> {
 }
 
 /// The window a request is about: its `window`, or the active window, else the newest.
-fn window_of(r: &Value) -> Result<gtk::Window, Error> {
+pub(crate) fn window_of(r: &Value) -> Result<gtk::Window, Error> {
     if let Some(id) = arg_u64(r, "window")? {
         return match ids::lookup(id) {
             Lookup::Live(o) => o
@@ -217,7 +219,7 @@ fn windows(r: &Value) -> Result<Map<String, Value>, Error> {
 }
 
 /// The node `target` names in `snap`: exactly one.
-fn resolve<'a>(snap: &'a Snapshot, target: &Target) -> Result<&'a Node, Error> {
+pub(crate) fn resolve<'a>(snap: &'a Snapshot, target: &Target) -> Result<&'a Node, Error> {
     match target {
         Target::Id(id) => match snap.find_id(*id) {
             Some(n) => Ok(n),
