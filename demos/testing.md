@@ -185,10 +185,17 @@ and the window over AT-SPI, pairs the nodes by role and size, and prints the nam
 differ, the box offsets, the nodes AT-SPI doesn't have and the objects only AT-SPI has
 (`--strict` exits 1 on any of these). The agent runs only in debug builds, so it takes
 `target/debug` binaries. Results are in `findings.md`. The agent's own
-tests are `demos/tests/agent.rs`, part of `cargo test --workspace`:
+tests are `demos/tests/agent.rs` (and its pictures, `demos/tests/agent/picture.rs`),
+part of `cargo test --workspace`; they compare the agent's pictures with one frame of
+the headless shell's screen cast (`org.gnome.Mutter.ScreenCast` read with
+`gst-launch-1.0 pipewiresrc`), and run once more at scale 2 in a
+`headless.sh -s 2560x1600` session. `SMTH_AGENT_PICTURE_TO=<dir>` saves a marked picture
+of `long-list` there. A filter after `--` picks tests by part of their names, with `|`
+between alternatives; the scale 2 run needs `at_rest` among them:
 
 ```sh
 demos/scripts/headless.sh demos/scripts/check-agent-atspi.py target/debug/long-list target/debug/tabs
+demos/scripts/headless.sh -s 2560x1600 cargo test -p gtk-smth-demos --test agent -- 'at_rest|during_flight'
 ```
 
 [scripts/drive-long-list.py](scripts/drive-long-list.py) swipes back the page of a row

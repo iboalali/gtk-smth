@@ -241,7 +241,14 @@ explain every line, and reject comments that read as AI-written; I can collect f
       - Phase 1 done (2026-12-17): the `introspect` feature, the `gtk-smth-agent` crate
         with the read-only commands and `wait`, the demos opted in, the tests in
         `demos/tests/agent.rs` and the AT-SPI comparison (findings in `findings.md`).
-        Next: phase 2, the picture.
+      - Phase 2 done (2026-12-17): `picture`, the window rendered in-process with its
+        popovers, numbered marks matching the tree's ids, crops, scale and size caps;
+        the same bytes as the screen at scale 1 and 2 with the GPU and the Cairo
+        renderer; its cost and the frame pacing measured (findings in `findings.md`).
+        Open: on a scale 2 screen, full-size pictures taken every 100 ms drop 0 to 5
+        frames in 6 s that their turns of the main loop don't account for (16 px ones
+        drop none); find what off the main loop does it (the read-back, the PNG).
+        Next: phase 3, actions.
 
 - [ ] Decide what goes into libadwaita (an animated layout container, a multi-value spring)
       and whether anything needs GTK itself

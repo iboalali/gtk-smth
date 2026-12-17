@@ -3,9 +3,11 @@
 A way for an AI agent, a headless test or a person to read and act on an open window of
 an app built with gtk-smth: structured state instead of guessing from screenshots, a
 picture with numbered boxes when a picture helps, and actions by id instead of
-coordinates. Phase 1, the read-only tree and settled, is built (2026-12-17); the rest is
-the design. Where phase 1 went another way than first designed, the sections below say
-what was built, and [What phase 1 changed](#what-phase-1-changed-2026-12-17) says why.
+coordinates. Phases 1 and 2, the read-only tree and settled and the annotated picture,
+are built (2026-12-17); the rest is the design. Where they went another way than first
+designed, the sections below say what was built, and
+[What phase 1 changed](#what-phase-1-changed-2026-12-17) and
+[What phase 2 changed](#what-phase-2-changed-2026-12-17) say why.
 The item in [TODO.md](../TODO.md) ("An agent interface") is the request.
 
 ## Goals
@@ -77,8 +79,12 @@ The item in [TODO.md](../TODO.md) ("An agent interface") is the request.
 - **Boxes.** `gtk_widget_compute_bounds()` and `compute_point()` work in logical units,
   the same at any fractional scale; with a transform they give the axis-aligned bounds
   of the transformed box. They don't check that a widget is mapped, so the walk skips
-  unmapped widgets itself. Popovers share their window's root, so their boxes come out in
-  window coordinates too ([coords]). Device pixels: `(logical + surface transform) ×
+  unmapped widgets itself. Popovers share their window's root, but their boxes against
+  the window come out off by the popover's surface transform (where its widget sits in
+  its own surface; 6 px up for a drop-down's popover in Adwaita). **Built:** a widget in a
+  popup is measured against its own native and placed by the popup surface's position
+  (`gdk_popup_get_position_x`/`_y`, relative to its parent surface) and the surface
+  transforms ([coords]). Device pixels: `(logical + surface transform) ×
   gdk_surface_get_scale()` (fractional since 4.12) ([coords], [scale]).
 - **Pictures.** `GtkWidgetPaintable` paints the widget's last drawn render node (it
   doesn't snapshot again), clipped to its border box (no CSD shadow); popovers are other
@@ -348,7 +354,7 @@ that matches more than one node is an error that lists them.
 | `find` | `query` | matching ids, one line each |
 | `motion` | – | what moves (also in the tree) |
 | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | see Waiting |
-| `picture` | `marks`, `ids`, `clip`, `scale`, `max_side` | PNG (base64) and the marks as text |
+| `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | PNG (base64, or written to `path`), its size and scale, the marks as text, the marked nodes' lines, what it cost |
 | `act` | `action`, `target`, arguments, `settle`, `result`, `input` | see Actions |
 
 ### The compact tree
@@ -453,22 +459,50 @@ one it lands in.
 
 ## The annotated picture
 
+As built (`picture.rs`):
+
 1. `gtk::WidgetPaintable::new(Some(&window))`: the last frame the window drew, mid-flight
    included (flights are drawn by the `TransitionLayer` inside the window, or above
-   dialogs by the window hook: both are in the window's node).
+   dialogs by the window hook: both are in the window's node). It paints the node the
+   window drew last without drawing it again, clipped to the window's box (no CSD
+   shadow).
 2. Into a `gtk::Snapshot`, scaled by `scale` (default 1: one image pixel per logical
-   pixel; `scale = "device"` for the surface's scale). Each visible popover's own
-   paintable is drawn on top at its box ([paintable]: popovers are other natives).
-3. Marks: for each node of the pruned tree that has a name or an action (or `ids`), a
-   2 px outline and a small numbered tag (a filled box with a Pango layout), the tag
-   placed at the first free corner; moving nodes get their drawn box solid and their
-   landing box dotted with the same number.
-4. `snapshot.to_node()`, `window.renderer().render_texture()`, `save_to_png_bytes()`.
-   It runs from an idle callback right after a frame, never inside one. With the GPU
-   renderer the render waits for the GPU on the main thread ([paintable]): the cost
-   (and the frame it may delay) is measured in phase 2 and written to `findings.md`.
-5. `clip: <id>` crops to a node; `max_side` scales the whole image down. The reply
-   lists the marks (`[16] @1236,97 32×32`) so text and image agree.
+   pixel; `scale: "device"` for the surface's scale). Each popup that is shown (a
+   popover, a drop-down's list, a menu: every mapped `GtkNative` under the window) is
+   drawn from its own paintable at its box, measured through its surface's position (see
+   "What GTK gives in-process"); the canvas grows to take in a popup that sticks out of
+   the window, and `origin` then says where the image's corner is.
+3. Marks, drawn in image pixels so they keep their size at any scale: on each node of
+   the pruned tree that can be acted on (the interactive roles, rows, cells, options,
+   tabs) or moves, or on the nodes `ids` names. A 2 px outline (1 px on a box with other
+   marks inside), a 1 px white edge around it, and the number in a filled tag (Pango,
+   bold, 11 px at scale 1, between 10 and 18 px). Moving nodes get their drawn box solid
+   and their landing box dashed. Colour: magenta (`#d9008c`), which no Adwaita colour comes
+   near, with white text and a white edge so it holds on light and dark themes alike.
+   Placement: boxes with marks inside first, at their own inside corners (a number
+   outside a row is read as the neighbouring row's), then the others smallest first,
+   just above their top left corner, else inside it, left of it, below it, at the other
+   corners; at each place the cost is 100 × the area it covers of tags already placed,
+   plus the area of other marked boxes (those it is inside don't count; boxes with marks
+   inside a tenth), plus its own box for a leaf (a button's icon), plus 10 per place
+   further down the list; the cheapest wins.
+4. `snapshot.to_node()`, then `window.renderer().render_texture()`, then
+   `GdkTextureDownloader` and `gdk_texture_save_to_png_bytes()`. The render runs on the
+   main loop (the renderer isn't thread-safe); the read-back and the PNG on a worker
+   thread (`gio::spawn_blocking`; textures are thread-safe, and the Vulkan renderer hands
+   back a dmabuf texture whose read-back waits for the GPU). At rest it all runs at once.
+   While the window paints, the tree walk and the snapshot run in an idle callback right
+   after a frame and the render right after the next one, so each turn of the main loop
+   stays short; the node is that first frame's, so pixels and marks are of the same
+   frame. The first picture a renderer makes costs far more than the next (shaders, the
+   offscreen path): a 16 px picture is made at each window's first quiet moment after a
+   client connects. The default scale is 1: on a scale 2 screen a picture at the
+   screen's scale (`scale: "device"`) renders four times the pixels, 11 to 14 ms on the
+   main loop for a 2560 × 1536 window, and can make the next frame late by one refresh.
+   The costs are in `findings.md`.
+5. `clip: <target>` crops to a node's box; `max_side` lowers the scale so the longer side
+   fits. The reply lists the marks (`[16] @1236,97 32×32`, window pixels as in the tree)
+   so text and image agree, with `tree: true` the marked nodes' lines, and the costs.
 
 ## Actions
 
@@ -624,8 +658,13 @@ with launch([sys.argv[1]], options='quiet') as app:
   (the test re-runs itself there); ids stable while rows glide and while a `board` card
   moves to another column; a flight listed under `moving:` while it runs, `wait`
   answering `settled` after it and not during it; and that an unset or `0` switch opens
-  no socket while `1` opens one in a 0700 directory, mode 0600. Phase 3 adds every
-  action on stock widgets and the picture's marks against the tree.
+  no socket while `1` opens one in a 0700 directory, mode 0600. Phase 2 added the
+  picture's tests: against the screen (one frame of the headless shell's screen cast)
+  at scale 1 and 2 with the GPU and the Cairo renderer, the marks against the tree, a
+  node's crop, a drop-down's popover opened with a real click, pictures during flights
+  (the tour's own checks still pass, `wait` still settles), the app's frame pacing with
+  pictures taken every 100 ms against without, and the size caps. Phase 3 adds every
+  action on stock widgets.
 - `demos/scripts/check-agent-atspi.py <demo>…` (phase 1) starts each demo with the
   agent, reads the same window over AT-SPI and pairs the nodes by role and size: it
   prints the names that differ, nodes AT-SPI doesn't have and objects only AT-SPI has.
@@ -638,8 +677,9 @@ with launch([sys.argv[1]], options='quiet') as app:
    `node`, `find`, `motion`, `wait`; the compact format and JSON; ids; the demos opt in;
    the tests in `demos/tests/agent.rs` and the AT-SPI comparison. A tree walk takes
    about 3 ms on `long-list` and 2 ms on `tabs` and `board`.
-2. **Picture.** `picture` with marks, popovers, `scale`, `clip`, `max_side`; its cost
-   with the GPU and the Cairo renderer.
+2. **Picture.** Done (2026-12-17). `picture` with marks, popovers, `scale`, `clip`,
+   `max_side`, `path`, `tree`; the same bytes as the screen at scale 1 and 2 with the
+   GPU and the Cairo renderer; its cost in `findings.md`.
 3. **Actions.** Everything in the table except drags; settle and diff after actions;
    errors. The Python client (`demos/scripts/smth_agent.py`), `drive-dialog.py` and a
    new `agent-long-list.py` on top of it.
@@ -696,6 +736,47 @@ docs clean with `-D warnings`, a `CHANGELOG.md` entry, tests through `headless.s
   default directory, and refuses a path where an app still listens; launchers use fresh
   paths.
 - **`wait` times out after 10 s** by default (the design left it open).
+
+## What phase 2 changed (2026-12-17)
+
+- **The render waits for the next frame while the window animates.** The design had the
+  whole picture run in one idle callback after a frame. During a flight that one turn of
+  the main loop took 25 to 55 ms (the tree walk, the render, and the Vulkan renderer's
+  dmabuf read back), and the app's next frame came that much later. Now the walk and the
+  snapshot run right after a frame, the render right after the next, and the read-back
+  and the PNG on a worker thread: each turn stays a few milliseconds, and the frame after
+  it is on time. On a scale 2 screen this holds less well: full-size pictures taken
+  every 100 ms drop 0 to 5 frames in 6 s that the turns of the main loop don't account
+  for (tiny pictures with the same main-loop turns drop none; the read-back and the PNG
+  off the main loop are the likely cause, not found yet), and at the screen's scale the
+  render alone is 11 to 18 ms for a 2560 × 1536 window: one late frame at most for each
+  picture. The test allows those there (`findings.md`).
+- **Requests below layout and redraw.** Phase 1 read and ran requests at the default
+  priority. A client sending request after request (a test polling `motion`) then held
+  back the app's frames, since GLib runs only the highest priority that is ready: a
+  flight's first frames came hundreds of milliseconds late. Requests are now read, run
+  and answered at `G_PRIORITY_DEFAULT_IDLE`, below GTK's layout and redraw, so a frame
+  always goes first (`findings.md`).
+- **A warm-up.** The first picture of a renderer took 32 to 48 ms on the main loop
+  (Vulkan), a dropped frame or two in a flight (it failed `long-list`'s "opened from its
+  row, in every frame" check twice in three runs). A 16 px picture at each window's
+  first quiet moment after a client connects takes that cost where it delays nothing.
+- **Popover boxes through the popup surface.** `gtk_widget_compute_bounds()` against the
+  window put a drop-down's popover 6 px too high (it leaves out the popover's surface
+  transform), so its picture was drawn there and the tree's boxes inside popovers were 6
+  px off too. Both now place a popup by its surface's position. (Phase 1's AT-SPI
+  comparison paired nodes by size, which this offset doesn't change.)
+- **Marked by default: what can be acted on,** not every node with a name: labels and
+  headings are left out (their text is in the picture already); `ids` marks anything.
+- **More options and fields:** `path` (write the PNG instead of returning it), `tree` (the
+  marked nodes' lines), `popups`, `origin`, `unmarked`, and the costs (`walk_ms`,
+  `snapshot_ms`, `render_ms`, `main_ms`, `encode_ms`, `frame_gaps_ms`,
+  `typical_gap_ms`). New error codes: `hidden` (a window with no renderer) and
+  `offscreen` (a crop outside the window).
+- **The screen to compare with comes from the screen cast.** The shell's screenshot call
+  (`org.gnome.Shell.Screenshot`) refuses other programs, so the tests take one frame of
+  the headless monitor through `org.gnome.Mutter.ScreenCast` and PipeWire
+  (`gst-launch-1.0 pipewiresrc`).
 
 ## Decisions (2026-12-17)
 

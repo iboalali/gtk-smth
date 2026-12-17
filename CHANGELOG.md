@@ -4,6 +4,33 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Added
+
+- `gtk-smth-agent`: the `picture` command (phase 2 of `docs/agent-design.md`). The app
+  renders its own window, with no screen capture: the window's last frame and each
+  popover or popup it has open where it is, rendered by the window's own renderer (GPU
+  or Cairo). At the screen's scale it is the same bytes as the screen, at scale 1 and 2
+  with either renderer. Numbered boxes ("set of marks") over what can be acted on, their
+  numbers the tree's ids, listed as text beside the image, with the marked nodes' tree
+  lines on request; a node's crop (`clip`), `scale` (1 by default, or the screen's),
+  `max_side`, a PNG inline (base64) or written to a `path`. While the window animates
+  the picture is of the frame on screen, and its work is split between the moments right
+  after two frames, with the PNG made on a worker thread, so the app's frames keep their
+  pace (on a scale 2 screen, pictures taken every 100 ms still drop a frame now and
+  then). Debug builds only, like the rest of the agent.
+
+### Fixed
+
+- `gtk-smth-agent`: boxes of nodes inside a popover were off by the popover's surface
+  transform (6 px too high for a drop-down's list in Adwaita): GTK's
+  `gtk_widget_compute_bounds` against the window leaves it out. They are now placed by
+  the popup surface's position.
+- `gtk-smth-agent`: a client sending request after request no longer holds back the
+  app's frames. Requests were read and run at GLib's default priority, above GTK's
+  layout and redraw; they now run below them.
+
 ## 0.5.11 — 2026-12-17
 
 Flights into and out of an `AdwDialog` can run on a curve of the app's own (`TransitionLayer::set_dialog_curve`), so a container transform out of a small block into a dialog grows on that curve instead of jumping with the sheet's spring, and the sheet is hidden under the box until it lands. A shared element leaving a row that a `ListAnimator` glides no longer starts 2 px off. This release also has the first phase of `gtk-smth-agent`: the opt-in `introspect` feature and a new crate that serves an app's widget tree and motion state over a socket in debug builds. Nothing breaks code written for 0.5.10.
