@@ -8,6 +8,7 @@ bumps the patch version.
 
 ### Added
 
+- `TransitionLayer::set_dialog_curve`, `clear_dialog_curve` and `dialog_curve`: a flight into or out of an `AdwDialog` can run on a curve of the app's own (for example `motion::Preset::ExpressiveSpatialDefault`) instead of the sheet's progress. libadwaita's spring is made for a sheet that grows in place, so a box that travels across the window on it covered nearly all the way in the first two or three frames and faded at nearly full size on closing. With a curve, the flight starts with the sheet's opening or closing and runs on the curve. When the dialog's element covers its whole sheet (a container transform into the dialog), the layer hides the sheet while the box flies: the dialog shows only where the box lands, once the sheet is still, and on closing it is hidden under the box from the first frame while the box flies back into its source. Turns both ways keep the speed the flight has where it is drawn, a swipe on a bottom sheet still follows the fingers, and reduced motion and animations off fly nothing. Without a curve set, nothing changes. The gallery demo flies its dialog on a curve with `SMTH_DIALOG_CURVE` (`expressive`, `expressive-slow`, `material`) and as a container transform with `SMTH_DIALOG_CONTAINER=1`.
 - The `introspect` cargo feature: a `#[doc(hidden)]`, read-only module for
   `gtk-smth-agent` that says what gtk-smth is moving in a window (`motions`), whether
   anything of it still ticks or waits (`is_idle`), and what it knows of a widget that GTK
@@ -24,6 +25,10 @@ bumps the patch version.
   while it moves, and follow the model item for rows under a `ListAnimator`. Release
   builds and an unset switch open nothing. Every demo calls `start()`. Actions, the
   annotated picture and the MCP server follow (see `docs/agent-design.md`).
+
+### Fixed
+
+- `ListAnimator`: a shared element that leaves a row while the row glides (making room, closing a gap) no longer starts its flight a few pixels off. GTK puts a row's origin (its content box) its CSS margin, border and padding away from where the animator places it (2 px each way in the tests' theme), and the row's motion left that out, so the flight's first frame jumped 2 px up and to the side.
 
 ## 0.5.10 — 2026-12-16
 

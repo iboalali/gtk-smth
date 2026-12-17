@@ -59,6 +59,10 @@ name = "shared_dialog"
 harness = false
 
 [[test]]
+name = "shared_dialog_curve"
+harness = false
+
+[[test]]
 name = "relm4_shared"
 harness = false
 

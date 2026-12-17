@@ -437,11 +437,7 @@ return, as on a list row (announced with GTK ≥ 4.18).
 
 ## Into and out of dialogs
 
-An element in an `AdwDialog` (or `AdwAlertDialog`, floating or as a bottom sheet) with the
-key of one on the page flies between them as the dialog opens and closes (its close
-button, Escape, a swipe down, `close()`), in step with the dialog's own animation, drawn
-above the dialog and its dimming. It needs the window hook, because only the window's
-snapshot is drawn above a dialog:
+An element in an `AdwDialog` (or `AdwAlertDialog`, floating or as a bottom sheet) with the key of one on the page flies between them as the dialog opens and closes (its close button, Escape, a swipe down, `close()`), drawn above the dialog and its dimming. By default it flies in step with the dialog's own animation. It needs the window hook, because only the window's snapshot is drawn above a dialog:
 
 - use `SmthApplicationWindow` or `SmthWindow` (libadwaita's windows with the hook; GTK's
   without libadwaita), or subclass them (they can be a composite template's parent;
@@ -451,6 +447,29 @@ snapshot is drawn above a dialog:
 
 Nothing else: the layer around the window's content does the rest.
 `SharedTransition::follows_dialog()` tells these transitions apart.
+
+### On a curve of the app's own
+
+libadwaita opens a dialog on a spring made for a sheet that grows from 0.8 of its size in place. A box that travels across the window on that spring covers nearly all the way in the first two or three frames, and on closing it fades at nearly full size. For a flight that travels (a container transform out of a small block into the dialog), set a curve on the layer:
+
+```rust
+layer.set_dialog_curve(gtk_smth::motion::Preset::ExpressiveSpatialDefault);
+```
+
+Each opening and closing then flies on that curve from the frame the sheet starts to move, as a transition of the app's own does (`SharedTransition::follows_dialog()` is false for it). `clear_dialog_curve()` goes back to the sheet's progress, and `dialog_curve()` returns the curve. It applies to each opening or closing from its start, so set it before `present()` or `close()`. The sheet still opens and closes on its own spring, with its dimming:
+
+- **The element covers the dialog's whole sheet** (the dialog's child is a `SharedElement` in `Bounds` mode): the layer hides the sheet while the box flies. The box flies to and from where the dialog rests, with the sheet's scale or slide taken out. On opening, the dialog shows where the box lands, once the sheet is still there. On closing, the dialog is hidden under the box from the first frame, and the box flies back into its source. The sheet draws the dialog's background, so give the flown content a background of its own and the sheet's corner radius (libadwaita's is 15 px), or the box lands without the card:
+
+  ```rust
+  toolbar_view.add_css_class("dialog-card"); // .dialog-card { background-color: var(--window-bg-color); }
+  element.set_radius(15.0);
+  element.set_child(Some(&toolbar_view));
+  dialog.set_child(Some(&element));
+  ```
+
+- **Otherwise** (a photo in a dialog with a title and text): the sheet shows as libadwaita draws it, and the element flies to and from where the sheet draws its place.
+
+Closing the dialog while it opens, or presenting it again while it closes, turns the flight around from where it is drawn, with its speed. A swipe down on a bottom sheet still follows the fingers and the sheet. With reduced motion and with animations off nothing flies, the same as without a curve.
 
 ## relm4
 
@@ -726,3 +745,4 @@ machine: it prints the load average and warns when the machine isn't idle
 - **libadwaita internals**: following the navigation view reads the page's slide (an
   allocation transform), not a public progress. A self-check falls back to the layer's
   own timing, and a test fails if libadwaita changes it.
+- **A dialog on a curve of the app's own, with its sheet hidden**: the box draws the flown content with one corner radius and the container transform's own shadow. The sheet's outline and thin shadow (a few percent black) show as the box lands, and on a bottom sheet, which is rounded only at the top, the box's lower corners turn square there. Hiding the sheet goes through its opacity, which libadwaita's floating sheet sets in every frame of its animation, so the layer sets it again in each of its own frames, before the sheet is drawn.

@@ -17,6 +17,10 @@
 //!   opens and back as it closes (its close button, Escape, a swipe down on a bottom
 //!   sheet), drawn above the dialog by the window's hook (the window is a
 //!   `SmthApplicationWindow`). `SMTH_DIALOG=floating|sheet|alert` picks the dialog.
+//!   `SMTH_DIALOG_CURVE=expressive|expressive-slow|material` flies it on that curve
+//!   instead of in step with the dialog's sheet (`TransitionLayer::set_dialog_curve`),
+//!   and `SMTH_DIALOG_CONTAINER=1` makes the dialog's whole content a container
+//!   transform from the photo (not with `alert`).
 //!   `SMTH_GALLERY_DIALOG=<file.mp4>` (or `-`) is its tour, `SMTH_GALLERY_DIALOG_PROBE=1`
 //!   is for `demos/scripts/drive-dialog.py`, `SMTH_DIALOG_BENCH=<seconds>` its benchmark.
 //!
@@ -46,8 +50,8 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib};
-use gtk_smth::motion::{MotionLevel, level};
-use gtk_smth::{Rect, ScaleFit, SharedElement, SharedPicture, SharedResize, SharedTransition, TransitionLayer};
+use gtk_smth::motion::{Curve, MotionLevel, Preset, level};
+use gtk_smth::{ContainerTransform, FadeMode, Rect, ScaleFit, SharedElement, SharedMode, SharedPicture, SharedResize, SharedTransition, TransitionLayer};
 use gtk_smth_demos::stats::FrameStats;
 use gtk_smth_demos::tour::Tour;
 
@@ -79,9 +83,13 @@ const PARTS: [&str; 5] = ["photo", "title", "star", "date", "author"];
 /// How far the photo is dragged down for the whole way back to its tile.
 const DRAG_FULL: f64 = 320.0;
 
+/// libadwaita's corner radius for a dialog's sheet (`$dialog_radius`).
+const DIALOG_RADIUS: f64 = 15.0;
+
 const CSS: &str = "
 .gallery-tile { padding: 6px; }
 .gallery-hero { background: alpha(currentColor, 0.06); }
+.gallery-card { background-color: var(--window-bg-color); }
 ";
 
 thread_local! {
@@ -284,14 +292,46 @@ impl DialogKind {
     }
 }
 
+/// `SMTH_DIALOG_CURVE`: the curve the photo flies into and out of the details dialog on,
+/// instead of in step with the dialog's sheet: `expressive` (Material's expressive
+/// spatial spring), `expressive-slow`, or `material` (300 ms on the emphasized curve).
+fn dialog_curve() -> Option<Curve> {
+    match std::env::var("SMTH_DIALOG_CURVE").as_deref() {
+        Ok("expressive") => Some(Preset::ExpressiveSpatialDefault.into()),
+        Ok("expressive-slow") => Some(Preset::ExpressiveSpatialSlow.into()),
+        Ok("material") => Some(ContainerTransform::material_curve()),
+        Ok(other) => {
+            eprintln!("SMTH_DIALOG_CURVE={other}: expected expressive, expressive-slow or material; following the sheet");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// How far along `curve` a flight that started from rest is `t` seconds in.
+fn curve_progress(curve: Curve, t: f64) -> f64 {
+    match curve {
+        Curve::Spring(p) => gtk_smth::spring::Spring::moving(p, 0.0, 1.0, 0.0, 0.0).value(t),
+        Curve::Timed(p) => gtk_smth::timed::Timed::moving(p, 0.0, 1.0, 0.0, 0.0).value(t),
+    }
+}
+
 /// The details dialog: the photo (its element keyed like the photo's on the grid and the
-/// page, so it flies into the dialog and back), its title and credits.
+/// page, so it flies into the dialog and back), its title and credits. With
+/// `SMTH_DIALOG_CONTAINER`, the dialog's whole content is the element instead, a
+/// container transform from the photo.
 struct Details {
     dialog: adw::Dialog,
     parts: Parts,
+    whole: Option<SharedElement>,
 }
 
 impl Details {
+    /// The element that flies: the photo's, or the whole content's.
+    fn flying(&self) -> &SharedElement {
+        self.whole.as_ref().unwrap_or(&self.parts.elements[0])
+    }
+
     fn new(kind: DialogKind) -> Details {
         let parts = Parts::new(false);
         parts.picture.set_size_request(320, 240);
@@ -317,7 +357,21 @@ impl Details {
             let view = adw::ToolbarView::new();
             view.add_top_bar(&adw::HeaderBar::new());
             view.set_content(Some(&column));
-            let dialog = adw::Dialog::builder().child(&view).title("Details").build();
+            let dialog = adw::Dialog::builder().title("Details").build();
+            if std::env::var_os("SMTH_DIALOG_CONTAINER").is_some() {
+                // (The sheet draws the dialog's background; flying without it, the
+                // content brings its own, with the sheet's corners.)
+                view.add_css_class("gallery-card");
+                let whole = SharedElement::unkeyed();
+                whole.set_radius(DIALOG_RADIUS);
+                whole.set_child(Some(view));
+                whole.set_mode(SharedMode::Bounds);
+                whole.set_fade_mode(FadeMode::Through);
+                whole.clear_scrim();
+                dialog.set_child(Some(&whole));
+            } else {
+                dialog.set_child(Some(&view));
+            }
             match kind {
                 DialogKind::Floating => dialog.set_presentation_mode(adw::DialogPresentationMode::Floating),
                 DialogKind::Sheet => dialog.set_presentation_mode(adw::DialogPresentationMode::BottomSheet),
@@ -325,7 +379,8 @@ impl Details {
             }
             dialog
         };
-        Details { dialog, parts }
+        let whole = dialog.child().and_downcast::<SharedElement>();
+        Details { dialog, parts, whole }
     }
 }
 
@@ -488,8 +543,13 @@ impl Gallery {
         if self.details.dialog.parent().is_some() {
             return;
         }
-        // (The photo only: the title and the credits are the dialog's own.)
-        self.details.parts.show(n, &self.textures[n], n.is_multiple_of(3), self.shared.min(1));
+        // (The photo only: the title and the credits are the dialog's own. Or the whole
+        // content, keyed like the photo.)
+        let whole = self.details.whole.as_ref();
+        self.details.parts.show(n, &self.textures[n], n.is_multiple_of(3), if whole.is_some() { 0 } else { self.shared.min(1) });
+        if let Some(whole) = whole {
+            whole.set_key((self.shared > 0).then(|| key(0, n)));
+        }
         if let Some(alert) = self.details.dialog.downcast_ref::<adw::AlertDialog>() {
             alert.set_heading(Some(PHOTOS[n].0));
         }
@@ -616,6 +676,9 @@ fn build(app: &adw::Application) {
     // The layer: around both pages, so an element can be drawn above either on its way.
     let layer = TransitionLayer::new();
     gtk_smth_demos::toggles::software_effects_from_env(&layer);
+    if let Some(curve) = dialog_curve() {
+        layer.set_dialog_curve(curve);
+    }
     let slow = gtk::ToggleButton::builder().label("Slow photos").tooltip_text("The large photo takes a moment to load: its element waits at the tile").build();
     let stack_mode = std::env::var_os("SMTH_GALLERY_STACK").is_some();
     let info = gtk::Button::builder().icon_name("dialog-information-symbolic").tooltip_text("Details").build();
@@ -1386,7 +1449,7 @@ fn record_dialog_frames(gallery: &Rc<Gallery>, current: Rc<Cell<usize>>) -> Rc<R
             let n = current.get();
             let shows = |e: &SharedElement| e.is_mapped() && !e.is_hidden_in_place();
             let flight = g.layer.shared_flights().into_iter().find(|f| f.key.as_name() == Some(key(0, n).as_str()));
-            let in_place = shows(&g.tiles[n].elements[0]) || shows(&g.details.parts.elements[0]) || (g.current.get() == Some(n) && shows(&g.detail.elements[0]));
+            let in_place = shows(&g.tiles[n].elements[0]) || shows(g.details.flying()) || (g.current.get() == Some(n) && shows(&g.detail.elements[0]));
             f.borrow_mut().push(DialogFrame { flight, open: g.details_open(), in_place });
         });
     });
@@ -1394,15 +1457,29 @@ fn record_dialog_frames(gallery: &Rc<Gallery>, current: Rc<Cell<usize>>) -> Rc<R
 }
 
 /// What the frames of one opening or closing of the dialog show: (drawn by the window's
-/// hook in every frame it flew, in step with the sheet in every frame, no frame without
-/// the photo and none with two, how many frames it flew in the middle).
-fn judge_dialog_frames(frames: &[DialogFrame], opening: bool) -> (bool, bool, bool, usize) {
+/// hook in every frame it flew, in step with the sheet in every frame (on `curve`, if
+/// the dialog's flights run on one: each transition from its first frame), no frame
+/// without the photo and none with two, how many frames it flew in the middle).
+fn judge_dialog_frames(frames: &[DialogFrame], opening: bool, curve: Option<Curve>) -> (bool, bool, bool, usize) {
     let flown: Vec<&DialogFrame> = frames.iter().filter(|f| f.flight.as_ref().is_some_and(|f| f.stage == "flying")).collect();
     let above = flown.iter().all(|f| f.flight.as_ref().unwrap().in_window);
-    let in_step = flown.iter().all(|f| {
-        let want = if opening { f.open.clamp(0.0, 1.0) } else { 1.0 - f.open.clamp(0.0, 1.0) };
-        (f.flight.as_ref().unwrap().progress - want).abs() < 0.02
-    });
+    let in_step = match curve {
+        None => flown.iter().all(|f| {
+            let want = if opening { f.open.clamp(0.0, 1.0) } else { 1.0 - f.open.clamp(0.0, 1.0) };
+            (f.flight.as_ref().unwrap().progress - want).abs() < 0.02
+        }),
+        Some(curve) => {
+            // (A transition starts at 0: one turned around is two.)
+            let mut start = None;
+            flown.iter().all(|f| {
+                let f = f.flight.as_ref().unwrap();
+                if f.progress == 0.0 {
+                    start = Some(f.time);
+                }
+                start.is_some_and(|t0| (f.progress - curve_progress(curve, f.time - t0)).abs() < 1e-6)
+            })
+        }
+    };
     let gaps = frames.iter().filter(|f| f.flight.is_none() && !f.in_place).count();
     let twice = frames.iter().filter(|f| f.flight.is_some() && f.in_place).count();
     let middle = flown.iter().filter(|f| (0.1..0.9).contains(&f.flight.as_ref().unwrap().progress)).count();
@@ -1431,6 +1508,7 @@ fn dialog_script(app: &adw::Application, gallery: &Rc<Gallery>, path_out: std::p
     }
     let current = Rc::new(Cell::new(2usize));
     let frames = record_dialog_frames(gallery, current.clone());
+    let curve = gallery.layer.dialog_curve();
     // The dialog's transitions as they end: committed or not.
     let ended: Rc<RefCell<Vec<bool>>> = Rc::default();
     let e = ended.clone();
@@ -1440,16 +1518,19 @@ fn dialog_script(app: &adw::Application, gallery: &Rc<Gallery>, path_out: std::p
         }
     });
     let calm = |g: &Gallery| g.layer.shared_flights().is_empty() && !g.pages_busy();
-    let open_done = |g: &Gallery| g.details_open() >= 1.0 - 1e-6 && g.layer.shared_flights().is_empty();
-    let closed_done = |g: &Gallery| g.details.dialog.parent().is_none() && g.layer.shared_flights().is_empty();
+    // (Once the layer is idle: a transition on a dialog curve ends in the frame after its
+    // elements land.)
+    let open_done = |g: &Gallery| g.details_open() >= 1.0 - 1e-6 && g.layer.shared_flights().is_empty() && !g.layer.shared_ticking();
+    let closed_done = |g: &Gallery| g.details.dialog.parent().is_none() && g.layer.shared_flights().is_empty() && !g.layer.shared_ticking();
     let judge = {
         let (t, f) = (tour.clone(), frames.clone());
         move |what: &'static str, opening: bool| {
             let frames = f.borrow().clone();
-            let (above, in_step, seamless, middle) = judge_dialog_frames(&frames, opening);
+            let (above, in_step, seamless, middle) = judge_dialog_frames(&frames, opening, curve);
             if flies {
                 t.report(&format!("{what}: the photo flies above the dialog (the window's hook) in every frame"), above && middle >= 1);
-                t.report(&format!("{what}: in step with the dialog's sheet in every frame"), in_step);
+                let on = if curve.is_some() { "on the dialog curve" } else { "in step with the dialog's sheet" };
+                t.report(&format!("{what}: {on} in every frame"), in_step);
             } else {
                 t.report(&format!("{what}: nothing flies (reduced motion: the dialog fades)"), frames.iter().all(|f| f.flight.is_none()));
             }
@@ -1470,7 +1551,7 @@ fn dialog_script(app: &adw::Application, gallery: &Rc<Gallery>, path_out: std::p
     let j = judge.clone();
     tour.wait_then(300, "the dialog is open", { let g = gallery.clone(); move || open_done(&g) }, move || j("from the tile, opening", true));
     let (g, t) = (gallery.clone(), tour.clone());
-    tour.at(320, move || t.report("open: the dialog's photo is shown, the tile's too", !g.details.parts.elements[0].is_hidden_in_place() && !g.tiles[2].elements[0].is_hidden_in_place()));
+    tour.at(320, move || t.report("open: the dialog's photo is shown, the tile's too", !g.details.flying().is_hidden_in_place() && !g.tiles[2].elements[0].is_hidden_in_place()));
     let (g, f) = (gallery.clone(), frames.clone());
     tour.at(500, move || {
         f.borrow_mut().clear();
@@ -1503,7 +1584,9 @@ fn dialog_script(app: &adw::Application, gallery: &Rc<Gallery>, path_out: std::p
         j("turned around", true);
         t.report("turned around: the tile shows its photo", !g.tiles[5].elements[0].is_hidden_in_place());
         if flies {
-            t.report("turned around: ended back at the tile", e.borrow().last() == Some(&false));
+            // (On a curve, the closing is a transition of its own that takes over.)
+            let back = if curve.is_some() { e.borrow().ends_with(&[false, true]) } else { e.borrow().last() == Some(&false) };
+            t.report("turned around: ended back at the tile", back);
         }
     });
 
@@ -1551,7 +1634,7 @@ fn dialog_script(app: &adw::Application, gallery: &Rc<Gallery>, path_out: std::p
     });
     let (g, t) = (gallery.clone(), tour.clone());
     tour.at(2500, move || {
-        t.report("nothing is left hidden", g.tiles.iter().chain([&g.detail, &g.details.parts]).flat_map(|p| p.elements.iter()).all(|e| !e.is_hidden_in_place() && !e.is_in_flight()));
+        t.report("nothing is left hidden", g.tiles.iter().chain([&g.detail, &g.details.parts]).flat_map(|p| p.elements.iter()).chain(g.details.whole.as_ref()).all(|e| !e.is_hidden_in_place() && !e.is_in_flight()));
     });
     let (a, r, w, t) = (app.clone(), recorder.clone(), gallery.window.clone(), tour.clone());
     tour.at(2700, move || {
@@ -1646,7 +1729,7 @@ fn dialog_probe(gallery: &Rc<Gallery>) {
                     })
                     .and_then(|b| b.compute_bounds(&g.window));
                 let (x, y) = close.map_or((-1.0, -1.0), |b| (b.x() + b.width() / 2.0, b.y() + b.height() / 2.0));
-                let photo = g.details.parts.elements[0].compute_bounds(&g.window);
+                let photo = g.details.flying().compute_bounds(&g.window);
                 let (px, py) = photo.map_or((-1.0, -1.0), |b| (b.x() + b.width() / 2.0, b.y() + b.height() / 2.0));
                 println!("probe: ready close={x:.0},{y:.0} photo={px:.0},{py:.0}");
                 return glib::ControlFlow::Break;
@@ -1663,12 +1746,15 @@ fn dialog_probe(gallery: &Rc<Gallery>) {
         let open = g.details.dialog.parent().is_some();
         // (Closing, or a swipe let go early: from the dialog. Opening: to it.)
         let opening = t.keys().is_empty() || frames.first().is_some_and(|f| f.open < 0.5) && open;
-        let (above, in_step, seamless, middle) = judge_dialog_frames(&frames, opening);
+        // (A swipe is followed, also with a dialog curve: a transition on the curve has
+        // it as its own.)
+        let curve = g.layer.dialog_curve().filter(|c| t.curve() == *c);
+        let (above, in_step, seamless, middle) = judge_dialog_frames(&frames, opening, curve);
         let check = |what: &str, ok: bool| println!("check dialog: {what}: {}", if ok { "ok" } else { "FAILED" });
         let furthest = frames.iter().filter_map(|f| f.flight.as_ref()).map(|f| f.progress).fold(0.0, f64::max);
         // (A finger that hardly moves the sheet before it lets go is a short way too.)
         check("drawn above the dialog in every frame it flew", above && (middle >= 1 || furthest < 0.1));
-        check("in step with the dialog's sheet in every frame", in_step);
+        check(if curve.is_some() { "on the dialog curve in every frame" } else { "in step with the dialog's sheet in every frame" }, in_step);
         check("no frame without the photo, none with two", seamless);
         println!("probe: finished committed={committed} open={open} frames={} furthest={furthest:.2}", frames.len());
         if !open {

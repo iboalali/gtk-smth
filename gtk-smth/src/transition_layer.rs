@@ -20,6 +20,7 @@ use std::cell::{Cell, RefCell};
 use gtk::{glib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use crate::container_transform::SharedEffects;
+use crate::motion::Curve;
 use crate::resolve::{Resolve, SharedFallback};
 use crate::shared::{self, SharedTransition};
 use crate::layout_manager::Rect;
@@ -53,6 +54,9 @@ mod imp {
         pub(crate) fallback: Cell<SharedFallback>,
         /// How the scrim and the shadow are drawn with software rendering.
         pub(crate) software_effects: Cell<SharedEffects>,
+        /// The curve flights into and out of dialogs run on (`None`: the sheet's own
+        /// progress).
+        pub(crate) dialog_curve: Cell<Option<Curve>>,
     }
 
     impl Default for TransitionLayer {
@@ -64,6 +68,7 @@ mod imp {
                 postpone_timeout: Cell::new(DEFAULT_POSTPONE_TIMEOUT),
                 fallback: Cell::new(SharedFallback::default()),
                 software_effects: Cell::new(SharedEffects::default()),
+                dialog_curve: Cell::new(None),
             }
         }
     }
@@ -449,6 +454,52 @@ impl TransitionLayer {
     /// See [`set_software_effects`](Self::set_software_effects).
     pub fn software_effects(&self) -> SharedEffects {
         self.imp().software_effects.get()
+    }
+
+    /// Fly elements into and out of dialogs on `curve` instead of in step with the
+    /// dialog's sheet.
+    ///
+    /// By default a flight between an element in an `AdwDialog` and one outside it runs
+    /// on the sheet's progress: how far libadwaita's spring has opened or closed it.
+    /// That spring is made for a dialog that grows from 0.8 of its size in place, so a
+    /// box that travels across the window on it covers nearly all the way in the first
+    /// two or three frames. With a curve set here, such a flight runs on the curve from
+    /// the frame the sheet starts to open or close (its close button, Escape,
+    /// `close()`), as a transition of the app's own does:
+    ///
+    /// ```no_run
+    /// # let layer = gtk_smth::TransitionLayer::new();
+    /// layer.set_dialog_curve(gtk_smth::motion::Preset::ExpressiveSpatialDefault);
+    /// ```
+    ///
+    /// The sheet still opens and closes on its own spring, with its dimming:
+    /// - When the dialog's element covers its whole sheet (a container transform into
+    ///   the dialog), the layer hides the sheet while the box flies: the dialog shows
+    ///   where the box lands, once the sheet is still there, and is hidden under the box
+    ///   from the first frame of a close. The box flies to and from where the dialog
+    ///   rests, the sheet's own scale or slide taken out.
+    /// - Otherwise (a photo in a dialog with a title and text) the sheet shows as
+    ///   libadwaita draws it, and the element flies to and from where the sheet draws
+    ///   its place.
+    ///
+    /// Closing the dialog while it opens, or presenting it again while it closes, turns
+    /// the flight around from where it is drawn, with its speed. A swipe down on a
+    /// bottom sheet still follows the fingers and the sheet. With reduced motion and
+    /// with animations off nothing flies, as without a curve. The curve applies to each
+    /// opening or closing from its start: set it before `present()` or `close()`.
+    pub fn set_dialog_curve(&self, curve: impl Into<Curve>) {
+        self.imp().dialog_curve.set(Some(curve.into()));
+    }
+
+    /// Fly elements into and out of dialogs in step with the dialog's sheet again (the
+    /// default; see [`set_dialog_curve`](Self::set_dialog_curve)).
+    pub fn clear_dialog_curve(&self) {
+        self.imp().dialog_curve.set(None);
+    }
+
+    /// The curve set with [`set_dialog_curve`](Self::set_dialog_curve), if any.
+    pub fn dialog_curve(&self) -> Option<Curve> {
+        self.imp().dialog_curve.get()
     }
 
     /// Calls `f` for a key that has an element on the screen that is left and none on

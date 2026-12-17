@@ -5,6 +5,8 @@
 
 use gtk::{glib, prelude::*};
 
+use crate::layout_manager::Rect;
+
 /// A function of the libraries loaded in the process, by its name (ending in a nul).
 #[cfg(target_os = "linux")]
 pub(crate) fn lookup(name: &str) -> Option<*mut std::ffi::c_void> {
@@ -75,7 +77,7 @@ pub(crate) fn sheet_of(widget: &gtk::Widget, dialog: &gtk::Widget) -> Option<(gt
 }
 
 /// The sheet's own child that holds the dialog (CSS name `sheet`).
-fn sheet_bin(sheet: &gtk::Widget) -> Option<gtk::Widget> {
+pub(crate) fn sheet_bin(sheet: &gtk::Widget) -> Option<gtk::Widget> {
     let mut child = sheet.first_child();
     while let Some(c) = child {
         if c.css_name() == "sheet" {
@@ -106,8 +108,10 @@ pub(crate) fn openness(sheet: &gtk::Widget, kind: SheetKind) -> f64 {
     }
     match kind {
         SheetKind::Floating => {
-            // (The scale where there is one: GTK keeps a widget's opacity in 8 bits.)
-            let faded = bin.opacity();
+            // (The scale where there is one: GTK keeps a widget's opacity in 8 bits. A
+            // sheet the layer hides has no opacity of libadwaita's to read: unscaled at
+            // full motion, it is open.)
+            let faded = if is_hidden(sheet) { 1.0 } else { bin.opacity() };
             match bin.compute_bounds(sheet) {
                 Some(b) if bin.width() > 0 && ((b.width() as f64 / bin.width() as f64) - 1.0).abs() > 1e-6 => {
                     ((b.width() as f64 / bin.width() as f64) - FLOATING_MIN_SCALE) / (1.0 - FLOATING_MIN_SCALE)
@@ -144,4 +148,101 @@ pub(crate) fn openness(sheet: &gtk::Widget, kind: SheetKind) -> f64 {
 /// Whether the sheet is open, or opening (its `open` property).
 pub(crate) fn is_open(sheet: &gtk::Widget) -> bool {
     sheet.find_property("open").is_some() && sheet.property::<bool>("open")
+}
+
+/// How a sheet draws its dialog now against where the dialog rests once the sheet is
+/// open and still: the floating sheet scales it about the sheet's middle, the bottom
+/// sheet slides it up from the window's bottom edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SheetMotion {
+    scale: f64,
+    about: (f64, f64),
+    dy: f64,
+}
+
+impl SheetMotion {
+    /// Where a box the sheet draws at `r` (the sheet's coordinates) is at rest.
+    pub(crate) fn rest(&self, r: Rect) -> Rect {
+        let (cx, cy) = self.about;
+        Rect::new(cx + (r.x - cx) / self.scale, cy + (r.y - cy) / self.scale + self.dy, r.w / self.scale, r.h / self.scale)
+    }
+}
+
+/// How `sheet` draws its dialog now (see [`SheetMotion`]), if that can be told:
+/// - a floating sheet scales the dialog's sheet about its own middle
+///   (`adw_floating_sheet_size_allocate`), so the scale is the sheet's drawn width
+///   against its own;
+/// - a bottom sheet slides it up to the window's bottom edge
+///   (`adw_bottom_sheet_size_allocate`), and beyond open its spring stretches it taller
+///   (its content laid out taller): then it rests `rest_height` tall, the height it had
+///   when it was last at most open, and while it is stretched by half a pixel or more
+///   where its content rests can't be told.
+pub(crate) fn sheet_motion(sheet: &gtk::Widget, kind: SheetKind, rest_height: &std::cell::Cell<Option<f64>>) -> Option<SheetMotion> {
+    let bin = sheet_bin(sheet).filter(|b| b.is_child_visible() && b.width() > 0 && b.height() > 0)?;
+    let b = bin.compute_bounds(sheet)?;
+    match kind {
+        SheetKind::Floating => {
+            let scale = b.width() as f64 / bin.width() as f64;
+            (scale > 0.0).then_some(SheetMotion { scale, about: (sheet.width() as f64 / 2.0, sheet.height() as f64 / 2.0), dy: 0.0 })
+        }
+        SheetKind::Bottom => {
+            let height = bin.height() as f64;
+            if openness(sheet, kind) <= 1.0 {
+                rest_height.set(Some(height));
+            } else if rest_height.get().is_none_or(|h| (height - h).abs() >= 0.5) {
+                return None;
+            }
+            Some(SheetMotion { scale: 1.0, about: (0.0, 0.0), dy: (sheet.height() as f64 - height) - b.y() as f64 })
+        }
+    }
+}
+
+/// Whether `sheet` draws its dialog where it rests (`motion`, see [`sheet_motion`]),
+/// within half a device pixel (`device`: device pixels per unit).
+pub(crate) fn drawn_at_rest(sheet: &gtk::Widget, motion: Option<SheetMotion>, device: f64) -> bool {
+    let (Some(motion), Some(b)) = (motion, sheet_bin(sheet).and_then(|bin| bin.compute_bounds(sheet))) else { return false };
+    let drawn = Rect::new(b.x() as f64, b.y() as f64, b.width() as f64, b.height() as f64);
+    let rest = motion.rest(drawn);
+    [rest.x - drawn.x, rest.y - drawn.y, rest.w - drawn.w, rest.h - drawn.h].iter().all(|d| d.abs() * device < 0.5)
+}
+
+/// The qdata key on a sheet the layer hides: its own opacity of libadwaita's when it was
+/// hidden.
+const HIDDEN_KEY: &str = "smth-sheet-hidden";
+
+/// Whether the layer hides `sheet` (see [`hide_sheet`]).
+pub(crate) fn is_hidden(sheet: &gtk::Widget) -> bool {
+    // SAFETY: only `hide_sheet` sets this key, always to an `f64`.
+    unsafe { sheet.data::<f64>(HIDDEN_KEY).is_some() }
+}
+
+/// Hide `sheet`'s dialog, with the sheet's own background, outline and shadow (not its
+/// dimming), or show it again as libadwaita has it (`hide`: false). Called in every
+/// frame while it is hidden, from the layer's snapshot, before the dialogs are drawn:
+/// a floating sheet's spring sets the sheet's opacity in every frame it moves, in the
+/// frame's update, and the snapshot that follows draws what is set here. Shown again,
+/// a floating sheet has the opacity its spring last set, which is how far open it is
+/// (up to 1; 0 once closed); a bottom sheet (whose opacity libadwaita sets only at
+/// reduced motion) the one it had.
+pub(crate) fn hide_sheet(sheet: &gtk::Widget, kind: SheetKind, hide: bool) {
+    let Some(bin) = sheet_bin(sheet) else { return };
+    if hide {
+        if !is_hidden(sheet) {
+            // SAFETY: the key holds an `f64` (see `is_hidden`).
+            unsafe { sheet.set_data(HIDDEN_KEY, bin.opacity()) };
+        }
+        bin.set_opacity(0.0);
+        return;
+    }
+    if !is_hidden(sheet) {
+        return;
+    }
+    // (How far open it is, read while it is still marked hidden.)
+    let open = openness(sheet, kind).clamp(0.0, 1.0);
+    // SAFETY: the key holds an `f64` (see `is_hidden`).
+    let before = unsafe { sheet.steal_data::<f64>(HIDDEN_KEY) }.unwrap_or(1.0);
+    bin.set_opacity(match kind {
+        SheetKind::Floating => open,
+        SheetKind::Bottom => before,
+    });
 }

@@ -147,7 +147,9 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   `demos/tests/shared_canvas_nav.rs`), and into and out of libadwaita's dialogs (a
   floating dialog, a bottom sheet, an alert dialog, a container transform, drawn above
   the dialog on the pixels, turned around, without the window hook, right to left, the
-  focus after closing, reduced motion and off; `demos/tests/shared_dialog.rs`; the
+  focus after closing, reduced motion and off; `demos/tests/shared_dialog.rs`; on a
+  curve of the app's own, the sheet hidden under a container transform, turned around
+  both ways, without the curve; `demos/tests/shared_dialog_curve.rs`; the
   windows with the hook without libadwaita in `gtk-smth/tests/shared.rs`), and from `GtkBuilder`: every property of the element and the layer from a `.ui`
   file, a composite template on `SmthWindow`, a `.ui`-only list going back to its rows
   and over the edge, `bind_list_item` (`gtk-smth/tests/shared_builder.rs`), and in relm4

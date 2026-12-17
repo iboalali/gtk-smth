@@ -1375,6 +1375,8 @@ without libadwaita). You can also subclass them, for example as a composite temp
 parent. In a window class of your own, call `TransitionLayer::snapshot_window(window,
 snapshot)` after the parent's snapshot. Nothing else is needed.
 
+By default such a flight moves with the dialog's own spring, which is made for a sheet that grows in place. For a flight that travels across the window, such as a container transform out of a small block into the dialog, set a curve with `layer.set_dialog_curve(Preset::ExpressiveSpatialDefault)`. See [Into and out of dialogs](shared-elements.md#on-a-curve-of-the-apps-own) for how the sheet is hidden under the box, and what the flown content needs.
+
 **Canvases.** An item a widget draws itself (a shape, a bar of a chart) can be an end
 too. Register its box, keep the handle while the item exists, and skip drawing the item
 while the layer draws it:

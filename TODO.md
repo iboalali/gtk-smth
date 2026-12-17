@@ -8,6 +8,8 @@ found are in [findings.md](findings.md); numbers live there, not here.
 
 ## Open work
 
+- [ ] `demos/tests/shared_nav_occlusion.rs` fails in the headless session's scale-2 run with the GPU renderer on 2026-12-17, on the v0.5.10 code as well: 32 bytes (8 pixels) differ, worst 170-173. Rendering the same frame twice with nothing left out already differs by those 32 bytes, so the renderer itself doesn't draw the same bytes twice there and the test can't tell leaving out from noise. Find what makes the GPU renderer differ between two renders of one node in that session, or compare against a second render of the same node ([findings](findings.md#findings-from-a-dialog-flight-on-a-curve-of-its-own-2026-12-17))
+
 - [ ] With Cairo, whole-page container transforms (`mail`, `long-list`'s row, `springs`)
       are still over the budget idle (about +1.0–1.8 ms on the ThinkPad, 2026-12-07;
       `mail` median +0.6 ms on pascal since its shadows come from images) and miss frames
@@ -46,6 +48,8 @@ by the owner on 2026-12-10:
       position and "Part of group …" (or no group); Ctrl+Shift+Page Up/Down at a group's
       edge says "Tab moved into group …" / "Tab removed from group …", and the new
       position after a move
+
+- [ ] A dialog flight on a curve of its own (`TransitionLayer::set_dialog_curve`, 2026-12-17), in a release build: `SMTH_DIALOG_CURVE=expressive SMTH_DIALOG_CONTAINER=1 target/release/gallery`, then the same with `SMTH_DIALOG=sheet`, each left to right and with `SMTH_RTL=1`. Open a photo and close it with the close button, Escape and a click on the dimming; close while it opens and open again while it closes; on the bottom sheet also a swipe down. The box grows out of the tile on the curve with no jump in the first frames, the dialog shows only where the box lands, closing shrinks the box back into its tile, turns keep their speed, and nothing is shown twice. Without `SMTH_DIALOG_CONTAINER` the photo flies on the curve while the dialog opens as libadwaita draws it. ([findings](findings.md#findings-from-a-dialog-flight-on-a-curve-of-its-own-2026-12-17))
 
 Decisions:
 
