@@ -360,3 +360,130 @@ pub fn json(snap: &Snapshot, root: Option<&Node>) -> Value {
 pub fn motions_json(snap: &Snapshot) -> Vec<Value> {
     snap.motions.iter().map(|m| motion_json(snap, m)).collect()
 }
+
+/// A line of the tree's text, keyed for the diff: the header, a node by its id (and the
+/// how-manyth line with that id), or a line of `moving:` by its text.
+fn diff_lines(text: &str) -> Vec<(String, usize, &str)> {
+    let mut seen: std::collections::HashMap<String, usize> = Default::default();
+    let mut out = Vec::new();
+    let mut moving = false;
+    for (k, l) in text.lines().enumerate() {
+        let t = l.trim_start();
+        let depth = (l.len() - t.len()) / 2;
+        let key = if k == 0 && !t.starts_with('[') {
+            "header".to_string()
+        } else if t == "moving:" {
+            moving = true;
+            continue;
+        } else if moving {
+            format!("m {t}")
+        } else if let Some(id) = t.strip_prefix('[').and_then(|r| r.split_once(']')) {
+            id.0.to_string()
+        } else {
+            format!("? {t}")
+        };
+        let n = seen.entry(key.clone()).or_default();
+        *n += 1;
+        out.push((format!("{key}#{n}"), depth, l));
+    }
+    out
+}
+
+/// The header without what it says of motion (`· settled`, `· moving 2`).
+fn head(line: &str) -> &str {
+    line.rsplit_once(" · ").map_or(line, |(h, _)| h)
+}
+
+/// What changed between two texts of the same window's tree, one line each: `- ` a node
+/// gone (with how many nodes inside it went with it, not listed), `+ ` a node that came
+/// (its whole subtree), `~ ` a node whose line changed (its new line). Lines keep their
+/// indentation. Empty when nothing changed.
+pub fn diff(before: &str, after: &str) -> String {
+    let b = diff_lines(before);
+    let a = diff_lines(after);
+    let before_keys: std::collections::HashMap<&str, &str> =
+        b.iter().map(|(k, _, l)| (k.as_str(), *l)).collect();
+    let after_keys: std::collections::HashSet<&str> =
+        a.iter().map(|(k, _, _)| k.as_str()).collect();
+    let mut out = String::new();
+    // Gone: only the topmost of each gone subtree, with a count of the rest. (A node
+    // inside that stayed is not counted: it moved.)
+    let gone: Vec<bool> = b
+        .iter()
+        .map(|(k, _, _)| !after_keys.contains(k.as_str()))
+        .collect();
+    let mut top: Vec<Option<usize>> = vec![None; b.len()];
+    let mut inside = vec![0usize; b.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (k, (key, depth, _)) in b.iter().enumerate() {
+        if key.starts_with("m ") {
+            stack.clear();
+        } else {
+            while stack.last().is_some_and(|&p| b[p].1 >= *depth) {
+                stack.pop();
+            }
+        }
+        if gone[k] {
+            match stack.last().and_then(|&p| top[p]) {
+                Some(t) if !key.starts_with("m ") => {
+                    top[k] = Some(t);
+                    inside[t] += 1;
+                }
+                _ => top[k] = Some(k),
+            }
+        }
+        if !key.starts_with("m ") {
+            stack.push(k);
+        }
+    }
+    for (k, (_, _, line)) in b.iter().enumerate() {
+        if top[k] == Some(k) {
+            out.push_str("- ");
+            out.push_str(line);
+            if inside[k] > 0 {
+                out.push_str(&format!(" (and {} inside)", inside[k]));
+            }
+            out.push('\n');
+        }
+    }
+    for (key, _, line) in &a {
+        match before_keys.get(key.as_str()) {
+            None => {
+                out.push_str("+ ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            // (The header's `· settled` / `· moving 2` is in the reply's `settled`.)
+            Some(old) if key.starts_with("header") && head(old) == head(line) => {}
+            Some(old) if old.trim_start() != line.trim_start() => {
+                out.push_str("~ ");
+                out.push_str(line);
+                out.push('\n');
+            }
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::diff;
+
+    #[test]
+    fn diffs() {
+        let before = "window [1] \"A\" 100×100 scale 1 · settled\n  [2] list @0,0 10×10\n    [3] list-item \"a\" @0,0 10×5\n      [4] button \"Open\" @0,0 5×5\n  [5] search-box @0,0 5×5 text=\"\"\n";
+        let after = "window [1] \"A\" 100×100 scale 1 · settled\n  [5] search-box @0,0 5×5 text=\"x\"\n  [6] button \"Back\" @0,0 5×5\n";
+        assert_eq!(
+            diff(before, after),
+            "-   [2] list @0,0 10×10 (and 2 inside)\n~   [5] search-box @0,0 5×5 text=\"x\"\n+   [6] button \"Back\" @0,0 5×5\n"
+        );
+        assert_eq!(diff(before, before), "");
+        // A node kept while its parent went is not counted as gone.
+        let after2 = "window [1] \"A\" 100×100 scale 1 · moving 1\n  [4] button \"Open\" @0,0 5×5\n  [5] search-box @0,0 5×5 text=\"\"\n";
+        assert_eq!(
+            diff(before, after2),
+            "-   [2] list @0,0 10×10 (and 1 inside)\n"
+        );
+    }
+}

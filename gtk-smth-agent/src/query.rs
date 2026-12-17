@@ -1,6 +1,6 @@
 //! Targets: an id (`17`) or a query: `button "Open"`, `"Open"`, `list-item "17 *"` (a
 //! glob: `*` any text, `?` one character), `>` for "inside":
-//! `list-item "17 *" > button "Open"`.
+//! `list-item "17 *" > button "Open"`, and an id as a part: `[17] > button "Open"`.
 
 use crate::tree::{Node, Snapshot};
 
@@ -8,6 +8,7 @@ use crate::tree::{Node, Snapshot};
 pub struct Segment {
     role: Option<String>,
     name: Option<String>,
+    id: Option<u64>,
 }
 
 /// A parsed target.
@@ -38,6 +39,26 @@ pub fn parse(text: &str) -> Result<Target, String> {
                 chars.next();
                 segments.push(Segment::default());
             }
+            '[' => {
+                chars.next();
+                let mut digits = String::new();
+                loop {
+                    match chars.next() {
+                        Some(']') => break,
+                        Some(c) if c.is_ascii_digit() => digits.push(c),
+                        _ => return Err(format!("expected `[id]` in {text:?}")),
+                    }
+                }
+                let seg = segments.last_mut().expect("one at least");
+                if seg.role.is_some() || seg.name.is_some() || seg.id.is_some() {
+                    return Err(format!("an id stands alone in its part of {text:?}"));
+                }
+                seg.id = Some(
+                    digits
+                        .parse()
+                        .map_err(|_| format!("a bad id in {text:?}"))?,
+                );
+            }
             '"' => {
                 chars.next();
                 let mut name = String::new();
@@ -50,7 +71,7 @@ pub fn parse(text: &str) -> Result<Target, String> {
                     }
                 }
                 let seg = segments.last_mut().expect("one at least");
-                if seg.name.is_some() {
+                if seg.name.is_some() || seg.id.is_some() {
                     return Err(format!("two names in one part of {text:?}"));
                 }
                 seg.name = Some(name);
@@ -66,7 +87,7 @@ pub fn parse(text: &str) -> Result<Target, String> {
                     }
                 }
                 let seg = segments.last_mut().expect("one at least");
-                if seg.role.is_some() || seg.name.is_some() {
+                if seg.role.is_some() || seg.name.is_some() || seg.id.is_some() {
                     return Err(format!("expected `role \"name\"` in {text:?}"));
                 }
                 seg.role = Some(role);
@@ -76,7 +97,7 @@ pub fn parse(text: &str) -> Result<Target, String> {
     }
     if segments
         .iter()
-        .any(|s| s.role.is_none() && s.name.is_none())
+        .any(|s| s.role.is_none() && s.name.is_none() && s.id.is_none())
     {
         return Err(format!("an empty part in {text:?}"));
     }
@@ -112,7 +133,8 @@ pub fn glob(pattern: &str, text: &str) -> bool {
 }
 
 fn matches(seg: &Segment, n: &Node) -> bool {
-    seg.role.as_ref().is_none_or(|r| *r == n.role)
+    seg.id.is_none_or(|id| id == n.id)
+        && seg.role.as_ref().is_none_or(|r| *r == n.role)
         && seg.name.as_ref().is_none_or(|p| glob(p, &n.name))
 }
 
@@ -162,11 +184,13 @@ mod tests {
             Ok(Target::Query(vec![
                 Segment {
                     role: Some("list-item".into()),
-                    name: Some("17 *".into())
+                    name: Some("17 *".into()),
+                    id: None
                 },
                 Segment {
                     role: Some("button".into()),
-                    name: Some("Open".into())
+                    name: Some("Open".into()),
+                    id: None
                 },
             ]))
         );
@@ -174,9 +198,26 @@ mod tests {
             parse(r#""say \"hi\"""#),
             Ok(Target::Query(vec![Segment {
                 role: None,
-                name: Some("say \"hi\"".into())
+                name: Some("say \"hi\"".into()),
+                id: None
             }]))
         );
+        assert_eq!(
+            parse(r#"[22] > button "Open""#),
+            Ok(Target::Query(vec![
+                Segment {
+                    role: None,
+                    name: None,
+                    id: Some(22)
+                },
+                Segment {
+                    role: Some("button".into()),
+                    name: Some("Open".into()),
+                    id: None
+                },
+            ]))
+        );
+        assert!(parse("[x] > button").is_err());
         assert!(parse("button >").is_err());
         assert!(parse(r#""open"#).is_err());
     }
