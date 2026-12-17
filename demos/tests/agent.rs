@@ -221,16 +221,28 @@ fn long_list_at_rest(scale: f64, sizes: Option<(f64, f64)>) -> (f64, f64) {
             && hello["app_id"] == json!("org.example.LongList")
             && hello["pid"] == json!(app.child.id()),
     );
-    app.conn
-        .ok(json!({"cmd": "wait", "until": "settled", "timeout_ms": 15000}));
-    let text = app.conn.ok(json!({"cmd": "tree"}));
-    let header = text["tree"]
-        .as_str()
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap()
-        .to_string();
+    // (long-list's status label repaints every 250 ms: a tree can come within 64 ms of
+    // it, and then isn't settled. A few tries, each right after `wait`.)
+    let mut tree_after_wait = || {
+        app.conn
+            .ok(json!({"cmd": "wait", "until": "settled", "timeout_ms": 15000}));
+        let text = app.conn.ok(json!({"cmd": "tree"}));
+        let header = text["tree"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
+        (text, header)
+    };
+    let (mut text, mut header) = tree_after_wait();
+    for _ in 0..4 {
+        if header.ends_with("· settled") {
+            break;
+        }
+        (text, header) = tree_after_wait();
+    }
     println!("  {header} (walk {} ms)", text["ms"]);
     c.check(
         "the header says settled and the scale",
@@ -239,11 +251,19 @@ fn long_list_at_rest(scale: f64, sizes: Option<(f64, f64)>) -> (f64, f64) {
     let tree = app.conn.ok(json!({"cmd": "tree", "format": "json"}));
     let root = &tree["tree"];
     c.check(
-        "the root is the window",
+        &format!(
+            "the root is the window ({} {:?}, scale {}, settled {})",
+            role(root),
+            name(root),
+            root["scale"],
+            root["settled"]
+        ),
         role(root) == "window"
             && name(root) == "Long list"
             && root["scale"] == json!(scale)
-            && root["settled"] == json!(true),
+            // (Not necessarily true here: long-list's status label repaints every 250
+            // ms, and this tree can come within 64 ms of it.)
+            && root["settled"].is_boolean(),
     );
     let win = bx(root);
     let all = nodes(root);
@@ -859,7 +879,11 @@ fn main() {
         return;
     }
     let only = std::env::args().nth(1).filter(|a| !a.starts_with('-'));
-    let wanted = |n: &str| only.as_deref().is_none_or(|o| n.contains(o));
+    // (Alternatives with `|`: `at_rest|during_flight` also runs the scale 2 pass.)
+    let wanted = |n: &str| {
+        only.as_deref()
+            .is_none_or(|o| o.split('|').any(|o| n.contains(o)))
+    };
     let scaled = std::env::var("SMTH_AGENT_TEST_SIZES").ok();
     if let Some(sizes) = scaled {
         // The second run, at scale 2: the sizes of the first to compare with.
