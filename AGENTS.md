@@ -70,7 +70,8 @@ changes per version in `CHANGELOG.md`, the shared-element user guide in
   demo's ring layout (`demos/tests/ring.rs`), `ListAnimator` on relm4's
   `TypedListView`, with a drop's live gap (`demos/tests/relm4_list.rs`) and a drop into a tab strip driven by a
   relm4 factory (`demos/tests/relm4_tabs.rs`) and a card moved between two relm4 factories
-  (`demos/tests/relm4_moves.rs`), and moving children drawn from cached images with the
+  (`demos/tests/relm4_moves.rs`), the agent's socket, tree, ids and `wait` on the demos
+  (`demos/tests/agent.rs`; scale 2 only in a `headless.sh -s 2560x1600` session), and moving children drawn from cached images with the
   Cairo renderer, live again when they change, and shared element flights drawn the
   cheaper way with it, their shadow mixed from the renderer's drawings kept from frame
   to frame (`gtk-smth/tests/raster_cache.rs`; against GSK's live drawing at scales 1 and

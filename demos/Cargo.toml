@@ -14,6 +14,10 @@ adw = { package = "libadwaita", version = "0.9", features = ["v1_6"] }
 relm4 = { version = "0.11", features = ["libadwaita", "macros"] }
 libc = "0.2"
 
+[dev-dependencies]
+# The agent tests talk JSON to the demos over the agent's socket.
+serde_json = "1"
+
 [[test]]
 name = "ring"
 harness = false
@@ -68,4 +72,8 @@ harness = false
 
 [[test]]
 name = "long_list_input"
+harness = false
+
+[[test]]
+name = "agent"
 harness = false

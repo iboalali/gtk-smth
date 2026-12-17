@@ -177,6 +177,19 @@ canvas. Works with `SMTH_RTL=1`, `SMTH_REDUCED_MOTION=1`, `SMTH_ANIMATIONS=0` an
 demos/scripts/headless.sh demos/scripts/check-springs-a11y.py target/release/springs
 ```
 
+[scripts/check-agent-atspi.py](scripts/check-agent-atspi.py) compares what
+`gtk-smth-agent` says of a demo with what AT-SPI says of it: it starts each demo given
+with `GTK_SMTH_AGENT` set to a socket in a temporary directory, reads the agent's tree
+and the window over AT-SPI, pairs the nodes by role and size, and prints the names that
+differ, the box offsets, the nodes AT-SPI doesn't have and the objects only AT-SPI has
+(`--strict` exits 1 on any of these). The agent runs only in debug builds, so it takes
+`target/debug` binaries. Results are in `findings.md`. The agent's own
+tests are `demos/tests/agent.rs`, part of `cargo test --workspace`:
+
+```sh
+demos/scripts/headless.sh demos/scripts/check-agent-atspi.py target/debug/long-list target/debug/tabs
+```
+
 [scripts/drive-long-list.py](scripts/drive-long-list.py) swipes back the page of a row
 of `long-list` (`SMTH_LIST_PROBE`): half way and back (the element returns to the
 page), then all the way: the row's number lands in its row, or, with `SMTH_OPEN_FAR=1`,
