@@ -1599,6 +1599,8 @@ impl SharedBounds {
         // (Its drawing is the app's own picture of it: nothing to take one of.)
         element.set_picture(SharedPicture::Never);
         let accessible = crate::bounds_a11y::BoundsAccessible::new(widget, rect);
+        #[cfg(feature = "introspect")]
+        accessible.imp().element.set(Some(&element));
         element.imp().stand_in.replace(Some(StandIn { layer: layer.downgrade(), widget: widget.downgrade(), rect, drawing: drawing.cloned(), accessible }));
         element.set_shared_key(Some(key));
         SharedBounds { element }
@@ -1972,6 +1974,15 @@ fn watch_popups() {
     // SAFETY: a hook on a signal that exists, without data; it stays for the process.
     unsafe {
         glib::gobject_ffi::g_signal_add_emission_hook(glib::translate::IntoGlib::into_glib(signal), 0, Some(mapped), std::ptr::null_mut(), None);
+    }
+}
+
+#[cfg(feature = "introspect")]
+impl SharedElement {
+    /// The canvas box's accessible object, for an element that stands in for a box of
+    /// `register_bounds` (feature `introspect`).
+    pub(crate) fn stand_in_accessible(&self) -> Option<crate::bounds_a11y::BoundsAccessible> {
+        self.imp().stand_in.borrow().as_ref().map(|s| s.accessible.clone())
     }
 }
 

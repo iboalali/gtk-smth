@@ -4738,3 +4738,23 @@ pub(crate) fn stop(layer: &TransitionLayer, disposed: bool) {
     }
 }
 
+
+/// What `introspect` reads of a layer's shared element state (feature `introspect`).
+#[cfg(feature = "introspect")]
+impl Shared {
+    /// A transition, a flight, a scroll or a request still going, or the tick running.
+    pub(crate) fn introspect_busy(&self) -> bool {
+        !self.is_idle() || !self.requests.is_empty() || !self.expecting.is_empty() || self.tick.is_some()
+    }
+
+    /// The flights, each with what its two ends are: the element (a widget), or a canvas
+    /// box's accessible object for a box of `register_bounds`.
+    pub(crate) fn introspect_flights(&self) -> Vec<(FlightInfo, Option<glib::Object>, Option<glib::Object>)> {
+        let end = |e: &End| {
+            let element = e.element.upgrade()?;
+            let stand_in = element.stand_in_accessible().map(|a| a.upcast::<glib::Object>());
+            Some(stand_in.unwrap_or_else(|| element.upcast()))
+        };
+        self.flight_info().into_iter().zip(&self.flights).map(|(info, f)| (info, end(&f.source), f.target.as_ref().and_then(end))).collect()
+    }
+}

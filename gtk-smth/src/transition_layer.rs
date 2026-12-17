@@ -686,3 +686,33 @@ impl TransitionLayer {
             .collect()
     }
 }
+
+/// What `introspect` reads of a layer (feature `introspect`).
+#[cfg(feature = "introspect")]
+impl TransitionLayer {
+    pub(crate) fn introspect_busy(&self) -> bool {
+        self.imp().shared.borrow().introspect_busy()
+    }
+
+    /// Its flights, in `root`'s coordinates.
+    pub(crate) fn introspect_motions(&self, root: &gtk::Widget, out: &mut Vec<crate::introspect::Motion>) {
+        use crate::introspect::{FlightStage, Motion, MotionKind, key_parts, to_root};
+        let me = self.upcast_ref::<gtk::Widget>();
+        for (info, from, to) in self.imp().shared.borrow().introspect_flights() {
+            let stage = match info.stage {
+                "waiting" => FlightStage::Waiting,
+                "fading" => FlightStage::Fading,
+                _ => FlightStage::Flying,
+            };
+            let mut m = Motion::new(MotionKind::Flight { stage, container_transform: info.bounds, openness: info.openness }, self);
+            m.drawn = to_root(me, root, info.rect);
+            m.target = info.target.and_then(|t| to_root(me, root, t));
+            m.progress = Some(info.progress);
+            (m.key, m.key_item) = key_parts(&info.key);
+            m.widget = from.as_ref().and_then(|o| o.downcast_ref::<gtk::Widget>()).cloned();
+            m.from = from;
+            m.to = to;
+            out.push(m);
+        }
+    }
+}

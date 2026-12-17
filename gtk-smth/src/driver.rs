@@ -22,6 +22,36 @@ pub(crate) trait Stepper<T>: 'static {
     fn is_settled(&self, now: f64) -> bool;
 }
 
+#[cfg(feature = "introspect")]
+thread_local! {
+    /// The widgets of the drivers ticking now, by driver (feature `introspect`).
+    static TICKING: RefCell<std::collections::HashMap<usize, glib::WeakRef<gtk::Widget>>> = RefCell::default();
+}
+
+/// The widgets whose frame clocks drive a spring or a timed curve now, once per driver
+/// (feature `introspect`).
+#[cfg(feature = "introspect")]
+pub(crate) fn ticking() -> Vec<gtk::Widget> {
+    TICKING.with_borrow(|t| t.values().filter_map(|w| w.upgrade()).collect())
+}
+
+/// Note that the driver at `id` ticks on `widget` now, or not any more (`None`).
+#[cfg(feature = "introspect")]
+fn note_ticking(id: usize, widget: Option<&gtk::Widget>) {
+    // (Not while the thread's locals are torn down at exit.)
+    let _ = TICKING.try_with(|t| match widget {
+        Some(w) => {
+            t.borrow_mut().insert(id, w.downgrade());
+        }
+        None => {
+            t.borrow_mut().remove(&id);
+        }
+    });
+}
+
+#[cfg(not(feature = "introspect"))]
+fn note_ticking(_: usize, _: Option<&gtk::Widget>) {}
+
 /// Identifies a callback connected to a [`SpringAnimation`](crate::spring::SpringAnimation)
 /// or a [`TimedAnimation`](crate::timed::TimedAnimation), to disconnect it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,10 +75,11 @@ pub(crate) struct Inner<T: Animatable, S: Stepper<T>> {
 
 impl<T: Animatable, S: Stepper<T>> Drop for Inner<T, S> {
     fn drop(&mut self) {
-        if let Some(tick) = self.tick.take()
-            && self.widget.upgrade().is_some()
-        {
-            tick.remove();
+        if let Some(tick) = self.tick.take() {
+            note_ticking(self as *const Self as usize, None);
+            if self.widget.upgrade().is_some() {
+                tick.remove();
+            }
         }
     }
 }
@@ -151,11 +182,14 @@ impl<T: Animatable, S: Stepper<T>> Driver<T, S> {
                 None => glib::ControlFlow::Break,
             });
             inner.tick.replace(Some(id));
+            #[cfg(feature = "introspect")]
+            note_ticking(Rc::as_ptr(inner) as usize, inner.widget.upgrade().as_ref());
         }
     }
 
     pub(crate) fn jump_to(&self, value: T) {
         if let Some(tick) = self.0.tick.take() {
+            note_ticking(Rc::as_ptr(&self.0) as usize, None);
             tick.remove();
         }
         self.0.clock.borrow_mut().stopped();
@@ -204,6 +238,7 @@ impl<T: Animatable, S: Stepper<T>> Driver<T, S> {
         inner.current.replace(value.clone());
         if settled {
             inner.tick.take();
+            note_ticking(Rc::as_ptr(inner) as usize, None);
             inner.clock.borrow_mut().stopped();
         }
         self.emit(&inner.changed, &value);

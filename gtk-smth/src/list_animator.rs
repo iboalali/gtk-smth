@@ -4200,6 +4200,67 @@ impl ListAnimator {
     }
 }
 
+/// What `introspect` reads of an animator (feature `introspect`).
+#[cfg(feature = "introspect")]
+impl ListAnimator {
+    /// Rows moving, flying in or fading, or the tick still running.
+    pub(crate) fn introspect_busy(&self) -> bool {
+        let imp = self.imp();
+        imp.is_animating() || !imp.ghosts.borrow().is_empty() || !imp.arrivals.borrow().is_empty() || imp.tick.borrow().is_some()
+    }
+
+    /// Its moving rows, rows flying in and pictures of rows gone, in `root`'s coordinates.
+    pub(crate) fn introspect_motions(&self, root: &gtk::Widget, out: &mut Vec<crate::introspect::Motion>) {
+        use crate::introspect::{Motion, MotionKind, to_root};
+        let imp = self.imp();
+        let Some(list) = imp.list.borrow().clone() else { return };
+        let now = imp.now();
+        let scroll = scroll_of(&list);
+        let bound = imp.bound.borrow();
+        let row_of = |key: Key| bound.values().find(|b| b.key() == Some(key));
+        for (&key, anim) in imp.anims.borrow().iter() {
+            let Some(b) = row_of(key) else { continue };
+            let Some(widget) = b.widget() else { continue };
+            let Some(base) = imp.current_base(b, &widget, &list) else { continue };
+            let (dx, dy) = anim.offset(now);
+            let mut m = Motion::new(MotionKind::Row, self);
+            m.widget = Some(widget);
+            m.model_item = (!b.header).then(|| b.item.clone()).flatten();
+            m.drawn = to_root(&list, root, Rect::new(base.x + dx, base.y + dy, base.w, base.h));
+            m.target = to_root(&list, root, base);
+            m.opacity = (anim.shown.value(now) / SHOWN).clamp(0.0, 1.0);
+            out.push(m);
+        }
+        for a in imp.arrivals.borrow().iter() {
+            let mut m = Motion::new(if a.leaving { MotionKind::Leave } else { MotionKind::RowArrive }, self);
+            m.model_item = a.item.upgrade();
+            m.widget = row_of(a.key).and_then(Bound::widget).filter(|w| w.parent().as_ref() == Some(&list));
+            m.drawn = to_root(&list, root, a.drawn(now, scroll));
+            if !a.leaving {
+                let t = a.geo.target();
+                m.target = to_root(&list, root, Rect::new(t.x - scroll.0, t.y - scroll.1, t.w, t.h));
+            }
+            m.opacity = (a.shown.value(now) / SHOWN).clamp(0.0, 1.0);
+            out.push(m);
+        }
+        for g in imp.ghosts.borrow().iter() {
+            let mut m = Motion::new(MotionKind::Leave, self);
+            m.model_item = g.item.upgrade();
+            m.drawn = to_root(&list, root, g.drawn(now, scroll));
+            m.opacity = (g.shown.value(now) / SHOWN).clamp(0.0, 1.0);
+            out.push(m);
+        }
+    }
+
+    /// The item the list view's row widget `row` shows now, and its position (rows, not
+    /// section headers).
+    pub(crate) fn introspect_model_item(&self, row: &gtk::Widget) -> Option<(glib::Object, u32)> {
+        let bound = self.imp().bound.borrow();
+        let b = bound.values().find(|b| !b.header && b.widget().as_ref() == Some(row))?;
+        Some((b.item.clone()?, b.position()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

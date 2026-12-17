@@ -14,6 +14,8 @@ categories = ["gui"]
 [features]
 default = []
 relm4 = ["dep:relm4"]
+# Read-only introspection for gtk-smth-agent (`#[doc(hidden)]`, may change in any release).
+introspect = []
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }

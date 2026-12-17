@@ -211,6 +211,9 @@ mod drag_return;
 mod driver;
 mod fast_label;
 mod fit;
+#[cfg(feature = "introspect")]
+#[doc(hidden)]
+pub mod introspect;
 mod flight;
 mod flow;
 mod layout_manager;

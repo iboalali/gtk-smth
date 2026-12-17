@@ -7400,6 +7400,68 @@ impl AnimatedContainer {
     }
 }
 
+/// What `introspect` reads of a container (feature `introspect`).
+#[cfg(feature = "introspect")]
+impl AnimatedContainer {
+    /// Anything moving, fading or held under the pointer.
+    pub(crate) fn introspect_busy(&self) -> bool {
+        let imp = self.imp();
+        imp.moving.get() || !imp.ghosts.borrow().is_empty() || imp.slots.borrow().iter().any(|s| !s.settled || s.pinned.is_some() || s.follow.is_some())
+    }
+
+    /// Its moving children and the pictures of removed ones, in `root`'s coordinates.
+    pub(crate) fn introspect_motions(&self, root: &gtk::Widget, out: &mut Vec<crate::introspect::Motion>) {
+        use crate::introspect::{Motion, MotionKind, to_root};
+        let imp = self.imp();
+        let me = self.upcast_ref::<gtk::Widget>();
+        let now = imp.now();
+        for s in imp.slots.borrow().iter() {
+            let held = s.pinned.is_some() || s.follow.is_some() || s.placeholder;
+            if s.settled && !held {
+                continue;
+            }
+            let kind = if held {
+                MotionKind::Dragged
+            } else if s.flying.is_some() || s.arrival.is_some() {
+                MotionKind::Arrive
+            } else if s.current_shown < SHOWN - 1e-6 {
+                MotionKind::Enter
+            } else if s.geo.is_settled(now) && s.crossfade.borrow().is_some() {
+                MotionKind::ContentFade
+            } else {
+                MotionKind::Glide
+            };
+            let mut m = Motion::new(kind, self);
+            // (The container's child: the item, which is the widget the app added unless
+            // the container wrapped that.)
+            m.widget = Some(s.item.clone().upcast());
+            m.model_item = s.model_item.clone();
+            if !s.placeholder {
+                m.drawn = to_root(me, root, s.drawn_bounds());
+            }
+            let t = s.target();
+            m.target = to_root(me, root, Rect { x: t.x + s.offset.0, y: t.y + s.offset.1, ..t });
+            m.opacity = s.current_opacity * fade(s.current_shown).0;
+            out.push(m);
+        }
+        for g in imp.ghosts.borrow().iter() {
+            let mut m = Motion::new(MotionKind::Leave, self);
+            m.widget = g.widget.upgrade();
+            m.drawn = to_root(me, root, g.current);
+            m.opacity = fade(g.current_shown).0 * g.opacity;
+            out.push(m);
+        }
+    }
+
+    /// The model item a bound container's child shows, and its position in the model.
+    pub(crate) fn introspect_model_item(&self, item: &AnimatedContainerItem) -> Option<(glib::Object, u32)> {
+        let object = self.imp().slots.borrow().iter().find(|s| &s.item == item)?.model_item.clone()?;
+        let model = self.model()?;
+        let position = (0..model.n_items()).find(|&k| model.item(k).as_ref() == Some(&object))?;
+        Some((object, position))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A drawing at the container's origin (no allocation transform, so GTK adds no

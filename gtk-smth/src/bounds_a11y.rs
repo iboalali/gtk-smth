@@ -44,6 +44,9 @@ mod imp {
         pub(super) current: Cell<bool>,
         /// Its parent and next sibling are named on its context.
         pub(super) attached: Cell<bool>,
+        /// The element that stands in for the box (its key), for `introspect`.
+        #[cfg(feature = "introspect")]
+        pub(crate) element: glib::WeakRef<crate::SharedElement>,
     }
 
     #[glib::object_subclass]
@@ -402,4 +405,25 @@ fn update_platform_state(accessible: &gtk::Accessible, state: gtk::AccessiblePla
         // SAFETY: a live accessible object and a state GTK knows.
         unsafe { update(accessible.to_glib_none().0, state.into_glib()) };
     }
+}
+
+/// The boxes registered on `widget` (`TransitionLayer::register_bounds`), for
+/// `introspect`, in `root`'s coordinates.
+#[cfg(feature = "introspect")]
+pub(crate) fn introspect_boxes(widget: &gtk::Widget, root: &gtk::Widget) -> Vec<crate::introspect::CanvasBox> {
+    // SAFETY: only this module sets the key, always to a `BoundsGroup`.
+    let Some(group) = (unsafe { widget.data::<BoundsGroup>(GROUP_KEY).map(|p| p.as_ref().clone()) }).filter(|g| g.parent().as_ref() == Some(widget)) else {
+        return Vec::new();
+    };
+    group
+        .boxes()
+        .into_iter()
+        .filter_map(|b| {
+            let rect = crate::introspect::to_root(widget, root, b.imp().rect.get())?;
+            let element = b.imp().element.upgrade();
+            let (key, key_item) = element.as_ref().and_then(|e| e.shared_key()).map(|k| crate::introspect::key_parts(&k)).unwrap_or_default();
+            let hidden = element.is_some_and(|e| e.is_hidden_in_place() || e.is_gap());
+            Some(crate::introspect::CanvasBox { role: b.role(), accessible: b.upcast(), key, key_item, rect, hidden })
+        })
+        .collect()
 }
