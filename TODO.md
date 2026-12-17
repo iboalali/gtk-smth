@@ -200,5 +200,29 @@ explain every line, and reject comments that read as AI-written; I can collect f
 
 ## Then
 
+- [ ] **An agent interface** for apps built with gtk-smth (asked by the owner on
+      2026-12-17), so an AI agent, a test or anybody else can read and act on an open
+      window without guessing from a screenshot. Off unless the app is started with a
+      switch (an environment variable, like GTK's `GTK_DEBUG=interactive`); debug builds
+      first, release builds later only behind a guard so other programs on the machine
+      can't drive the app. For gtk-smth apps only, not any window on the desktop.
+      - Structured state without a screenshot: the widget tree with each widget's box in
+        window coordinates, role, label, enabled/focused/selected, scroll position, and
+        what only gtk-smth knows: what is mid-animation, where a flying element is drawn
+        now and where it lands, and when everything has settled (so an agent knows when
+        to wait).
+      - An annotated picture: the app renders its own window (no screen-capture portal
+        needed on Wayland) with numbered boxes matching the ids in the structured state.
+      - Acting by id instead of coordinates: activate, focus, type, scroll to, select,
+        drag a child to a place; the app does it itself (Wayland doesn't let apps inject
+        input).
+      - Real input as an option, through Mutter's remote desktop as the headless tests
+        already do (on the desktop that needs the owner's approval each session).
+      - Served over a local D-Bus or socket connection, with an MCP server on top for
+        agents. It could replace some of the hand-written `drive-*.py` scripts in tests.
+      - To decide: part of `gtk-smth` behind a cargo feature, or a separate
+        `gtk-smth-agent` crate in this workspace (recommended), released with the same
+        tag, over a small read-only introspection API in `gtk-smth`.
+
 - [ ] Decide what goes into libadwaita (an animated layout container, a multi-value spring)
       and whether anything needs GTK itself
