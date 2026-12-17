@@ -212,6 +212,13 @@ fn listen(path: &PathBuf) -> Result<gio::SocketService, String> {
 }
 
 /// Replies go out in order, one write at a time, without blocking the main loop.
+/// The priority requests are read, run and answered at: below GTK's layout and redraw
+/// (`GDK_PRIORITY_REDRAW` is 120), so a client that sends request after request (a test
+/// polling `motion`) never holds back a frame. At `DEFAULT` it did: GLib runs only the
+/// highest priority that is ready, and the next request was always ready before the
+/// frame's paint, so the frames of a flight's start came hundreds of milliseconds late.
+const REQUESTS: glib::Priority = glib::Priority::DEFAULT_IDLE;
+
 struct Writer {
     connection: gio::SocketConnection,
     queue: RefCell<VecDeque<Vec<u8>>>,
@@ -237,7 +244,7 @@ impl Writer {
         let this = self.clone();
         self.connection.output_stream().write_all_async(
             line,
-            glib::Priority::DEFAULT,
+            REQUESTS,
             gio::Cancellable::NONE,
             move |result| {
                 this.busy.set(false);
@@ -269,9 +276,9 @@ fn serve(connection: &gio::SocketConnection) {
         busy: Cell::new(false),
     });
     let input = gio::DataInputStream::new(&connection.input_stream());
-    glib::MainContext::default().spawn_local(async move {
+    glib::MainContext::default().spawn_local_with_priority(REQUESTS, async move {
         loop {
-            let line = match input.read_line_utf8_future(glib::Priority::DEFAULT).await {
+            let line = match input.read_line_utf8_future(REQUESTS).await {
                 Ok(Some(line)) => line,
                 _ => break,
             };
@@ -305,10 +312,7 @@ fn serve(connection: &gio::SocketConnection) {
                 }),
             );
         }
-        let _ = writer
-            .connection
-            .close_future(glib::Priority::DEFAULT)
-            .await;
+        let _ = writer.connection.close_future(REQUESTS).await;
     });
 }
 

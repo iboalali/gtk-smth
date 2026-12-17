@@ -48,7 +48,8 @@
 //! ```
 //!
 //! Every command takes an optional `window` (a window's id; by default the active window,
-//! else the newest).
+//! else the newest). Requests run on the app's main loop below GTK's layout and redraw,
+//! so a client sending them one after another never holds back a frame.
 //!
 //! | Command | Arguments | Reply |
 //! |---|---|---|
