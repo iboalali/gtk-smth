@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 use gtk::{gio, glib, prelude::*};
 use serde_json::{Value, json};
 
+#[path = "agent/picture.rs"]
+mod picture;
+
 /// A directory of this test's own, removed afterwards.
 struct TempDir(PathBuf);
 
@@ -54,7 +57,7 @@ struct App {
     child: Child,
     conn: Conn,
     socket: PathBuf,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 struct Conn {
@@ -97,6 +100,20 @@ impl Conn {
         reply
     }
 
+    /// A call that may find the app gone (`None`).
+    fn try_call(&mut self, mut request: Value) -> Option<Value> {
+        self.next += 1;
+        request["id"] = json!(self.next);
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        self.writer.write_all(&line).ok()?;
+        let mut reply = String::new();
+        if self.reader.read_line(&mut reply).ok()? == 0 {
+            return None;
+        }
+        serde_json::from_str(&reply).ok()
+    }
+
     /// A call that must succeed.
     fn ok(&mut self, request: Value) -> Value {
         let what = request.to_string();
@@ -107,12 +124,17 @@ impl Conn {
 }
 
 fn launch(name: &str, env: &[(&str, &str)]) -> App {
+    launch_with(name, env, false)
+}
+
+/// `launch`, with the demo's standard output to read (`piped`: a tour's check lines).
+fn launch_with(name: &str, env: &[(&str, &str)], piped: bool) -> App {
     let dir = TempDir::new(name);
     let socket = dir.0.join("agent.sock");
     let mut command = Command::new(binary(name));
     command
         .env("GTK_SMTH_AGENT", format!("{},quiet", socket.display()))
-        .stdout(Stdio::null())
+        .stdout(if piped { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::null());
     for (k, v) in env {
         command.env(k, v);
@@ -136,7 +158,7 @@ fn launch(name: &str, env: &[(&str, &str)]) -> App {
         child,
         conn,
         socket,
-        _dir: dir,
+        dir,
     }
 }
 
@@ -866,6 +888,45 @@ fn monitor_scale(scale: f64) -> bool {
     call("ApplyMonitorsConfig", Some(&config)).is_ok()
 }
 
+/// The `picture` tests at the session's scale (1, or 2 in the second run), those whose
+/// names `wanted` takes.
+fn pictures(scale: f64, wanted: &dyn Fn(&str) -> bool) {
+    let s = if scale == 1.0 { "" } else { " (scale 2)" };
+    let go = |name: String, f: &dyn Fn()| {
+        if wanted(&name) {
+            run(&name, f);
+        }
+    };
+    for (demo, renderer) in [
+        ("long-list", None),
+        ("long-list", Some("cairo")),
+        ("tabs", None),
+        ("tabs", Some("cairo")),
+    ] {
+        let r = renderer.map_or(String::new(), |r| format!(", {r}"));
+        go(format!("picture_matches_screen ({demo}{r}){s}"), &|| {
+            picture::matches_screen(demo, renderer, scale)
+        });
+    }
+    go(format!("picture_marks_on_boxes{s}"), &|| {
+        picture::marks_on_boxes(scale)
+    });
+    go(format!("picture_node_crop{s}"), &picture::node_crop);
+    go(format!("picture_popover{s}"), &|| picture::popover(scale));
+    for renderer in [None, Some("cairo")] {
+        let r = renderer.map_or(String::new(), |r| format!(" ({r})"));
+        go(format!("picture_during_flight{r}{s}"), &|| {
+            picture::during_flight(renderer, scale)
+        });
+        go(format!("picture_frame_pacing{r}{s}"), &|| {
+            picture::pacing(renderer, scale)
+        });
+    }
+    go(format!("picture_size_caps{s}"), &|| {
+        picture::size_caps(scale)
+    });
+}
+
 fn run(name: &str, f: impl FnOnce()) {
     println!("test {name} ...");
     f();
@@ -898,6 +959,7 @@ fn main() {
                 long_list_flight_and_settled,
             );
         }
+        pictures(2.0, &wanted);
         return;
     }
     let mut sizes = None;
@@ -920,6 +982,10 @@ fn main() {
     }
     if wanted("switch") {
         run("switch_off_and_default_path", switch_off_and_default_path);
+    }
+    pictures(1.0, &wanted);
+    if let Some(dir) = std::env::var_os("SMTH_AGENT_PICTURE_TO") {
+        picture::save_example(Path::new(&dir));
     }
     // Once more at scale 2 where the test session's monitor can be set to it (a monitor
     // of 2560 × 1600: `demos/scripts/headless.sh -s 2560x1600`).
