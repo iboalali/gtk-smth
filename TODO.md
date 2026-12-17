@@ -220,9 +220,10 @@ explain every line, and reject comments that read as AI-written; I can collect f
         already do (on the desktop that needs the owner's approval each session).
       - Served over a local D-Bus or socket connection, with an MCP server on top for
         agents. It could replace some of the hand-written `drive-*.py` scripts in tests.
-      - To decide: part of `gtk-smth` behind a cargo feature, or a separate
-        `gtk-smth-agent` crate in this workspace (recommended), released with the same
-        tag, over a small read-only introspection API in `gtk-smth`.
+      - A separate `gtk-smth-agent` crate in this workspace, released with the same tag,
+        over a small read-only introspection API in `gtk-smth` (decided by the owner on
+        2026-12-17: keeps the library lean, the agent's dependencies its own). Later,
+        not started.
 
 - [ ] Decide what goes into libadwaita (an animated layout container, a multi-value spring)
       and whether anything needs GTK itself
