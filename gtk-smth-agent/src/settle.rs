@@ -46,7 +46,13 @@ fn hook_clock(clock: &gdk::FrameClock, window: usize, own: bool) {
     });
     clock.connect_after_paint(move |_| {
         let now = Instant::now();
-        LAST_PAINT.with_borrow_mut(|m| m.insert(window, now));
+        // (A touch in the future, a search box's delay, stays.)
+        LAST_PAINT.with_borrow_mut(|m| {
+            let t = m.entry(window).or_insert(now);
+            if *t < now {
+                *t = now;
+            }
+        });
         if own {
             PAINTS.with_borrow_mut(|m| {
                 let log = m.entry(window).or_default();
@@ -82,6 +88,19 @@ pub fn hook(window: &gtk::Window) {
     if let Some(clock) = window.frame_clock() {
         hook_clock(&clock, key, true);
     }
+}
+
+/// Count `at` as a paint of `window`: an action done then, or something it set off that
+/// comes later (a search box's delay). `settled` then waits until the window has been
+/// quiet for `quiet_ms` after it, even if the action asked for no frame at once.
+pub fn touch(window: &gtk::Window, at: Instant) {
+    hook(window);
+    LAST_PAINT.with_borrow_mut(|m| {
+        let t = m.entry(addr(window)).or_insert(at);
+        if *t < at {
+            *t = at;
+        }
+    });
 }
 
 /// Watch the paints of `window`'s popovers too (they have frame clocks of their own).

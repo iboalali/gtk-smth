@@ -8,9 +8,9 @@
 //! It is off unless the app calls [`start`] **and** is started with the
 //! `GTK_SMTH_AGENT` environment variable set, and only in debug builds (in a build
 //! without `debug_assertions`, [`start`] does nothing and the server isn't compiled in).
-//! The design, the phases still to come (actions by id, an MCP server, a guard for
-//! release builds) and the decisions behind it are in `docs/agent-design.md` in the
-//! repository.
+//! The design, the phases still to come (an MCP server, real input, a guard for release
+//! builds) and the decisions behind it are in `docs/agent-design.md` in the repository.
+//! A client in Python (standard library only) is `demos/scripts/smth_agent.py`.
 //!
 //! ```no_run
 //! use gtk::prelude::*;
@@ -62,10 +62,16 @@
 //! | `motion` | – | `moving`: what moves, one line each |
 //! | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | `ms`, and the node's `line` |
 //! | `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | `png` (base64) or `path`, `size`, `scale`, `marks`; see [The picture](#the-picture) |
+//! | `act` | `action`, `target`, the action's own arguments, `settle`, `result`, `picture`, `quiet_ms`, `timeout_ms` | `settled`, `ms`, the target's `line`, a `diff` of the tree; see [Actions](#actions) |
+//!
+//! `node` also lists the `actions` a node takes, the `widget_actions` of its class (with
+//! their parameter types), an actionable's `action_name` and `action_target`, and the
+//! `shortcuts` its own shortcut controllers have.
 //!
 //! A `target` is an id (`17`) or a query: `button "Open"`, `"Open"`, a glob in the name
-//! (`list-item "17 *"`), `>` for "inside" (`list-item "17 *" > button "Open"`). A query
-//! that matches several nodes is an error that lists them.
+//! (`list-item "17 *"`), `>` for "inside" (`list-item "17 *" > button "Open"`), an id as
+//! a part of one (`[22] > button "Open"`). A query that matches several nodes is an
+//! error that lists them.
 //!
 //! # The compact tree
 //!
@@ -83,7 +89,9 @@
 //!   flight item[40] [40]→[210] flying 46% @19,144 74×58 → @24,70 91×87
 //! ```
 //!
-//! One line per node: `[id] role "name" @x,y w×h  states  key=value …  ~motion`. Boxes are
+//! One line per node: `[id] role "name" @x,y w×h  states  key=value …  ~motion`.
+//! `focused` is the window's focus widget (a text box whose inner text has it), also
+//! while the window isn't the active one: where the keys an agent sends go. Boxes are
 //! window logical pixels after transforms (the same at any scale). Roles are GTK's
 //! accessible roles. Names and states are GTK's own accessible attributes (read through
 //! GTK's public test functions, `gtk_test_accessible_check_property` and its siblings),
@@ -151,22 +159,80 @@
 //! after the next, each in its own turn of the main loop; then `frame_gaps_ms` says how
 //! long the frame after each took, against `typical_gap_ms`.
 //!
+//! # Actions
+//!
+//! ```text
+//! → {"id":4,"cmd":"act","action":"set_value","target":"slider \"Volume\"","value":55}
+//! ← {"id":4,"ok":true,"action":"set_value","target":28,"value":55.0,
+//!    "via":"GtkRange::change-value (jump)","settled":true,"ms":65,
+//!    "line":"[28] slider \"Volume\" @104,142 444×34 value=55/0..100",
+//!    "diff":"~     [28] slider \"Volume\" @104,142 444×34 value=55/0..100\n~   [152] label \"Last: volume 55\" @12,696 548×18\n"}
+//! ```
+//!
+//! `act` does what a user would, in the app's own process, through the same entry points
+//! the widgets' handlers and GTK's accessibility use (GTK 4 has no way to inject events;
+//! see the design): a widget's activate signal (what Enter or AT-SPI's `DoAction` runs),
+//! the class actions list rows answer to (`listitem.select`, `listitem.expand`, …),
+//! `GtkEditable`, the shortcut controllers. `via` says which.
+//!
+//! | Action | Arguments | What it does |
+//! |---|---|---|
+//! | `click` | `target` | focuses the target if a click would (`focus-on-click`), then activates it as `activate` does |
+//! | `activate` | `target` | the widget's activate signal (a button's `clicked` follows 250 ms later, as GTK's own); an item of an `AnimatedContainer` (`child-activated`), a list or tree row, a list box or flow box row |
+//! | `focus` | `target` | `gtk_widget_grab_focus` |
+//! | `type` | `target`, `text`, `replace` | into a text box or text view: at the cursor (a selection replaced), or the whole text with `replace` |
+//! | `key` | `key` (a sequence: `"ctrl+a Delete"`, `"<Control>s"`, `"shift+Tab"`), `target` (focused first) | the shortcuts on the focus widget and up to the window, the window's managed and global shortcuts, as GTK runs them for a key press |
+//! | `toggle`, `check`, `uncheck` | `target`, `on` | toggle buttons, check buttons, switches, expanders, tree rows, revealers, menu buttons and drop-downs (their popup) |
+//! | `expand`, `collapse` | `target` | expanders, tree rows, menu buttons and drop-downs |
+//! | `select`, `unselect` | `target`, `option` or `index` (a drop-down), `extend` | a list or grid row, an `AnimatedContainer` item (a tab), a drop-down's or combo's option |
+//! | `set_value` | `target`, `value` | sliders (`change-value`, as a key on one), spin buttons |
+//! | `scroll_to` | `target` | its scrollable brings the node into view (`listitem.scroll-to`, `gtk_list_view_scroll_to`, `AnimatedContainer::scroll_to`, the adjustments) |
+//! | `scroll` | `target`, `dx`, `dy` | the target's scrollable by that many pixels, clamped |
+//! | `drag` | `target`, `to` (a node of the same container, or `{"x":…,"y":…}` in the window), `steps`, `drop` | a reorder in an `AnimatedContainer`, through its scripted drag (`script_drag_begin`, `_to`, `_end`), one step a frame |
+//! | `action` | `name` (`win.save`), `param`, `target` | a `GAction` the target or its parents (or the window, without a target) can run |
+//!
+//! Options for every action:
+//!
+//! - `settle` (true by default): wait until the window has settled (see
+//!   [Settled](#settled)), at most `timeout_ms` (5000), before answering. A window still
+//!   moving then answers `ok` all the same, with `settled: false` and what is `still`
+//!   moving. `false` answers right away.
+//! - `result`: `diff` (the default: the tree's lines gone `-`, new `+` and changed `~`,
+//!   a subtree gone in one line), `tree` (the whole tree), `picture` (with the `picture`
+//!   command's options as `picture`: `{"max_side":800}`) or `none`.
+//!
+//! The reply has `line` (the target after the action; `target_gone` if it went),
+//! `opened` and `closed` (windows), and what the action reports (`value`, `selected`,
+//! `keys`: what each key ran, `scrolled`, …).
+//!
+//! Refused: a disabled target (`disabled`, naming the disabled action if there is one),
+//! one that does nothing of the kind (`not-actionable`, with what it does take), and what
+//! only a real pointer or keyboard reaches (`needs-real-input`): a canvas's own gesture
+//! or key handler, a drag out of its container (another column, another app). Real input
+//! is phase 5.
+//!
 //! # Errors
 //!
 //! `{"ok":false,"error":{"code":…,"message":…,"hint":…}}` with the codes `bad-request`,
-//! `unknown`, `gone`, `not-found`, `ambiguous`, `timeout`, `hidden` (a window not shown)
-//! and `offscreen` (a `clip` outside the window).
+//! `unknown`, `gone`, `not-found`, `ambiguous`, `timeout`, `hidden` (a window or node not
+//! shown) and `offscreen` (a `clip` outside the window, a drag from a node out of view);
+//! for `act` also `disabled`, `not-actionable`, `needs-real-input` and `busy` (a drag
+//! already runs on that window).
 
 #![warn(missing_docs)]
 
 #[cfg(debug_assertions)]
 mod a11y;
 #[cfg(debug_assertions)]
+mod act;
+#[cfg(debug_assertions)]
 mod commands;
 #[cfg(debug_assertions)]
 mod format;
 #[cfg(debug_assertions)]
 mod ids;
+#[cfg(debug_assertions)]
+mod keys;
 #[cfg(debug_assertions)]
 mod picture;
 #[cfg(debug_assertions)]

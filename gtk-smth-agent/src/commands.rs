@@ -1,5 +1,5 @@
 //! The commands: `hello`, `windows`, `tree`, `node`, `find`, `motion`, `wait` (and
-//! `picture`, in `picture.rs`).
+//! `picture`, in `picture.rs`, and `act`, in `act.rs`).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -22,11 +22,11 @@ const WAIT_TIMEOUT_MS: u64 = 10_000;
 
 /// A failed request.
 pub struct Error {
-    code: &'static str,
-    message: String,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
     hint: Option<String>,
     /// Fields of the reply beside `error` (what a timed-out wait found).
-    extra: Map<String, Value>,
+    pub(crate) extra: Map<String, Value>,
 }
 
 pub(crate) fn error(code: &'static str, message: impl Into<String>) -> Error {
@@ -79,8 +79,9 @@ pub fn dispatch(request: &Value, done: Done) {
         "motion" => motion_cmd(request),
         "wait" => return wait(request, done),
         "picture" => return crate::picture::picture(request, done),
+        "act" => return crate::act::act(request, done),
         other => Err(bad_request(format!("unknown command {other:?}"))
-            .hint("hello, windows, tree, node, find, motion, wait, picture")),
+            .hint("hello, windows, tree, node, find, motion, wait, picture, act")),
     };
     done(result);
 }
@@ -319,7 +320,7 @@ fn tree_cmd(r: &Value) -> Result<Map<String, Value>, Error> {
     Ok(reply)
 }
 
-fn full(window: &gtk::Window) -> Snapshot {
+pub(crate) fn full(window: &gtk::Window) -> Snapshot {
     tree::snapshot(
         window,
         Options {
@@ -403,6 +404,34 @@ fn node_cmd(r: &Value) -> Result<Map<String, Value>, Error> {
         if let Some(t) = w.tooltip_text() {
             o.insert("tooltip".into(), json!(t.as_str()));
         }
+        // What `act` can do with it, the actions its class installs, the action it runs
+        // and its own shortcuts.
+        o.insert("actions".into(), json!(crate::act::available(w)));
+        let installed: Vec<String> = crate::act::class_actions(w)
+            .into_iter()
+            .map(|(n, t)| match t {
+                Some(t) => format!("{n}({t})"),
+                None => n,
+            })
+            .collect();
+        if !installed.is_empty() {
+            o.insert("widget_actions".into(), json!(installed));
+        }
+        if let Some(a) = w.dynamic_cast_ref::<gtk::Actionable>()
+            && let Some(name) = a.action_name()
+        {
+            o.insert("action_name".into(), json!(name.as_str()));
+            if let Some(t) = a.action_target_value() {
+                o.insert("action_target".into(), json!(t.print(true).as_str()));
+            }
+        }
+        let (shortcuts, n) = crate::keys::shortcuts_of(w, 40);
+        if !shortcuts.is_empty() {
+            o.insert("shortcuts".into(), json!(shortcuts));
+            if n > shortcuts.len() {
+                o.insert("shortcuts_more".into(), json!(n - shortcuts.len()));
+            }
+        }
         if let Some(f) = gtk_smth::introspect::widget_facts(w) {
             let mut s = Map::new();
             if let Some((selected, pos)) = f.item {
@@ -473,7 +502,7 @@ fn motion_cmd(r: &Value) -> Result<Map<String, Value>, Error> {
 }
 
 /// What a `wait` waits for.
-enum Until {
+pub(crate) enum Until {
     Settled,
     SmthIdle,
     Node(&'static str, Target, Option<String>),
@@ -536,7 +565,7 @@ fn check(window: &gtk::Window, until: &Until, quiet: u64) -> Result<Option<Optio
 }
 
 /// What still moves or paints, for a wait that ran out.
-fn still(window: &gtk::Window, quiet: u64) -> (settle::State, Vec<String>) {
+pub(crate) fn still(window: &gtk::Window, quiet: u64) -> (settle::State, Vec<String>) {
     let snap = full(window);
     let s = settle::state(window, quiet);
     let mut out = format::all_motions(&snap);
@@ -548,6 +577,114 @@ fn still(window: &gtk::Window, quiet: u64) -> (settle::State, Vec<String>) {
         ));
     }
     (s, out)
+}
+
+/// How a wait ended.
+pub(crate) enum WaitEnd {
+    /// Met, with the node's line for a node's condition.
+    Met(Option<String>),
+    /// Not met in time: the `timeout` error, with what still moves in its `extra`.
+    Timeout(Error),
+    Failed(Error),
+}
+
+/// Waits until `until` holds in `window`, checking at once, then after every chance it
+/// can have changed (no fixed sleeps): right when the window can have been quiet long
+/// enough, every 16 ms while something moves, every 50 ms for a node's condition.
+pub(crate) fn wait_until(
+    window: &gtk::Window,
+    until: Until,
+    quiet: u64,
+    timeout: u64,
+    on_end: Box<dyn FnOnce(WaitEnd)>,
+) {
+    let start = Instant::now();
+    match check(window, &until, quiet) {
+        Err(e) => return on_end(WaitEnd::Failed(e)),
+        Ok(Some(line)) => return on_end(WaitEnd::Met(line)),
+        Ok(None) => {}
+    }
+    fn next_delay(window: &gtk::Window, until: &Until, quiet: u64) -> Duration {
+        match until {
+            Until::Settled => {
+                let s = settle::state(window, quiet);
+                if s.smth_idle && s.stock.is_empty() {
+                    Duration::from_millis(
+                        ((quiet as f64 - s.since_paint_ms).ceil().max(1.0) as u64).min(50),
+                    )
+                } else {
+                    Duration::from_millis(16)
+                }
+            }
+            Until::SmthIdle => Duration::from_millis(16),
+            Until::Node(..) => Duration::from_millis(50),
+        }
+    }
+    type OnEnd = Rc<RefCell<Option<Box<dyn FnOnce(WaitEnd)>>>>;
+    fn end(on_end: &OnEnd, e: WaitEnd) {
+        if let Some(f) = on_end.borrow_mut().take() {
+            f(e);
+        }
+    }
+    fn schedule(
+        window: glib::WeakRef<gtk::Window>,
+        until: Rc<Until>,
+        quiet: u64,
+        timeout: u64,
+        start: Instant,
+        on_end: OnEnd,
+    ) {
+        let Some(w) = window.upgrade() else {
+            return end(
+                &on_end,
+                WaitEnd::Failed(error("gone", "the window closed while waiting")),
+            );
+        };
+        let delay = next_delay(&w, &until, quiet);
+        glib::timeout_add_local_once(delay, move || {
+            let Some(w) = window.upgrade() else {
+                return end(
+                    &on_end,
+                    WaitEnd::Failed(error("gone", "the window closed while waiting")),
+                );
+            };
+            match check(&w, &until, quiet) {
+                Err(e) => end(&on_end, WaitEnd::Failed(e)),
+                Ok(Some(line)) => end(&on_end, WaitEnd::Met(line)),
+                Ok(None) if start.elapsed() >= Duration::from_millis(timeout) => {
+                    let (s, what) = still(&w, quiet);
+                    let painting = s.smth_idle && s.stock.is_empty();
+                    let mut e = error(
+                        "timeout",
+                        format!(
+                            "not met after {timeout} ms; still: {}",
+                            if what.is_empty() {
+                                "nothing seen".into()
+                            } else {
+                                what.join("; ")
+                            }
+                        ),
+                    );
+                    if painting && matches!(*until, Until::Settled) {
+                        e = e.hint("frames keep coming with nothing of gtk-smth moving: a spinner, a focused text box's caret (it blinks for 10 s; the `quiet` option of GTK_SMTH_AGENT stops it) or another animation; `until: \"smth-idle\"` waits for gtk-smth alone");
+                    }
+                    e.extra.insert("settled".into(), json!(false));
+                    e.extra.insert("smth_idle".into(), json!(s.smth_idle));
+                    e.extra.insert("still".into(), json!(what));
+                    end(&on_end, WaitEnd::Timeout(e));
+                }
+                Ok(None) => schedule(window, until, quiet, timeout, start, on_end),
+            }
+        });
+    }
+    schedule(
+        window.downgrade(),
+        Rc::new(until),
+        quiet,
+        timeout,
+        start,
+        Rc::new(RefCell::new(Some(on_end))),
+    );
 }
 
 fn wait(r: &Value, done: Done) {
@@ -585,109 +722,21 @@ fn wait(r: &Value, done: Done) {
         Err(e) => return done(Err(e)),
     };
     let start = Instant::now();
-    let finish = move |line: Option<String>, start: Instant| {
-        let mut o = Map::new();
-        o.insert("ms".into(), json!(start.elapsed().as_millis() as u64));
-        if let Some(l) = line {
-            o.insert("line".into(), json!(l));
-        }
-        o
-    };
-    match check(&window, &until, quiet) {
-        Err(e) => return done(Err(e)),
-        Ok(Some(line)) => return done(Ok(finish(line, start))),
-        Ok(None) => {}
-    }
-    // Checked again on a timer: right when the window can have been quiet long enough,
-    // or every 50 ms while something moves (a flight waiting for a late target paints
-    // nothing). No fixed sleeps.
-    let done = Rc::new(RefCell::new(Some(done)));
-    let window = window.downgrade();
-    fn next_delay(window: &gtk::Window, until: &Until, quiet: u64) -> Duration {
-        match until {
-            Until::Settled => {
-                let s = settle::state(window, quiet);
-                if s.smth_idle && s.stock.is_empty() {
-                    Duration::from_millis(
-                        ((quiet as f64 - s.since_paint_ms).ceil().max(1.0) as u64).min(50),
-                    )
-                } else {
-                    Duration::from_millis(16)
-                }
-            }
-            Until::SmthIdle => Duration::from_millis(16),
-            Until::Node(..) => Duration::from_millis(50),
-        }
-    }
-    fn schedule(
-        window: glib::WeakRef<gtk::Window>,
-        until: Rc<Until>,
-        quiet: u64,
-        timeout: u64,
-        start: Instant,
-        done: Rc<RefCell<Option<Done>>>,
-        finish: Rc<dyn Fn(Option<String>, Instant) -> Map<String, Value>>,
-    ) {
-        let Some(w) = window.upgrade() else {
-            if let Some(d) = done.borrow_mut().take() {
-                d(Err(error("gone", "the window closed while waiting")));
-            }
-            return;
-        };
-        let delay = next_delay(&w, &until, quiet);
-        glib::timeout_add_local_once(delay, move || {
-            let Some(w) = window.upgrade() else {
-                if let Some(d) = done.borrow_mut().take() {
-                    d(Err(error("gone", "the window closed while waiting")));
-                }
-                return;
-            };
-            match check(&w, &until, quiet) {
-                Err(e) => {
-                    if let Some(d) = done.borrow_mut().take() {
-                        d(Err(e));
-                    }
-                }
-                Ok(Some(line)) => {
-                    if let Some(d) = done.borrow_mut().take() {
-                        d(Ok(finish(line, start)));
-                    }
-                }
-                Ok(None) if start.elapsed() >= Duration::from_millis(timeout) => {
-                    let (s, what) = still(&w, quiet);
-                    let painting = s.smth_idle && s.stock.is_empty();
-                    let mut e = error(
-                        "timeout",
-                        format!(
-                            "not met after {timeout} ms; still: {}",
-                            if what.is_empty() {
-                                "nothing seen".into()
-                            } else {
-                                what.join("; ")
-                            }
-                        ),
-                    );
-                    if painting && matches!(*until, Until::Settled) {
-                        e = e.hint("frames keep coming with nothing of gtk-smth moving: a spinner, a focused text box's caret (it blinks for 10 s; the `quiet` option of GTK_SMTH_AGENT stops it) or another animation; `until: \"smth-idle\"` waits for gtk-smth alone");
-                    }
-                    e.extra.insert("settled".into(), json!(false));
-                    e.extra.insert("smth_idle".into(), json!(s.smth_idle));
-                    e.extra.insert("still".into(), json!(what));
-                    if let Some(d) = done.borrow_mut().take() {
-                        d(Err(e));
-                    }
-                }
-                Ok(None) => schedule(window, until, quiet, timeout, start, done, finish),
-            }
-        });
-    }
-    schedule(
-        window,
-        Rc::new(until),
+    wait_until(
+        &window,
+        until,
         quiet,
         timeout,
-        start,
-        done,
-        Rc::new(finish),
+        Box::new(move |end| match end {
+            WaitEnd::Met(line) => {
+                let mut o = Map::new();
+                o.insert("ms".into(), json!(start.elapsed().as_millis() as u64));
+                if let Some(l) = line {
+                    o.insert("line".into(), json!(l));
+                }
+                done(Ok(o))
+            }
+            WaitEnd::Timeout(e) | WaitEnd::Failed(e) => done(Err(e)),
+        }),
     );
 }
