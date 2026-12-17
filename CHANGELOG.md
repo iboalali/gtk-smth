@@ -4,7 +4,9 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.11 — 2026-12-17
+
+Flights into and out of an `AdwDialog` can run on a curve of the app's own (`TransitionLayer::set_dialog_curve`), so a container transform out of a small block into a dialog grows on that curve instead of jumping with the sheet's spring, and the sheet is hidden under the box until it lands. A shared element leaving a row that a `ListAnimator` glides no longer starts 2 px off. This release also has the first phase of `gtk-smth-agent`: the opt-in `introspect` feature and a new crate that serves an app's widget tree and motion state over a socket in debug builds. Nothing breaks code written for 0.5.10.
 
 ### Added
 
