@@ -1,6 +1,6 @@
 [package]
 name = "gtk-smth-agent"
-version = "0.5.11"
+version = "0.5.12"
 description = "Lets an AI agent, a test or a person read an open window of a gtk-smth app over a local socket: the widget tree with boxes, names and states, what is moving, when it has settled, and a picture of the window with numbered boxes"
 edition.workspace = true
 rust-version = "1.92"

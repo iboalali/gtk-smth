@@ -4,7 +4,9 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.12 — 2026-12-18
+
+`gtk-smth-agent` is complete up to real input: an AI agent or a script can picture a window with numbered marks, act on any widget by id and wait for the window to settle, through the `act` command, the new `gtk-smth-mcp` MCP server or the Python client. With `real: true` it uses the session's real pointer, keyboard and touchscreen (through the remote desktop portal, with the owner's one-time approval), so gestures, the app's own key handling and drags out of the window see real events. All of it is in debug builds only. In the library, a rubber band drawn with a mouse in an `AnimatedContainer` selects again. Nothing breaks code written for 0.5.11.
 
 ### Added
 
