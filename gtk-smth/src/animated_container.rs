@@ -1689,7 +1689,8 @@ mod imp {
                 imp.rubberband_update(x + dx, y + dy);
             }));
             drag.connect_drag_end(glib::clone!(#[weak] obj, move |g, _, _| {
-                let handled = g.current_sequence().is_some_and(|s| g.handles_sequence(Some(&s)));
+                // (A mouse's sequence is none, as in GtkFlowBox: `handles_sequence` takes it.)
+                let handled = g.handles_sequence(g.current_sequence().as_ref());
                 obj.imp().reorder_drag_end(true);
                 obj.imp().rubberband_end(handled);
             }));

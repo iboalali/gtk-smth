@@ -57,6 +57,9 @@ bumps the patch version.
 
 ### Fixed
 
+- `AnimatedContainer`: a rubber band drawn with a mouse now selects what it covers. It
+  was dropped when the button was let go (only a touch's band was applied), since the
+  drag gesture's end took a mouse's empty event sequence for one it didn't handle.
 - `gtk-smth-agent`: frames that only blink a text cursor no longer keep a window from
   settling, so acts on a focused text box don't wait out their timeout. Each frame's
   render node is diffed against the last, and a frame counts as a caret frame only if
