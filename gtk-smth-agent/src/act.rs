@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::commands::{
     Done, Error, QUIET_MS, Until, WaitEnd, arg_bool, arg_str, arg_target, arg_u64, bad_request,
-    error, full, obj, resolve, wait_until, window_of,
+    error, full, obj, parse_until, resolve, snapshot_for, wait_until, window_of,
 };
 use crate::format;
 use crate::ids::{self, Lookup, id_of};
@@ -61,6 +61,8 @@ pub struct Picked {
     /// x, y, width, height in window logical pixels.
     pub rect: [f64; 4],
     pub line: String,
+    /// What blocks input to it, if it is inert (`[77] dialog "Settings"`).
+    pub blocker: Option<String>,
 }
 
 impl Picked {
@@ -82,7 +84,7 @@ impl Picked {
 /// The node `target` names in `window`: in the tree (an id or a query), or, for an id
 /// the pruned tree leaves out (a plain box, a label its parent's name says), its widget.
 pub fn pick(window: &gtk::Window, target: &Target) -> Result<Picked, Error> {
-    let snap = full(window);
+    let snap = snapshot_for(window, target);
     match resolve(&snap, target) {
         Ok(n) => Ok(Picked {
             id: n.id,
@@ -90,6 +92,7 @@ pub fn pick(window: &gtk::Window, target: &Target) -> Result<Picked, Error> {
             states: n.states.clone(),
             rect: n.rect,
             line: format::line(&snap, n),
+            blocker: snap.modality.blocker(&snap.shown),
         }),
         Err(e) => {
             let Target::Id(id) = target else {
@@ -115,6 +118,9 @@ pub fn pick(window: &gtk::Window, target: &Target) -> Result<Picked, Error> {
             if !w.is_sensitive() {
                 states.push("disabled");
             }
+            if snap.modality.is_inert(w) {
+                states.push("inert");
+            }
             let rect = tree::bounds_in(w, window.upcast_ref()).map_or([0.0; 4], |b| {
                 [
                     b.x() as f64,
@@ -129,6 +135,7 @@ pub fn pick(window: &gtk::Window, target: &Target) -> Result<Picked, Error> {
                 states,
                 rect,
                 line: format!("[{id}] {}", w.type_().name()),
+                blocker: snap.modality.blocker(&snap.shown),
             })
         }
     }
@@ -252,6 +259,34 @@ fn find_in(w: &gtk::Widget, f: &dyn Fn(&gtk::Widget) -> bool) -> Option<gtk::Wid
     None
 }
 
+/// The first widget `f` takes among `w` and, if `w` is a control made of parts (an
+/// interactive role, such as a button, an entry, a spin button or a drop-down, or a
+/// row), what is inside it. Never inside anything else (a dialog, a window, a box): what
+/// is inside those are nodes of their own, and an action on the container isn't one on
+/// them.
+fn find_part(w: &gtk::Widget, f: &dyn Fn(&gtk::Widget) -> bool) -> Option<gtk::Widget> {
+    if f(w) {
+        return Some(w.clone());
+    }
+    if !has_parts(w) {
+        return None;
+    }
+    find_in(w, f)
+}
+
+/// Whether `w` is a control made of parts: an interactive role or a row's.
+fn has_parts(w: &gtk::Widget) -> bool {
+    if tree::bare_text(w).is_some() {
+        return true;
+    }
+    let role = crate::a11y::role_nick(w.accessible_role());
+    tree::is_interactive(&role)
+        || matches!(
+            role.as_str(),
+            "list-item" | "row" | "tree-item" | "grid-cell" | "option" | "cell" | "tab"
+        )
+}
+
 /// The popover a menu button or drop-down opens (a child of its own).
 fn popover_of(w: &gtk::Widget) -> Option<gtk::Popover> {
     let mut c = w.first_child();
@@ -321,6 +356,8 @@ struct Request {
     quiet: u64,
     result: String,
     picture: Value,
+    /// A condition to wait for after the action, before settling and the diff.
+    until: Option<Until>,
 }
 
 /// `act`: parses, refuses what can't be done, does it, waits and answers.
@@ -362,6 +399,21 @@ pub fn act(r: &Value, done: Done) {
                     .hint(r#"{"max_side":800}"#));
             }
         };
+        // `until` (with `until_target` and `until_value`): what `wait` takes as `until`,
+        // `target` and `value`; the target is the action's unless another is given.
+        let until = match arg_str(r, "until")? {
+            None => None,
+            Some(u) => Some(parse_until(
+                u,
+                match arg_target(r, "until_target")? {
+                    Some(t) => Some(t),
+                    None => arg_target(r, "target")?,
+                },
+                arg_str(r, "until_value")?.map(str::to_string),
+                "until_target",
+                "until_value",
+            )?),
+        };
         let target = arg_target(r, "target")?;
         let needs_target = !matches!(action.as_str(), "key" | "action");
         let picked = match target {
@@ -381,6 +433,7 @@ pub fn act(r: &Value, done: Done) {
                 quiet: arg_u64(r, "quiet_ms")?.unwrap_or(QUIET_MS),
                 result,
                 picture,
+                until,
             },
             picked,
         ))
@@ -396,6 +449,25 @@ pub fn act(r: &Value, done: Done) {
         && !matches!(req.action.as_str(), "scroll_to" | "scroll")
     {
         return done(Err(disabled(p, &req.window)));
+    }
+    // Refused: what no input reaches now (behind a modal dialog, under a modal window,
+    // outside an open popover), as a user's click there would do nothing.
+    if let Some(p) = &picked
+        && p.has("inert")
+    {
+        let behind = p.blocker.clone().unwrap_or_else(|| "what covers it".into());
+        let hint = if behind.contains("] window") {
+            format!(
+                "a modal window is open over this one: act in it (`window`), or close it; {behind}"
+            )
+        } else {
+            format!("act inside {behind}, or close it first (its close button, or `key` Escape)")
+        };
+        return done(Err(error(
+            "inert",
+            format!("{} is behind {behind}: no input reaches it", p.line),
+        )
+        .hint(hint)));
     }
     let before = (req.result == "diff").then(|| tree_text(&req.window));
     let windows_before = window_ids();
@@ -459,9 +531,18 @@ fn disabled(p: &Picked, window: &gtk::Window) -> Error {
     e
 }
 
+/// The tree a diff compares: with what is inert, unmarked (a dialog opening changes the
+/// header; what it covers stays as it was).
 fn tree_text(window: &gtk::Window) -> String {
-    let snap = tree::snapshot(window, Options::default(), QUIET_MS);
-    format::text(&snap, None)
+    let snap = tree::snapshot(
+        window,
+        Options {
+            inert: true,
+            ..Options::default()
+        },
+        QUIET_MS,
+    );
+    format::diff_text(&snap)
 }
 
 fn window_ids() -> Vec<(u64, glib::WeakRef<gtk::Window>)> {
@@ -475,7 +556,7 @@ fn window_ids() -> Vec<(u64, glib::WeakRef<gtk::Window>)> {
 
 /// After the action: wait for what runs on, then until settled, and answer.
 fn after(
-    req: Request,
+    mut req: Request,
     target: Option<u64>,
     before: Option<String>,
     windows_before: Vec<(u64, glib::WeakRef<gtk::Window>)>,
@@ -493,6 +574,7 @@ fn after(
     }
     let window = req.window.downgrade();
     let (settle_on, timeout, quiet) = (req.settle, req.timeout, req.quiet);
+    let until = req.until.take();
     let weak = window.clone();
     let finish = move |o: Map<String, Value>, settled: Option<(bool, Vec<String>)>| {
         answer(
@@ -507,11 +589,14 @@ fn after(
             done,
         )
     };
-    if !settle_on {
+    if !settle_on && until.is_none() {
         // (The action may still run on: a button's `clicked` comes 250 ms after its
-        // activation. Then `wait` settles after it.)
+        // activation. Then `wait` settles after it, even if nothing paints until then.)
         if let Some(w) = window.upgrade() {
             settle::touch(&w, Instant::now());
+            if pending.busy() {
+                settle::touch(&w, Instant::now() + Duration::from_millis(250));
+            }
             if let Some(t) = pending.until {
                 settle::touch(&w, t);
             }
@@ -519,36 +604,75 @@ fn after(
         return finish(o, None);
     }
     wait_pending(pending, started, timeout, move |pending_until| {
-        let Some(w) = window.upgrade() else {
-            return finish(o, Some((true, Vec::new())));
+        // Then settled (unless `settle: false`), and the answer.
+        let settle_then = move |o: Map<String, Value>, w: Option<gtk::Window>| {
+            let Some(w) = w else {
+                return finish(o, Some((true, Vec::new())));
+            };
+            settle::touch(&w, Instant::now());
+            if let Some(t) = pending_until {
+                settle::touch(&w, t);
+            }
+            if !settle_on {
+                return finish(o, None);
+            }
+            let left = timeout.saturating_sub(started.elapsed().as_millis() as u64);
+            wait_until(
+                &w,
+                Until::Settled,
+                quiet,
+                left,
+                Box::new(move |end| match end {
+                    WaitEnd::Met(_) => finish(o, Some((true, Vec::new()))),
+                    WaitEnd::Timeout(e) => {
+                        let still = e
+                            .extra
+                            .get("still")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        finish(o, Some((false, still)))
+                    }
+                    // (The window closed: answered below.)
+                    WaitEnd::Failed(_) => finish(o, Some((true, Vec::new()))),
+                }),
+            );
         };
-        settle::touch(&w, Instant::now());
-        if let Some(t) = pending_until {
-            settle::touch(&w, t);
-        }
+        let w = window.upgrade();
+        // `until`: first the condition (a change that comes later than the window
+        // settles: a reply, a timer), within the same `timeout_ms`.
+        let (Some(until), Some(w)) = (until, w.clone()) else {
+            return settle_then(o, w);
+        };
         let left = timeout.saturating_sub(started.elapsed().as_millis() as u64);
+        let weak = w.downgrade();
         wait_until(
             &w,
-            Until::Settled,
+            until,
             quiet,
             left,
-            Box::new(move |end| match end {
-                WaitEnd::Met(_) => finish(o, Some((true, Vec::new()))),
-                WaitEnd::Timeout(e) => {
-                    let still = e
-                        .extra
-                        .get("still")
-                        .and_then(Value::as_array)
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    finish(o, Some((false, still)))
+            Box::new(move |end| {
+                let mut o = o;
+                match end {
+                    WaitEnd::Met(_) => {
+                        o.insert("until_met".into(), json!(true));
+                    }
+                    WaitEnd::Timeout(_) => {
+                        o.insert("until_met".into(), json!(false));
+                    }
+                    WaitEnd::Failed(e) => {
+                        o.insert("until_met".into(), json!(false));
+                        o.insert(
+                            "until_error".into(),
+                            json!(format!("{}: {}", e.code, e.message)),
+                        );
+                    }
                 }
-                // (The window closed: answered below.)
-                WaitEnd::Failed(_) => finish(o, Some((true, Vec::new()))),
+                settle_then(o, weak.upgrade())
             }),
         );
     });
@@ -766,7 +890,7 @@ fn type_text(p: &Picked, r: &Value) -> Did {
         .ok_or_else(|| bad_request("`type` needs a `text`").hint(r#""text":"hello""#))?
         .to_string();
     let replace = arg_bool(r, "replace")?;
-    let editable = find_in(w, &|x| x.is::<gtk::Editable>() || x.is::<gtk::TextView>())
+    let editable = find_part(w, &|x| x.is::<gtk::Editable>() || x.is::<gtk::TextView>())
         .ok_or_else(|| not_actionable(p, "no text to type into"))?;
     if let Some(e) = editable.dynamic_cast_ref::<gtk::Editable>() {
         if !e.is_editable() {
@@ -878,6 +1002,8 @@ fn key(p: Option<&Picked>, window: &gtk::Window, r: &Value, then: Then) {
         window: gtk::Window,
         keys: Vec<Key>,
         done: Vec<String>,
+        /// What a real key might have done otherwise.
+        warnings: Vec<String>,
         last: Pending,
         then: Option<Then>,
     }
@@ -891,6 +1017,9 @@ fn key(p: Option<&Picked>, window: &gtk::Window, r: &Value, then: Then) {
             let mut o =
                 via("the shortcut controllers on the focus chain (gtk_shortcut_action_activate)");
             o.insert("keys".into(), json!(run.done));
+            if !run.warnings.is_empty() {
+                o.insert("warning".into(), json!(run.warnings.join("\n")));
+            }
             return then(Ok((o, run.last)));
         };
         let root = run.window.upcast_ref::<gtk::Widget>().clone();
@@ -909,9 +1038,18 @@ fn key(p: Option<&Picked>, window: &gtk::Window, r: &Value, then: Then) {
                     id_of(&widget),
                     widget.type_().name()
                 );
-                if passed > 0 {
+                if !passed.is_empty() {
+                    let on: Vec<String> = passed.iter().map(|p| p.describe()).collect();
                     s.push_str(&format!(
-                        "; past {passed} key controller(s) a real key would have met first"
+                        "; past the app's own key controller(s) on {}, which a real key meets first",
+                        on.join(", ")
+                    ));
+                    run.warnings.push(format!(
+                        "{}: a real key meets the app's own key controller(s) on {} first, which may take it and do something else. The agent can't reach key controllers (GTK has no way to make a key event), so it ran {action} on [{}] {} instead; if nothing changed, the app handles this key itself and only a real key does what a user's does",
+                        key.label(),
+                        on.join(", "),
+                        id_of(&widget),
+                        widget.type_().name()
                     ));
                 }
                 run.done.push(s);
@@ -947,6 +1085,7 @@ fn key(p: Option<&Picked>, window: &gtk::Window, r: &Value, then: Then) {
         window: window.clone(),
         keys,
         done: Vec::new(),
+        warnings: Vec::new(),
         last: Pending::default(),
         then: Some(then),
     });
@@ -1060,7 +1199,7 @@ fn two_state(w: &gtk::Widget, expand: bool) -> Option<Two> {
         return Some(Two::Activate(w.clone(), "expanded"));
     }
     if let Some(t) =
-        find_in(w, &|x| x.is::<gtk::TreeExpander>()).and_downcast::<gtk::TreeExpander>()
+        find_part(w, &|x| x.is::<gtk::TreeExpander>()).and_downcast::<gtk::TreeExpander>()
         && t.list_row().is_some_and(|r| r.is_expandable())
     {
         return Some(Two::TreeRow(t));
@@ -1146,7 +1285,7 @@ fn select(p: &Picked, on: bool, r: &Value) -> Did {
         }
         // A drop-down, or anything with `model`, `selected` and `expression` (a
         // libadwaita combo row).
-        let combo = find_in(w, &|x| {
+        let combo = find_part(w, &|x| {
             x.find_property("selected").is_some()
                 && x.find_property("model").is_some()
                 && x.find_property("expression").is_some()
@@ -1310,13 +1449,14 @@ fn set_value(p: &Picked, r: &Value) -> Did {
         .get("value")
         .and_then(Value::as_f64)
         .ok_or_else(|| bad_request("`set_value` needs a number `value`"))?;
-    if let Some(s) = find_in(w, &|x| x.is::<gtk::SpinButton>()).and_downcast::<gtk::SpinButton>() {
+    if let Some(s) = find_part(w, &|x| x.is::<gtk::SpinButton>()).and_downcast::<gtk::SpinButton>()
+    {
         s.set_value(value);
         let mut o = via("gtk_spin_button_set_value");
         o.insert("value".into(), json!(s.value()));
         return Ok((o, Pending::default()));
     }
-    if let Some(range) = find_in(w, &|x| x.is::<gtk::Range>()).and_downcast::<gtk::Range>() {
+    if let Some(range) = find_part(w, &|x| x.is::<gtk::Range>()).and_downcast::<gtk::Range>() {
         range.emit_by_name::<bool>("change-value", &[&gtk::ScrollType::Jump, &value]);
         let mut o = via("GtkRange::change-value (jump)");
         o.insert("value".into(), json!(range.value()));
@@ -1719,11 +1859,11 @@ pub fn available(w: &gtk::Widget) -> Vec<&'static str> {
     if activate_signal(w).is_some() || item.is_some() || activatable_row(w).is_some() {
         out.push("click");
     }
-    if w.can_focus() && find_in(w, &|x| x.is_focusable()).is_some() {
+    if w.can_focus() && find_part(w, &|x| x.is_focusable()).is_some() {
         out.push("focus");
         out.push("key");
     }
-    if let Some(e) = find_in(w, &|x| x.is::<gtk::Editable>() || x.is::<gtk::TextView>()) {
+    if let Some(e) = find_part(w, &|x| x.is::<gtk::Editable>() || x.is::<gtk::TextView>()) {
         let editable = e.dynamic_cast_ref::<gtk::Editable>().map_or_else(
             || {
                 e.downcast_ref::<gtk::TextView>()
@@ -1747,7 +1887,7 @@ pub fn available(w: &gtk::Widget) -> Vec<&'static str> {
         || list_row(w).is_some()
         || w.is::<gtk::ListBoxRow>()
         || w.is::<gtk::FlowBoxChild>()
-        || find_in(w, &|x| {
+        || find_part(w, &|x| {
             x.find_property("selected").is_some()
                 && x.find_property("model").is_some()
                 && x.find_property("expression").is_some()
@@ -1756,7 +1896,7 @@ pub fn available(w: &gtk::Widget) -> Vec<&'static str> {
     if selectable {
         out.extend(["select", "unselect"]);
     }
-    if find_in(w, &|x| x.is::<gtk::SpinButton>() || x.is::<gtk::Range>()).is_some() {
+    if find_part(w, &|x| x.is::<gtk::SpinButton>() || x.is::<gtk::Range>()).is_some() {
         out.push("set_value");
     }
     if w.parent().and_then(|p| adjustments(&p)).is_some() {

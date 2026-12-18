@@ -239,7 +239,19 @@ pub(crate) fn resolve<'a>(snap: &'a Snapshot, target: &Target) -> Result<&'a Nod
             },
         },
         Target::Query(segments) => {
-            let found = query::find(snap, segments);
+            let mut found = query::find(snap, segments);
+            // (Of several, the one input reaches: a dialog's "Close", not the window's
+            // behind it.)
+            if found.len() > 1 {
+                let live: Vec<&Node> = found
+                    .iter()
+                    .copied()
+                    .filter(|n| !n.states.contains(&"inert"))
+                    .collect();
+                if live.len() == 1 {
+                    found = live;
+                }
+            }
             match found.len() {
                 0 => Err(error("not-found", "nothing matches").hint("`tree` shows what there is")),
                 1 => Ok(found[0]),
@@ -266,6 +278,7 @@ fn tree_cmd(r: &Value) -> Result<Map<String, Value>, Error> {
         all: arg_bool(r, "all")?,
         offscreen: arg_bool(r, "offscreen")?,
         depth: arg_u64(r, "depth")?.map(|d| d as usize),
+        inert: arg_bool(r, "inert")?,
     };
     let quiet = arg_u64(r, "quiet_ms")?.unwrap_or(QUIET_MS);
     let root = arg_target(r, "root")?;
@@ -320,6 +333,8 @@ fn tree_cmd(r: &Value) -> Result<Map<String, Value>, Error> {
     Ok(reply)
 }
 
+/// The pruned tree with what is off screen and what is inert: what queries and ids are
+/// looked up in.
 pub(crate) fn full(window: &gtk::Window) -> Snapshot {
     tree::snapshot(
         window,
@@ -327,16 +342,56 @@ pub(crate) fn full(window: &gtk::Window) -> Snapshot {
             all: false,
             offscreen: true,
             depth: None,
+            inert: true,
         },
         QUIET_MS,
     )
+}
+
+/// Every node, none pruned (`tree` with `all`): where an id the pruned tree leaves out
+/// (a plain box, a label its parent's name says) is found.
+pub(crate) fn every(window: &gtk::Window) -> Snapshot {
+    tree::snapshot(
+        window,
+        Options {
+            all: true,
+            offscreen: true,
+            depth: None,
+            inert: true,
+        },
+        QUIET_MS,
+    )
+}
+
+/// The snapshot `target` is found in: the pruned one, or, for an id it leaves out that
+/// is still a widget of this window, the whole tree (what `tree` with `all` shows).
+pub(crate) fn snapshot_for(window: &gtk::Window, target: &Target) -> Snapshot {
+    let snap = full(window);
+    if let Target::Id(id) = target
+        && snap.find_id(*id).is_none()
+        && let Lookup::Live(o) = ids::lookup(*id)
+        && in_window(&o, window)
+    {
+        return every(window);
+    }
+    snap
+}
+
+/// Whether `o` is a widget (or a canvas box's accessible) in `window` now.
+fn in_window(o: &glib::Object, window: &gtk::Window) -> bool {
+    match o.downcast_ref::<gtk::Widget>() {
+        Some(w) => {
+            w.root().as_ref().map(|r| r.upcast_ref::<gtk::Widget>()) == Some(window.upcast_ref())
+        }
+        None => true,
+    }
 }
 
 fn node_cmd(r: &Value) -> Result<Map<String, Value>, Error> {
     let window = window_of(r)?;
     let target = arg_target(r, "target")?
         .ok_or_else(|| bad_request("`target` is missing").hint(r#"{"cmd":"node","target":17}"#))?;
-    let snap = full(&window);
+    let snap = snapshot_for(&window, &target);
     let n = resolve(&snap, &target)?;
     let mut o = obj(format::node_json(&snap, n));
     o.remove("children");
@@ -498,6 +553,21 @@ fn motion_cmd(r: &Value) -> Result<Map<String, Value>, Error> {
     }
     o.insert("settled".into(), json!(snap.settle.settled()));
     o.insert("smth_idle".into(), json!(snap.settle.smth_idle));
+    let blinking = settle::blinking(&window);
+    if !blinking.is_empty() {
+        o.insert(
+            "blinking".into(),
+            json!(
+                blinking
+                    .iter()
+                    .map(|w| snap.shown_id(w.upcast_ref()).unwrap_or_else(|| id_of(w)))
+                    .collect::<Vec<_>>()
+            ),
+        );
+    }
+    if let Some(ms) = snap.settle.since_caret_ms {
+        o.insert("caret_frame_ms".into(), json!(ms.round()));
+    }
     Ok(o)
 }
 
@@ -517,7 +587,26 @@ fn check(window: &gtk::Window, until: &Until, quiet: u64) -> Result<Option<Optio
             Ok((s.smth_idle && s.stock.is_empty()).then_some(None))
         }
         Until::Node(what, target, value) => {
-            let snap = full(window);
+            // An id whose widget was destroyed, or taken out of the window (rebuilt as
+            // a new widget), can't come back: `gone` at once (`absent` is met).
+            if let Target::Id(id) = target {
+                let gone = match ids::lookup(*id) {
+                    Lookup::Gone => true,
+                    Lookup::Live(o) => !in_window(&o, window),
+                    Lookup::Unknown => false,
+                };
+                if gone {
+                    if *what == "absent" {
+                        return Ok(Some(None));
+                    }
+                    return Err(error(
+                        "gone",
+                        format!("[{id}] is gone: its widget was destroyed or taken out of the window (rebuilt as a new one?)"),
+                    )
+                    .hint("`find` the new node and wait on it"));
+                }
+            }
+            let snap = snapshot_for(window, target);
             let found = match target {
                 Target::Id(id) => snap.find_id(*id).into_iter().collect::<Vec<_>>(),
                 Target::Query(segments) => query::find(&snap, segments),
@@ -687,34 +776,57 @@ pub(crate) fn wait_until(
     );
 }
 
+/// A wait's condition: `until`, with its target and value (named `target_key` and
+/// `value_key` in the request, for the error).
+pub(crate) fn parse_until(
+    until: &str,
+    target: Option<Target>,
+    value: Option<String>,
+    target_key: &str,
+    value_key: &str,
+) -> Result<Until, Error> {
+    Ok(match until {
+        "settled" => Until::Settled,
+        "smth-idle" => Until::SmthIdle,
+        w @ ("present" | "absent" | "visible" | "enabled" | "focused" | "selected" | "checked"
+        | "text") => {
+            let what: &'static str = match w {
+                "present" => "present",
+                "absent" => "absent",
+                "visible" => "visible",
+                "enabled" => "enabled",
+                "focused" => "focused",
+                "selected" => "selected",
+                "checked" => "checked",
+                _ => "text",
+            };
+            let target =
+                target.ok_or_else(|| bad_request(format!("`until: {w}` needs `{target_key}`")))?;
+            if what == "text" && value.is_none() {
+                return Err(bad_request(format!("`until: text` needs `{value_key}`")));
+            }
+            Until::Node(what, target, value)
+        }
+        other => {
+            return Err(bad_request(format!("unknown `until` {other:?}")).hint(
+                "settled, smth-idle, present, absent, visible, enabled, focused, selected, checked, text",
+            ));
+        }
+    })
+}
+
 fn wait(r: &Value, done: Done) {
     let parsed = (|| -> Result<(gtk::Window, Until, u64, u64), Error> {
         let window = window_of(r)?;
         let quiet = arg_u64(r, "quiet_ms")?.unwrap_or(QUIET_MS);
         let timeout = arg_u64(r, "timeout_ms")?.unwrap_or(WAIT_TIMEOUT_MS);
-        let until = match arg_str(r, "until")?.unwrap_or("settled") {
-            "settled" => Until::Settled,
-            "smth-idle" => Until::SmthIdle,
-            w @ ("present" | "absent" | "visible" | "enabled" | "focused" | "selected" | "checked" | "text") => {
-                let what: &'static str = match w {
-                    "present" => "present",
-                    "absent" => "absent",
-                    "visible" => "visible",
-                    "enabled" => "enabled",
-                    "focused" => "focused",
-                    "selected" => "selected",
-                    "checked" => "checked",
-                    _ => "text",
-                };
-                let target = arg_target(r, "target")?.ok_or_else(|| bad_request(format!("`until: {w}` needs a `target`")))?;
-                let value = arg_str(r, "value")?.map(str::to_string);
-                if what == "text" && value.is_none() {
-                    return Err(bad_request("`until: text` needs a `value`"));
-                }
-                Until::Node(what, target, value)
-            }
-            other => return Err(bad_request(format!("unknown `until` {other:?}")).hint("settled, smth-idle, present, absent, visible, enabled, focused, selected, checked, text")),
-        };
+        let until = parse_until(
+            arg_str(r, "until")?.unwrap_or("settled"),
+            arg_target(r, "target")?,
+            arg_str(r, "value")?.map(str::to_string),
+            "target",
+            "value",
+        )?;
         Ok((window, until, quiet, timeout))
     })();
     let (window, until, quiet, timeout) = match parsed {

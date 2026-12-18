@@ -133,13 +133,14 @@ impl Key {
 
 /// What a key press reached.
 pub enum Pressed {
-    /// A shortcut took it: its controller's widget, what it showed as, and how many key
-    /// controllers it went past on the way (which a real key might have stopped at).
+    /// A shortcut took it: its controller's widget, what it showed as, and the app's own
+    /// key controllers it went past on the way, which a real key meets first and might
+    /// stop at (GTK's and libadwaita's own let such keys through).
     Shortcut {
         widget: gtk::Widget,
         trigger: String,
         action: String,
-        passed: usize,
+        passed: Vec<Passed>,
     },
     /// No shortcut, but key controllers on the way: only a real key reaches them.
     KeyControllers(usize),
@@ -246,6 +247,91 @@ fn is_key_controller(c: &gtk::EventController) -> bool {
     c.is::<gtk::EventControllerKey>() || c.is::<gtk::EventControllerLegacy>()
 }
 
+/// A key controller of the app's own that a real key would have met before the
+/// shortcut that took it.
+pub struct Passed {
+    pub widget: gtk::Widget,
+    pub phase: gtk::PropagationPhase,
+}
+
+impl Passed {
+    pub fn describe(&self) -> String {
+        format!(
+            "[{}] {} ({})",
+            crate::ids::id_of(&self.widget),
+            self.widget.type_().name(),
+            match self.phase {
+                gtk::PropagationPhase::Capture => "capture",
+                gtk::PropagationPhase::Target => "target",
+                _ => "bubble",
+            }
+        )
+    }
+}
+
+thread_local! {
+    /// How many key controllers a new widget of each stock type has (its toolkit's own).
+    static STOCK_KEYS: std::cell::RefCell<std::collections::HashMap<gtk::glib::Type, usize>> =
+        Default::default();
+}
+
+/// How many of `w`'s first key controllers are its toolkit's own: as many as a new
+/// widget of its nearest GTK or libadwaita type has (they are added when a widget is
+/// made, before an app can add any; an app's subclass counts as the type it derives
+/// from). Counted once per type, on a widget made and dropped for it.
+fn stock_key_controllers(w: &gtk::Widget) -> usize {
+    use gtk::glib;
+    let mut t = w.type_();
+    while !(t.name().starts_with("Gtk") || t.name().starts_with("Adw")) {
+        match t.parent() {
+            Some(p) => t = p,
+            None => return 0,
+        }
+    }
+    if let Some(n) = STOCK_KEYS.with_borrow(|m| m.get(&t).copied()) {
+        return n;
+    }
+    // SAFETY: a valid type id.
+    let is_abstract = unsafe {
+        glib::gobject_ffi::g_type_test_flags(
+            glib::translate::IntoGlib::into_glib(t),
+            glib::gobject_ffi::G_TYPE_FLAG_ABSTRACT,
+        ) != glib::ffi::GFALSE
+    };
+    let n = if is_abstract || !t.is_a(gtk::Widget::static_type()) {
+        0
+    } else {
+        let fresh = glib::Object::with_type(t);
+        let fresh = fresh.downcast::<gtk::Widget>().expect("a widget type");
+        let n = controllers(&fresh)
+            .iter()
+            .filter(|c| is_key_controller(c))
+            .count();
+        if let Some(win) = fresh.downcast_ref::<gtk::Window>() {
+            win.destroy();
+        }
+        n
+    };
+    STOCK_KEYS.with_borrow_mut(|m| m.insert(t, n));
+    n
+}
+
+/// Whether `c`, a key controller of `w`, is one the app added (not its toolkit's own:
+/// one GTK names `gtk-…`, or within the number a new widget of its type has).
+fn is_apps(w: &gtk::Widget, c: &gtk::EventController) -> bool {
+    if c.name()
+        .is_some_and(|n| n.starts_with("gtk-") || n.starts_with("adw-"))
+    {
+        return false;
+    }
+    let own = controllers(w)
+        .iter()
+        .filter(|x| is_key_controller(x))
+        .position(|x| x == c)
+        .unwrap_or(0);
+    own >= stock_key_controllers(w)
+}
+
 /// Presses `key` with `focus` as the focus widget of `root` (a window; `focus` the
 /// window itself when nothing has the focus).
 pub fn press(key: &Key, root: &gtk::Widget, focus: &gtk::Widget) -> Pressed {
@@ -268,12 +354,13 @@ pub fn press(key: &Key, root: &gtk::Widget, focus: &gtk::Widget) -> Pressed {
             .collect::<Vec<_>>()
     };
     let mut passed = 0;
-    let found = |c: &gtk::ShortcutController, passed: usize| {
+    let mut apps: Vec<Passed> = Vec::new();
+    let found = |c: &gtk::ShortcutController, apps: &mut Vec<Passed>| {
         run(key, c).map(|(widget, trigger, action)| Pressed::Shortcut {
             widget,
             trigger,
             action,
-            passed,
+            passed: std::mem::take(apps),
         })
     };
     // Capture: from the root down to the focus widget.
@@ -288,16 +375,22 @@ pub fn press(key: &Key, root: &gtk::Widget, focus: &gtk::Widget) -> Pressed {
             }
             if let Some(sc) = c.downcast_ref::<gtk::ShortcutController>() {
                 if sc.scope() == gtk::ShortcutScope::Local
-                    && let Some(p) = found(sc, passed)
+                    && let Some(p) = found(sc, &mut apps)
                 {
                     return p;
                 }
             } else if is_key_controller(&c) {
                 passed += 1;
+                if is_apps(w, &c) {
+                    apps.push(Passed {
+                        widget: w.clone(),
+                        phase: c.propagation_phase(),
+                    });
+                }
             }
         }
         for sc in managed_at(w, gtk::PropagationPhase::Capture) {
-            if let Some(p) = found(&sc, passed) {
+            if let Some(p) = found(&sc, &mut apps) {
                 return p;
             }
         }
@@ -316,16 +409,22 @@ pub fn press(key: &Key, root: &gtk::Widget, focus: &gtk::Widget) -> Pressed {
             }
             if let Some(sc) = c.downcast_ref::<gtk::ShortcutController>() {
                 if sc.scope() == gtk::ShortcutScope::Local
-                    && let Some(p) = found(sc, passed)
+                    && let Some(p) = found(sc, &mut apps)
                 {
                     return p;
                 }
             } else if is_key_controller(&c) {
                 passed += 1;
+                if is_apps(w, &c) {
+                    apps.push(Passed {
+                        widget: w.clone(),
+                        phase: c.propagation_phase(),
+                    });
+                }
             }
         }
         for sc in managed_at(w, gtk::PropagationPhase::Bubble) {
-            if let Some(p) = found(&sc, passed) {
+            if let Some(p) = found(&sc, &mut apps) {
                 return p;
             }
         }

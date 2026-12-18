@@ -59,6 +59,8 @@ struct Request {
     ids: Option<Vec<u64>>,
     tree: bool,
     path: Option<PathBuf>,
+    /// List where each tag went (for tests).
+    tags: bool,
 }
 
 fn parse(r: &Value) -> Result<Request, Error> {
@@ -111,6 +113,7 @@ fn parse(r: &Value) -> Result<Request, Error> {
         ids,
         tree: arg_bool(r, "tree")?,
         path,
+        tags: arg_bool(r, "tags")?,
     })
 }
 
@@ -375,9 +378,10 @@ fn draw_marks(
     window: &gtk::Window,
     snapshot: &gtk::Snapshot,
     marks: &[Mark],
+    texts: &[[f64; 4]],
     image: [f64; 4],
     scale: f64,
-) {
+) -> Vec<(u64, [f64; 4])> {
     for m in marks {
         outline(snapshot, m.rect, if m.outer { 1.0 } else { 2.0 });
         if let Some(t) = m.target {
@@ -386,7 +390,11 @@ fn draw_marks(
     }
     let context = window.create_pango_context();
     let mut font = pango::FontDescription::from_string("Sans Bold");
-    font.set_absolute_size((11.0 * scale).clamp(10.0, 18.0) * pango::SCALE as f64);
+    // (Smaller in a smaller picture, where the window's own text is smaller too: 8 px
+    // still reads.)
+    let size = (11.0 * scale).clamp(8.0, 18.0);
+    font.set_absolute_size(size * pango::SCALE as f64);
+    let mut out = Vec::new();
     let mut order: Vec<&Mark> = marks.iter().collect();
     order.sort_by(|a, b| {
         b.outer
@@ -399,7 +407,7 @@ fn draw_marks(
         layout.set_font_description(Some(&font));
         layout.set_text(&m.node.id.to_string());
         let (_, logical) = layout.pixel_extents();
-        let (pad_x, pad_y) = (3.0, 0.0);
+        let (pad_x, pad_y) = (if size < 10.0 { 2.0 } else { 3.0 }, 0.0);
         let tw = logical.width() as f64 + 2.0 * pad_x;
         let th = logical.height() as f64 + 2.0 * pad_y;
         let [x, y, w, h] = m.rect;
@@ -419,13 +427,13 @@ fn draw_marks(
         } else {
             [
                 (x, y - th),
-                (x, y),
                 (x - tw, y),
-                (x, y + h),
-                (x + w - tw, y),
                 (x + w, y),
-                (x, y + h - th),
-                (x + w - tw, y + h - th),
+                (x, y + h),
+                (x + w - tw, y - th),
+                (x - tw, y + h - th),
+                (x, y),
+                (x + w - tw, y),
             ]
         };
         let mut best: Option<([f64; 4], f64)> = None;
@@ -445,13 +453,16 @@ fn draw_marks(
             } else {
                 area(intersect(m.rect, tag))
             };
-            let score = on_tags * 100.0 + on_boxes + on_self + 10.0 * k as f64;
+            // (Text it would hide: a label's letters, a text field's line.)
+            let on_text: f64 = texts.iter().map(|t| area(intersect(*t, tag))).sum();
+            let score = on_tags * 100.0 + on_text * 40.0 + on_boxes + on_self + 10.0 * k as f64;
             if best.is_none_or(|(_, s)| score < s) {
                 best = Some((tag, score));
             }
         }
         let Some((tag, _)) = best else { continue };
         placed.push(tag);
+        out.push((m.node.id, tag));
         snapshot.append_color(&MARK, &grect(tag));
         snapshot.append_border(
             &gsk::RoundedRect::from_rect(grect(tag), 0.0),
@@ -466,6 +477,47 @@ fn draw_marks(
         snapshot.append_layout(&layout, &WHITE);
         snapshot.restore();
     }
+    out
+}
+
+/// Where `window` and its popups draw text, in window pixels: each label's letters (its
+/// layout's ink box), and each text field or text view that shows text.
+fn text_boxes(window: &gtk::Window) -> Vec<[f64; 4]> {
+    let mut out = Vec::new();
+    fn go(w: &gtk::Widget, window: &gtk::Window, out: &mut Vec<[f64; 4]>) {
+        let mut c = w.first_child();
+        while let Some(child) = c {
+            c = child.next_sibling();
+            if !child.is_mapped() || child.opacity() <= 0.0 {
+                continue;
+            }
+            let Some(b) = tree::bounds_in(&child, window.upcast_ref()) else {
+                continue;
+            };
+            if let Some(l) = child.downcast_ref::<gtk::Label>() {
+                if !l.text().is_empty() {
+                    let (ink, _) = l.layout().pixel_extents();
+                    let (ox, oy) = l.layout_offsets();
+                    let r = [
+                        b.x() as f64 + (ox + ink.x()) as f64,
+                        b.y() as f64 + (oy + ink.y()) as f64,
+                        ink.width() as f64,
+                        ink.height() as f64,
+                    ];
+                    out.push(intersect(r, rect(&b)));
+                }
+            } else if child.is::<gtk::Text>()
+                || child.is::<gtk::TextView>()
+                || child.is::<gtk::Inscription>()
+            {
+                out.push(rect(&b));
+            }
+            go(&child, window, out);
+        }
+    }
+    go(window.upcast_ref(), window, &mut out);
+    out.retain(|r| r[2] > 0.0 && r[3] > 0.0);
+    out
 }
 
 const WARMED: &str = "gtk-smth-agent-picture-warmed";
@@ -552,6 +604,7 @@ fn run(req: Request, done: Done, painting: bool) {
                 all: false,
                 offscreen: false,
                 depth: None,
+                inert: false,
             },
             QUIET_MS,
         );
@@ -627,8 +680,12 @@ fn run(req: Request, done: Done, painting: bool) {
             choose_marks(snap, req.ids.as_deref(), &to_image, image),
         )
     });
+    let mut tags = Vec::new();
+    let mut texts = Vec::new();
     if let Some((_, m)) = &marks {
-        draw_marks(window, &snapshot, &m.marks, image, scale);
+        texts = text_boxes(window);
+        let in_image: Vec<[f64; 4]> = texts.iter().copied().map(&to_image).collect();
+        tags = draw_marks(window, &snapshot, &m.marks, &in_image, image, scale);
     }
     let node = snapshot
         .to_node()
@@ -682,6 +739,26 @@ fn run(req: Request, done: Done, painting: bool) {
             })
             .collect();
         reply.insert("marks".into(), json!(lines.join("\n")));
+        if req.tags {
+            // Each tag's box, in window pixels.
+            let round = |v: f64| (v * 100.0).round() / 100.0;
+            let boxes: Vec<Value> = tags
+                .iter()
+                .map(|(id, t)| {
+                    json!([
+                        id,
+                        round(t[0] / scale + region[0]),
+                        round(t[1] / scale + region[1]),
+                        round(t[2] / scale),
+                        round(t[3] / scale)
+                    ])
+                })
+                .collect();
+            reply.insert("tags".into(), json!(boxes));
+            // And where the window draws text, which the tags keep off.
+            let texts: Vec<Value> = texts.iter().map(|t| json!(t.map(round))).collect();
+            reply.insert("texts".into(), json!(texts));
+        }
         if !m.missing.is_empty() {
             reply.insert("unmarked".into(), json!(m.missing));
         }

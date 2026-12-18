@@ -145,6 +145,11 @@ pub fn moving_line(snap: &Snapshot, m: &Motion) -> String {
 
 /// A node's line, without indentation.
 pub fn line(snap: &Snapshot, n: &Node) -> String {
+    line_without(snap, n, &[])
+}
+
+/// A node's line without the states in `skip`.
+fn line_without(snap: &Snapshot, n: &Node, skip: &[&str]) -> String {
     let mut s = format!("[{}] {}", n.id, n.role);
     if !n.name.is_empty() {
         s.push(' ');
@@ -152,7 +157,7 @@ pub fn line(snap: &Snapshot, n: &Node) -> String {
     }
     s.push(' ');
     s.push_str(&box_text(n.rect));
-    for st in &n.states {
+    for st in n.states.iter().filter(|st| !skip.contains(st)) {
         s.push(' ');
         s.push_str(st);
     }
@@ -189,6 +194,14 @@ pub fn header(snap: &Snapshot) -> String {
             s.push_str(st);
         }
     }
+    // What blocks input to part of it (a modal dialog), and how many nodes it hides.
+    let blocker = snap.modality.blocker(&snap.shown);
+    match (snap.inert_left_out, blocker) {
+        (0, Some(b)) => s.push_str(&format!(" · inert behind {b}")),
+        (n, Some(b)) => s.push_str(&format!(" · {n} inert behind {b}")),
+        (0, None) => {}
+        (n, None) => s.push_str(&format!(" · {n} inert")),
+    }
     s.push_str(" · ");
     s.push_str(snap.settle.word());
     let moving = snap.motions.len();
@@ -200,24 +213,34 @@ pub fn header(snap: &Snapshot) -> String {
 
 /// The compact text of a whole snapshot (or of the subtree at `root`).
 pub fn text(snap: &Snapshot, root: Option<&Node>) -> String {
+    text_without(snap, root, &[])
+}
+
+/// The compact text a diff compares: the tree with its inert nodes, without the word
+/// `inert` (a dialog opening changes the header, not every line under it).
+pub fn diff_text(snap: &Snapshot) -> String {
+    text_without(snap, None, &["inert"])
+}
+
+fn text_without(snap: &Snapshot, root: Option<&Node>, skip: &[&str]) -> String {
     let mut out = String::new();
-    fn go(snap: &Snapshot, n: &Node, depth: usize, out: &mut String) {
+    fn go(snap: &Snapshot, n: &Node, depth: usize, skip: &[&str], out: &mut String) {
         for _ in 0..depth {
             out.push_str("  ");
         }
-        out.push_str(&line(snap, n));
+        out.push_str(&line_without(snap, n, skip));
         out.push('\n');
         for c in &n.children {
-            go(snap, c, depth + 1, out);
+            go(snap, c, depth + 1, skip, out);
         }
     }
     match root {
-        Some(n) => go(snap, n, 0, &mut out),
+        Some(n) => go(snap, n, 0, skip, &mut out),
         None => {
             out.push_str(&header(snap));
             out.push('\n');
             for c in &snap.root.children {
-                go(snap, c, 1, &mut out);
+                go(snap, c, 1, skip, &mut out);
             }
         }
     }

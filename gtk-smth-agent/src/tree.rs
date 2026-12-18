@@ -18,6 +18,9 @@ pub struct Options {
     pub offscreen: bool,
     /// Levels below the window (`None`: all).
     pub depth: Option<usize>,
+    /// Nodes no input reaches now (behind a modal dialog, under a modal window, outside
+    /// an open popover), marked `inert`; left out without it.
+    pub inert: bool,
 }
 
 /// One node of the tree.
@@ -51,8 +54,165 @@ pub struct Snapshot {
     /// Ids of the nodes shown, by object address: what flights and free animations name.
     pub shown: HashMap<usize, u64>,
     pub settle: crate::settle::State,
+    /// What blocks input to part of the window, if anything.
+    pub modality: Modality,
+    /// Inert nodes left out (without `inert`).
+    pub inert_left_out: usize,
     /// How long the walk took (ms).
     pub ms: f64,
+}
+
+/// What blocks input to part of a window now: a modal window over it, an open popover
+/// that closes on a click outside (`autohide`: GTK's modal popover, which takes the
+/// keyboard and a click outside only closes it), or the widgets a toolkit put out of
+/// both the pointer's and the keyboard's reach (`can-target` and `can-focus` both off on
+/// them or above them, within their surface: what libadwaita does to the content under
+/// an open `AdwDialog`, and to a dialog under another).
+pub struct Modality {
+    /// A modal window over this one (transient for it): the whole window is inert.
+    pub window: Option<gtk::Window>,
+    /// The topmost open autohide popover: what is outside it (but the widgets it sits
+    /// in) is inert.
+    pub popover: Option<gtk::Popover>,
+    /// The popover and the widgets it sits in, by address.
+    popover_path: std::collections::HashSet<usize>,
+    /// The topmost open dialog that isn't inert itself (an `AdwDialog`), named in the
+    /// tree's header.
+    pub dialog: Option<gtk::Widget>,
+}
+
+impl Modality {
+    /// What blocks input in `window` now.
+    pub fn of(window: &gtk::Window) -> Modality {
+        let modal = gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk::Window>().ok())
+            .filter(|w| w != window && w.is_mapped() && w.is_modal())
+            .find(|w| {
+                let mut t = w.transient_for();
+                let mut steps = 0;
+                while let Some(p) = t {
+                    if &p == window {
+                        return true;
+                    }
+                    steps += 1;
+                    if steps > 16 {
+                        break;
+                    }
+                    t = p.transient_for();
+                }
+                false
+            });
+        // The topmost open autohide popover: the last one in drawing order (a submenu's
+        // after its menu's).
+        let mut popover = None;
+        fn popovers(w: &gtk::Widget, out: &mut Option<gtk::Popover>) {
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                c = child.next_sibling();
+                if !child.is_mapped() {
+                    continue;
+                }
+                if let Some(p) = child.downcast_ref::<gtk::Popover>()
+                    && p.is_visible()
+                    && p.is_autohide()
+                {
+                    *out = Some(p.clone());
+                }
+                popovers(&child, out);
+            }
+        }
+        popovers(window.upcast_ref(), &mut popover);
+        let mut popover_path = std::collections::HashSet::new();
+        if let Some(p) = &popover {
+            let mut w = Some(p.clone().upcast::<gtk::Widget>());
+            while let Some(x) = w {
+                popover_path.insert(addr(&x));
+                w = x.parent();
+            }
+        }
+        let mut m = Modality {
+            window: modal,
+            popover,
+            popover_path,
+            dialog: None,
+        };
+        if let Some(dialog_type) = glib::Type::from_name("AdwDialog") {
+            fn dialogs(w: &gtk::Widget, t: glib::Type, out: &mut Vec<gtk::Widget>) {
+                let mut c = w.first_child();
+                while let Some(child) = c {
+                    c = child.next_sibling();
+                    if !child.is_mapped() || child.is::<gtk::Native>() {
+                        continue;
+                    }
+                    if child.type_().is_a(t) {
+                        out.push(child.clone());
+                    }
+                    dialogs(&child, t, out);
+                }
+            }
+            let mut found = Vec::new();
+            dialogs(window.upcast_ref(), dialog_type, &mut found);
+            m.dialog = found.into_iter().rev().find(|d| !m.is_inert(d));
+        }
+        m
+    }
+
+    /// Whether any input reaches `w` (a widget of this window) now: `true` when none does.
+    pub fn is_inert(&self, w: &gtk::Widget) -> bool {
+        if self.window.is_some() {
+            return true;
+        }
+        if let Some(p) = &self.popover
+            && !self.popover_path.contains(&addr(w))
+            && !w.is_ancestor(p)
+        {
+            return true;
+        }
+        let (mut target, mut focus) = (true, true);
+        let mut x = Some(w.clone());
+        while let Some(v) = x {
+            if v.is::<gtk::Native>() {
+                break;
+            }
+            target &= v.can_target();
+            focus &= v.can_focus();
+            x = v.parent();
+        }
+        !target && !focus
+    }
+
+    /// What blocks the rest, as the header says it (`[77] dialog "Settings"`).
+    pub fn blocker(&self, snap_shown: &HashMap<usize, u64>) -> Option<String> {
+        let describe = |w: &gtk::Widget, kind: &str| {
+            let id = snap_shown
+                .get(&addr(w))
+                .copied()
+                .unwrap_or_else(|| id_of(w));
+            let title = w
+                .downcast_ref::<gtk::Window>()
+                .and_then(|w| w.title())
+                .map(|t| t.to_string())
+                .or_else(|| {
+                    (w.find_property("title")
+                        .is_some_and(|p| p.value_type() == String::static_type()))
+                    .then(|| w.property::<Option<String>>("title"))
+                    .flatten()
+                })
+                .filter(|t| !t.is_empty());
+            match title {
+                Some(t) => format!("[{id}] {kind} {}", quote(&t)),
+                None => format!("[{id}] {kind}"),
+            }
+        };
+        if let Some(w) = &self.window {
+            return Some(describe(w.upcast_ref(), "window"));
+        }
+        if let Some(p) = &self.popover {
+            return Some(describe(p.upcast_ref(), "popover"));
+        }
+        self.dialog.as_ref().map(|d| describe(d, "dialog"))
+    }
 }
 
 fn addr(o: &impl IsA<glib::Object>) -> usize {
@@ -69,6 +229,9 @@ struct Ctx {
     used: Vec<bool>,
     /// Widgets an `AnimatedContainerItem` wraps whose item's node stands for them.
     merged: std::collections::HashSet<usize>,
+    modality: Modality,
+    /// Inert nodes left out.
+    inert_left_out: usize,
 }
 
 /// The nearest node kept above: what it says, and its box.
@@ -191,8 +354,44 @@ fn is_nested_button(w: &gtk::Widget) -> bool {
                 || parent.is::<gtk::ScaleButton>()))
 }
 
+/// Whether a mapped widget is drawn at all: not at opacity 0 and of some size.
+fn drawn(w: &gtk::Widget) -> bool {
+    w.is_mapped() && w.opacity() > 0.0 && w.width() > 0 && w.height() > 0
+}
+
+/// A bare `GtkText` that no editable around it stands for (GtkEntry, GtkSpinButton,
+/// GtkSearchEntry, `AdwEntryRow` and the other editables delegate to their own
+/// `GtkText`, and are the text box themselves): GTK gives it no role (`none`), so it is
+/// nowhere in the accessible tree but its placeholder label. The agent shows it as a
+/// text box.
+pub fn bare_text(w: &gtk::Widget) -> Option<&gtk::Text> {
+    let text = w.downcast_ref::<gtk::Text>()?;
+    if text.accessible_role() != gtk::AccessibleRole::None {
+        return None;
+    }
+    let mut a = w.parent();
+    while let Some(p) = a {
+        if let Some(e) = p.dynamic_cast_ref::<gtk::Editable>() {
+            let mut d = e.delegate();
+            let mut steps = 0;
+            while let Some(x) = d {
+                if x.upcast_ref::<glib::Object>() == text.upcast_ref::<glib::Object>() {
+                    return None;
+                }
+                steps += 1;
+                if steps > 8 {
+                    break;
+                }
+                d = x.delegate();
+            }
+        }
+        a = p.parent();
+    }
+    Some(text)
+}
+
 impl Ctx {
-    fn new(root: &gtk::Widget, opts: Options, motions: &[Motion]) -> Self {
+    fn new(root: &gtk::Widget, opts: Options, motions: &[Motion], modality: Modality) -> Self {
         let mut widgets = HashMap::new();
         fn all(w: &gtk::Widget, out: &mut HashMap<usize, gtk::Widget>) {
             out.insert(addr(w), w.clone());
@@ -228,6 +427,8 @@ impl Ctx {
             by_item,
             used: vec![false; motions.len()],
             merged: Default::default(),
+            modality,
+            inert_left_out: 0,
         }
     }
 
@@ -239,30 +440,41 @@ impl Ctx {
     /// GTK's accessible name of `a` (`gtk_at_context_get_name`): step 1 and the nested
     /// button rule, then the text alternative.
     fn name(&self, a: &gtk::Accessible) -> (String, &'static str) {
-        if naming(a.accessible_role()) == Naming::Prohibited {
+        self.name_as(a, a.accessible_role())
+    }
+
+    /// `name`, for `a` taken as `role` (a bare `GtkText` shown as a text box).
+    fn name_as(&self, a: &gtk::Accessible, role: gtk::AccessibleRole) -> (String, &'static str) {
+        if naming(role) == Naming::Prohibited {
             return (String::new(), "");
         }
         let mut a = a.clone();
+        let mut role = role;
         for _ in 0..2 {
             match a
                 .downcast_ref::<gtk::Widget>()
                 .filter(|w| is_nested_button(w))
                 .and_then(|_| a.accessible_parent())
             {
-                Some(parent) => a = parent,
+                Some(parent) => {
+                    role = parent.accessible_role();
+                    a = parent;
+                }
                 None => break,
             }
         }
         let mut res = String::new();
-        let from = self.text(&a, false, false, &mut Vec::new(), &mut res, 0);
+        let from = self.text(&a, Some(role), false, false, &mut Vec::new(), &mut res, 0);
         (res, from)
     }
 
     /// `gtk_at_context_get_text_accumulate`, step by step: appends `a`'s text alternative
     /// to `res` and says where it came from.
+    #[allow(clippy::too_many_arguments)]
     fn text(
         &self,
         a: &gtk::Accessible,
+        role: Option<gtk::AccessibleRole>,
         is_ref: bool,
         is_child: bool,
         seen: &mut Vec<usize>,
@@ -282,7 +494,7 @@ impl Ctx {
         if !is_ref && a11y::state_on(a, gtk::AccessibleState::Hidden) == Some(true) {
             return "";
         }
-        let role = a.accessible_role();
+        let role = role.unwrap_or_else(|| a.accessible_role());
         let widget = a.downcast_ref::<gtk::Widget>();
         if naming(role) != Naming::Prohibited {
             // 2.B: labelled-by.
@@ -296,7 +508,7 @@ impl Ctx {
                     }
                     seen.push(address);
                     if let Some(w) = self.widgets.get(&address) {
-                        self.text(w.upcast_ref(), true, false, seen, res, depth + 1);
+                        self.text(w.upcast_ref(), None, true, false, seen, res, depth + 1);
                     }
                 }
                 return "labelled-by";
@@ -331,15 +543,29 @@ impl Ctx {
                 return "content";
             }
         }
-        // 2.F: the children's text.
+        // 2.F: the children's text. Unlike GTK's own steps (which walk every child the
+        // accessible `hidden` state doesn't hide), not a popover or other surface (a
+        // menu button's open menu isn't its name) and not a child that isn't drawn (at
+        // opacity 0, or of no size).
         if (naming(role) == Naming::AuthorAndContent || is_ref || is_child)
             && let Some(w) = widget
         {
             let mut s = String::new();
             let mut c = w.first_child();
             while let Some(child) = c {
-                self.text(child.upcast_ref(), false, true, seen, &mut s, depth + 1);
                 c = child.next_sibling();
+                if child.is::<gtk::Native>() || !drawn(&child) {
+                    continue;
+                }
+                self.text(
+                    child.upcast_ref(),
+                    None,
+                    false,
+                    true,
+                    seen,
+                    &mut s,
+                    depth + 1,
+                );
             }
             if !s.is_empty() {
                 append(res, &s);
@@ -441,7 +667,7 @@ impl Ctx {
                 && node.motion.is_none();
             // An image without a name is decoration.
             let decoration = node.role == "img" && node.name.is_empty();
-            let keep = self.opts.all
+            let shown = self.opts.all
                 || (!label_said
                     && !repeated
                     && !decoration
@@ -452,6 +678,12 @@ impl Ctx {
                         || node.motion.is_some()
                         || !node.values.is_empty()
                         || node.states.contains(&"selected")));
+            // What no input reaches now (behind a modal dialog): left out unless asked for.
+            let hide_inert = node.states.contains(&"inert") && !self.opts.inert && !self.opts.all;
+            if shown && hide_inert {
+                self.inert_left_out += 1;
+            }
+            let keep = shown && !hide_inert;
             let (kids, kids_cut) = if keep {
                 let mut said = vec![node.name.clone()];
                 said.extend(
@@ -540,7 +772,12 @@ impl Ctx {
             .as_ref()
             .and_then(|f| f.model_item.as_ref().map(|(o, _)| o.clone()));
         let id = model_item.as_ref().map_or_else(|| id_of(w), id_of);
-        let role = a11y::role_nick(w.accessible_role());
+        let bare = bare_text(w);
+        let role = if bare.is_some() {
+            "text-box".to_string()
+        } else {
+            a11y::role_nick(w.accessible_role())
+        };
         let (name, name_from) = match w.downcast_ref::<gtk::Window>() {
             Some(win) => match self.name(w.upcast_ref()) {
                 (n, f) if !n.is_empty() => (n, f),
@@ -549,6 +786,7 @@ impl Ctx {
                     "title",
                 ),
             },
+            None if bare.is_some() => self.name_as(w.upcast_ref(), gtk::AccessibleRole::TextBox),
             None => self.name(w.upcast_ref()),
         };
         // (A widget an `AnimatedContainerItem` wraps moves with its item.)
@@ -561,12 +799,27 @@ impl Ctx {
             .or_else(|| model_item.as_ref().and_then(|i| self.by_item.get(&addr(i))))
             .or_else(|| item.and_then(|i| self.by_widget.get(&addr(&i))))
             .copied();
+        let mut states = states(w, &role, &name, facts.as_ref());
+        if bare.is_some() {
+            // (Shown as a text box, but nowhere in the accessible tree.)
+            states.push("role-none");
+        }
+        if self.modality.is_inert(w) {
+            states.push("inert");
+        }
+        let mut values = values(w, &role, &name);
+        if let Some(t) = bare
+            && !values.iter().any(|(k, _)| *k == "placeholder")
+            && let Some(p) = t.placeholder_text().filter(|p| !p.is_empty())
+        {
+            values.push(("placeholder", p.to_string()));
+        }
         Node {
             id,
             object: w.clone().upcast(),
             widget: Some(w.clone()),
-            states: states(w, &role, &name, facts.as_ref()),
-            values: values(w, &role, &name),
+            states,
+            values,
             role,
             name,
             name_from,
@@ -910,7 +1163,7 @@ pub fn snapshot(window: &gtk::Window, opts: Options, quiet_ms: u64) -> Snapshot 
     crate::settle::hook(window);
     let motions = introspect::motions(window);
     let root_widget = window.upcast_ref::<gtk::Widget>();
-    let mut ctx = Ctx::new(root_widget, opts, &motions);
+    let mut ctx = Ctx::new(root_widget, opts, &motions, Modality::of(window));
     let r = [0.0, 0.0, window.width() as f64, window.height() as f64];
     let mut root = ctx.node(root_widget, r);
     let top = Parent {
@@ -930,6 +1183,8 @@ pub fn snapshot(window: &gtk::Window, opts: Options, quiet_ms: u64) -> Snapshot 
     }
     collect(&root, &mut shown);
     let inline = ctx.used.clone();
+    let inert_left_out = ctx.inert_left_out;
+    let modality = ctx.modality;
     let scale = window
         .surface()
         .map_or(window.scale_factor() as f64, |s| s.scale());
@@ -942,6 +1197,8 @@ pub fn snapshot(window: &gtk::Window, opts: Options, quiet_ms: u64) -> Snapshot 
         inline,
         shown,
         settle,
+        modality,
+        inert_left_out,
         ms: start.elapsed().as_secs_f64() * 1000.0,
     }
 }
