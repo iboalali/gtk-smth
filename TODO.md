@@ -51,6 +51,32 @@ by the owner on 2026-12-10:
 
 - [ ] A dialog flight on a curve of its own (`TransitionLayer::set_dialog_curve`, 2026-12-17), in a release build: `SMTH_DIALOG_CURVE=expressive SMTH_DIALOG_CONTAINER=1 target/release/gallery`, then the same with `SMTH_DIALOG=sheet`, each left to right and with `SMTH_RTL=1`. Open a photo and close it with the close button, Escape and a click on the dimming; close while it opens and open again while it closes; on the bottom sheet also a swipe down. The box grows out of the tile on the curve with no jump in the first frames, the dialog shows only where the box lands, closing shrinks the box back into its tile, turns keep their speed, and nothing is shown twice. Without `SMTH_DIALOG_CONTAINER` the photo flies on the curve while the dialog opens as libadwaita draws it. ([findings](findings.md#findings-from-a-dialog-flight-on-a-curve-of-its-own-2026-12-17))
 
+- [ ] The agent's real input through the portal on the desktop (phase 5, 2026-12-18; the
+      test session checks the portal only up to its dialog, and declines it there).
+      The real pointer and keyboard move: leave the mouse alone while an action runs.
+      1. `cargo build -p gtk-smth-demos --bin controls`, then
+         `GTK_SMTH_AGENT=1 target/debug/controls` and note the socket it prints
+         (`listening on …`).
+      2. `python3 demos/scripts/smth_agent.py <socket> real`: `available: true`,
+         `backend: portal`, `approved_before: false`.
+      3. `python3 demos/scripts/smth_agent.py <socket> act '{"action":"click","target":"button \"Say hello\"","real":true}'`:
+         the portal's dialog asks to share a window and allow input. Pick the Controls
+         window and allow (within a minute). The pointer goes to "Say hello" and clicks:
+         the reply's `via` ends in "through the remote desktop portal", its diff has
+         `Last: hello`.
+      4. `… act '{"action":"type","target":"text-box \"Name\"","text":"Zoë €","real":true}'`
+         then `… act '{"action":"key","target":"text-box \"Name\"","key":"Return","real":true}'`:
+         `Last: name Zoë €`, no `warning`. `… act '{"action":"scroll","target":"button \"Far 30\"","dy":-200,"real":true}'`
+         scrolls the column.
+      5. `ls -l ~/.local/state/gtk-smth-agent/`: `remote-desktop-org.example.Controls.token`,
+         mode `-rw-------`, the directory `drwx------`.
+      6. Quit the app, start it again (step 1) and repeat step 3: no dialog this time.
+      7. With the display at a fractional scale (125 %) if the laptop has one, and with
+         `SMTH_RTL=1`: step 3 lands on the button.
+      8. Declined: remove the token file, start again, step 3, and cancel the dialog:
+         `real-unavailable` "the owner declined real input"; `… real` says
+         `state: declined`; no token file.
+
 Decisions:
 
 - [ ] Draw what lies under a container transform's scrim from a picture while it doesn't
@@ -267,8 +293,17 @@ explain every line, and reject comments that read as AI-written; I can collect f
         that apply, bare `GtkText` fields show, tags keep off labels, `act` takes
         `until`. The `agent-cases` demo and `demos/tests/agent/cases.rs` hold the
         cases; the design doc's "Findings from a real-app test" and `findings.md` the
-        details. Still open: delivering keys to the app's key controllers (phase 5's
-        real input).
+        details. Keys for the app's own key controllers came with phase 5's real input.
+      - Phase 5 done (2026-12-18): real input (`real: true` on `act`, and `long_press`,
+        `hover`, `tap`, `swipe`) from inside the app, debug builds only: through the
+        remote desktop portal with the owner's approval kept by a restore token, or in
+        the test session through Mutter on the app's own window streams; in-app rubber
+        bands; the `real` command, the switch's `real=`, the MCP server's `real`
+        options; tests in `demos/tests/agent/real.rs` against the in-app actions at
+        scale 1 and 2, left to right and right to left (findings in `findings.md`).
+        Found and fixed on the way: a rubber band drawn with a mouse never selected.
+        Left: the owner's check of the portal on a desktop (Needs the owner). Next:
+        phase 6, the release-build guard.
 
 - [ ] `long-list` sorted by "Number ↓" shows a blank list until it is scrolled (also with
       `SMTH_ANIMATE=0`, a stock list view; found with the agent on 2026-12-17). Find

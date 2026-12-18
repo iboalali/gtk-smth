@@ -8,6 +8,25 @@ bumps the patch version.
 
 ### Added
 
+- `gtk-smth-agent`: real input (phase 5 of `docs/agent-design.md`). `real: true` on
+  `act` does the action with the session's pointer, keyboard and touchscreen, so the
+  app's gestures, its own key controllers, its input method and drags and drops out of
+  a container or the window see real events: clicks of any button, double clicks, key
+  sequences, typing (characters the keyboard layout lacks by their code), smooth and
+  wheel scrolling, drags to any node or point (outside the window too, or cancelled
+  with Escape), rubber bands, and the new `long_press`, `hover`, `tap` and `swipe`
+  (touch, or a touchpad's two fingers). Each moves to the node's centre (or `at`),
+  scrolls a node out of view into view, refuses a covered point (`covered`), checks
+  that the app got each press, and answers with the diff once settled. It goes through
+  the remote desktop portal, with the owner's approval in the portal's dialog kept by a
+  restore token (in `$XDG_STATE_HOME/gtk-smth-agent/`, user-only), or in the test
+  session through Mutter's remote desktop on the app's own window streams. The `real`
+  command and `hello` say whether it works and why not; the switch's `real=` option
+  picks the way or turns it off. In `gtk-smth-mcp`: `real` and the real arguments on
+  `smth_act`, and `smth_apps` `real` (`check`, `start`). Debug builds only, like the rest
+  of the agent.
+- `gtk-smth-agent`: a rubber band in the app, `select` with `from` and `to` on an
+  `AnimatedContainer` in multiple selection (through its scripted band).
 - `gtk-smth-agent`: `gtk-smth-mcp`, an MCP server over stdio for AI agents (phase 4 of
   `docs/agent-design.md`). It passes tool calls on to an app's agent socket:
   `smth_apps` lists the apps running with the switch and attaches one, `smth_launch`

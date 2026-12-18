@@ -195,13 +195,18 @@ with `act_`) drive the `controls`, `tabs`, `board`, `long-list` and `gallery` de
 through `act`, run the Python client's scripts, and do the same steps once with real
 keys through the shell's remote desktop and once through the agent, comparing the trees
 after. The cases a real-app test found (`demos/tests/agent/cases.rs`, names starting
-with `cases_`) run on the `agent-cases` demo. A filter after `--` picks tests by part of their names, with `|` between
+with `cases_`) run on the `agent-cases` demo. The real input tests
+(`demos/tests/agent/real.rs`, names starting with `real_`) do actions with the headless
+shell's pointer, keyboard and touchscreen (`real: true`) and compare them with the same
+actions done in the app; `real_portal_declined` opens the portal's dialog in the headless
+shell and declines it. A filter after `--` picks tests by part of their names, with `|` between
 alternatives; the scale 2 run needs `at_rest` among them:
 
 ```sh
 demos/scripts/headless.sh demos/scripts/check-agent-atspi.py target/debug/long-list target/debug/tabs
 demos/scripts/headless.sh -s 2560x1600 cargo test -p gtk-smth-demos --test agent -- 'at_rest|during_flight'
 demos/scripts/headless.sh cargo test -p gtk-smth-demos --test agent -- act_
+demos/scripts/headless.sh -s 2560x1600 cargo test -p gtk-smth-demos --test agent -- 'real_|at_rest'
 ```
 
 [scripts/smth_agent.py](scripts/smth_agent.py) is a client for the agent in Python's

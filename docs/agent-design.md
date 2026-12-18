@@ -114,8 +114,8 @@ app process                                          outside
 │ gtk-smth ── introspect (read-only, feature)│
 │ gtk-smth-agent: tree, ids, settle,        │◄── Unix socket, JSON lines ──┬─ gtk-smth-mcp (stdio MCP) ◄─ agent
 │   picture, actions, server (GLib loop)    │                              └─ demos/scripts/smth_agent.py ◄─ tests
-└───────────────────────────────────────────┘
-          Mutter RemoteDesktop (real input, optional) ◄── gtk-smth-mcp / the test
+│   real input (`real: true`) ──────────────┼──► the RemoteDesktop portal (the owner approves once)
+└───────────────────────────────────────────┘    or Mutter's RemoteDesktop (test session only)
 ```
 
 Everything in the app runs on the GTK main thread, in the GLib main loop: no threads,
@@ -139,6 +139,9 @@ gtk-smth-agent/                 (workspace member; version and tag = gtk-smth's)
   src/settle.rs                 settled: frame clocks, stock transitions, caret frames
   src/picture.rs                rendering, marks (phase 2)
   src/act.rs, src/keys.rs       actions, key → shortcut/action/focus move (phase 3)
+  src/real/mod.rs               real input: each action as pointer, key and touch events (phase 5)
+  src/real/session.rs           the remote desktop session (Mutter or the portal), window streams, the token
+  src/real/events.rs            what events the app got (an emission hook on GdkSurface::event)
   src/bin/gtk-smth-mcp/         MCP server over stdio, talks to the socket only (phase 4):
     main.rs                     the JSON-RPC lines, both MCP lifecycles, the tool calls' threads
     apps.rs                     finding, attaching, launching; connections matched by id
@@ -146,6 +149,7 @@ gtk-smth-agent/                 (workspace member; version and tag = gtk-smth's)
   tests/mcp_protocol.rs         the MCP server's protocol, without an app (any machine)
 demos/tests/agent.rs            harness = false, through headless.sh: launches the demos
 demos/tests/agent/cases.rs      the real-app findings' cases, on the agent-cases demo
+demos/tests/agent/real.rs       real input against the in-app actions (phase 5)
 demos/tests/agent_mcp.rs        the MCP server against the demos, through headless.sh
 demos/scripts/check-agent-atspi.py  the names and boxes compared with AT-SPI's
 demos/scripts/smth_agent.py     stdlib-only Python client for the drive scripts (phase 3)
@@ -567,8 +571,8 @@ As built (`picture.rs`):
 
 `act` with `action`, `target` and the action's arguments. Common options: `settle`
 (default true: wait until settled, up to `timeout_ms`, 5 s), `result` (`diff` by default,
-`tree`, `picture` with `picture`'s options, `none`), `input` (`app`; `real` from phase 5
-answers `bad-request` until then). Like AT-SPI's `DoAction`, an action refuses a target
+`tree`, `picture` with `picture`'s options, `none`), `real` (or `input: "real"`: see
+Real input). Like AT-SPI's `DoAction`, an action refuses a target
 that is disabled or hidden (decision 9); `scroll_to` and `scroll` only read where a
 node is, so they take disabled ones.
 
@@ -610,7 +614,7 @@ handling) are told apart by their names (`gtk-…`, `adw-…`) or by being among
 stock instance of the nearest GTK or libadwaita type has; only the rest count.
 `needs-real-input` stays for a key that no shortcut takes. A warning rather than an
 error, because the shortcut is often what the app's controller also does, and the diff
-shows whether it was; `input: "real"` (phase 5) will press it for real.
+shows whether it was; `real: true` presses it for real.
 
 `node` lists only the actions that apply: `focus` and `key` for what can take focus,
 `type` for an editable text widget, `set_value` for a range or spin button, `expand` and
@@ -628,22 +632,69 @@ dialog typable or settable.
   The gestures' own code runs: the live gap, springs, the layout's `reorder_target`.
   `drop: false` cancels like Escape. A child out of view is refused (`offscreen`:
   `scroll_to` first), a second drag on the same window while one runs is `busy`.
-- **Rubber band:** `select` with `from` and `to` points through `script_rubberband_*`
-  (phase 5).
+- **Rubber band:** `select` with `from` and `to` points (window pixels) on an
+  `AnimatedContainer` in multiple selection, through `script_rubberband_*`, one step a
+  frame; `extend` adds to the selection (Control).
 - **Out of the container, into another container, list or window:** these are real
-  `gdk::Drag`s and need a real device on Wayland: `input: "real"` (phase 5);
-  `needs-real-input` until then.
+  `gdk::Drag`s and need a real device on Wayland: `real: true`; in the app they are
+  `needs-real-input`.
 
-### Real input (optional)
+### Real input
 
-With `input: "real"` the outside side (`gtk-smth-mcp`, or the Python client) does the
-input through Mutter's remote desktop, as the `drive-*.py` scripts do today: a
-`RemoteDesktop` session, a `ScreenCast` session tied to it, a stream for the window or
-the monitor, then `NotifyPointerMotionAbsolute(stream, x, y)`, `NotifyPointerButton`,
-`NotifyPointerAxis`, `NotifyKeyboardKeysym` ([mutter]). The app supplies the
-coordinates: the target's box from the tree plus the window's surface transform (reported
-by `windows`). Only in the headless shell for now (`SMTH_TEST_SESSION`, the scripts'
-guard); on the desktop it needs the owner's approval every session.
+`real: true` on `act` (or `input: "real"`) does the action with the session's pointer,
+keyboard and touchscreen, so the app gets real events through the compositor and GTK's
+whole event path: a canvas's gestures, an app's own key controllers, input methods,
+drags and drops out of a container or the window, touch and touchpad gestures. It runs
+inside the app (debug builds only, like the rest), through GNOME's remote desktop:
+
+- **The portal** (`org.freedesktop.portal.RemoteDesktop`, with a window source of
+  `org.freedesktop.portal.ScreenCast`) on a desktop: `CreateSession`, `SelectSources`
+  (a window), `SelectDevices` (keyboard, pointer, touchscreen; `persist_mode` 2 and the
+  restore token if there is one), `Start`. The owner picks the window and allows input
+  in the portal's own dialog; the agent never answers it. The restore token is kept in
+  `$XDG_STATE_HOME/gtk-smth-agent/remote-desktop-<app id>.token` (the directory 0700 and
+  the user's, the file 0600; refused otherwise), so the dialog comes once per app until
+  the owner revokes it. Declined, real actions are refused (`real-unavailable`) until
+  `real` with `start: true` asks again.
+- **Mutter directly** (`org.gnome.Mutter.RemoteDesktop` and `ScreenCast`) only in the
+  test session (`SMTH_TEST_SESSION` naming the Wayland display, as `headless.sh` sets
+  it): no dialog. The window's stream is `RecordWindow` with the window's id from
+  `org.gnome.Shell.Introspect.GetWindows` (the headless shell runs in unsafe mode so it
+  answers), else the focused window; each candidate is checked by moving the pointer
+  there and seeing the app get it.
+
+The switch's `real=auto|mutter|portal|off` picks (`auto`: Mutter in the test session,
+else the portal). `real` says whether real input works and why not; `hello` has a line.
+
+Every point goes on a stream of the app's own window, in the window's surface
+coordinates: the node's box from the tree plus the window's surface transform (the
+client-side shadow). Mutter maps it through the window's surface actor, so it needs no
+knowledge of where the window is, and holds at any scale (see What phase 5 changed). A
+point outside the window (a drag's drop) is reached by relative motion from the last
+one.
+
+Each action: the target picked as for any action (`disabled`, `inert` refused), scrolled
+into view if it isn't, the point (`at`, else the centre of the part that shows) checked
+against GTK's pick (`covered` if something else takes it), the pointer moved there and
+the motion seen by the app, the presses, keys or touches, each checked against the
+events the app gets (an emission hook on `GdkSurface::event`: `real-input-missed` when a
+press doesn't arrive, `unseen` and a `warning` for other events that didn't), then
+settled and answered with the diff. Nothing stays held after an action, a failed one
+too. Keys go only to a window that has the keyboard (`no-keyboard`), never to another
+program's.
+
+| Action | Real arguments | Sent |
+|---|---|---|
+| `click` and the two-state actions (`toggle`, `check`, `uncheck`, `expand`, `collapse`, `select`, `unselect`: a click where the state isn't already so) | `button` (`left`, `right`, `middle`), `count` (2, 3), `at`; `select` `extend` and `unselect` hold Control | presses and releases, double-click time apart from an earlier click |
+| `long_press` | `ms` (800), `source: "touch"` | a button or a finger held |
+| `hover` | `ms` | a motion |
+| `tap` | – | a finger down and up |
+| `swipe` | `dx`, `dy`, `ms` (250), `release_ms`, `source` (`touch`, `touchpad`) | a touch drag, or touchpad scroll events with a finish (a navigation view's swipe back) |
+| `scroll` | `dx`, `dy`; `wheel` | smooth touchpad scrolling by that many pixels (2.5 px per axis unit), the fingers lifted after a pause so nothing scrolls on; or wheel clicks |
+| `drag` | `to` (any node, or a window point, also outside the window), `to_at`, `steps` (24), `hold_ms`, `drop` | the left button down, a few small moves, then a frame a step, a moment over the place, let go (`drop: false`: Escape first) |
+| `select` with `from`, `to` | `extend` | a rubber band with the left button (Control held with `extend`) |
+| `key` | `key`, `target` | each key with its modifiers held |
+| `type` | `text`, `target`, `replace` | each character's key; one the layout lacks by its code (Ctrl+Shift+U, hex, space), each waited for |
 
 ## Waiting
 
@@ -705,9 +756,13 @@ what still moves):
 | `inert` | the target is behind a modal window, dialog or open popover | act inside it, or close it |
 | `offscreen` | outside its viewport for an action that needs it seen | `scroll_to` |
 | `not-actionable` | the action doesn't apply to this widget | the actions it has |
-| `needs-real-input` | only a real device can do it (a key controller, a gesture, a drag out) | `input: "real"` |
+| `needs-real-input` | only a real device can do it (a key controller, a gesture, a drag out) | `real: true` |
+| `real-unavailable` | no real input here (not Wayland, `real=off`, no portal), or the owner declined | the reason |
+| `real-input-failed` / `real-input-missed` | the compositor or portal refused a call / the app didn't get an event (another window over it?) | – |
+| `covered` | real input: something else takes the pointer at that point | what covers it |
+| `no-keyboard` | real keys, and the window doesn't have the keyboard | a real click in it first |
 | `timeout` | a wait ran out (an action that doesn't settle in time answers `ok` with `settled: false` and `still`) | what still moves or paints |
-| `busy` | a drag is in progress on this window | – |
+| `busy` | a drag is in progress on this window, or a real action runs | – |
 | `denied` | the peer or the token failed the guard | – |
 
 ## Security for later release builds
@@ -823,9 +878,11 @@ with launch([sys.argv[1]], options='quiet') as app:
    several apps, images; MCP 2026-07-28 and the three revisions before it. Scripted
    stdio sessions in the tests (`gtk-smth-agent/tests/mcp_protocol.rs`,
    `demos/tests/agent_mcp.rs`).
-5. **Real input.** Rubber bands through the scripted path; `input: "real"` through
-   Mutter in the headless shell; drags out of containers and swipes; the `drive-*.py`
-   scripts take coordinates from the agent. (Reorder drags came in phase 3.)
+5. **Real input.** Done (2026-12-18). Rubber bands through the scripted path; `real: true`
+   on every action that has a real form, and `long_press`, `hover`, `tap`, `swipe`,
+   through the portal (the owner approves once) or, in the test session, Mutter; drags
+   out of containers and windows, touch and touchpad swipes; `real` and the MCP server's
+   `real` options. (Reorder drags came in phase 3.)
 6. **Release-build guard.** The `release` feature, the token, the permission and peer
    checks, and tests that a missing or wrong token, a loose directory and a late
    connection are refused.
@@ -1049,6 +1106,69 @@ nodes: 1048 names the same; the two left are `long-list`'s live fps label and th
 `Send` button whose opacity-0 label GTK includes; the custom `GtkText` is the one agent
 node AT-SPI doesn't have.
 
+## What phase 5 changed (2026-12-18)
+
+- **Real input runs inside the app,** not in the MCP server or the Python client as the
+  design had it. The app has what each step needs: the node's box and the window's
+  surface transform at the moment of the press, GTK's pick to refuse a covered point,
+  `scroll_to` for a node out of view, the events it gets (to check each press arrived),
+  whether it has the keyboard. The portal's approval and restore token belong to the app
+  too (the portal tells apps apart by their app id). It is `#[cfg(debug_assertions)]
+  mod real`, the gate the rest of the agent has: a release build has none of it (the
+  release demos contain no `RemoteDesktop` string), and clients need nothing but
+  `real: true`.
+- **Window streams, at any scale.** Mutter's `NotifyPointerMotionAbsolute` and
+  `NotifyTouchDown`/`Motion` on a stream go through the stream's
+  `transform_position` (`handle_notify_pointer_motion_absolute` in
+  `src/backends/meta-remote-desktop-session.c`); a window stream's
+  (`meta_screen_cast_window_stream_transform_position`,
+  `src/backends/meta-screen-cast-window-stream.c`) calls
+  `meta_window_actor_transform_relative_position` (`src/compositor/meta-window-actor.c`):
+  the point is clamped to the surface's buffer bounds and mapped through the surface
+  actor's transform. So a point on a window stream is in the surface's logical pixels from
+  its corner, the client-side shadow included, wherever the window is and at any scale
+  (the stream's EIS viewport reports scale 1.0 for the same reason). Read in Mutter 50.1
+  and checked: clicks land on the node's centre at scale 1, 1.25, 1.67 and 2; the tests
+  run at 1 and 2, left to right and right to left. A stream recorded after the session
+  started takes input too, so one session serves every window of the app (a dialog
+  gets its own stream when it is first used).
+- **Finding the window's stream.** `RecordWindow` wants the shell's window id, and only
+  `org.gnome.Shell.Introspect` gives it, which the shell answers only for its own
+  portals unless it runs in unsafe mode: `headless.sh` starts the headless shell with
+  `--unsafe-mode` (the test session only). Candidates are matched by app id (an
+  application window's Wayland app id) or program name (a plain `GtkWindow`'s), title
+  and size, then the focused window; each is checked by a motion the app must see at
+  the right point. Through the portal the owner picks the window; the stream is checked
+  the same way.
+- **The portal path in the test session.** The headless session runs
+  xdg-desktop-portal-gnome: the first real action opens its dialog there, the action
+  waits, Escape declines it, the action and the next one are refused without asking
+  again, and no token is stored (`real_portal_declined`). Approving is the owner's
+  alone; the check on a desktop is in `TODO.md` under "Needs the owner".
+- **What the events showed** (`findings.md` has the numbers): the first motions, the
+  first touch and the first key of a session can be lost, so each is checked and sent
+  again; Mutter ignores a press of a virtual button it thinks is held, so every action
+  lets go of what it holds, a failed one too; separate clicks within the double-click
+  time merge into one double click in GTK, so a click waits that long after the last
+  release; GTK moves a scrolled window 2.5 px per unit of a finger axis event; IBus
+  (which GNOME runs, in the headless shell too) takes Ctrl+Shift+U input in its own
+  time, so each character typed by its code is waited for.
+- **A rubber band with a mouse never selected.** `AnimatedContainer`'s drag gesture
+  ended a band with `apply` only when the gesture's sequence was `Some`; a mouse's
+  sequence is `None`, so every band drawn with a mouse was dropped at the release
+  (touch worked). The scripted band skipped the gesture, so only real input showed it;
+  fixed as GtkFlowBox does it (`handles_sequence` takes the `None` sequence).
+- **The drive scripts stay** (they measure frames and print the demos' probes); their
+  scenarios also run through the agent now, compared with the in-app actions where both
+  exist (`demos/tests/agent/real.rs`): `drive-board.py`'s drags to another column, to the
+  backlog, out of the window and cancelled with Escape; `drive-gallery.py`'s touchpad
+  swipe back (on `long-list`'s row page, with a touch swipe too); `long_list_input.rs`'s
+  real keys and clicks.
+- **The MCP server:** `smth_act` takes `real` and the real arguments, `smth_apps` says
+  how real input goes in each app and `real: "check"` (or `"start"`) asks the current
+  one; a real act may wait four minutes for the owner's approval. The server's
+  instructions say when real input is worth it.
+
 ## Decisions (2026-12-17)
 
 The design ended with twelve open questions; the owner accepted every recommendation:
@@ -1084,7 +1204,8 @@ The design ended with twelve open questions; the owner accepted every recommenda
 11. **MCP library:** hand-written JSON-RPC over `serde_json`, no `rmcp` (no async
     runtime); switch only if keeping up with the protocol becomes work.
 12. **Real input:** in the headless shell only for now; on the desktop each session
-    would need the owner's approval.
+    would need the owner's approval. (Phase 5 added the desktop through the portal, its
+    approval kept with a restore token: see What phase 5 changed.)
 
 ## Sources
 
