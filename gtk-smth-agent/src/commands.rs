@@ -205,7 +205,15 @@ fn hello() -> Result<Map<String, Value>, Error> {
         "gtk_smth": env!("CARGO_PKG_VERSION"),
         "windows": windows,
         "real": crate::real::summary(),
+        "session": private_session(),
     })))
+}
+
+/// The private session the app runs in (`demos/scripts/headless.sh`'s or a hidden session
+/// of gtk-smth-mcp's: `SMTH_TEST_SESSION` naming its Wayland display), if it runs in one.
+fn private_session() -> Option<String> {
+    let session = std::env::var("SMTH_TEST_SESSION").ok()?;
+    (!session.is_empty() && std::env::var("WAYLAND_DISPLAY").ok()? == session).then_some(session)
 }
 
 fn windows(r: &Value) -> Result<Map<String, Value>, Error> {

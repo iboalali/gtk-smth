@@ -5,9 +5,9 @@
 //! Two ways to the same Mutter API:
 //!
 //! - **Mutter directly** (`org.gnome.Mutter.RemoteDesktop` and `.ScreenCast` on the
-//!   session bus), only in a test session of its own (`SMTH_TEST_SESSION` naming the
-//!   Wayland display, as `demos/scripts/headless.sh` sets it): never on a desktop a
-//!   person uses. The window's stream is `RecordWindow` with the window's id from the
+//!   session bus), only in a private session of its own (`SMTH_TEST_SESSION` naming the
+//!   Wayland display, as `demos/scripts/headless.sh` and gtk-smth-mcp's hidden sessions
+//!   set it): never on a desktop a person uses. The window's stream is `RecordWindow` with the window's id from the
 //!   shell's `org.gnome.Shell.Introspect` (`GetWindows`, which the shell answers in its
 //!   unsafe mode; `headless.sh` runs it so), else the focused window; either is checked
 //!   by moving the pointer there and seeing the app get it.
@@ -101,8 +101,8 @@ pub fn set_mode(m: Mode) {
     MODE.set(m);
 }
 
-/// In a test session of its own: `SMTH_TEST_SESSION` names this process's Wayland
-/// display (`demos/scripts/headless.sh` sets both).
+/// In a private session of its own: `SMTH_TEST_SESSION` names this process's Wayland
+/// display (`demos/scripts/headless.sh` and gtk-smth-mcp's hidden sessions set both).
 pub fn in_test_session() -> bool {
     let session = std::env::var("SMTH_TEST_SESSION").unwrap_or_default();
     !session.is_empty() && std::env::var("WAYLAND_DISPLAY").ok().as_deref() == Some(&session)
@@ -120,8 +120,9 @@ pub fn kind() -> Result<Kind, String> {
     match MODE.get() {
         Mode::Off => Err("switched off (`real=off` in GTK_SMTH_AGENT)".into()),
         Mode::Mutter if !in_test_session() => Err(
-            "`real=mutter` drives the pointer of the whole session: only in a test session \
-             of its own (SMTH_TEST_SESSION naming WAYLAND_DISPLAY, as headless.sh sets it)"
+            "`real=mutter` drives the pointer of the whole session: only in a private session \
+             of its own (SMTH_TEST_SESSION naming WAYLAND_DISPLAY, as headless.sh and \
+             gtk-smth-mcp's hidden sessions set it)"
                 .into(),
         ),
         Mode::Mutter => Ok(Kind::Mutter),
