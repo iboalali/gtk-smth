@@ -13,7 +13,25 @@
 //! gtk-smth-mcp --socket /path/x.sock    attach to that socket
 //! gtk-smth-mcp --launch target/debug/long-list [ARGS…]
 //!                                       start it with the switch, attach, stop it on exit
+//! gtk-smth-mcp --hidden [--size 1280x800] [--scale 2] [--view] --launch PROGRAM [ARGS…]
+//!                                       the same in a hidden session of its own
+//! gtk-smth-mcp --run-hidden [--size WxH] [--scale S] [--view] PROGRAM [ARGS…]
+//!                                       not a server: runs PROGRAM in a hidden session
+//!                                       and exits with its status (for scripts)
 //! ```
+//!
+//! # Hidden sessions
+//!
+//! `smth_launch` with `session: "hidden"` (or `--hidden`) starts the program in a
+//! private, invisible GNOME session of its own: its own D-Bus session bus, a headless
+//! GNOME Shell with a virtual monitor (`size`, `scale`), the owner's look (their font,
+//! theme, color scheme, accent color, text scale and contrast settings, read only), and
+//! settings that live in the session's own directory. Real input there goes to that
+//! shell's own pointer, keyboard and touchscreen through Mutter's remote desktop, with no
+//! dialog, and never reaches the owner's. Each launch gets a session of its own, which
+//! ends with the program, when it is stopped, and when this server ends or is killed:
+//! nothing of it is left. `view: true` also shows it in a viewer window on the owner's
+//! desktop (`mutter-devkit`). See `hidden.rs` and `session.sh`.
 //!
 //! # Protocol
 //!
@@ -48,6 +66,7 @@
 //! `docs/agent-design.md`.
 
 mod apps;
+mod hidden;
 mod tools;
 
 use std::collections::HashSet;
@@ -413,21 +432,99 @@ impl Server {
 }
 
 const USAGE: &str = "\
-usage: gtk-smth-mcp [--app APP | --socket PATH | --launch PROGRAM [ARGS...]]
+usage: gtk-smth-mcp [--app APP | --socket PATH | [HIDDEN] --launch PROGRAM [ARGS...]]
+       gtk-smth-mcp --run-hidden [--size WxH] [--scale S] [--view] PROGRAM [ARGS...]
 
 An MCP server (stdio) for gtk-smth apps started with GTK_SMTH_AGENT set (debug builds).
   --app APP        attach to a running app: its app id, the id's last part, or its pid
   --socket PATH    attach to the app listening on PATH
   --launch ...     start PROGRAM with the switch on, attach, and stop it on exit
+  HIDDEN: --hidden [--size WxH] [--scale S] [--view]
+                   launch it in a private, invisible GNOME session of its own
 Without one it attaches to the only app running, or lets the client pick (smth_apps).
-Sockets are looked for in $XDG_RUNTIME_DIR/gtk-smth-agent/.";
+Sockets are looked for in $XDG_RUNTIME_DIR/gtk-smth-agent/.
+
+--run-hidden runs PROGRAM in a hidden session and exits with its status; the session
+ends with it, or on SIGTERM (for scripts: the environment, GTK_SMTH_AGENT included,
+is passed on).";
+
+/// `--run-hidden`: this process becomes the hidden session's core (`exec`), so a signal
+/// to it ends the session, and it ends when the process that started it does.
+fn run_in_hidden(command: &[String], spec: &hidden::Spec) -> ! {
+    use std::os::unix::process::CommandExt;
+    let dir = apps::default_dir();
+    if let Err(e) = apps::make_dir(&dir) {
+        eprintln!("gtk-smth-mcp: {e}");
+        std::process::exit(125);
+    }
+    let (mut cmd, session) = match hidden::prepare(&dir, "run", spec, command) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("gtk-smth-mcp: {e}");
+            std::process::exit(125);
+        }
+    };
+    // (The caller's switch is the program's: the session drops the server's own.)
+    if let Some(switch) = std::env::var_os("GTK_SMTH_AGENT") {
+        cmd.env("GTK_SMTH_AGENT", switch);
+    }
+    eprintln!(
+        "gtk-smth-mcp: running {} in a {}",
+        command[0],
+        session.line()
+    );
+    apps::end_with_parent();
+    let e = cmd.exec();
+    eprintln!("gtk-smth-mcp: can't start the hidden session: {e}");
+    session.clean_up();
+    std::process::exit(125);
+}
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let mut attach = None;
     let mut launch = None;
+    let mut hidden: Option<hidden::Spec> = None;
+    let mut run_hidden = false;
+    let usage = |what: String| -> ! {
+        eprintln!("{what}\n{USAGE}");
+        std::process::exit(2);
+    };
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--hidden" => {
+                hidden.get_or_insert_with(hidden::Spec::default);
+            }
+            "--run-hidden" => {
+                hidden.get_or_insert_with(hidden::Spec::default);
+                run_hidden = true;
+            }
+            "--size" => {
+                let v = args
+                    .next()
+                    .unwrap_or_else(|| usage("--size needs WxH".into()));
+                let size = hidden::parse_size(&v).unwrap_or_else(|e| usage(e));
+                hidden.get_or_insert_with(hidden::Spec::default).size = size;
+            }
+            "--scale" => {
+                let v = args
+                    .next()
+                    .unwrap_or_else(|| usage("--scale needs a number".into()));
+                let scale = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("--scale needs a number, not {v:?}"))
+                    .and_then(hidden::check_scale)
+                    .unwrap_or_else(|e| usage(e));
+                hidden.get_or_insert_with(hidden::Spec::default).scale = scale;
+            }
+            "--view" => {
+                hidden.get_or_insert_with(hidden::Spec::default).view = true;
+            }
+            _ if run_hidden && !a.starts_with('-') => {
+                let mut command = vec![a];
+                command.extend(args.by_ref());
+                run_in_hidden(&command, hidden.as_ref().unwrap());
+            }
             "--app" | "--socket" => match args.next() {
                 Some(v) => attach = Some(v),
                 None => {
@@ -457,6 +554,12 @@ fn main() {
             }
         }
     }
+    if run_hidden {
+        usage("--run-hidden needs a program".into());
+    }
+    if hidden.is_some() && launch.is_none() {
+        usage("--hidden, --size, --scale and --view go with --launch".into());
+    }
     let server = Arc::new(Server {
         out: Mutex::new(std::io::stdout()),
         apps: Arc::new(Mutex::new(Apps::new(apps::default_dir()))),
@@ -472,7 +575,13 @@ fn main() {
         let mut apps = apps.lock().unwrap();
         let _ = ready.send(());
         let said = match (&attach, &launch) {
-            (_, Some(command)) => apps.launch(command, &[], false, Duration::from_secs(30)),
+            (_, Some(command)) => apps.launch(
+                command,
+                &[],
+                false,
+                Duration::from_secs(30),
+                hidden.as_ref(),
+            ),
             (Some(key), None) => apps
                 .attach_at_start(key)
                 .map(|l| format!("attached to {l}")),
@@ -489,6 +598,17 @@ fn main() {
         }
     });
     let _ = started.recv_timeout(Duration::from_secs(1));
+    // (Apps it started that ended are noted at once: none stays a zombie, and a hidden
+    // session's leftovers go.)
+    let apps = server.apps.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            if let Ok(mut apps) = apps.try_lock() {
+                apps.reap_all();
+            }
+        }
+    });
     eprintln!(
         "gtk-smth-mcp {}: MCP {MODERN} (and {} after initialize) on stdio; apps in {}",
         env!("CARGO_PKG_VERSION"),

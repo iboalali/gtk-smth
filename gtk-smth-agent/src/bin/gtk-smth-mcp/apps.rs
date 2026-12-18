@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::hidden;
+
 /// The directory apps started with `GTK_SMTH_AGENT=1` put their sockets in, as the agent
 /// works it out (GLib's `g_get_user_runtime_dir()`, which falls back to the cache
 /// directory).
@@ -147,6 +149,8 @@ pub struct Hello {
     pub windows: Vec<String>,
     /// How real input goes there, or why there is none (`mutter (idle)`, `off: …`).
     pub real: Option<String>,
+    /// The private session it runs in (a hidden session's or `headless.sh`'s), if any.
+    pub session: Option<String>,
 }
 
 impl Hello {
@@ -161,6 +165,7 @@ impl Hello {
                 .filter_map(|w| w.as_str().map(str::to_string))
                 .collect(),
             real: reply["real"].as_str().map(str::to_string),
+            session: reply["session"].as_str().map(str::to_string),
         }
     }
 }
@@ -222,6 +227,9 @@ pub struct App {
     command: Vec<String>,
     /// How it ended, once it has.
     ended: Option<String>,
+    /// The hidden session it runs in, if this server started it in one (`child` is then
+    /// the session's core, whose status is the program's).
+    hidden: Option<hidden::Session>,
 }
 
 impl App {
@@ -243,13 +251,59 @@ impl App {
         matches_key(key, &self.path, &self.hello, self.command.first())
     }
 
-    /// Whether the app this server started has ended (and how).
+    /// Whether the app this server started has ended (and how). A hidden session has
+    /// ended with it: what may be left of it is removed.
     fn reap(&mut self) {
         if self.ended.is_none()
             && let Some(child) = &mut self.child
             && let Ok(Some(status)) = child.try_wait()
         {
-            self.ended = Some(describe(status));
+            self.ended = Some(match &self.hidden {
+                Some(h) => {
+                    h.clean_up();
+                    describe_hidden(status)
+                }
+                None => describe(status),
+            });
+        }
+    }
+
+    /// Stops the app this server started (a hidden session: the whole session, which
+    /// stops the program first), and waits for it.
+    fn kill(&mut self) {
+        let Some(child) = &mut self.child else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(None)) {
+            match &self.hidden {
+                Some(_) => hidden::terminate(child.id()),
+                None => {
+                    let _ = child.kill();
+                }
+            }
+        }
+        self.finish();
+    }
+
+    /// Waits for a stopped app (a hidden session at most 15 s, then it is killed) and
+    /// removes what is left of it.
+    fn finish(&mut self) {
+        let Some(child) = &mut self.child else {
+            return;
+        };
+        if self.hidden.is_some() {
+            let until = Instant::now() + Duration::from_secs(15);
+            while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+            }
+        }
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(h) = &self.hidden {
+            h.clean_up();
         }
     }
 }
@@ -292,6 +346,14 @@ fn describe(status: ExitStatus) -> String {
         (Some(code), _) => format!("exited with status {code}"),
         (_, Some(sig)) => format!("ended by signal {sig}{}", signal_name(sig)),
         _ => "ended".into(),
+    }
+}
+
+/// A hidden session's core exits with the program's status, or 128 + its signal.
+fn describe_hidden(status: ExitStatus) -> String {
+    match status.code().and_then(hidden::signal_of) {
+        Some(sig) => format!("ended by signal {sig}{}", signal_name(sig)),
+        None => describe(status),
     }
 }
 
@@ -522,6 +584,7 @@ impl Apps {
             child,
             command,
             ended: None,
+            hidden: None,
         });
         let k = self.apps.len() - 1;
         if select || self.current.is_none() {
@@ -567,6 +630,9 @@ impl Apps {
                 } else {
                     " (attached)"
                 });
+                if let Some(h) = &self.apps[k].hidden {
+                    line.push_str(&format!("\n    in a {}", h.line()));
+                }
             }
             lines.push(line);
             for w in &f.hello.windows {
@@ -613,11 +679,7 @@ impl Apps {
         };
         let app = &mut self.apps[k];
         app.conn = None;
-        if let Some(child) = &mut app.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        let _ = std::fs::remove_file(&app.path);
+        app.kill();
         let label = app.label();
         self.apps.remove(k);
         self.current = match self.current {
@@ -629,13 +691,15 @@ impl Apps {
     }
 
     /// `smth_launch`: starts `command` with the switch set to a fresh socket in the
-    /// default directory, waits until it listens, and attaches (it becomes current).
+    /// default directory (in a hidden session of its own with `hidden`), waits until it
+    /// listens, and attaches (it becomes current).
     pub fn launch(
         &mut self,
         command: &[String],
         env: &[(String, String)],
         quiet: bool,
         timeout: Duration,
+        hidden: Option<&hidden::Spec>,
     ) -> Result<String, ToolError> {
         let program_path = command.first().ok_or("`command` is empty")?;
         make_dir(&self.dir)?;
@@ -656,8 +720,18 @@ impl Apps {
             self.launched
         ));
         let _ = std::fs::remove_file(&path);
-        let mut cmd = Command::new(program_path);
-        cmd.args(&command[1..]);
+        let (mut cmd, session) = match hidden {
+            Some(spec) => {
+                let (cmd, session) =
+                    hidden::prepare(&self.dir, &self.launched.to_string(), spec, command)?;
+                (cmd, Some(session))
+            }
+            None => {
+                let mut cmd = Command::new(program_path);
+                cmd.args(&command[1..]);
+                (cmd, None)
+            }
+        };
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -670,28 +744,58 @@ impl Apps {
             .try_clone_to_owned()
             .map_err(|e| format!("can't pass on standard error: {e}"))?;
         cmd.stdin(Stdio::null()).stdout(Stdio::from(out));
-        let mut child = spawn(cmd).map_err(|e| format!("can't start {program_path:?}: {e}"))?;
+        let child = match spawn(cmd) {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(h) = &session {
+                    h.clean_up();
+                }
+                return Err(format!("can't start {program_path:?}: {e}"));
+            }
+        };
         eprintln!(
-            "gtk-smth-mcp: launched {program_path} (pid {}), socket {}",
+            "gtk-smth-mcp: launched {program_path} (pid {}{}), socket {}",
             child.id(),
+            session
+                .as_ref()
+                .map_or(String::new(), |h| format!(", in hidden session {}", h.name)),
             path.display()
         );
+        // (Kept as an app from here on, so a failure below stops it the one way.)
+        let mut starting = App {
+            path: path.clone(),
+            hello: Hello::default(),
+            picked: Picked::Launched,
+            conn: None,
+            child: Some(child),
+            command: command.to_vec(),
+            ended: None,
+            hidden: session,
+        };
         let start = Instant::now();
         let conn = loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!(
-                    "{program_path} {} before it listened. Only debug builds of gtk-smth \
-                     apps that call `gtk_smth_agent::start()` open the socket",
-                    describe(status)
-                ));
+            starting.reap();
+            if let Some(how) = &starting.ended {
+                let why = match &starting.hidden {
+                    // (The core says why the session didn't come up on standard error.)
+                    Some(_) if how.ends_with("status 125") => {
+                        "its hidden session didn't come up (the reason is in the server's \
+                         log, standard error)"
+                            .to_string()
+                    }
+                    _ => format!(
+                        "{program_path} {how} before it listened. Only debug builds of \
+                         gtk-smth apps that call `gtk_smth_agent::start()` open the socket"
+                    ),
+                };
+                let _ = std::fs::remove_file(&path);
+                return Err(why);
             }
             if let Ok(c) = Conn::open(&path) {
                 break c;
             }
             if start.elapsed() > timeout {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&path);
+                starting.kill();
                 return Err(format!(
                     "{program_path} didn't open its socket in {} s (stopped it). Only \
                      debug builds of gtk-smth apps that call `gtk_smth_agent::start()` \
@@ -705,15 +809,17 @@ impl Apps {
             .call(json!({"cmd": "hello"}), Duration::from_secs(10))
             .map(|r| Hello::from(&r))
             .unwrap_or_default();
+        let session = starting.hidden.take();
         let k = self.add(
             path.clone(),
             hello,
             Picked::Launched,
-            Some(child),
+            starting.child.take(),
             command.to_vec(),
             true,
         );
         self.apps[k].conn = Some(conn);
+        self.apps[k].hidden = session;
         let a = &self.apps[k];
         let mut text = format!(
             "launched and attached: {} on {} (current app; it is stopped when this server \
@@ -721,6 +827,13 @@ impl Apps {
             a.label(),
             a.path.display()
         );
+        if let Some(h) = &a.hidden {
+            text.push_str(&format!(
+                "\nin a {}: invisible, real input (real=true) goes to its own pointer, \
+                 keyboard and touchscreen with no dialog; it ends with the app",
+                h.line()
+            ));
+        }
         if a.hello.windows.is_empty() {
             text.push_str("\nno window shown yet: `smth_wait` waits until one has settled");
         }
@@ -755,17 +868,32 @@ impl Apps {
         }
     }
 
-    /// Stops the apps this server launched (on exit).
+    /// Stops the apps this server launched (on exit): all are told at once, then each
+    /// is waited for.
     pub fn stop_launched(&mut self) {
         for a in &mut self.apps {
             a.conn = None;
-            if let Some(child) = &mut a.child {
-                if matches!(child.try_wait(), Ok(None)) {
-                    let _ = child.kill();
+            if let Some(child) = &mut a.child
+                && matches!(child.try_wait(), Ok(None))
+            {
+                match &a.hidden {
+                    Some(_) => hidden::terminate(child.id()),
+                    None => {
+                        let _ = child.kill();
+                    }
                 }
-                let _ = child.wait();
-                let _ = std::fs::remove_file(&a.path);
             }
+        }
+        for a in &mut self.apps {
+            a.finish();
+        }
+    }
+
+    /// Notes the apps this server started that have ended, so none stays a zombie and
+    /// what is left of a hidden session is removed at once.
+    pub fn reap_all(&mut self) {
+        for a in &mut self.apps {
+            a.reap();
         }
     }
 
@@ -779,10 +907,14 @@ impl Apps {
 
 fn found_line(f: &Found) -> String {
     format!(
-        "{} pid {} {}{}",
+        "{} pid {} {}{}{}",
         f.hello.app_id.as_deref().unwrap_or("(no app id)"),
         f.hello.pid.map_or("?".into(), |p| p.to_string()),
         f.path.display(),
+        f.hello
+            .session
+            .as_deref()
+            .map_or(String::new(), |s| format!(" · session {s}")),
         f.hello
             .real
             .as_deref()
@@ -791,7 +923,7 @@ fn found_line(f: &Found) -> String {
 }
 
 /// The default directory, made as the agent makes it (0700) or checked as it checks it.
-fn make_dir(dir: &Path) -> Result<(), ToolError> {
+pub fn make_dir(dir: &Path) -> Result<(), ToolError> {
     match std::fs::metadata(dir) {
         Ok(m) => {
             // SAFETY: getuid() can't fail and touches no memory.
@@ -844,6 +976,15 @@ fn spawn(mut cmd: Command) -> std::io::Result<Child> {
         .send((cmd, back))
         .map_err(|_| gone())?;
     result.recv().map_err(|_| gone())?
+}
+
+/// Makes this process get SIGTERM when the thread that started it ends (before
+/// `exec`ing a hidden session in its place: `--run-hidden`).
+pub fn end_with_parent() {
+    // SAFETY: prctl with these arguments touches no memory.
+    unsafe {
+        prctl(PR_SET_PDEATHSIG, SIGTERM as c_ulong);
+    }
 }
 
 const PR_SET_PDEATHSIG: c_int = 1;

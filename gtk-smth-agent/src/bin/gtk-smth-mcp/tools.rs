@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use crate::apps::{Apps, CallError};
+use crate::hidden;
 
 /// What the server tells a client about itself (`instructions`): the loop and the
 /// token tips, once, instead of in every tool's description.
@@ -29,9 +30,12 @@ hand would. Prefer it when the app handles the input itself: a canvas or custom 
 (needs-real-input), a key the app's own key controller takes (a `warning` said so), drag \
 and drop out of a container, right clicks, double clicks, long presses, touch and \
 touchpad gestures, typing through the input method; and to check what a user gets. \
-Otherwise act in the app (the default): faster, and it doesn't need the pointer. On a \
-desktop the first real action asks the owner to approve in the system's dialog; \
-smth_apps real=check says whether real input works and why not.
+Otherwise act in the app (the default): faster, and it doesn't need the pointer. For \
+real input, prefer starting the app with smth_launch session=hidden when it needn't be \
+the owner's own window: a private invisible session of its own with the owner's look, \
+no dialog, and the owner's pointer, keyboard and focus untouched (size, scale; it ends \
+with the app). On the owner's desktop the first real action asks the owner to approve in \
+the system's dialog; smth_apps real=check says whether real input works and why not.
 Save tokens: smth_find before smth_tree; smth_tree with root and depth; the act diff \
 instead of a new tree; smth_picture only when the look matters, with max_side (800 is \
 plenty to read a layout).
@@ -130,9 +134,13 @@ pub fn list() -> Vec<Value> {
         tool(
             "smth_launch",
             "Launch a gtk-smth app",
-            "Start exactly `command` (no shell) with GTK_SMTH_AGENT set to a fresh socket, wait until it listens and make it the current app. Only debug builds of apps that call gtk_smth_agent::start() answer. Stopped when this server ends.",
+            "Start exactly `command` (no shell) with GTK_SMTH_AGENT set to a fresh socket, wait until it listens and make it the current app. Only debug builds of apps that call gtk_smth_agent::start() answer. Stopped when this server ends. session=hidden: in a private, invisible GNOME session of its own with the owner's look, where real input needs no dialog and never touches the owner's pointer or keyboard; it ends with the app.",
             json!({
                 "command": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Program and arguments, e.g. [\"target/debug/long-list\"]"},
+                "session": {"type": "string", "enum": ["current", "hidden"], "description": "current (default): the session this server runs in; hidden: a private invisible one of its own"},
+                "size": {"type": "string", "description": "hidden: the monitor in logical pixels, WIDTHxHEIGHT. Default 1280x800"},
+                "scale": {"type": "number", "minimum": 1, "maximum": 4, "description": "hidden: the monitor's scale (1, 1.25, 1.5, 2, …). Default 1"},
+                "view": {"type": "boolean", "description": "hidden: also show the session in a viewer window on the owner's desktop (needs mutter-devkit; the viewer's window sets the size and scale)"},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra environment variables"},
                 "quiet": {"type": "boolean", "description": "Stop the text caret blinking so windows settle sooner (for tests). Default false"},
                 "timeout_ms": {"type": "integer", "minimum": 1, "description": "How long to wait for the socket. Default 30000"},
@@ -444,10 +452,21 @@ fn real_line(r: &Value) -> String {
 }
 
 fn launch(apps: &Arc<Mutex<Apps>>, args: Args) -> Result<Outcome, Outcome> {
+    const TAKES: [&str; 8] = [
+        "command",
+        "env",
+        "quiet",
+        "timeout_ms",
+        "session",
+        "size",
+        "scale",
+        "view",
+    ];
     for k in args.keys() {
-        if !["command", "env", "quiet", "timeout_ms"].contains(&k.as_str()) {
+        if !TAKES.contains(&k.as_str()) {
             return Err(Outcome::error(format!(
-                "unknown argument `{k}`; this tool takes: command, env, quiet, timeout_ms"
+                "unknown argument `{k}`; this tool takes: {}",
+                TAKES.join(", ")
             )));
         }
     }
@@ -485,11 +504,63 @@ fn launch(apps: &Arc<Mutex<Apps>>, args: Args) -> Result<Outcome, Outcome> {
             .filter(|&t| t > 0)
             .ok_or_else(|| Outcome::error("`timeout_ms` is a whole number of milliseconds"))?,
     };
+    let hidden = match string(args, "session")? {
+        None | Some("current") => None,
+        Some("hidden") => Some(hidden_spec(args)?),
+        Some(o) => {
+            return Err(Outcome::error(format!(
+                "`session` is current or hidden, not {o:?}"
+            )));
+        }
+    };
+    if hidden.is_none() {
+        for k in ["size", "scale", "view"] {
+            if args.get(k).is_some_and(|v| !v.is_null()) {
+                return Err(Outcome::error(format!(
+                    "`{k}` is for a hidden session (session=hidden)"
+                )));
+            }
+        }
+    }
     apps.lock()
         .unwrap()
-        .launch(&command, &env, quiet, Duration::from_millis(timeout))
+        .launch(
+            &command,
+            &env,
+            quiet,
+            Duration::from_millis(timeout),
+            hidden.as_ref(),
+        )
         .map(Outcome::text)
         .map_err(Outcome::error)
+}
+
+/// A hidden session's `size`, `scale` and `view`.
+fn hidden_spec(args: Args) -> Result<hidden::Spec, Outcome> {
+    let mut spec = hidden::Spec::default();
+    if let Some(size) = string(args, "size")? {
+        spec.size = hidden::parse_size(size).map_err(Outcome::error)?;
+    }
+    match args.get("scale") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            let s = v
+                .as_f64()
+                .ok_or_else(|| Outcome::error("`scale` is a number"))?;
+            spec.scale = hidden::check_scale(s).map_err(Outcome::error)?;
+        }
+    }
+    spec.view = match args.get("view") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(Outcome::error("`view` is true or false")),
+    };
+    if spec.view && (args.get("size").is_some() || args.get("scale").is_some()) {
+        return Err(Outcome::error(
+            "with `view` the viewer's window sets the size and scale; leave them out",
+        ));
+    }
+    Ok(spec)
 }
 
 /// Sends `cmd` with the tool's arguments to the app and turns the reply into content.
