@@ -48,9 +48,43 @@ bumps the patch version.
   after two frames, with the PNG made on a worker thread, so the app's frames keep their
   pace (on a scale 2 screen, pictures taken every 100 ms still drop a frame now and
   then). Debug builds only, like the rest of the agent.
+- `gtk-smth-agent`: `until`, `until_target` and `until_value` on `act` (and
+  `smth_act`): after the action, wait for one of `wait`'s conditions before settling
+  and taking the diff, for an effect that comes later than the frames the action draws
+  (a reply, a timer); the reply says `until_met`. The tree's `inert` option, `motion`'s
+  `blinking` and `caret_frame_ms`, and an `agent-cases` demo with the cases a test with
+  a real app found.
 
 ### Fixed
 
+- `gtk-smth-agent`: frames that only blink a text cursor no longer keep a window from
+  settling, so acts on a focused text box don't wait out their timeout. Each frame's
+  render node is diffed against the last, and a frame counts as a caret frame only if
+  all that changed lies inside a blinking caret; any other change still counts.
+- `gtk-smth-agent`: a modal window, an `AdwDialog` or an open popover now blocks what is
+  behind it: those nodes are inert, left out of the tree (counted in its header; the
+  `inert` option keeps them, marked), of `find` and of the picture's marks, and `act`
+  refuses them with the new `inert` error.
+- `gtk-smth-agent`: a name made from a widget's content no longer takes in a popover
+  inside it or children that aren't drawn (a menu button with its popover open was named
+  after the popover's text too). AT-SPI keeps GTK's name; the difference is documented.
+- `gtk-smth-agent`: a `key` that a key controller of the app's own would meet first
+  (an entry that sends on Enter) now answers with a `warning` saying so: the agent can't
+  hand keys to key controllers and ran the shortcut instead.
+- `gtk-smth-agent`: `wait` on an id whose widget was destroyed or rebuilt answers `gone`
+  at once instead of at its timeout; `node` finds nodes the pruned tree leaves out;
+  `node` lists only the actions that apply (a dialog no longer lists `type` or
+  `set_value` for an entry inside it); a bare `GtkText` (a custom search field) is
+  shown as a `text-box` with `role-none`.
+- `gtk-smth-agent`: picture tags go outside their boxes where there is room, avoid
+  covering text and shrink at small scales, so at `max_side` 800 they no longer hide
+  the labels they number.
+- `gtk-smth-mcp`: the `instructions` say that settled can't see the app's own work (wait
+  for the result with `until` or `smth_wait until=present`) and how modal dialogs and
+  popovers block what is behind them.
+- `gtk-smth-mcp`: a launched app that was killed is now reported with its signal also
+  when the call comes right after; its socket closes before its last threads end and
+  it can be waited for, and the server said only that it was gone.
 - `gtk-smth-agent`: boxes of nodes inside a popover were off by the popover's surface
   transform (6 px too high for a drop-down's list in Adwaita): GTK's
   `gtk_widget_compute_bounds` against the window leaves it out. They are now placed by

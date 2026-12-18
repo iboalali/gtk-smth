@@ -72,15 +72,16 @@
 //! |---|---|---|
 //! | `hello` | – | `protocol`, `app_id`, `pid`, `gtk`, `gtk_smth`, `windows` |
 //! | `windows` | `format` | one line per window: id, title, size, scale, `active`, `modal` |
-//! | `tree` | `root`, `depth`, `all`, `offscreen`, `format` (`text` or `json`) | `tree`, `settled`, `ms` (the walk's time) |
+//! | `tree` | `root`, `depth`, `all`, `offscreen`, `inert`, `format` (`text` or `json`) | `tree`, `settled`, `ms` (the walk's time) |
 //! | `node` | `target` | every fact of one node: type, `.ui` id, CSS classes, role, name and where it came from, description, states, values, box, gtk-smth facts |
 //! | `find` | `query` | `ids` and one `line` per match |
-//! | `motion` | – | `moving`: what moves, one line each |
-//! | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | `ms`, and the node's `line` |
+//! | `motion` | – | `moving`: what moves, one line each; `blinking`: the text boxes whose caret blinks, and `caret_frame_ms`, how long ago a frame last blinked one |
+//! | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | `ms`, and the node's `line`; `gone` at once if the target is an id whose widget was destroyed or taken out of the window (rebuilt), except for `until: "absent"`, which that meets |
 //! | `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | `png` (base64) or `path`, `size`, `scale`, `marks`; see [The picture](#the-picture) |
-//! | `act` | `action`, `target`, the action's own arguments, `settle`, `result`, `picture`, `quiet_ms`, `timeout_ms` | `settled`, `ms`, the target's `line`, a `diff` of the tree; see [Actions](#actions) |
+//! | `act` | `action`, `target`, the action's own arguments, `settle`, `until`, `until_target`, `until_value`, `result`, `picture`, `quiet_ms`, `timeout_ms` | `settled`, `ms`, the target's `line`, a `diff` of the tree; see [Actions](#actions) |
 //!
-//! `node` also lists the `actions` a node takes, the `widget_actions` of its class (with
+//! `node` also lists the `actions` a node takes (only those that apply to it: a dialog
+//! lists none of `focus`, `type` or `set_value`), the `widget_actions` of its class (with
 //! their parameter types), an actionable's `action_name` and `action_target`, and the
 //! `shortcuts` its own shortcut controllers have.
 //!
@@ -118,7 +119,27 @@
 //! (their children move up), as are labels whose text their parent's name already says,
 //! nodes repeating their parent, images without a name, and nodes outside the window or
 //! their scrolled view or of no size (`offscreen` keeps them, marked); `all` keeps
-//! everything.
+//! everything. `node` finds any node of the window, pruned or not.
+//!
+//! Naming from the content differs from GTK's in one way: it doesn't take in a popover
+//! or other popup inside the widget, nor children that aren't drawn (unmapped, of opacity
+//! 0, of no size). GTK names a menu button whose popover is open by its label and the
+//! popover's text together, and a button with a label of opacity 0 by that label too;
+//! the agent names them as they look. A bare `GtkText` (role none, not inside an entry,
+//! as in a custom search field) is shown as a `text-box` with the state `role-none`, its
+//! text and its placeholder; GTK leaves it out of AT-SPI, which shows only its
+//! placeholder label.
+//!
+//! # Modal dialogs and popovers
+//!
+//! While a modal window, a libadwaita dialog or a popover that closes on a click outside
+//! it is open, what it covers gets no input. Those nodes are *inert*: left out of the
+//! tree (the header says how many, and behind what: `· 45 inert behind [85] dialog
+//! "Settings"`), of `find` and of the picture's marks, and refused by `act` (`inert`).
+//! `inert: true` keeps them in the tree, marked `inert`; `all` keeps them too. Inert is
+//! what GTK and libadwaita do: a modal window takes its parent's input, a dialog makes
+//! what is under it neither targetable nor focusable, an autohide popover takes the
+//! clicks outside it. AT-SPI marks none of this.
 //!
 //! # Ids
 //!
@@ -134,9 +155,21 @@
 //! A window has settled when nothing of gtk-smth moves, waits or is queued in it, no
 //! `GtkStack` or `GtkRevealer` transition runs, and its frame clocks (the window's and
 //! its popovers') have painted nothing for `quiet_ms` (default 64). Something that
-//! animates for ever (a spinner, a focused text box's caret for its first 10 seconds)
-//! keeps the window from settling: `wait` then answers `timeout` with what it found
-//! still moving, and `until: "smth-idle"` waits for gtk-smth alone.
+//! animates for ever (a spinner) keeps the window from settling: `wait` then answers
+//! `timeout` with what it found still moving, and `until: "smth-idle"` waits for
+//! gtk-smth alone.
+//!
+//! A frame that only blinks a text cursor doesn't count. After each frame the agent
+//! compares the window's render node with the one before (GTK reuses the nodes of the
+//! widgets that didn't draw again, so only what changed is looked at); if all that
+//! changed lies inside the caret of a text box whose caret blinks (focused, editable, in
+//! the active window, with `gtk-cursor-blink` on), the frame is a caret frame. Any other
+//! change, even one pixel next to the caret, is a frame like any other.
+//!
+//! Settled sees what the window draws, not what the app does: a network request, a
+//! thread or a timer that changes the window later. After an action whose effect comes
+//! later, wait for that effect: `until` on the action, or `wait` with `until: "present"`
+//! (or `"text"` with a `value`, …) on what it brings.
 //!
 //! # The picture
 //!
@@ -167,6 +200,12 @@
 //!   marked node, in the same order. The marks are drawn in image pixels, magenta with a
 //!   white edge, each number in a tag at the first free place around its box.
 //! - `path`: an absolute path to write the PNG to, instead of returning it inline.
+//! - `tags` (for tests): the tags' boxes as `[id, x, y, w, h]` in window pixels, and the
+//!   boxes of the text drawn in the window (`texts`).
+//!
+//! Each number goes outside its box where there is room (above, left, right, below),
+//! at the first place that covers no other tag, no text and no other box; tags shrink at
+//! small scales (8 px at the smallest).
 //!
 //! The reply also has `popups` (the popups' boxes) and what the picture cost: `walk_ms`
 //! (the tree), `snapshot_ms`, `render_ms`, `main_ms` (the main loop's time in all),
@@ -197,7 +236,7 @@
 //! | `activate` | `target` | the widget's activate signal (a button's `clicked` follows 250 ms later, as GTK's own); an item of an `AnimatedContainer` (`child-activated`), a list or tree row, a list box or flow box row |
 //! | `focus` | `target` | `gtk_widget_grab_focus` |
 //! | `type` | `target`, `text`, `replace` | into a text box or text view: at the cursor (a selection replaced), or the whole text with `replace` |
-//! | `key` | `key` (a sequence: `"ctrl+a Delete"`, `"<Control>s"`, `"shift+Tab"`), `target` (focused first) | the shortcuts on the focus widget and up to the window, the window's managed and global shortcuts, as GTK runs them for a key press |
+//! | `key` | `key` (a sequence: `"ctrl+a Delete"`, `"<Control>s"`, `"shift+Tab"`), `target` (focused first) | the shortcuts on the focus widget and up to the window, the window's managed and global shortcuts, as GTK runs them for a key press; see below for the app's own key controllers |
 //! | `toggle`, `check`, `uncheck` | `target`, `on` | toggle buttons, check buttons, switches, expanders, tree rows, revealers, menu buttons and drop-downs (their popup) |
 //! | `expand`, `collapse` | `target` | expanders, tree rows, menu buttons and drop-downs |
 //! | `select`, `unselect` | `target`, `option` or `index` (a drop-down), `extend` | a list or grid row, an `AnimatedContainer` item (a tab), a drop-down's or combo's option |
@@ -213,6 +252,11 @@
 //!   [Settled](#settled)), at most `timeout_ms` (5000), before answering. A window still
 //!   moving then answers `ok` all the same, with `settled: false` and what is `still`
 //!   moving. `false` answers right away.
+//! - `until`, `until_target`, `until_value`: after the action, first wait for this, as
+//!   `wait`'s `until`, `target` and `value` (`until_target` defaults to the action's
+//!   target), at most `timeout_ms`; then settle. The reply says `until_met` (`true` or
+//!   `false`); the diff is taken after. For an effect that comes later than the frames
+//!   the action draws (see [Settled](#settled)).
 //! - `result`: `diff` (the default: the tree's lines gone `-`, new `+` and changed `~`,
 //!   a subtree gone in one line), `tree` (the whole tree), `picture` (with the `picture`
 //!   command's options as `picture`: `{"max_side":800}`) or `none`.
@@ -221,7 +265,19 @@
 //! `opened` and `closed` (windows), and what the action reports (`value`, `selected`,
 //! `keys`: what each key ran, `scrolled`, …).
 //!
+//! **Keys and the app's own key controllers.** A real key press goes, capture phase,
+//! from the window down to the focus widget and bubbles back up, through every event
+//! controller on the way; an app's own `GtkEventControllerKey` (an entry that sends on
+//! Enter) may take it before any shortcut runs. GTK has no way to make a key event in
+//! the app, so the agent can't hand a key to those controllers. It runs the shortcut a
+//! key would reach (Return: the entry's `activate`) and, when an app's key controller
+//! was on the way, answers with a `warning` naming the controllers and what it ran
+//! instead: check the diff, and use the app's button or action if nothing happened.
+//! GTK's and libadwaita's own controllers don't count (a stock widget is made once to
+//! count them); `input: "real"` (phase 5) will press the key for real.
+//!
 //! Refused: a disabled target (`disabled`, naming the disabled action if there is one),
+//! one behind a modal dialog, window or popover (`inert`, naming what it is behind),
 //! one that does nothing of the kind (`not-actionable`, with what it does take), and what
 //! only a real pointer or keyboard reaches (`needs-real-input`): a canvas's own gesture
 //! or key handler, a drag out of its container (another column, another app). Real input
@@ -232,7 +288,7 @@
 //! `{"ok":false,"error":{"code":…,"message":…,"hint":…}}` with the codes `bad-request`,
 //! `unknown`, `gone`, `not-found`, `ambiguous`, `timeout`, `hidden` (a window or node not
 //! shown) and `offscreen` (a `clip` outside the window, a drag from a node out of view);
-//! for `act` also `disabled`, `not-actionable`, `needs-real-input` and `busy` (a drag
+//! for `act` also `disabled`, `inert`, `not-actionable`, `needs-real-input` and `busy` (a drag
 //! already runs on that window).
 
 #![warn(missing_docs)]

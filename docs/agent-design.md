@@ -10,6 +10,8 @@ went another way than first designed, the sections below say what was built, and
 [What phase 2 changed](#what-phase-2-changed-2026-12-17),
 [What phase 3 changed](#what-phase-3-changed-2026-12-17) and
 [What phase 4 changed](#what-phase-4-changed-2026-12-17) say why.
+[Findings from a real-app test](#findings-from-a-real-app-test-2026-12-18) lists what
+driving a real app with it found, and what changed for it.
 The item in [TODO.md](../TODO.md) ("An agent interface") is the request.
 
 ## Goals
@@ -134,7 +136,7 @@ gtk-smth-agent/                 (workspace member; version and tag = gtk-smth's)
   src/tree.rs                   walk, roles, GTK's name rules, states, values, pruning
   src/query.rs                  targets: ids and `role "glob" > …` queries
   src/format.rs                 compact text, JSON (diff: phase 3)
-  src/settle.rs                 settled: frame clocks, stock transitions
+  src/settle.rs                 settled: frame clocks, stock transitions, caret frames
   src/picture.rs                rendering, marks (phase 2)
   src/act.rs, src/keys.rs       actions, key → shortcut/action/focus move (phase 3)
   src/bin/gtk-smth-mcp/         MCP server over stdio, talks to the socket only (phase 4):
@@ -143,6 +145,7 @@ gtk-smth-agent/                 (workspace member; version and tag = gtk-smth's)
     tools.rs                    the tools' schemas, requests to the socket, replies as content
   tests/mcp_protocol.rs         the MCP server's protocol, without an app (any machine)
 demos/tests/agent.rs            harness = false, through headless.sh: launches the demos
+demos/tests/agent/cases.rs      the real-app findings' cases, on the agent-cases demo
 demos/tests/agent_mcp.rs        the MCP server against the demos, through headless.sh
 demos/scripts/check-agent-atspi.py  the names and boxes compared with AT-SPI's
 demos/scripts/smth_agent.py     stdlib-only Python client for the drive scripts (phase 3)
@@ -287,7 +290,8 @@ fn main() -> glib::ExitCode {
   `GTK_SMTH_AGENT=/path/x.sock`: on, at that path (the launcher picks it: no discovery).
   Options after a comma: `GTK_SMTH_AGENT=1,quiet` turns the text cursor's blinking off
   in-process (`gtk-cursor-blink` on the process's `GtkSettings`; nothing is written to
-  GSettings, [blink]) so "settled" comes sooner; for tests, never the default.
+  GSettings, [blink]), so no caret frames are drawn at all (they don't keep a window
+  from settling anyway, see Waiting); for tests, never the default.
 - **Debug builds only:** in a build without `debug_assertions`, `start()` is an empty
   function unless the app enables `gtk-smth-agent`'s `release` feature (phase 6), and
   then the guard below applies.
@@ -385,13 +389,13 @@ lists them.
 |---|---|---|
 | `hello` | `token` (phase 6) | protocol version, app id, pid, GTK and gtk-smth versions, windows |
 | `windows` | – | one line per window: id, title, size, scale, active, modal |
-| `tree` | `root`, `depth`, `all`, `offscreen`, `format: text\|json`, `quiet_ms` | the tree, `settled`, `ms` (the walk's time) |
+| `tree` | `root`, `depth`, `all`, `offscreen`, `inert`, `format: text\|json`, `quiet_ms` | the tree, `settled`, `ms` (the walk's time) |
 | `node` | `target` | every fact of one node: type name, `.ui` id, CSS classes, role, name and where it came from, states, value, the raw accessible attributes (label, description, labelled-by, described-by), gtk-smth facts; from phase 3 also the actions it can run (`gtk_widget_class_query_action` and its action groups) and its shortcuts |
 | `find` | `query` | matching ids, one line each |
-| `motion` | – | what moves (also in the tree) |
+| `motion` | – | what moves (also in the tree); the text boxes whose caret blinks (`blinking`) and the last caret frame (`caret_frame_ms`) |
 | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | see Waiting |
 | `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | PNG (base64, or written to `path`), its size and scale, the marks as text, the marked nodes' lines, what it cost |
-| `act` | `action`, `target`, arguments, `settle`, `result`, `input` | see Actions |
+| `act` | `action`, `target`, arguments, `settle`, `until`, `result`, `input` | see Actions |
 
 ### The compact tree
 
@@ -415,12 +419,27 @@ One line per node:
   or their scrolled window's viewport, and nodes of no size with nothing of size inside
   (a closed search bar), are left out, or marked `offscreen` with `offscreen`.
 - States only when not the default: `focused disabled checked mixed pressed selected
-  expanded collapsed busy invalid default modal recycled`. Values: `text="…"` (40 characters at most;
+  expanded collapsed busy invalid default modal recycled inert role-none`. Values: `text="…"` (40 characters at most;
   `text=•••` for a hidden password), `placeholder=`, `value=0.4/0..1`, `scroll=y
   0/219956 page 724`, `icon=` for an icon-only control. `unlabeled` marks an interactive
   node with no name (a free accessibility check).
 - Moving nodes end with `~kind progress → @x,y w×h`; flights, pictures of removed
   children and free springs are listed after the tree under `moving:`.
+- **Inert nodes:** while a modal window, an `AdwDialog` or an autohide popover is open,
+  what it blocks is left out (the header: `· 45 inert behind [85] dialog "Settings"`);
+  `inert` (or `all`) keeps it, marked `inert`. A node is inert if a modal window is
+  transient for its window; if an autohide popover is open and the node is neither in
+  it nor one of its ancestors; or if it or an ancestor within its native is neither
+  targetable nor focusable, which is how `AdwDialogHost` and `AdwDialog` block what is
+  under a dialog. `act` refuses inert targets (`inert`), queries prefer the one match
+  that isn't inert, the picture marks only what isn't.
+- **Names from content** skip popovers and other natives inside the widget, and
+  children that aren't drawn (unmapped, opacity 0, no size). GTK takes both in (step 2F
+  of its name computation walks every child but the hidden ones): AT-SPI names a menu
+  button with an open popover `Options Pick one Inside`, the agent `Options`.
+- A bare `GtkText` (role `none`, not some editable's delegate: a custom search field) is
+  a `text-box` with `role-none`, its text and placeholder. GTK leaves it out of AT-SPI,
+  where only its placeholder label shows.
 
 The `long-list` demo at rest, as it comes out (rows 5 to 13 cut here; the whole tree is 78
 lines and takes 3.7 ms to walk):
@@ -510,18 +529,22 @@ As built (`picture.rs`):
    the window, and `origin` then says where the image's corner is.
 3. Marks, drawn in image pixels so they keep their size at any scale: on each node of
    the pruned tree that can be acted on (the interactive roles, rows, cells, options,
-   tabs) or moves, or on the nodes `ids` names. A 2 px outline (1 px on a box with other
-   marks inside), a 1 px white edge around it, and the number in a filled tag (Pango,
-   bold, 11 px at scale 1, between 10 and 18 px). Moving nodes get their drawn box solid
+   tabs) or moves, or on the nodes `ids` names (inert nodes are left out, see the tree).
+   A 2 px outline (1 px on a box with other marks inside), a 1 px white edge around it,
+   and the number in a filled tag (Pango, bold, 11 px at scale 1, between 8 and 18 px,
+   so they shrink with `max_side`). Moving nodes get their drawn box solid
    and their landing box dashed. Colour: magenta (`#d9008c`), which no Adwaita colour comes
    near, with white text and a white edge so it holds on light and dark themes alike.
    Placement: boxes with marks inside first, at their own inside corners (a number
    outside a row is read as the neighbouring row's), then the others smallest first,
-   just above their top left corner, else inside it, left of it, below it, at the other
-   corners; at each place the cost is 100 × the area it covers of tags already placed,
+   outside their box where there is room: above the top left corner, else left of it,
+   right of it, below it, above the top right corner, left of the bottom; inside a
+   corner last. At each place the cost is 100 × the area it covers of tags already
+   placed, plus 40 × the area of drawn text it covers (labels' ink boxes, text boxes),
    plus the area of other marked boxes (those it is inside don't count; boxes with marks
    inside a tenth), plus its own box for a leaf (a button's icon), plus 10 per place
-   further down the list; the cheapest wins.
+   further down the list; the cheapest wins. `tags: true` returns the tags' and the
+   texts' boxes, for the tests.
 4. `snapshot.to_node()`, then `window.renderer().render_texture()`, then
    `GdkTextureDownloader` and `gdk_texture_save_to_png_bytes()`. The render runs on the
    main loop (the renderer isn't thread-safe); the read-back and the PNG on a worker
@@ -555,7 +578,7 @@ node is, so they take disabled ones.
 | `activate` | the widget's activate signal through `gtk_widget_activate()` (what Enter and AT-SPI's click do; a button shows pressed and emits `clicked` 250 ms later, which the action waits for); an `AnimatedContainer` child: its item's activation (`child-activated`); a node in a list or tree row (a `TreeExpander`), a list box or flow box row: the row's activation; else `needs-real-input` if it has a gesture of its own, `not-actionable` if not |
 | `focus` | `grab_focus()`; refused if the focus didn't go there |
 | `type` | the focus moved in as a click moves it (`gtk_text_grab_focus_without_selecting`), then `GtkEditable`: delete the selection and `insert_text` at the cursor (`replace: true`: `set_text`); `GtkTextView`: `insert_interactive_at_cursor` in a user action. A search box's `search-delay` is waited for. Key controllers and input methods don't see it |
-| `key` | a sequence (`"Escape"`, `"ctrl+a Delete"`, `"<Control>s"`, `"shift+Tab"`), optionally after focusing `target`: 1. the `GtkShortcutController`s of the focus widget and its ancestors up to the window (the widget classes' key bindings among them; found with `observe_controllers`), capture phase from the window down, then bubble phase up, as GTK runs them; 2. the managed and global controllers (a window's application accelerators, a navigation view's Escape), at their manager. The first that matches runs with `ShortcutAction::activate`. Tab, the arrows, Return and space go through the same bindings (`move-focus`, `activate-default`, …). A key no shortcut takes: `needs-real-input` if a key controller on the way would have seen it (a text box's typing, a canvas's own keys), else nothing happens, as for a real key; `keys` says what each key ran |
+| `key` | a sequence (`"Escape"`, `"ctrl+a Delete"`, `"<Control>s"`, `"shift+Tab"`), optionally after focusing `target` (the app's own key controllers: see below): 1. the `GtkShortcutController`s of the focus widget and its ancestors up to the window (the widget classes' key bindings among them; found with `observe_controllers`), capture phase from the window down, then bubble phase up, as GTK runs them; 2. the managed and global controllers (a window's application accelerators, a navigation view's Escape), at their manager. The first that matches runs with `ShortcutAction::activate`. Tab, the arrows, Return and space go through the same bindings (`move-focus`, `activate-default`, …). A key no shortcut takes: `needs-real-input` if a key controller on the way would have seen it (a text box's typing, a canvas's own keys), else nothing happens, as for a real key; `keys` says what each key ran |
 | `toggle` / `check` / `uncheck` | check, toggle and switch buttons, expanders: their activation (the state's own handlers run); tree rows: `listitem.expand` and `listitem.collapse`; revealers: `reveal-child`; menu buttons and drop-downs: their popup (`popup`, `popdown`); an `expanded` property; `on: bool` sets rather than flips |
 | `expand` / `collapse` | the same, for whatever opens and closes |
 | `select` / `unselect` | a list or grid row: `listitem.select` (`extend`: add to it); an `AnimatedContainer` child (a tab): `select_child`, the others unselected in multiple mode unless `extend`; list box and flow box rows; a drop-down's option (`option`: its string, or `index`): the popup's row selected and activated through `list.activate-item`, as a click on it, else `selected` |
@@ -567,6 +590,34 @@ node is, so they take disabled ones.
 
 Every action answers with `via`, the entry point it used, and the action's own facts
 (`value`, `selected`, `keys`, `scrolled`, `activated`, `focused`).
+
+`until`, `until_target` (the action's target by default) and `until_value`: after the
+action, wait for that condition as `wait` does, at most `timeout_ms`, then settle and
+take the diff. The reply says `until_met`. It is for what comes later than the frames
+the action draws: a reply from elsewhere, a timer (see Waiting).
+
+**Keys and the app's key controllers.** A real key press runs every event controller
+from the window down to the focus widget (capture) and back up (bubble), and an app's
+`GtkEventControllerKey` on the way may take it and stop it (an entry that sends on
+Enter). GTK 4 has no way to make a key event in-process: `gdk_event_key_new` and
+`gtk_event_controller_handle_event` are private, and `GtkEventControllerKey::forward`
+needs an event in flight. So the agent can't deliver a key to key controllers. It still
+runs the shortcut the key reaches (Return in an entry: its `activate`), and when an
+app's key controller was on the way it adds a `warning`: which controllers, at which
+phase, that a real key meets them first and may do something else, and what ran
+instead. GTK's and libadwaita's own key controllers (a text's, a window's focus
+handling) are told apart by their names (`gtk-…`, `adw-…`) or by being among those a
+stock instance of the nearest GTK or libadwaita type has; only the rest count.
+`needs-real-input` stays for a key that no shortcut takes. A warning rather than an
+error, because the shortcut is often what the app's controller also does, and the diff
+shows whether it was; `input: "real"` (phase 5) will press it for real.
+
+`node` lists only the actions that apply: `focus` and `key` for what can take focus,
+`type` for an editable text widget, `set_value` for a range or spin button, `expand` and
+`collapse` for what opens, `select` for rows and options, `action` always. The editable,
+range or option list is looked for in the node itself and in its parts, not through
+other interactive nodes inside it: a dialog's entry and spin button don't make the
+dialog typable or settable.
 
 ### Drags
 
@@ -609,14 +660,33 @@ guard); on the desktop it needs the owner's approval every session.
   (a flight waiting for a postponed target paints nothing): built as the time left until
   the window has been quiet for `quiet_ms` (at most 50 ms), or 16 ms while something of
   gtk-smth moves. No fixed sleeps, as in the tours. The default timeout is 10 s.
-- Something that animates forever (a spinner; a focused entry's caret, for the 10 s of
-  `gtk-cursor-blink-timeout`, [blink]) keeps frames coming. Then `wait` ends at its
-  timeout with `settled: false`, `smth_idle: true` and what is still asking for frames
-  if it can tell; `until: "smth-idle"` waits for 1 and 2 only, and the `quiet` switch
-  option stops the caret.
+- Something that animates forever (a spinner) keeps frames coming. Then `wait` ends at
+  its timeout with `settled: false`, `smth_idle: true` and what is still asking for
+  frames if it can tell; `until: "smth-idle"` waits for 1 and 2 only.
+- **Caret frames don't count.** A focused entry's caret blinks for the 10 s of
+  `gtk-cursor-blink-timeout` ([blink]). GTK's `GtkText` and `GtkTextView` blink from a
+  tick callback and draw the caret under a `push_opacity`, queueing a draw only when its
+  alpha changes. After every frame the agent takes the window's render node (and each
+  popover's; `GtkWidgetPaintable` hands back the node GTK drew) and diffs it against the
+  last: GTK reuses the render nodes of widgets that didn't draw again, so pointer
+  equality stops the walk at everything unchanged. Containers pair their children,
+  transforms, opacities and clips compare their parameters and then their child, other
+  nodes their bounds and serialized form; whatever changed gives a box. If every box
+  lies inside the caret of a text widget whose caret blinks now (mapped, focused,
+  editable, no selection, in the active window, `gtk-cursor-blink` on; the caret's box
+  from `compute_cursor_extents` or `cursor_locations`, widened by its stroke), the frame
+  is a caret frame and doesn't reset the quiet time. Anything else, a pixel next to
+  the caret or a spinner, does. `motion` reports `blinking` and `caret_frame_ms`. The
+  `quiet` switch option still turns blinking off.
+- **Settled can't see the app's own work.** A network reply, a thread, a timer that
+  changes the window later draws nothing until it does. After an action whose result
+  comes later, wait for the result: `until` on the action, or `wait` with `until:
+  "present"` (`"text"`, …) for what it brings.
 - **Until something:** `until` = `present`, `absent`, `visible`, `enabled`, `focused`,
   `selected`, `checked`, or `text` (with `value`) for a `target` query, evaluated the
-  same way. The reply carries the node's line.
+  same way. The reply carries the node's line. A target given as an id whose widget is
+  destroyed, or taken out of the window (rebuilt), answers `gone` at once; for `absent`
+  that meets the wait.
 - Actions settle by default, so most calls need no separate wait.
 
 ## Errors
@@ -632,6 +702,7 @@ what still moves):
 | `unknown` / `gone` | an id never given / its object was destroyed | `find` again |
 | `not-found` / `ambiguous` | a query matched nothing / several (listed) | – |
 | `disabled` / `hidden` | the target is insensitive / not mapped | what disables it, if it is a bound action |
+| `inert` | the target is behind a modal window, dialog or open popover | act inside it, or close it |
 | `offscreen` | outside its viewport for an action that needs it seen | `scroll_to` |
 | `not-actionable` | the action doesn't apply to this widget | the actions it has |
 | `needs-real-input` | only a real device can do it (a key controller, a gesture, a drag out) | `input: "real"` |
@@ -915,6 +986,69 @@ docs clean with `-D warnings`, a `CHANGELOG.md` entry, tests through `headless.s
 - **Launched apps' sockets go in the default directory** (`<program>-mcp<pid>-<n>.sock`),
   not a private one, so `smth_apps` of another server sees them too.
 
+## Findings from a real-app test (2026-12-18)
+
+Driving a real app built on gtk-smth through the MCP server found eleven
+problems. What changed for each, with the case in the `agent-cases` demo that its test
+(`demos/tests/agent/cases.rs`, each failing before the change) drives:
+
+1. **A blinking caret kept a window from settling.** Every act on a focused text box
+   waited out its 5 s, since the caret draws a frame every few hundred ms for 10 s.
+   Frames that only blink a caret now don't count (see Waiting: the render nodes are
+   diffed, and a frame counts as a caret frame only if all that changed lies inside a
+   blinking caret). `quiet` is no longer needed for that. Test: a focused, blinking
+   entry in an active window settles within 1.5 s, a typed character still shows, and a
+   spinner still keeps the window from settling.
+2. **A modal dialog, modal window or popover didn't hide what's behind it.** The tree
+   listed the window under it, `find` matched there, `act` drove it and the picture
+   marked it. Those nodes are now inert: left out of the tree (counted in the header,
+   kept by `inert: true`, marked `inert`), not marked in pictures, refused by `act` with
+   `inert`. Queries that match one node that isn't inert and others that are take that
+   one (a dialog's "Close" over the window's). Test: an `AdwDialog`, a modal
+   `GtkWindow` and an open menu button popover, each with acts behind and inside.
+3. **A menu button was named after its popover too.** GTK's step 2F walks every child
+   not marked hidden, an open popover included, so AT-SPI reads `Options Pick one
+   Inside`; a label at opacity 0 is in the name too. Names from content now stop at
+   natives and skip what isn't drawn. A deliberate difference from AT-SPI, which keeps
+   the GTK name (findings.md has the comparison). Test: a menu button with an open
+   popover holding an invisible label; a button with a label at opacity 0.
+4. **Return in an entry didn't do what a real key does.** The app's entry sent on Enter
+   from its own key controller; the agent ran the entry's `activate` and nothing was
+   sent. Keys can't be delivered to key controllers (see Actions), so the reply now has
+   a `warning` naming the controllers a real key would meet first. Test: an entry with
+   a capture-phase key controller on Return.
+5. **`wait` on a rebuilt widget ran to its timeout.** An id whose widget is destroyed or
+   no longer in the window now answers `gone` at once (`absent` is met). Test: a label
+   replaced 300 ms after a click, waited on by id.
+6. **`node` missed a node that `tree all=true` showed.** `node` looked only in the
+   pruned tree. It now falls back to the whole tree (all, offscreen and inert) for a
+   live id in the window. Test: a pruned label read by `node`.
+7. **`node` listed actions that didn't apply** (an `AdwDialog` had `focus`, `key`,
+   `expand`, `collapse`, `set_value`, `action`): the editable, range or popup was found
+   anywhere inside. It is now looked for only in the node's own parts. Test: the
+   dialog's actions, and the spin button inside it.
+8. **A custom entry was invisible.** A role-none box holding a `GtkText` showed nothing
+   to type into. A bare `GtkText` is now a `text-box` with `role-none`, its text and
+   its placeholder; GTK keeps it out of AT-SPI (only the placeholder label is there).
+   Test: the custom search field found, typed into, its text read back.
+9. **Settled was read as "the app is done".** It can't see a network reply or a timer;
+   the MCP `instructions`, the crate docs and Waiting now say to wait for the result
+   (`until` on `act`, `wait until=present`).
+10. **Picture tags covered their labels at `max_side` 800.** Tags were placed just above
+    the top left corner or inside it, at 10 px at the least. They now go outside the box
+    where there is room, shrink to 8 px at small scales, and avoid the window's drawn
+    text (labels' ink boxes, text boxes). Test: at `max_side` 800 no tag of a button or
+    row covers any text; the old placement fails it on the rows of a boxed list.
+11. **`act` had no way to wait for a later effect.** `until`, `until_target` and
+    `until_value` (the conditions of `wait`) wait after the action, before the settle
+    and the diff; the reply says `until_met`. Test: a label that changes 1.2 s after a
+    click, met and not met.
+
+The AT-SPI comparison over the 16 demos at rest (agent-cases included) pairs 1050
+nodes: 1048 names the same; the two left are `long-list`'s live fps label and the
+`Send` button whose opacity-0 label GTK includes; the custom `GtkText` is the one agent
+node AT-SPI doesn't have.
+
 ## Decisions (2026-12-17)
 
 The design ended with twelve open questions; the owner accepted every recommendation:
@@ -940,7 +1074,8 @@ The design ended with twelve open questions; the owner accepted every recommenda
    needs both, and a diff is the cheapest answer.
 8. **Caret blinking and endless animations:** `wait` reports them and times out; the
    `quiet` option turns blinking off for tests only, never by default, so an agent sees
-   the app as a user does.
+   the app as a user does. (Since 2026-12-18 frames that only blink a caret don't count
+   against settled at all; see the findings above.)
 9. **Disabled targets:** refused with `disabled`, as AT-SPI does; a test that wants to
    prove a disabled control does nothing checks the state instead.
 10. **Release guard:** no pinning of the peer to the launcher's pid; the token already

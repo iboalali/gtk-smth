@@ -258,9 +258,17 @@ explain every line, and reject comments that read as AI-written; I can collect f
         tools (apps, launch, tree, find, node, wait, picture, act), several apps at
         once, MCP 2026-07-28 and the three revisions before it; the tests in
         `gtk-smth-agent/tests/mcp_protocol.rs` and `demos/tests/agent_mcp.rs` (findings
-        in `findings.md`). Next: phase 5, real input. Open: a real agent session on the
-        demos through a client (Claude Code), which this machine's configuration was
-        not to be changed for.
+        in `findings.md`). Next: phase 5, real input.
+      - A real agent session on a real app (2026-12-18) found eleven problems, all
+        fixed: caret frames no longer keep a window from settling, modal dialogs,
+        windows and popovers make what's behind them inert, names don't take in
+        popovers, keys warn about the app's own key controllers, `wait` on a rebuilt
+        widget is `gone` at once, `node` finds pruned nodes and lists only the actions
+        that apply, bare `GtkText` fields show, tags keep off labels, `act` takes
+        `until`. The `agent-cases` demo and `demos/tests/agent/cases.rs` hold the
+        cases; the design doc's "Findings from a real-app test" and `findings.md` the
+        details. Still open: delivering keys to the app's key controllers (phase 5's
+        real input).
 
 - [ ] `long-list` sorted by "Number ↓" shows a blank list until it is scrolled (also with
       `SMTH_ANIMATE=0`, a stock list view; found with the agent on 2026-12-17). Find
