@@ -28,8 +28,13 @@ needs no session (see `docs/agent-design.md` and the `gtk-smth-agent` crate docs
 The methods, one per command: `hello`, `windows`, `tree`, `node`, `find`, `motion`,
 `wait`, `picture`, and `act` with one method per action: `click` (`activate`), `focus`,
 `type`, `key`, `toggle`, `check_box`, `uncheck`, `expand`, `collapse`, `select`,
-`unselect`, `set_value`, `scroll_to`, `scroll`, `drag`, `action`. Options of a command
-are keyword arguments (`settle=False`, `result='tree'`, `timeout_ms=…`, `window=…`).
+`unselect`, `set_value`, `scroll_to`, `scroll`, `drag`, `action`, and the actions only
+real input has: `long_press`, `hover`, `tap`, `swipe`. Options of a command are keyword
+arguments (`settle=False`, `result='tree'`, `timeout_ms=…`, `window=…`); `real=True` on an
+action uses the real pointer, keyboard or touchscreen (`app.click(x, real=True,
+count=2)`), and `real()` says whether real input works here, and why not. (On a desktop
+the first real action waits for the owner's approval in the portal's dialog: `real(start=
+True)` first, with the socket's `timeout` long enough.)
 """
 
 import json
@@ -183,6 +188,25 @@ class App:
 
     def action(self, name, param=None, target=None, **kw):
         return self.act('action', target, name=name, param=param, **kw)
+
+    # Real input only (the pointer, keyboard and touchscreen of the session).
+
+    def long_press(self, target, ms=None, **kw):
+        return self.act('long_press', target, ms=ms, **kw)
+
+    def hover(self, target, ms=None, **kw):
+        return self.act('hover', target, ms=ms, **kw)
+
+    def tap(self, target, **kw):
+        return self.act('tap', target, **kw)
+
+    def swipe(self, target, dx=0, dy=0, **kw):
+        """A touch swipe (`source='touchpad'`: a two-finger touchpad swipe) by dx, dy pixels."""
+        return self.act('swipe', target, dx=dx, dy=dy, **kw)
+
+    def real(self, start=None):
+        """Whether real input works here (`available`, `reason`, `backend`, `state`)."""
+        return self.call('real', start=start)
 
     # Checks, as the tours print them.
 
