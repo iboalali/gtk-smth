@@ -395,6 +395,20 @@ impl Apps {
             app.conn = Some(c.clone());
             return Ok((c, app.label()));
         }
+        // An app this server started whose socket is closed: a killed app's socket
+        // closes (and its main thread is a zombie) while its other threads still end,
+        // and only then can it be waited for. A second at most, for how it ended.
+        let soon = Instant::now() + Duration::from_secs(1);
+        while app.child.is_some() && app.ended.is_none() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(10));
+            app.reap();
+        }
+        if let Some(ended) = &app.ended {
+            return Err(format!(
+                "{} {ended}. `smth_launch` starts it again; `smth_apps` lists what runs",
+                app.label()
+            ));
+        }
         // Started again under the same app id: a new pid, a new socket.
         if let Picked::AppId(id) = &app.picked
             && let Some(f) = discover(&dir)
