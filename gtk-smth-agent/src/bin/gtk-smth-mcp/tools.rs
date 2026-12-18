@@ -16,6 +16,14 @@ socket. Only debug builds started with GTK_SMTH_AGENT set answer.
 Loop: read with smth_find or smth_tree, act by id with smth_act, then read the diff it \
 returns: the action has already waited until the window settled, so most steps need no \
 smth_wait and no new tree. Ids stay the same while widgets move or rows scroll.
+Settled means nothing moves or paints (a blinking caret doesn't count); it can't see \
+work the app still does out of sight (a network reply, a load, a timer): when a result \
+comes later, give smth_act `until` (smth_wait's conditions, e.g. until=present with \
+until_target) or smth_wait until=present on what should appear, not settled.
+A modal dialog, a modal window or an open popover blocks what is behind it: those nodes \
+are left out of the tree (inert=true lists them) and acts on them are refused; act \
+inside it. A `warning` in an act's reply says the app may have done something else for \
+a real user (its own key handling).
 Save tokens: smth_find before smth_tree; smth_tree with root and depth; the act diff \
 instead of a new tree; smth_picture only when the look matters, with max_side (800 is \
 plenty to read a layout).
@@ -128,6 +136,7 @@ pub fn list() -> Vec<Value> {
                 "depth": {"type": "integer", "minimum": 0, "description": "Levels below root to show"},
                 "all": {"type": "boolean", "description": "Keep nodes pruned by default"},
                 "offscreen": {"type": "boolean", "description": "Keep nodes scrolled out of view, marked offscreen"},
+                "inert": {"type": "boolean", "description": "Keep nodes behind a modal dialog or popover, marked inert"},
                 "format": {"type": "string", "enum": ["text", "json"], "description": "Default text; json is far larger"},
             })),
             &[],
@@ -183,7 +192,7 @@ pub fn list() -> Vec<Value> {
         tool(
             "smth_act",
             "Act on a node",
-            "Do what a user would, inside the app, then wait until the window settles and return the change as a diff of tree lines (- gone, + new, ~ changed). Actions: click, activate, focus; type (text, replace); key (key: \"Escape\", \"ctrl+a Delete\", \"shift+Tab\"; to the focus, or target focused first); toggle, check, uncheck (on); expand, collapse; select, unselect (option or index for a drop-down; extend); set_value (value); scroll_to; scroll (dx, dy); drag (to; steps; drop) reorders inside an animated container; action (name like \"win.save\", param; target optional). Disabled targets are refused.",
+            "Do what a user would, inside the app, then wait until the window settles and return the change as a diff of tree lines (- gone, + new, ~ changed). Actions: click, activate, focus; type (text, replace); key (key: \"Escape\", \"ctrl+a Delete\", \"shift+Tab\"; to the focus, or target focused first); toggle, check, uncheck (on); expand, collapse; select, unselect (option or index for a drop-down; extend); set_value (value); scroll_to; scroll (dx, dy); drag (to; steps; drop) reorders inside an animated container; action (name like \"win.save\", param; target optional). Disabled and inert targets are refused. until: wait for a later change first.",
             with_app(json!({
                 "action": {"type": "string", "enum": ACTIONS},
                 "target": target(),
@@ -205,7 +214,10 @@ pub fn list() -> Vec<Value> {
                 "settle": {"type": "boolean", "description": "Wait until settled before answering. Default true"},
                 "result": {"type": "string", "enum": ["diff", "tree", "picture", "none"], "description": "What to return after. Default diff"},
                 "picture": {"type": "object", "description": "result=picture: smth_picture's options, e.g. {\"max_side\":800}"},
-                "timeout_ms": {"type": "integer", "minimum": 0, "description": "Longest settle. Default 5000"},
+                "until": {"type": "string", "enum": ["present", "absent", "visible", "enabled", "focused", "selected", "checked", "text"], "description": "Wait for this (as smth_wait) before settling and the diff: a change that comes later"},
+                "until_target": {"type": ["integer", "string"], "description": "until's node, an id or query. Default: target"},
+                "until_value": {"type": "string", "description": "The text, for until=text"},
+                "timeout_ms": {"type": "integer", "minimum": 0, "description": "Longest wait, until and settle. Default 5000"},
                 "quiet_ms": {"type": "integer", "minimum": 0, "description": "Paint-free time that counts as settled. Default 64"},
             })),
             &["action"],
@@ -256,7 +268,7 @@ pub fn call(apps: &Arc<Mutex<Apps>>, name: &str, args: &Map<String, Value>) -> O
             apps,
             args,
             "tree",
-            &["root", "depth", "all", "offscreen", "format"],
+            &["root", "depth", "all", "offscreen", "inert", "format"],
             &[],
         ),
         "smth_find" => relay(apps, args, "find", &["query"], &["query"]),
@@ -300,6 +312,9 @@ pub fn call(apps: &Arc<Mutex<Apps>>, name: &str, args: &Map<String, Value>) -> O
                 "settle",
                 "result",
                 "picture",
+                "until",
+                "until_target",
+                "until_value",
                 "timeout_ms",
                 "quiet_ms",
             ],
@@ -553,6 +568,8 @@ fn act(mut reply: Map<String, Value>) -> Outcome {
             "action",
             "target",
             "via",
+            "warning",
+            "until_met",
             "settled",
             "ms",
             "still",
