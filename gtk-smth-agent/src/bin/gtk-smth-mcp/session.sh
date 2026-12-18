@@ -108,6 +108,13 @@ stop() {
                 kill -9 $left 2>/dev/null
             fi
         fi
+        # (A file system mounted inside (the session's runtime directory may be there),
+        # by a document portal that was killed.)
+        grep -oF " $SMTH_HEADLESS_TMP/" /proc/self/mountinfo > /dev/null &&
+            sed -n "s|^[^ ]* [^ ]* [^ ]* [^ ]* \($SMTH_HEADLESS_TMP/[^ ]*\) .*|\1|p" /proc/self/mountinfo |
+            while read -r point; do
+                fusermount3 -u -z "$point" 2>/dev/null || fusermount -u -z "$point" 2>/dev/null
+            done
         rm -rf "$SMTH_HEADLESS_TMP"
         # (The agent's socket, which a stopped app leaves.)
         case $GTK_SMTH_AGENT in

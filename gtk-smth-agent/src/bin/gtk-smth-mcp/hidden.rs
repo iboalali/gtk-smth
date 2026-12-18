@@ -6,7 +6,12 @@
 //! D-Bus session bus of its own, a headless GNOME Shell in its unsafe mode with a virtual
 //! monitor, and the program. Everything of it lives in one directory,
 //! `$XDG_RUNTIME_DIR/gtk-smth-agent/hidden-<server pid>-<n>/` (mode 0700): the bus's
-//! socket, the shell's logs, its settings and its configuration. The session ends when
+//! socket, the shell's logs, and the session's own configuration, data, cache, state and
+//! runtime directories (`XDG_*`). So the services its bus starts (Evolution's data
+//! server, the keyring, gvfs's metadata, the document portal's file system, the shell's
+//! crash guard) never work on the owner's files; only PipeWire is the owner's
+//! (`PIPEWIRE_RUNTIME_DIR`), for the screen casts, and the owner's fonts, icons and
+//! themes are linked in. The session ends when
 //! the program ends, when it is stopped (SIGTERM to the session), and when the process
 //! that started it dies (`PR_SET_PDEATHSIG`): the shell and the bus are stopped, every
 //! process that still has the session's mark in its environment is stopped, and the
@@ -130,11 +135,8 @@ impl Session {
             // SAFETY: kill() touches no memory.
             unsafe { kill(pid, SIGKILL) };
         }
+        unmount_inside(&self.dir);
         let _ = std::fs::remove_dir_all(&self.dir);
-        if let Some(rt) = runtime_dir() {
-            let _ = std::fs::remove_file(rt.join(&self.name));
-            let _ = std::fs::remove_file(rt.join(format!("{}.lock", self.name)));
-        }
     }
 }
 
@@ -223,6 +225,26 @@ fn fill(session: &Session, spec: &Spec) -> Result<(Command, usize), String> {
         }
         copy_tree(&owner.join("fontconfig"), &config.join("fontconfig"), 3);
     }
+    let owner_rt = runtime_dir().ok_or("a hidden session needs XDG_RUNTIME_DIR")?;
+    let owner_data = std::env::var_os("XDG_DATA_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    let [data, cache, state, run] = ["data", "cache", "state", "run"].map(|d| session.dir.join(d));
+    for d in [&data, &cache, &state, &run] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(d)
+            .map_err(|e| format!("can't make {}: {e}", d.display()))?;
+    }
+    // (The owner's own fonts, icons and themes, for the look: read where they are.)
+    if let Some(owner) = &owner_data {
+        for d in ["fonts", "icons", "themes"] {
+            if owner.join(d).is_dir() {
+                let _ = std::os::unix::fs::symlink(owner.join(d), data.join(d));
+            }
+        }
+    }
     let mut cmd = Command::new("sh");
     if spec.view {
         let viewer = std::env::var_os("GTK_SMTH_MDK")
@@ -241,6 +263,12 @@ fn fill(session: &Session, spec: &Spec) -> Result<(Command, usize), String> {
             .ok()
             .filter(|d| !d.is_empty())
             .ok_or("`view` shows the session on this desktop's Wayland display, and there is none (WAYLAND_DISPLAY)")?;
+        // (By its path: the session's runtime directory is another.)
+        let display = if display.starts_with('/') {
+            PathBuf::from(display)
+        } else {
+            owner_rt.join(display)
+        };
         cmd.env("SMTH_HEADLESS_VIEW", viewer)
             .env("SMTH_HEADLESS_VIEW_DISPLAY", display)
             .env("SMTH_HEADLESS_SIZE", "");
@@ -275,8 +303,17 @@ fn fill(session: &Session, spec: &Spec) -> Result<(Command, usize), String> {
     if std::env::var_os("XDG_CURRENT_DESKTOP").is_none_or(|d| d.is_empty()) {
         cmd.env("XDG_CURRENT_DESKTOP", "GNOME");
     }
+    // PipeWire, which Mutter's screen casts (and so real input) need, is the owner's.
+    if std::env::var_os("PIPEWIRE_RUNTIME_DIR").is_none() {
+        cmd.env("PIPEWIRE_RUNTIME_DIR", &owner_rt);
+    }
     cmd.env("GSETTINGS_BACKEND", "keyfile")
+        .env("GVFS_DISABLE_FUSE", "1")
         .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_DATA_HOME", &data)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_STATE_HOME", &state)
+        .env("XDG_RUNTIME_DIR", &run)
         .env("XDG_SESSION_TYPE", "wayland")
         .env("GDK_BACKEND", "wayland")
         .env("SMTH_HEADLESS_NAME", &session.name)
@@ -286,6 +323,29 @@ fn fill(session: &Session, spec: &Spec) -> Result<(Command, usize), String> {
         .env("SMTH_HEADLESS_CLEAN", "1")
         .env("SMTH_HEADLESS_WHO", "gtk-smth-mcp hidden session");
     Ok((cmd, seeded))
+}
+
+/// Unmounts (lazily) what is mounted inside `dir`: a document portal that was killed
+/// leaves its file system there.
+fn unmount_inside(dir: &Path) {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return;
+    };
+    let prefix = format!("{}/", dir.display());
+    for point in info.lines().filter_map(|l| l.split(' ').nth(4)) {
+        if point.starts_with(&prefix) {
+            for tool in ["fusermount3", "fusermount"] {
+                let done = Command::new(tool)
+                    .args(["-u", "-z", point])
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if done {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 /// The owner's values of `SEEDED` as a GSettings key file, and how many there are.
