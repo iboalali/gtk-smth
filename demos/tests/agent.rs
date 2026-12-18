@@ -36,6 +36,9 @@ mod picture;
 #[path = "agent/act.rs"]
 mod act;
 
+#[path = "agent/cases.rs"]
+mod cases;
+
 /// A directory of this test's own, removed afterwards.
 struct TempDir(PathBuf);
 
@@ -132,11 +135,23 @@ fn launch(name: &str, env: &[(&str, &str)]) -> App {
 
 /// `launch`, with the demo's standard output to read (`piped`: a tour's check lines).
 fn launch_with(name: &str, env: &[(&str, &str)], piped: bool) -> App {
+    launch_full(name, env, piped, true)
+}
+
+/// `launch`, with the text cursor blinking as for a user (`quiet` off).
+fn launch_blinking(name: &str, env: &[(&str, &str)]) -> App {
+    launch_full(name, env, false, false)
+}
+
+fn launch_full(name: &str, env: &[(&str, &str)], piped: bool, quiet: bool) -> App {
     let dir = TempDir::new(name);
     let socket = dir.0.join("agent.sock");
     let mut command = Command::new(binary(name));
     command
-        .env("GTK_SMTH_AGENT", format!("{},quiet", socket.display()))
+        .env(
+            "GTK_SMTH_AGENT",
+            format!("{}{}", socket.display(), if quiet { ",quiet" } else { "" }),
+        )
         .stdout(if piped { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::null());
     for (k, v) in env {
@@ -179,6 +194,7 @@ fn binary(name: &str) -> &'static str {
         "tabs" => env!("CARGO_BIN_EXE_tabs"),
         "controls" => env!("CARGO_BIN_EXE_controls"),
         "gallery" => env!("CARGO_BIN_EXE_gallery"),
+        "agent-cases" => env!("CARGO_BIN_EXE_agent-cases"),
         _ => unreachable!("{name}"),
     }
 }
@@ -959,6 +975,15 @@ fn actions(scale: f64, wanted: &dyn Fn(&str) -> bool) {
     );
     go("act_mid_animation".into(), &act::mid_animation);
     go("act_python_client".into(), &act::python_client);
+    go("cases_caret_blink".into(), &cases::caret_blink);
+    go("cases_modal".into(), &cases::modal);
+    go("cases_popover_name".into(), &cases::popover_name);
+    go("cases_key_controller".into(), &cases::key_controller);
+    go("cases_wait_gone".into(), &cases::wait_gone);
+    go("cases_node_pruned".into(), &cases::node_pruned);
+    go("cases_custom_entry".into(), &cases::custom_entry);
+    go("cases_tags".into(), &cases::tags);
+    go("cases_act_until".into(), &cases::act_until);
 }
 
 fn run(name: &str, f: impl FnOnce()) {

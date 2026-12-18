@@ -915,13 +915,13 @@ pub fn python_client() {
 }
 
 /// Real key presses through the headless shell's remote desktop.
-struct Remote {
+pub struct Remote {
     bus: gio::DBusConnection,
     session: String,
 }
 
 impl Remote {
-    fn new() -> Remote {
+    pub fn new() -> Remote {
         let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
             .expect("the session bus");
         let reply = bus
@@ -959,7 +959,7 @@ impl Remote {
             .unwrap_or_else(|e| panic!("remote desktop {method}: {e}"));
     }
 
-    fn tap(&self, keysym: u32) {
+    pub fn tap(&self, keysym: u32) {
         for down in [true, false] {
             self.call("NotifyKeyboardKeysym", Some(&(keysym, down).to_variant()));
             std::thread::sleep(Duration::from_millis(30));
@@ -967,7 +967,7 @@ impl Remote {
     }
 
     /// A click at the middle of the screen (the window under it becomes active).
-    fn click_middle(&self) {
+    pub fn click_middle(&self) {
         self.call(
             "NotifyPointerMotionRelative",
             Some(&(-5000.0f64, -5000.0f64).to_variant()),

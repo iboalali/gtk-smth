@@ -406,6 +406,15 @@ fn one_app_by_socket() {
         json!({"action": "click", "target": "button \"Say hello\""}),
     );
     assert!(clicked.contains("label \"Last: hello\""), "{clicked}");
+    // `until` on an act: waited for, and said whether it was met.
+    let until = mcp.ok(
+        "smth_act",
+        json!({"action": "click", "target": "button \"Say hello\"", "until": "present",
+               "until_target": "label \"Last: hello\"", "timeout_ms": 2000}),
+    );
+    assert!(until.contains("until_met: true"), "{until}");
+    let inert = mcp.ok("smth_tree", json!({"inert": true, "depth": 1}));
+    assert!(inert.starts_with("window ["), "{inert}");
     // A refusal is a tool error with the agent's code and hint.
     let refused = mcp.fails(
         "smth_act",

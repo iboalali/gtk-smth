@@ -194,7 +194,8 @@ of `long-list` there. The actions' tests (`demos/tests/agent/act.rs`, names star
 with `act_`) drive the `controls`, `tabs`, `board`, `long-list` and `gallery` demos
 through `act`, run the Python client's scripts, and do the same steps once with real
 keys through the shell's remote desktop and once through the agent, comparing the trees
-after. A filter after `--` picks tests by part of their names, with `|` between
+after. The cases a real-app test found (`demos/tests/agent/cases.rs`, names starting
+with `cases_`) run on the `agent-cases` demo. A filter after `--` picks tests by part of their names, with `|` between
 alternatives; the scale 2 run needs `at_rest` among them:
 
 ```sh
