@@ -24,6 +24,11 @@ which carries the agent's `code`, `message` and `hint`.
 
 Inside the headless session only for the scripts that need real input; the agent itself
 needs no session (see `docs/agent-design.md` and the `gtk-smth-agent` crate docs).
+`launch(argv, session='hidden')` starts the app in a hidden session of its own instead:
+a private, invisible GNOME session with the owner's look, where real input needs no
+dialog and never reaches the owner's pointer or keyboard (`size='1280x800'`, `scale=2`,
+`view=True`). It is `gtk-smth-mcp --run-hidden` (the binary from `GTK_SMTH_MCP`, this
+checkout's `target/debug`, or `PATH`), and it ends with the app.
 
 The methods, one per command: `hello`, `windows`, `tree`, `node`, `find`, `motion`,
 `wait`, `picture`, and `act` with one method per action: `click` (`activate`), `focus`,
@@ -39,13 +44,14 @@ True)` first, with the socket's `timeout` long enough.)
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
 
-__all__ = ['App', 'AgentError', 'launch', 'connect']
+__all__ = ['App', 'AgentError', 'launch', 'connect', 'hidden_argv']
 
 
 class AgentError(Exception):
@@ -62,10 +68,11 @@ class AgentError(Exception):
 class App:
     """A connection to an app's agent socket (and the app, if this started it)."""
 
-    def __init__(self, path, process=None, tmpdir=None, timeout=60):
+    def __init__(self, path, process=None, tmpdir=None, timeout=60, stop_s=5):
         self.path = path
         self.process = process
         self._tmpdir = tmpdir
+        self._stop_s = stop_s
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.settimeout(timeout)
         self._sock.connect(path)
@@ -225,7 +232,7 @@ class App:
         if self.process is not None and self.process.poll() is None:
             self.process.terminate()
             try:
-                self.process.wait(5)
+                self.process.wait(self._stop_s)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
@@ -244,13 +251,51 @@ class App:
         return False
 
 
-def launch(argv, options=None, env=None, timeout=30, stdout=subprocess.DEVNULL):
+def mcp_binary():
+    """The `gtk-smth-mcp` to run hidden sessions with: `GTK_SMTH_MCP`, else this
+    checkout's debug build, else the one on `PATH`."""
+    named = os.environ.get('GTK_SMTH_MCP')
+    if named:
+        return named
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'target', 'debug', 'gtk-smth-mcp')
+    if os.access(here, os.X_OK):
+        return os.path.normpath(here)
+    found = shutil.which('gtk-smth-mcp')
+    if not found:
+        raise FileNotFoundError('gtk-smth-mcp not found: build it (cargo build -p gtk-smth-agent) or set GTK_SMTH_MCP')
+    return found
+
+
+def hidden_argv(argv, size=None, scale=None, view=False, mcp=None):
+    """`argv` run in a hidden session of its own (`gtk-smth-mcp --run-hidden`)."""
+    head = [mcp or mcp_binary(), '--run-hidden']
+    if size:
+        head += ['--size', size]
+    if scale:
+        head += ['--scale', str(scale)]
+    if view:
+        head.append('--view')
+    return head + list(argv)
+
+
+def launch(argv, options=None, env=None, timeout=30, stdout=subprocess.DEVNULL,
+           session=None, size=None, scale=None, view=False):
     """Starts `argv` with `GTK_SMTH_AGENT` set to a socket in a new temporary directory
-    (with `options`, e.g. `'quiet'`), waits until it listens and connects."""
+    (with `options`, e.g. `'quiet'`), waits until it listens and connects.
+    `session='hidden'`: in a hidden session of its own (`size`, `scale`, `view`), which
+    `close()` ends with the app."""
+    if session not in (None, 'current', 'hidden'):
+        raise ValueError(f"session is 'current' or 'hidden', not {session!r}")
+    hidden = session == 'hidden'
+    if not hidden and (size or scale or view):
+        raise ValueError("size, scale and view are for session='hidden'")
     tmpdir = tempfile.TemporaryDirectory(prefix='smth-agent-')
     path = os.path.join(tmpdir.name, 'agent.sock')
     e = dict(os.environ if env is None else env)
     e['GTK_SMTH_AGENT'] = path + (f',{options}' if options else '')
+    if hidden:
+        argv = hidden_argv(argv, size, scale, view)
+        timeout += 30
     process = subprocess.Popen(argv, env=e, stdout=stdout, stderr=subprocess.DEVNULL)
     end = time.time() + timeout
     while True:
@@ -258,10 +303,19 @@ def launch(argv, options=None, env=None, timeout=30, stdout=subprocess.DEVNULL):
             tmpdir.cleanup()
             raise RuntimeError(f'{argv[0]} exited ({process.returncode}) before it listened')
         try:
-            return App(path, process, tmpdir)
+            return App(path, process, tmpdir, stop_s=20 if hidden else 5)
         except (FileNotFoundError, ConnectionRefusedError):
             if time.time() > end:
-                process.kill()
+                if hidden:
+                    # (The session stops the app and itself on SIGTERM.)
+                    process.terminate()
+                    try:
+                        process.wait(20)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                else:
+                    process.kill()
+                process.wait()
                 tmpdir.cleanup()
                 raise TimeoutError(f'{argv[0]} never listened on {path}')
             time.sleep(0.02)
@@ -274,8 +328,29 @@ def connect(path):
 
 if __name__ == '__main__':
     # `smth_agent.py <socket> <cmd> [json args]`: one command, its reply printed.
+    # `smth_agent.py hidden [--size WxH] [--scale S] [--view] <program> [args]`: the
+    # program in a hidden session of its own, with the agent on; prints the socket's path
+    # and runs until the program ends or Ctrl+C.
+    if len(sys.argv) >= 3 and sys.argv[1] == 'hidden':
+        args = sys.argv[2:]
+        opts = {}
+        while args and args[0] in ('--size', '--scale', '--view'):
+            if args[0] == '--view':
+                opts['view'] = True
+                args = args[1:]
+            else:
+                opts[args[0][2:]] = args[1]
+                args = args[2:]
+        with launch(args, session='hidden', stdout=None, **opts) as app:
+            print(app.path, flush=True)
+            try:
+                app.process.wait()
+            except KeyboardInterrupt:
+                pass
+        sys.exit(0)
     if len(sys.argv) < 3:
-        sys.exit('usage: smth_agent.py <socket> <cmd> [json-arguments]')
+        sys.exit('usage: smth_agent.py <socket> <cmd> [json-arguments]\n'
+                 '       smth_agent.py hidden [--size WxH] [--scale S] [--view] <program> [args...]')
     with connect(sys.argv[1]) as app:
         try:
             print(json.dumps(app.call(sys.argv[2], **(json.loads(sys.argv[3]) if len(sys.argv) > 3 else {})), indent=1, ensure_ascii=False))
