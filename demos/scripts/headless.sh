@@ -5,6 +5,11 @@
 # drive-*.py scripts move is this shell's, and nothing is written to the real settings
 # (`GSETTINGS_BACKEND=memory`, a throwaway `XDG_CONFIG_HOME`).
 #
+# The shell runs in its unsafe mode (`--unsafe-mode`): it then answers its restricted
+# D-Bus calls for any client of its own bus. The agent's real input needs one of them,
+# `org.gnome.Shell.Introspect`'s window ids, to record one window's screen cast stream.
+# Only this shell's: the desktop's is never touched.
+#
 #   demos/scripts/headless.sh [-s WIDTHxHEIGHT] [-x] command [arguments...]
 #
 #   demos/scripts/headless.sh cargo test --workspace
@@ -70,7 +75,7 @@ while :; do
         if [ -n "$SMTH_HEADLESS_X11" ]; then
             no_x11=
         fi
-        gnome-shell --headless --wayland $no_x11 --virtual-monitor "$SMTH_HEADLESS_SIZE" --wayland-display "$SMTH_HEADLESS_NAME" > "$SMTH_HEADLESS_TMP/shell.log" 2>&1 &
+        gnome-shell --headless --unsafe-mode --wayland $no_x11 --virtual-monitor "$SMTH_HEADLESS_SIZE" --wayland-display "$SMTH_HEADLESS_NAME" > "$SMTH_HEADLESS_TMP/shell.log" 2>&1 &
         shell=$!
         stop() {
             xwayland=$(pgrep -P $shell -x Xwayland)

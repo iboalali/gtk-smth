@@ -13,13 +13,13 @@ use serde_json::{Value, json};
 use super::{App, Checks, bx, launch};
 
 /// An `act` that must succeed.
-fn act(app: &mut App, mut req: Value) -> Value {
+pub(super) fn act(app: &mut App, mut req: Value) -> Value {
     req["cmd"] = json!("act");
     app.conn.ok(req)
 }
 
 /// An `act` that must fail: its error.
-fn refused(app: &mut App, mut req: Value) -> Value {
+pub(super) fn refused(app: &mut App, mut req: Value) -> Value {
     req["cmd"] = json!("act");
     let what = req.to_string();
     let r = app.conn.call(req);
@@ -27,7 +27,7 @@ fn refused(app: &mut App, mut req: Value) -> Value {
     r["error"].clone()
 }
 
-fn find(app: &mut App, q: &str) -> Vec<u64> {
+pub(super) fn find(app: &mut App, q: &str) -> Vec<u64> {
     let r = app.conn.ok(json!({"cmd": "find", "query": q}));
     r["ids"]
         .as_array()
@@ -37,16 +37,16 @@ fn find(app: &mut App, q: &str) -> Vec<u64> {
         .collect()
 }
 
-fn line(app: &mut App, q: &str) -> String {
+pub(super) fn line(app: &mut App, q: &str) -> String {
     let r = app.conn.ok(json!({"cmd": "find", "query": q}));
     r["lines"][0].as_str().unwrap_or("").to_string()
 }
 
-fn diff(r: &Value) -> &str {
+pub(super) fn diff(r: &Value) -> &str {
     r["diff"].as_str().unwrap_or("")
 }
 
-fn settled(app: &mut App) {
+pub(super) fn settled(app: &mut App) {
     app.conn
         .ok(json!({"cmd": "wait", "until": "settled", "timeout_ms": 15000}));
 }
@@ -488,7 +488,7 @@ pub fn controls(rtl: bool) {
             "not-actionable",
         ),
         (
-            json!({"action": "click", "target": "button \"Say hello\"", "input": "real"}),
+            json!({"action": "set_value", "target": "slider \"Volume\"", "value": 3, "input": "real"}),
             "bad-request",
         ),
     ] {
@@ -1007,7 +1007,7 @@ impl Drop for Remote {
 
 /// The tree without its ids and live numbers (the status line's fps): what two runs of
 /// the same steps compare on.
-fn normalized(app: &mut App) -> Vec<String> {
+pub(super) fn normalized(app: &mut App) -> Vec<String> {
     settled(app);
     let t = app.conn.ok(json!({"cmd": "tree"}));
     t["tree"]

@@ -3,8 +3,10 @@
 //! holds text and a hidden label, a button with a label that isn't drawn, a text entry
 //! built from a bare `GtkText` in a box without a role, an entry whose own key
 //! controller takes Enter before the entry does, a label rebuilt as a new widget, a save
-//! that ends a while after its click, a spinner turned on and off by a toggle, and a column of buttons stacked edge to edge with
-//! room beside it (the picture's tags).
+//! that ends a while after its click, a spinner turned on and off by a toggle, a column of buttons stacked edge to edge with
+//! room beside it (the picture's tags), and a pad that only real input reaches: it says
+//! which button pressed it and how many times, from a mouse or a touchscreen, a long
+//! press, and how far a drag on it went.
 //!
 //! The label at the bottom says the last thing that happened (`Last: …`).
 
@@ -274,10 +276,66 @@ fn build_ui(app: &adw::Application) {
         line.append(&open);
         rows.append(&line);
     }
+    // A pad with gestures of its own, which only real input reaches: a click of any
+    // button (and how many in a row), from a mouse or a touchscreen, a long press, a
+    // drag.
+    let pad = gtk::DrawingArea::builder()
+        .content_height(120)
+        .width_request(420)
+        .halign(gtk::Align::Center)
+        .margin_top(12)
+        .build();
+    pad.set_accessible_role(gtk::AccessibleRole::Img);
+    pad.update_property(&[gtk::accessible::Property::Label("Pad")]);
+    pad.set_draw_func(|_, cr, w, h| {
+        cr.set_source_rgb(0.85, 0.9, 0.85);
+        cr.rectangle(0.0, 0.0, w as f64, h as f64);
+        let _ = cr.fill();
+    });
+    let source = |g: &gtk::Gesture| {
+        let touch = g
+            .current_event_device()
+            .is_some_and(|d| d.source() == gtk::gdk::InputSource::Touchscreen);
+        if touch { "touch" } else { "mouse" }
+    };
+    let click = gtk::GestureClick::builder().button(0).build();
+    let s = say.clone();
+    click.connect_pressed(move |g, n, _, _| {
+        s(format!(
+            "pad button {} ×{n} {}",
+            g.current_button(),
+            source(g.upcast_ref())
+        ))
+    });
+    pad.add_controller(click);
+    let long = gtk::GestureLongPress::new();
+    long.set_touch_only(false);
+    // (The source as the press began: `pressed` comes from a timeout.)
+    let began = Rc::new(Cell::new("mouse"));
+    let b = began.clone();
+    long.connect_begin(move |g, _| b.set(source(g.upcast_ref())));
+    let s = say.clone();
+    long.connect_pressed(move |_, _, _| s(format!("pad long press {}", began.get())));
+    pad.add_controller(long);
+    let drag = gtk::GestureDrag::new();
+    let s = say.clone();
+    drag.connect_drag_end(move |g, dx, dy| {
+        if dx.abs() > 8.0 || dy.abs() > 8.0 {
+            s(format!(
+                "pad drag {},{} {}",
+                dx.round(),
+                dy.round(),
+                source(g.upcast_ref())
+            ))
+        }
+    });
+    pad.add_controller(drag);
+
     let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
     right.set_hexpand(true);
     right.append(&column);
     right.append(&rows);
+    right.append(&pad);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.append(&left);
     row.append(&right);

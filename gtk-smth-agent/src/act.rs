@@ -26,7 +26,7 @@ use crate::tree::{self, Options};
 const SETTLE_TIMEOUT_MS: u64 = 5_000;
 
 /// The actions, as `act` takes them.
-pub const ACTIONS: &str = "click (activate), focus, type, key, toggle, check, uncheck, expand, collapse, select, unselect, set_value, scroll_to, scroll, drag, action";
+pub const ACTIONS: &str = "click (activate), focus, type, key, toggle, check, uncheck, expand, collapse, select, unselect, set_value, scroll_to, scroll, drag, action; real input only: long_press, hover, tap, swipe";
 
 const KNOWN: &[&str] = &[
     "click",
@@ -46,6 +46,10 @@ const KNOWN: &[&str] = &[
     "scroll",
     "drag",
     "action",
+    "long_press",
+    "hover",
+    "tap",
+    "swipe",
 ];
 
 thread_local! {
@@ -76,7 +80,7 @@ impl Picked {
                 "needs-real-input",
                 format!("{} is a box its canvas draws and handles itself", self.line),
             )
-            .hint("only a real pointer reaches it: `input: \"real\"` (phase 5)")
+            .hint("only a real pointer reaches it: `real: true`")
         })
     }
 }
@@ -329,6 +333,14 @@ pub struct Pending {
 }
 
 impl Pending {
+    /// Something set off for later, due at `until` (a search box's delay).
+    pub(crate) fn later(until: Instant) -> Pending {
+        Pending {
+            pressed: Vec::new(),
+            until: Some(until),
+        }
+    }
+
     fn press(w: &gtk::Widget) -> Pending {
         Pending {
             pressed: vec![w.downgrade()],
@@ -345,12 +357,14 @@ impl Pending {
 }
 
 /// What an action did: fields for the reply, and what still runs on.
-type Did = Result<(Map<String, Value>, Pending), Error>;
-type Then = Box<dyn FnOnce(Did)>;
+pub(crate) type Did = Result<(Map<String, Value>, Pending), Error>;
+pub(crate) type Then = Box<dyn FnOnce(Did)>;
 
 struct Request {
     window: gtk::Window,
     action: String,
+    /// Real input (`real: true`, `input: "real"`, or an action only real input has).
+    real: bool,
     settle: bool,
     timeout: u64,
     quiet: u64,
@@ -373,14 +387,7 @@ pub fn act(r: &Value, done: Done) {
         if !KNOWN.contains(&action.as_str()) {
             return Err(bad_request(format!("unknown action {action:?}")).hint(ACTIONS));
         }
-        match arg_str(r, "input")? {
-            None | Some("app") => {}
-            Some("real") => {
-                return Err(bad_request("`input: \"real\"` comes with phase 5")
-                    .hint("leave `input` out: the app does the action itself"));
-            }
-            Some(o) => return Err(bad_request(format!("unknown `input` {o:?}")).hint("app")),
-        }
+        let real = crate::real::wanted(r, &action)?;
         let settle = match r.get("settle") {
             None | Some(Value::Null) => true,
             Some(Value::Bool(b)) => *b,
@@ -416,6 +423,7 @@ pub fn act(r: &Value, done: Done) {
         };
         let target = arg_target(r, "target")?;
         let needs_target = !matches!(action.as_str(), "key" | "action");
+
         let picked = match target {
             Some(t) => Some(pick(&window, &t)?),
             None if needs_target => {
@@ -428,6 +436,7 @@ pub fn act(r: &Value, done: Done) {
             Request {
                 window,
                 action,
+                real,
                 settle,
                 timeout: arg_u64(r, "timeout_ms")?.unwrap_or(SETTLE_TIMEOUT_MS),
                 quiet: arg_u64(r, "quiet_ms")?.unwrap_or(QUIET_MS),
@@ -474,9 +483,13 @@ pub fn act(r: &Value, done: Done) {
     let started = Instant::now();
     let window = req.window.clone();
     let action = req.action.clone();
+    let real = req.real;
     let id = picked.as_ref().map(|p| p.id);
     let then: Then =
         Box::new(move |did| after(req, id, before, windows_before, started, did, done));
+    if real {
+        return crate::real::act(action, id, window, r.clone(), then);
+    }
     let Some(p) = picked.as_ref() else {
         // (Only `key` and `action` go without a target.)
         return match action.as_str() {
@@ -492,6 +505,9 @@ pub fn act(r: &Value, done: Done) {
         "key" => key(Some(p), &window, r, then),
         "toggle" | "check" | "uncheck" => then(toggle(p, &action, r)),
         "expand" | "collapse" => then(expand(p, action == "expand")),
+        "select" if r.get("from").is_some() || r.get("to").is_some() => {
+            rubberband(p, &window, r, then)
+        }
         "select" | "unselect" => then(select(p, action == "select", r)),
         "set_value" => then(set_value(p, r)),
         "scroll_to" => then(scroll_to(p)),
@@ -860,7 +876,7 @@ fn activate(p: &Picked, w: &gtk::Widget) -> Did {
             "needs-real-input",
             format!("{} has no activation, only its own gestures", p.line),
         )
-        .hint("only a real pointer reaches a gesture: `input: \"real\"` (phase 5)"));
+        .hint("only a real pointer reaches a gesture: `real: true`"));
     }
     Err(not_actionable(p, "nothing to activate"))
 }
@@ -1045,7 +1061,7 @@ fn key(p: Option<&Picked>, window: &gtk::Window, r: &Value, then: Then) {
                         on.join(", ")
                     ));
                     run.warnings.push(format!(
-                        "{}: a real key meets the app's own key controller(s) on {} first, which may take it and do something else. The agent can't reach key controllers (GTK has no way to make a key event), so it ran {action} on [{}] {} instead; if nothing changed, the app handles this key itself and only a real key does what a user's does",
+                        "{}: a real key meets the app's own key controller(s) on {} first, which may take it and do something else. The agent can't reach key controllers (GTK has no way to make a key event), so it ran {action} on [{}] {} instead; if nothing changed, the app handles this key itself and only a real key does what a user's does: `real: true` sends one",
                         key.label(),
                         on.join(", "),
                         id_of(&widget),
@@ -1067,7 +1083,7 @@ fn key(p: Option<&Picked>, window: &gtk::Window, r: &Value, then: Then) {
                         if run.done.is_empty() { String::new() } else { format!(" (after {})", run.done.join("; ")) }
                     ),
                 )
-                .hint("`type` for text; `input: \"real\"` (phase 5)");
+                .hint("`type` for text; `real: true`");
                 e.extra.insert("keys".into(), json!(run.done));
                 return then(Err(e));
             }
@@ -1648,7 +1664,7 @@ fn drag(p: &Picked, window: &gtk::Window, r: &Value, then: Then) {
                     p.line
                 ),
             )
-            .hint("only a real pointer drags it: `input: \"real\"` (phase 5)"));
+            .hint("only a real pointer drags it: `real: true`"));
         };
         if !container.property::<bool>("reorderable") {
             return Err(not_actionable(p, "its container isn't reorderable"));
@@ -1688,7 +1704,7 @@ fn drag(p: &Picked, window: &gtk::Window, r: &Value, then: Then) {
                         "needs-real-input",
                         format!("{} isn't in the same container: a drag out of it is a real drag and drop", to.line),
                     )
-                    .hint("only a real pointer drags out: `input: \"real\"` (phase 5)"));
+                    .hint("only a real pointer drags out: `real: true`"));
                 }
                 (to.rect[0] + to.rect[2] / 2.0, to.rect[1] + to.rect[3] / 2.0)
             }
@@ -1712,7 +1728,7 @@ fn drag(p: &Picked, window: &gtk::Window, r: &Value, then: Then) {
                 "needs-real-input",
                 format!("({tx}, {ty}) is outside the container {at}: a drag out of it is a real drag and drop"),
             )
-            .hint("only a real pointer drags out: `input: \"real\"` (phase 5)"));
+            .hint("only a real pointer drags out: `real: true`"));
         }
         let (fx, fy) = (p.rect[0] + p.rect[2] / 2.0, p.rect[1] + p.rect[3] / 2.0);
         let from = to_container(window, c, fx, fy)
@@ -1760,6 +1776,146 @@ fn drag(p: &Picked, window: &gtk::Window, r: &Value, then: Then) {
             } else {
                 "AnimatedContainer script_drag_begin, _to, _end (cancelled)"
             });
+            o.insert("steps".into(), json!(steps));
+            then(Ok((o, Pending::default())));
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Brings `p` into view as `scroll_to` does (for real input aimed at a node out of view).
+pub(crate) fn scroll_into_view(p: &Picked) -> Result<(), Error> {
+    scroll_to(p).map(|_| ())
+}
+
+/// Focuses `p` for keys sent to it, as `key` with a target does.
+pub(crate) fn focus_for_keys(p: &Picked, window: &gtk::Window) -> Result<(), Error> {
+    let w = p.widget()?;
+    w.grab_focus();
+    if !focus_within(window, w) {
+        return Err(
+            not_actionable(p, "it didn't take the focus, so the keys can't go to it")
+                .hint("leave `target` out: the keys go to the window's focus"),
+        );
+    }
+    Ok(())
+}
+
+/// Focuses `p`'s text for typing as `type` does (as a click into it: nothing selected,
+/// the cursor where it was), and returns the editable widget.
+pub(crate) fn focus_for_typing(p: &Picked) -> Result<gtk::Widget, Error> {
+    let w = p.widget()?;
+    let editable = find_part(w, &|x| x.is::<gtk::Editable>() || x.is::<gtk::TextView>())
+        .ok_or_else(|| not_actionable(p, "no text to type into"))?;
+    let can_edit = editable
+        .dynamic_cast_ref::<gtk::Editable>()
+        .map(|e| e.is_editable())
+        .or_else(|| {
+            editable
+                .downcast_ref::<gtk::TextView>()
+                .map(|t| t.is_editable())
+        })
+        .unwrap_or(false);
+    if !can_edit {
+        return Err(not_actionable(p, "its text can't be edited"));
+    }
+    let inside = editable
+        .root()
+        .and_then(|r| gtk::prelude::RootExt::focus(&r))
+        .is_some_and(|f| f == editable || f.is_ancestor(&editable));
+    if !inside {
+        match find_in(&editable, &|x| x.is::<gtk::Text>()).and_downcast::<gtk::Text>() {
+            Some(t) => {
+                t.grab_focus_without_selecting();
+            }
+            None => {
+                editable.grab_focus();
+            }
+        }
+    }
+    Ok(editable)
+}
+
+/// `select` with `from` and `to` (window pixels): a rubber band over an
+/// `AnimatedContainer` in multiple selection, along its gesture's own path without a
+/// device (`script_rubberband_begin` at `from`, `script_rubberband_to` once a frame
+/// for `steps` frames, `script_rubberband_end`), as a drag from its empty space does;
+/// `extend` holds Control (adds to the selection).
+fn rubberband(p: &Picked, window: &gtk::Window, r: &Value, then: Then) {
+    // The container, the band's two ends (container coordinates), the steps, `extend`.
+    type Band = (AnimatedContainer, (f64, f64), (f64, f64), u64, bool);
+    let parsed = (|| -> Result<Band, Error> {
+        let w = p.widget()?;
+        let container = w
+            .downcast_ref::<AnimatedContainer>()
+            .cloned()
+            .or_else(|| w.ancestor(AnimatedContainer::static_type()).and_downcast())
+            .ok_or_else(|| {
+                error(
+                    "needs-real-input",
+                    format!("{} isn't in an AnimatedContainer, whose rubber band the app can run itself", p.line),
+                )
+                .hint("a real drag draws it: the same `select` with `real: true`")
+            })?;
+        if container.selection_mode() != gtk::SelectionMode::Multiple {
+            return Err(not_actionable(
+                p,
+                "its container doesn't select several children",
+            ));
+        }
+        let point = |key: &str| -> Result<(f64, f64), Error> {
+            match r.get(key) {
+                Some(Value::Object(o)) => match (
+                    o.get("x").and_then(Value::as_f64),
+                    o.get("y").and_then(Value::as_f64),
+                ) {
+                    (Some(x), Some(y)) => Ok((x, y)),
+                    _ => Err(bad_request(format!("`{key}` is {{\"x\":…,\"y\":…}}"))),
+                },
+                _ => Err(bad_request(
+                    "a rubber band needs `from` and `to`, {\"x\":…,\"y\":…} in window pixels",
+                )),
+            }
+        };
+        let c = container.upcast_ref::<gtk::Widget>();
+        let (fx, fy) = point("from")?;
+        let (tx, ty) = point("to")?;
+        let from = to_container(window, c, fx, fy)
+            .ok_or_else(|| not_actionable(p, "no place in its container"))?;
+        let to = to_container(window, c, tx, ty)
+            .ok_or_else(|| not_actionable(p, "no place in its container"))?;
+        let steps = arg_u64(r, "steps")?.unwrap_or(12).clamp(1, 600);
+        Ok((container, from, to, steps, arg_bool(r, "extend")?))
+    })();
+    let (container, from, to, steps, extend) = match parsed {
+        Ok(p) => p,
+        Err(e) => return then(Err(e)),
+    };
+    let key = window.as_ptr() as usize;
+    if DRAGGING.get() == key {
+        return then(Err(error("busy", "a drag runs on this window already")));
+    }
+    DRAGGING.set(key);
+    let modifiers = if extend {
+        gtk::gdk::ModifierType::CONTROL_MASK
+    } else {
+        gtk::gdk::ModifierType::empty()
+    };
+    container.script_rubberband_begin(from, modifiers);
+    let then = Rc::new(std::cell::RefCell::new(Some(then)));
+    let step = Rc::new(Cell::new(0u64));
+    container.add_tick_callback(move |c, _| {
+        let k = step.get() + 1;
+        step.set(k);
+        let t = k as f64 / steps as f64;
+        c.script_rubberband_to((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t));
+        if k < steps {
+            return glib::ControlFlow::Continue;
+        }
+        c.script_rubberband_end(true);
+        DRAGGING.set(0);
+        if let Some(then) = then.borrow_mut().take() {
+            let mut o = via("AnimatedContainer script_rubberband_begin, _to, _end");
             o.insert("steps".into(), json!(steps));
             then(Ok((o, Pending::default())));
         }

@@ -1083,17 +1083,20 @@ pub fn bounds_in(w: &gtk::Widget, root: &gtk::Widget) -> Option<graphene::Rect> 
     ))
 }
 
+/// Where surface `s` (`root` or a popup opened from it, however deep) is in `root`'s
+/// surface coordinates: the popups' positions relative to their parents added up.
+pub fn surface_in(s: &gtk::gdk::Surface, root: &gtk::gdk::Surface) -> Option<(f64, f64)> {
+    if s == root {
+        return Some((0.0, 0.0));
+    }
+    let popup = s.dynamic_cast_ref::<gtk::gdk::Popup>()?;
+    let (x, y) = surface_in(&popup.parent()?, root)?;
+    Some((x + popup.position_x() as f64, y + popup.position_y() as f64))
+}
+
 /// Where `native`'s widget origin is in `root`'s coordinates: its surface's place in
 /// the root's surface (through the popups' parents) and each one's surface transform.
 fn native_origin(native: &gtk::Native, root: &gtk::Native) -> Option<(f64, f64)> {
-    fn surface_in(s: &gtk::gdk::Surface, root: &gtk::gdk::Surface) -> Option<(f64, f64)> {
-        if s == root {
-            return Some((0.0, 0.0));
-        }
-        let popup = s.dynamic_cast_ref::<gtk::gdk::Popup>()?;
-        let (x, y) = surface_in(&popup.parent()?, root)?;
-        Some((x + popup.position_x() as f64, y + popup.position_y() as f64))
-    }
     let (sx, sy) = surface_in(&native.surface()?, &root.surface()?)?;
     let (nx, ny) = native.surface_transform();
     let (rx, ry) = root.surface_transform();

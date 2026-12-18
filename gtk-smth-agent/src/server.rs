@@ -20,6 +20,8 @@ struct Switch {
     /// The socket's path (`None`: the default one).
     path: Option<PathBuf>,
     quiet: bool,
+    /// How real input goes (`real=auto|mutter|portal|off`).
+    real: crate::real::Mode,
 }
 
 impl Switch {
@@ -32,12 +34,21 @@ impl Switch {
             p if p.starts_with('/') => Some(PathBuf::from(p)),
             p => return Err(format!("{p:?} is neither 1 nor an absolute path")),
         };
-        let mut switch = Switch { path, quiet: false };
+        let mut switch = Switch {
+            path,
+            quiet: false,
+            real: crate::real::Mode::Auto,
+        };
         for option in parts {
             match option.trim() {
                 "quiet" => switch.quiet = true,
                 "" => {}
-                o => return Err(format!("unknown option {o:?} (known: quiet)")),
+                o if o.starts_with("real=") => {
+                    switch.real = crate::real::Mode::parse(&o[5..]).ok_or_else(|| {
+                        format!("unknown {o:?} (real=auto, real=mutter, real=portal or real=off)")
+                    })?;
+                }
+                o => return Err(format!("unknown option {o:?} (known: quiet, real=…)")),
             }
         }
         Ok(Some(switch))
@@ -78,6 +89,7 @@ fn begin(switch: Switch) {
         glib::timeout_add_local_once(Duration::from_millis(20), move || begin(switch));
         return;
     }
+    crate::real::set_mode(switch.real);
     if switch.quiet
         && let Some(settings) = gtk::Settings::default()
     {
@@ -329,23 +341,35 @@ mod tests {
             Switch::parse("1"),
             Ok(Some(Switch {
                 path: None,
-                quiet: false
+                quiet: false,
+                real: crate::real::Mode::Auto,
             }))
         );
         assert_eq!(
             Switch::parse("1,quiet"),
             Ok(Some(Switch {
                 path: None,
-                quiet: true
+                quiet: true,
+                real: crate::real::Mode::Auto,
             }))
         );
         assert_eq!(
             Switch::parse("/tmp/x.sock,quiet"),
             Ok(Some(Switch {
                 path: Some("/tmp/x.sock".into()),
-                quiet: true
+                quiet: true,
+                real: crate::real::Mode::Auto,
             }))
         );
+        assert_eq!(
+            Switch::parse("/tmp/x.sock,real=portal"),
+            Ok(Some(Switch {
+                path: Some("/tmp/x.sock".into()),
+                quiet: false,
+                real: crate::real::Mode::Portal,
+            }))
+        );
+        assert!(Switch::parse("1,real=uinput").is_err());
         assert!(Switch::parse("yes").is_err());
         assert!(Switch::parse("1,loud").is_err());
     }

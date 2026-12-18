@@ -8,8 +8,8 @@
 //! It is off unless the app calls [`start`] **and** is started with the
 //! `GTK_SMTH_AGENT` environment variable set, and only in debug builds (in a build
 //! without `debug_assertions`, [`start`] does nothing and the server isn't compiled in).
-//! The design, the phases still to come (real input, a guard for release builds) and
-//! the decisions behind it are in `docs/agent-design.md` in the repository. A client in
+//! The design, the phase still to come (a guard for release builds) and the decisions
+//! behind it are in `docs/agent-design.md` in the repository. A client in
 //! Python (standard library only) is `demos/scripts/smth_agent.py`.
 //!
 //! # For AI agents: the MCP server
@@ -49,6 +49,10 @@
 //!   blinking off in this process (`gtk-cursor-blink` on its own `GtkSettings`; nothing is
 //!   written to the user's settings), so a window with a focused text box settles. For
 //!   tests; an agent should see the app as a user does.
+//! - `real=auto|mutter|portal|off`: how [real input](#real-input) reaches the app
+//!   (`GTK_SMTH_AGENT=1,real=off`). `auto`, the default: the remote desktop portal, or in
+//!   the test session (`demos/scripts/headless.sh`) the headless shell's own remote
+//!   desktop.
 //!
 //! On start it prints one line on stderr: `gtk-smth-agent: listening on <path>`. Only
 //! processes of the same user may connect (the peer's credentials are checked).
@@ -70,7 +74,7 @@
 //!
 //! | Command | Arguments | Reply |
 //! |---|---|---|
-//! | `hello` | – | `protocol`, `app_id`, `pid`, `gtk`, `gtk_smth`, `windows` |
+//! | `hello` | – | `protocol`, `app_id`, `pid`, `gtk`, `gtk_smth`, `windows`, `real` (how real input goes, or why there is none) |
 //! | `windows` | `format` | one line per window: id, title, size, scale, `active`, `modal` |
 //! | `tree` | `root`, `depth`, `all`, `offscreen`, `inert`, `format` (`text` or `json`) | `tree`, `settled`, `ms` (the walk's time) |
 //! | `node` | `target` | every fact of one node: type, `.ui` id, CSS classes, role, name and where it came from, description, states, values, box, gtk-smth facts |
@@ -78,7 +82,8 @@
 //! | `motion` | – | `moving`: what moves, one line each; `blinking`: the text boxes whose caret blinks, and `caret_frame_ms`, how long ago a frame last blinked one |
 //! | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | `ms`, and the node's `line`; `gone` at once if the target is an id whose widget was destroyed or taken out of the window (rebuilt), except for `until: "absent"`, which that meets |
 //! | `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | `png` (base64) or `path`, `size`, `scale`, `marks`; see [The picture](#the-picture) |
-//! | `act` | `action`, `target`, the action's own arguments, `settle`, `until`, `until_target`, `until_value`, `result`, `picture`, `quiet_ms`, `timeout_ms` | `settled`, `ms`, the target's `line`, a `diff` of the tree; see [Actions](#actions) |
+//! | `act` | `action`, `target`, the action's own arguments, `real`, `settle`, `until`, `until_target`, `until_value`, `result`, `picture`, `quiet_ms`, `timeout_ms` | `settled`, `ms`, the target's `line`, a `diff` of the tree; see [Actions](#actions) |
+//! | `real` | `start` | `available`, and `reason` if not; `backend` (`mutter` or `portal`), `state`, `approved_before` (the portal); see [Real input](#real-input) |
 //!
 //! `node` also lists the `actions` a node takes (only those that apply to it: a dialog
 //! lists none of `focus`, `type` or `set_value`), the `widget_actions` of its class (with
@@ -239,7 +244,7 @@
 //! | `key` | `key` (a sequence: `"ctrl+a Delete"`, `"<Control>s"`, `"shift+Tab"`), `target` (focused first) | the shortcuts on the focus widget and up to the window, the window's managed and global shortcuts, as GTK runs them for a key press; see below for the app's own key controllers |
 //! | `toggle`, `check`, `uncheck` | `target`, `on` | toggle buttons, check buttons, switches, expanders, tree rows, revealers, menu buttons and drop-downs (their popup) |
 //! | `expand`, `collapse` | `target` | expanders, tree rows, menu buttons and drop-downs |
-//! | `select`, `unselect` | `target`, `option` or `index` (a drop-down), `extend` | a list or grid row, an `AnimatedContainer` item (a tab), a drop-down's or combo's option |
+//! | `select`, `unselect` | `target`, `option` or `index` (a drop-down), `extend` | a list or grid row, an `AnimatedContainer` item (a tab), a drop-down's or combo's option; with `from` and `to` (window points) on an `AnimatedContainer` in multiple selection, a rubber band (its scripted band, one step a frame) |
 //! | `set_value` | `target`, `value` | sliders (`change-value`, as a key on one), spin buttons |
 //! | `scroll_to` | `target` | its scrollable brings the node into view (`listitem.scroll-to`, `gtk_list_view_scroll_to`, `AnimatedContainer::scroll_to`, the adjustments) |
 //! | `scroll` | `target`, `dx`, `dy` | the target's scrollable by that many pixels, clamped |
@@ -274,14 +279,59 @@
 //! was on the way, answers with a `warning` naming the controllers and what it ran
 //! instead: check the diff, and use the app's button or action if nothing happened.
 //! GTK's and libadwaita's own controllers don't count (a stock widget is made once to
-//! count them); `input: "real"` (phase 5) will press the key for real.
+//! count them); with `real: true` the key is pressed for real (see [Real input](#real-input)).
 //!
 //! Refused: a disabled target (`disabled`, naming the disabled action if there is one),
 //! one behind a modal dialog, window or popover (`inert`, naming what it is behind),
 //! one that does nothing of the kind (`not-actionable`, with what it does take), and what
 //! only a real pointer or keyboard reaches (`needs-real-input`): a canvas's own gesture
-//! or key handler, a drag out of its container (another column, another app). Real input
-//! is phase 5.
+//! or key handler, a drag out of its container (another column, another app). Those take
+//! `real: true`.
+//!
+//! # Real input
+//!
+//! `real: true` on `act` (or `input: "real"`) does the action with the system's pointer,
+//! keyboard and touchscreen, as a user's hand would: the events go through the
+//! compositor and GTK's whole event path, so a canvas's gestures, an app's own key
+//! controllers, drag and drop out of a container and touch gestures see them. The
+//! pointer moves to the target's centre (or `at`, a point in its box from its top left),
+//! which must show: a node out of view is scrolled into view first, one covered by
+//! something else is refused (`covered`, naming what covers it). Then the action, then
+//! the wait until settled and the diff as for any action. `via` says what was sent.
+//!
+//! | Action | Real arguments | What is sent |
+//! |---|---|---|
+//! | `click` (and `activate`, `toggle`, `check`, `uncheck`, `expand`, `collapse`, `select`, `unselect`: a click where the state isn't already so) | `button` (`left`, `right`, `middle`), `count` (2: a double click), `at`; `extend` (`select`) and `unselect` hold Control | presses and releases |
+//! | `long_press` | `ms` (800), `source` (`touch`), `at` | a button, or a finger, held |
+//! | `hover` | `ms`, `at` | the pointer moved there |
+//! | `tap` | `at` | a finger down and up |
+//! | `swipe` | `dx`, `dy` (pixels the fingers move), `ms` (250), `release_ms`, `source` (`touch` or `touchpad`), `at` | a touch drag, or a two-finger touchpad swipe (scroll events with a finish) |
+//! | `scroll` | `dx`, `dy` (pixels), `wheel` (then `dx`, `dy` are wheel clicks) | smooth (touchpad) scrolling, the fingers lifted 200 ms after; or wheel clicks |
+//! | `drag` | `to` (a node anywhere, or a window point, also outside the window), `to_at`, `steps` (24), `hold_ms`, `drop` (false: Escape before letting go) | the left button pressed, moved there a frame at a time, let go |
+//! | `select` with `from`, `to` | `extend` (Control held) | a rubber band: the left button from `from` to `to` |
+//! | `key` | `key`, `target` | each key pressed with its modifiers held, through the keyboard |
+//! | `type` | `text`, `target`, `replace` | each character's key (the layout's level through Shift or AltGr); one the layout doesn't have by its code (Ctrl+Shift+U, the hex digits, space), which GTK's input method and IBus take |
+//!
+//! It goes one of two ways (the switch's `real=`):
+//!
+//! - **The remote desktop portal** (`org.freedesktop.portal.RemoteDesktop`), on a
+//!   desktop. The first real action asks the owner, in the portal's own dialog, to share
+//!   one window and allow input to it; nothing is approved by the agent. The portal's
+//!   restore token is kept in `$XDG_STATE_HOME/gtk-smth-agent/` (mode 0700, the file
+//!   0600), so later sessions of the app aren't asked again. Declined, real actions are
+//!   refused until `real` with `start: true` asks again.
+//! - **Mutter's own remote desktop** (`org.gnome.Mutter.RemoteDesktop`), in the test
+//!   session only: the headless shell's, recording the app's window
+//!   (`RecordWindow`), no dialog.
+//!
+//! Both send the pointer and touches as points on a stream of the app's own window, so
+//! the window's place on the screen, the monitor's scale (fractional too) and the
+//! client-side shadow don't matter. Every press is checked against the events the app
+//! gets (`real-input-missed` if the app doesn't get it; `unseen` counts the events that
+//! didn't arrive, with a `warning`). Keys need the window to have the keyboard
+//! (`no-keyboard` otherwise: they would go to another window; a real click in it gives
+//! it). Nothing stays held after an action, a failed one too. One real action runs at a
+//! time (`busy`).
 //!
 //! # Errors
 //!
@@ -289,7 +339,9 @@
 //! `unknown`, `gone`, `not-found`, `ambiguous`, `timeout`, `hidden` (a window or node not
 //! shown) and `offscreen` (a `clip` outside the window, a drag from a node out of view);
 //! for `act` also `disabled`, `inert`, `not-actionable`, `needs-real-input` and `busy` (a drag
-//! already runs on that window).
+//! already runs on that window); with real input also `real-unavailable` (none here, or
+//! declined: the reason says), `real-input-failed` (the compositor or portal refused a
+//! call), `real-input-missed` (the app didn't get an event), `covered` and `no-keyboard`.
 
 #![warn(missing_docs)]
 
@@ -309,6 +361,8 @@ mod keys;
 mod picture;
 #[cfg(debug_assertions)]
 mod query;
+#[cfg(debug_assertions)]
+mod real;
 #[cfg(debug_assertions)]
 mod server;
 #[cfg(debug_assertions)]

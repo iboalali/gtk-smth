@@ -80,8 +80,9 @@ pub fn dispatch(request: &Value, done: Done) {
         "wait" => return wait(request, done),
         "picture" => return crate::picture::picture(request, done),
         "act" => return crate::act::act(request, done),
+        "real" => return crate::real::status(request, done),
         other => Err(bad_request(format!("unknown command {other:?}"))
-            .hint("hello, windows, tree, node, find, motion, wait, picture, act")),
+            .hint("hello, windows, tree, node, find, motion, wait, picture, act, real")),
     };
     done(result);
 }
@@ -203,6 +204,7 @@ fn hello() -> Result<Map<String, Value>, Error> {
         "gtk": format!("{}.{}.{}", gtk::major_version(), gtk::minor_version(), gtk::micro_version()),
         "gtk_smth": env!("CARGO_PKG_VERSION"),
         "windows": windows,
+        "real": crate::real::summary(),
     })))
 }
 

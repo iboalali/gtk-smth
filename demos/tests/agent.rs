@@ -39,6 +39,9 @@ mod act;
 #[path = "agent/cases.rs"]
 mod cases;
 
+#[path = "agent/real.rs"]
+mod real;
+
 /// A directory of this test's own, removed afterwards.
 struct TempDir(PathBuf);
 
@@ -135,22 +138,32 @@ fn launch(name: &str, env: &[(&str, &str)]) -> App {
 
 /// `launch`, with the demo's standard output to read (`piped`: a tour's check lines).
 fn launch_with(name: &str, env: &[(&str, &str)], piped: bool) -> App {
-    launch_full(name, env, piped, true)
+    launch_full(name, env, piped, true, "")
 }
 
 /// `launch`, with the text cursor blinking as for a user (`quiet` off).
 fn launch_blinking(name: &str, env: &[(&str, &str)]) -> App {
-    launch_full(name, env, false, false)
+    launch_full(name, env, false, false, "")
 }
 
-fn launch_full(name: &str, env: &[(&str, &str)], piped: bool, quiet: bool) -> App {
+/// `launch`, with more of the switch's options (`real=off`).
+fn launch_options(name: &str, env: &[(&str, &str)], options: &str) -> App {
+    launch_full(name, env, false, true, options)
+}
+
+fn launch_full(name: &str, env: &[(&str, &str)], piped: bool, quiet: bool, options: &str) -> App {
     let dir = TempDir::new(name);
     let socket = dir.0.join("agent.sock");
     let mut command = Command::new(binary(name));
     command
         .env(
             "GTK_SMTH_AGENT",
-            format!("{}{}", socket.display(), if quiet { ",quiet" } else { "" }),
+            format!(
+                "{}{}{}{options}",
+                socket.display(),
+                if quiet { ",quiet" } else { "" },
+                if options.is_empty() { "" } else { "," }
+            ),
         )
         .stdout(if piped { Stdio::piped() } else { Stdio::null() })
         .stderr(Stdio::null());
@@ -195,6 +208,7 @@ fn binary(name: &str) -> &'static str {
         "controls" => env!("CARGO_BIN_EXE_controls"),
         "gallery" => env!("CARGO_BIN_EXE_gallery"),
         "agent-cases" => env!("CARGO_BIN_EXE_agent-cases"),
+        "tiles-model" => env!("CARGO_BIN_EXE_tiles-model"),
         _ => unreachable!("{name}"),
     }
 }
@@ -963,9 +977,21 @@ fn actions(scale: f64, wanted: &dyn Fn(&str) -> bool) {
         format!("act_real_input_compare{s}"),
         &act::real_input_compare,
     );
+    go(format!("real_controls{s}"), &|| real::controls(false));
+    go(format!("real_pointer{s}"), &real::pointer);
+    go(format!("real_scroll{s}"), &real::scroll);
+    go(format!("real_swipe_back{s}"), &|| real::swipe_back(false));
     if scale != 1.0 {
         return;
     }
+    go("real_status".into(), &real::status);
+    go("real_portal_declined".into(), &real::portal_declined);
+    go("real_controls_rtl".into(), &|| real::controls(true));
+    go("real_board".into(), &real::board);
+    go("real_rubberband".into(), &real::rubberband);
+    go("real_tabs".into(), &|| real::tabs(false));
+    go("real_tabs_rtl".into(), &|| real::tabs(true));
+    go("real_swipe_back_rtl".into(), &|| real::swipe_back(true));
     go("act_controls_rtl".into(), &|| act::controls(true));
     go("act_tabs_rtl".into(), &|| act::tabs(true));
     go("act_board".into(), &act::board);
