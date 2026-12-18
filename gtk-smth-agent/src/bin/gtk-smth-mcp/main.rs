@@ -30,14 +30,14 @@
 //!
 //! | Tool | What it does |
 //! |---|---|
-//! | `smth_apps` | lists the apps running with the agent (`$XDG_RUNTIME_DIR/gtk-smth-agent/`), attaches one (`attach`), stops one it launched (`stop`) |
+//! | `smth_apps` | lists the apps running with the agent (`$XDG_RUNTIME_DIR/gtk-smth-agent/`) and how real input goes in each, attaches one (`attach`), stops one it launched (`stop`), checks or starts real input in the current one (`real`: `check`, `start`) |
 //! | `smth_launch` | starts exactly the given `command` with `GTK_SMTH_AGENT` set to a fresh socket, attaches |
 //! | `smth_tree` | the compact tree (`root`, `depth`, `all`, `offscreen`, `format`) |
 //! | `smth_find` | the tree lines a query matches |
 //! | `smth_node` | one node's facts as JSON |
 //! | `smth_wait` | until settled, or a node's state |
 //! | `smth_picture` | the window as a PNG (image content) with numbered marks, the marks as text |
-//! | `smth_act` | every action of the agent's `act`, answered with the diff |
+//! | `smth_act` | every action of the agent's `act`, answered with the diff; `real: true` for real input (a first one may wait up to four minutes for the owner's approval) |
 //!
 //! Each app tool takes `app` (an app id, its last part, a pid or a socket path) and
 //! `window`. An app that quits or crashes turns the call into a tool error (`isError`)

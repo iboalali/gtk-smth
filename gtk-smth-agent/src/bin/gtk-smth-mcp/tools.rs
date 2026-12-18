@@ -24,6 +24,14 @@ A modal dialog, a modal window or an open popover blocks what is behind it: thos
 are left out of the tree (inert=true lists them) and acts on them are refused; act \
 inside it. A `warning` in an act's reply says the app may have done something else for \
 a real user (its own key handling).
+Real input (smth_act real=true) uses the system's pointer, keyboard and touchscreen, as a \
+hand would. Prefer it when the app handles the input itself: a canvas or custom gesture \
+(needs-real-input), a key the app's own key controller takes (a `warning` said so), drag \
+and drop out of a container, right clicks, double clicks, long presses, touch and \
+touchpad gestures, typing through the input method; and to check what a user gets. \
+Otherwise act in the app (the default): faster, and it doesn't need the pointer. On a \
+desktop the first real action asks the owner to approve in the system's dialog; \
+smth_apps real=check says whether real input works and why not.
 Save tokens: smth_find before smth_tree; smth_tree with root and depth; the act diff \
 instead of a new tree; smth_picture only when the look matters, with max_side (800 is \
 plenty to read a layout).
@@ -80,7 +88,7 @@ fn tool(
 }
 
 /// Every action of the agent's `act`.
-pub const ACTIONS: [&str; 17] = [
+pub const ACTIONS: [&str; 21] = [
     "click",
     "activate",
     "focus",
@@ -98,6 +106,10 @@ pub const ACTIONS: [&str; 17] = [
     "scroll",
     "drag",
     "action",
+    "long_press",
+    "hover",
+    "tap",
+    "swipe",
 ];
 
 /// The tools, in a fixed order.
@@ -106,10 +118,11 @@ pub fn list() -> Vec<Value> {
         tool(
             "smth_apps",
             "gtk-smth apps",
-            "List running gtk-smth apps with the agent on: app id, pid, socket, windows; * marks the current one. `attach` makes an app current; `stop` ends one smth_launch started.",
+            "List running gtk-smth apps with the agent on: app id, pid, socket, how real input goes, windows; * marks the current one. `attach` makes an app current; `stop` ends one smth_launch started; `real` checks real input on the current app.",
             json!({
                 "attach": {"type": "string", "description": "App id (or its last part), pid or socket path to make current"},
                 "stop": {"type": "string", "description": "An app smth_launch started, to stop"},
+                "real": {"type": "string", "enum": ["check", "start"], "description": "check: whether real input works in the current app, and why not; start: also open it now (on a desktop the owner approves in the system's dialog)"},
             }),
             &[],
             false,
@@ -192,10 +205,21 @@ pub fn list() -> Vec<Value> {
         tool(
             "smth_act",
             "Act on a node",
-            "Do what a user would, inside the app, then wait until the window settles and return the change as a diff of tree lines (- gone, + new, ~ changed). Actions: click, activate, focus; type (text, replace); key (key: \"Escape\", \"ctrl+a Delete\", \"shift+Tab\"; to the focus, or target focused first); toggle, check, uncheck (on); expand, collapse; select, unselect (option or index for a drop-down; extend); set_value (value); scroll_to; scroll (dx, dy); drag (to; steps; drop) reorders inside an animated container; action (name like \"win.save\", param; target optional). Disabled and inert targets are refused. until: wait for a later change first.",
+            "Do what a user would, inside the app, then wait until the window settles and return the change as a diff of tree lines (- gone, + new, ~ changed). Actions: click, activate, focus; type (text, replace); key (key: \"Escape\", \"ctrl+a Delete\", \"shift+Tab\"; to the focus, or target focused first); toggle, check, uncheck (on); expand, collapse; select, unselect (option or index for a drop-down; extend); set_value (value); scroll_to; scroll (dx, dy); drag (to; steps; drop) reorders inside an animated container; action (name like \"win.save\", param; target optional). Disabled and inert targets are refused. until: wait for a later change first. real=true: with the real pointer, keyboard or touchscreen (click with button, count; scroll with wheel; drag anywhere, outside the window too; select with from, to: a rubber band; and only real: long_press, hover, tap, swipe).",
             with_app(json!({
                 "action": {"type": "string", "enum": ACTIONS},
                 "target": target(),
+                "real": {"type": "boolean", "description": "Real input instead of acting in the app. Default false (long_press, hover, tap, swipe are always real)"},
+                "at": {"type": "object", "description": "real: the point in the target's box, {\"x\":…,\"y\":…} from its top left. Default its centre"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "real click: the button. Default left"},
+                "count": {"type": "integer", "minimum": 1, "maximum": 3, "description": "real click: 2 is a double click"},
+                "ms": {"type": "integer", "minimum": 0, "description": "long_press, hover, swipe: how long"},
+                "source": {"type": "string", "enum": ["mouse", "touch", "touchpad"], "description": "long_press: touch; swipe: touch (default) or touchpad"},
+                "wheel": {"type": "boolean", "description": "real scroll: dx, dy are wheel clicks"},
+                "from": {"type": "object", "description": "select: a rubber band from this window point to `to`"},
+                "to_at": {"type": "object", "description": "real drag: the point in the `to` node's box"},
+                "hold_ms": {"type": "integer", "minimum": 0, "description": "real drag: hold before moving"},
+                "release_ms": {"type": "integer", "minimum": 0, "description": "swipe: rest before lifting"},
                 "text": {"type": "string", "description": "type: the text"},
                 "replace": {"type": "boolean", "description": "type: replace the whole text"},
                 "key": {"type": "string", "description": "key: one key or several, space-separated"},
@@ -204,9 +228,9 @@ pub fn list() -> Vec<Value> {
                 "index": {"type": "integer", "minimum": 0, "description": "select: a drop-down's option by position"},
                 "extend": {"type": "boolean", "description": "select: add to the selection"},
                 "value": {"type": "number", "description": "set_value: the value"},
-                "dx": {"type": "number", "description": "scroll: pixels"},
-                "dy": {"type": "number", "description": "scroll: pixels"},
-                "to": {"description": "drag: a node (id or query) of the same container, or {\"x\":…,\"y\":…} in the window"},
+                "dx": {"type": "number", "description": "scroll, swipe: pixels"},
+                "dy": {"type": "number", "description": "scroll, swipe: pixels"},
+                "to": {"description": "drag: a node (id or query) of the same container (real: any node), or {\"x\":…,\"y\":…} in the window; select: a rubber band's end"},
                 "steps": {"type": "integer", "minimum": 1, "description": "drag: frames, default 12"},
                 "drop": {"type": "boolean", "description": "drag: false cancels like Escape. Default true"},
                 "name": {"type": "string", "description": "action: the action's name"},
@@ -294,6 +318,17 @@ pub fn call(apps: &Arc<Mutex<Apps>>, name: &str, args: &Map<String, Value>) -> O
             &[
                 "action",
                 "target",
+                "real",
+                "at",
+                "button",
+                "count",
+                "ms",
+                "source",
+                "wheel",
+                "from",
+                "to_at",
+                "hold_ms",
+                "release_ms",
                 "text",
                 "replace",
                 "key",
@@ -339,19 +374,73 @@ fn known(args: Args, allowed: &[&str]) -> Result<(), Outcome> {
 
 fn apps_tool(apps: &Arc<Mutex<Apps>>, args: Args) -> Result<Outcome, Outcome> {
     for k in args.keys() {
-        if k != "attach" && k != "stop" {
+        if k != "attach" && k != "stop" && k != "real" {
             return Err(Outcome::error(format!(
-                "unknown argument `{k}`; this tool takes: attach, stop"
+                "unknown argument `{k}`; this tool takes: attach, stop, real"
             )));
         }
     }
     let attach = string(args, "attach")?;
     let stop = string(args, "stop")?;
-    apps.lock()
+    let real = match string(args, "real")? {
+        None => None,
+        Some("check") => Some(false),
+        Some("start") => Some(true),
+        Some(o) => {
+            return Err(Outcome::error(format!(
+                "`real` is check or start, not {o:?}"
+            )));
+        }
+    };
+    let mut out = apps
+        .lock()
         .unwrap()
         .list(attach, stop)
-        .map(Outcome::text)
-        .map_err(Outcome::error)
+        .map_err(Outcome::error)?;
+    if let Some(start) = real {
+        // (Starting may wait for the owner's approval in the portal's dialog.)
+        let timeout = Duration::from_secs(if start { 240 } else { 30 });
+        let (conn, label) = apps.lock().unwrap().conn(None).map_err(Outcome::error)?;
+        let reply = conn
+            .call(json!({"cmd": "real", "start": start}), timeout)
+            .map_err(|_| Outcome::error(format!("{label} didn't answer `real`")))?;
+        out.push_str(&format!("\nreal input in {label}: {}", real_line(&reply)));
+    }
+    Ok(Outcome::text(out))
+}
+
+/// The `real` reply in a line: available or why not, the way, the state.
+fn real_line(r: &Value) -> String {
+    let mut parts = Vec::new();
+    if r["available"] == json!(true) {
+        parts.push("available".to_string());
+    } else {
+        parts.push(format!(
+            "not available: {}",
+            r["reason"]
+                .as_str()
+                .or(r["error"]["message"].as_str())
+                .unwrap_or("?")
+        ));
+    }
+    for k in ["backend", "state"] {
+        if let Some(v) = r[k].as_str() {
+            parts.push(format!("{k} {v}"));
+        }
+    }
+    if let Some(b) = r["approved_before"].as_bool() {
+        parts.push(if b {
+            "approved before".into()
+        } else {
+            "not approved yet".into()
+        });
+    }
+    for k in ["note", "start_error", "stream_error"] {
+        if let Some(v) = r[k].as_str() {
+            parts.push(v.to_string());
+        }
+    }
+    parts.join("; ")
 }
 
 fn launch(apps: &Arc<Mutex<Apps>>, args: Args) -> Result<Outcome, Outcome> {
@@ -429,6 +518,16 @@ fn relay(
     let own = args.get("timeout_ms").and_then(Value::as_u64);
     let timeout = Duration::from_millis(match cmd {
         "wait" => own.unwrap_or(10_000) + 15_000,
+        // (A first real action may wait for the owner's approval in the portal's dialog.)
+        "act"
+            if args.get("real") == Some(&json!(true))
+                || args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|a| ["long_press", "hover", "tap", "swipe"].contains(&a)) =>
+        {
+            own.unwrap_or(5_000) + 240_000
+        }
         "act" => own.unwrap_or(5_000) + 30_000,
         "picture" => 60_000,
         _ => 30_000,

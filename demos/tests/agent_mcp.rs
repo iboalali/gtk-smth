@@ -10,7 +10,8 @@
 //! - launch and attach (2026-07-28, `_meta` on every request): two apps launched and a
 //!   third started with `GTK_SMTH_AGENT=1`, listed by `smth_apps`, picked by `app` and by
 //!   `attach`; a launched app killed (its signal in the error) while the others answer;
-//!   `smth_apps` `stop`; the launched apps stopped when standard input closes.
+//!   `smth_apps` `real` (real input checked) and a real click; `smth_apps` `stop`; the
+//!   launched apps stopped when standard input closes.
 //!
 //! Every reply is checked against the spec's shapes: one JSON-RPC message per line on
 //! standard output and nothing else, `content` of text and image items, `isError`.
@@ -592,6 +593,23 @@ fn launch_and_several_apps() {
     assert!(
         mcp.ok("smth_find", json!({"query": "button \"Say hello\""}))
             .contains("Say hello")
+    );
+    // Real input: listed, checked, used.
+    let list = mcp.ok("smth_apps", json!({"real": "check"}));
+    assert!(
+        list.contains("· real input: mutter")
+            && list.contains("real input in org.example.Controls")
+            && list.contains(": available; backend mutter"),
+        "{list}"
+    );
+    let clicked = mcp.ok(
+        "smth_act",
+        json!({"action": "click", "target": "button \"Say hello\"", "real": true}),
+    );
+    assert!(
+        clicked.contains("real, through Mutter's remote desktop")
+            && clicked.contains("Last: hello"),
+        "{clicked}"
     );
 
     // A launched app killed: its signal in the error, the others still answer.

@@ -145,6 +145,8 @@ pub struct Hello {
     pub app_id: Option<String>,
     pub pid: Option<u32>,
     pub windows: Vec<String>,
+    /// How real input goes there, or why there is none (`mutter (idle)`, `off: …`).
+    pub real: Option<String>,
 }
 
 impl Hello {
@@ -158,6 +160,7 @@ impl Hello {
                 .flatten()
                 .filter_map(|w| w.as_str().map(str::to_string))
                 .collect(),
+            real: reply["real"].as_str().map(str::to_string),
         }
     }
 }
@@ -776,10 +779,14 @@ impl Apps {
 
 fn found_line(f: &Found) -> String {
     format!(
-        "{} pid {} {}",
+        "{} pid {} {}{}",
         f.hello.app_id.as_deref().unwrap_or("(no app id)"),
         f.hello.pid.map_or("?".into(), |p| p.to_string()),
-        f.path.display()
+        f.path.display(),
+        f.hello
+            .real
+            .as_deref()
+            .map_or(String::new(), |r| format!(" · real input: {r}"))
     )
 }
 
