@@ -10,6 +10,8 @@ found are in [findings.md](findings.md); numbers live there, not here.
 
 - [ ] `demos/tests/shared_nav_occlusion.rs` fails in the headless session's scale-2 run with the GPU renderer on 2026-12-17, on the v0.5.10 code as well: 32 bytes (8 pixels) differ, worst 170-173. Rendering the same frame twice with nothing left out already differs by those 32 bytes, so the renderer itself doesn't draw the same bytes twice there and the test can't tell leaving out from noise. Find what makes the GPU renderer differ between two renders of one node in that session, or compare against a second render of the same node ([findings](findings.md#findings-from-a-dialog-flight-on-a-curve-of-its-own-2026-12-17))
 
+- [ ] `headless.sh` sessions use the owner's own directories: their bus starts Evolution's data server and gvfs's metadata daemon on the owner's files, their document portal mounts on the owner's `$XDG_RUNTIME_DIR/doc`, and the shell creates and removes its crash guard there. Give them private `XDG_*` directories as hidden sessions have (`gtk-smth-mcp`'s `hidden.rs`), and check the suite still passes ([findings](findings.md#findings-from-hidden-sessions-2026-12-18))
+
 - [ ] With Cairo, whole-page container transforms (`mail`, `long-list`'s row, `springs`)
       are still over the budget idle (about +1.0–1.8 ms on the ThinkPad, 2026-12-07;
       `mail` median +0.6 ms on pascal since its shadows come from images) and miss frames
@@ -76,6 +78,19 @@ by the owner on 2026-12-10:
       8. Declined: remove the token file, start again, step 3, and cancel the dialog:
          `real-unavailable` "the owner declined real input"; `… real` says
          `state: declined`; no token file.
+
+- [ ] A hidden session shown on the desktop (`view: true`, 2026-12-18; checked only inside
+      the test session with an extracted `mutter-devkit`). Install `mutter-dev-bin`, then
+      `cargo build -p gtk-smth-demos --bin controls -p gtk-smth-agent --bin gtk-smth-mcp` and
+      `target/debug/gtk-smth-mcp --run-hidden --view target/debug/controls`: a window
+      opens on the desktop showing a session with Controls in it, at the desktop's scale.
+      Clicking "Say hello" in it with the mouse works there; the app's own window doesn't
+      appear on the desktop. Close the viewer, then Ctrl+C: nothing of it is left
+      (`ls $XDG_RUNTIME_DIR/gtk-smth-agent/` is empty)
+- [ ] The desktop's document portal has no mount at `$XDG_RUNTIME_DIR/doc` (found on
+      2026-12-18; its process still runs). `systemctl --user restart xdg-document-portal`
+      brings it back; apps' file choosers and drag and drop of files need it
+      ([findings](findings.md#findings-from-hidden-sessions-2026-12-18))
 
 Decisions:
 

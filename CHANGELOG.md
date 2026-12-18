@@ -4,6 +4,37 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
+## Unreleased
+
+### Added
+
+- `gtk-smth-mcp`: hidden sessions. `smth_launch` with `session: "hidden"` starts the
+  app in a private, invisible GNOME session of its own: its own D-Bus bus, a headless
+  GNOME Shell with a virtual monitor (`size`, `scale`), its own configuration, data,
+  cache, state and runtime directories, and the owner's look (their font, theme, color
+  scheme, accent color, text scale and contrast settings, read only, in a settings file
+  of the session's own). Real input there (`real: true`) goes through that shell's
+  Mutter with no dialog and never reaches the owner's pointer, keyboard or focus. Each
+  launch gets a session of its own, which ends with the app, with `smth_apps` `stop`,
+  and when the server ends or is killed, leaving no process, file or mount behind.
+  `view: true` shows the session in a window on the desktop with the Mutter development
+  kit (`mutter-devkit`, where installed). `smth_apps` shows each app's session; the
+  server's instructions prefer a hidden session for real input. `--hidden` goes with
+  `--launch`; `--run-hidden` runs a program in a hidden session for scripts. Debug builds
+  only, like the rest of the agent.
+- `gtk-smth-agent`: `hello` names the private session the app runs in (`session`).
+- `demos/scripts/smth_agent.py`: `launch(argv, session='hidden', size=…, scale=…,
+  view=…)`, and `smth_agent.py hidden PROGRAM` from the command line.
+- Tests: `demos/tests/agent_hidden.rs` (real input in hidden sessions at scales 1 and 2,
+  left to right and right to left, two at once, every way a session ends, the owner's
+  look, the viewer where it is installed, the Python client).
+
+### Changed
+
+- `demos/scripts/headless.sh` runs its session through the core it now shares with
+  `gtk-smth-mcp` (`gtk-smth-agent/src/bin/gtk-smth-mcp/session.sh`); it works as before,
+  and a second signal no longer stops its teardown half-way.
+
 ## 0.5.12 — 2026-12-18
 
 `gtk-smth-agent` is complete up to real input: an AI agent or a script can picture a window with numbered marks, act on any widget by id and wait for the window to settle, through the `act` command, the new `gtk-smth-mcp` MCP server or the Python client. With `real: true` it uses the session's real pointer, keyboard and touchscreen (through the remote desktop portal, with the owner's one-time approval), so gestures, the app's own key handling and drags out of the window see real events. All of it is in debug builds only. In the library, a rubber band drawn with a mouse in an `AnimatedContainer` selects again. Nothing breaks code written for 0.5.11.
