@@ -264,6 +264,49 @@ agent pick with `smth_apps` or start one with `smth_launch`. Apps it launches in
 its environment: started from a shell inside `demos/scripts/headless.sh`, they open in
 that headless session, not on the desktop.
 
+#### Hidden sessions: real input without the owner's pointer
+
+From Claude Code with the server added as above, ask for the app in a hidden session,
+or call the tool so:
+
+```json
+{"name": "smth_launch", "arguments": {"command": ["/path/to/gtk-smth/target/debug/controls"],
+ "session": "hidden", "scale": 2, "env": {"SMTH_RTL": "1"}}}
+```
+
+The app starts in a private, invisible GNOME session of its own: its own D-Bus bus, a
+headless GNOME Shell with a virtual monitor (`size`, default `1280x800` logical pixels;
+`scale`, default 1), and the owner's look (their fonts, theme, color scheme, accent
+color, text scale and contrast, read only). `smth_act` with `real: true` then uses that
+session's own pointer, keyboard and touchscreen through Mutter, with no dialog; the
+owner's pointer, keyboard and focus are never touched. Everything else works there as
+usual, pictures too (the app draws its own window). `smth_apps` marks each app's
+session. The session ends with the app, with `smth_apps` `stop`, and when the server
+ends or is killed, leaving no process, file or socket behind. Right to left goes
+through `env` (`SMTH_RTL` for the demos, a locale for other apps). Each launch gets a
+session of its own (about 3 s to start). The server's instructions tell an agent to
+prefer this for real input when the app needn't be the owner's own window.
+
+To watch it, `"view": true` shows the session in a window on the desktop (the Mutter
+development kit, `/usr/libexec/mutter-devkit`, package `mutter-dev-bin`; `GTK_SMTH_MDK`
+names another path). The viewer's window sets the session's size and scale; the owner
+keeps their own pointer (input made in the viewer goes to the session too).
+
+The same without MCP:
+
+```sh
+claude mcp add controls -- /path/to/gtk-smth/target/debug/gtk-smth-mcp --hidden --scale 2 --launch /path/to/gtk-smth/target/debug/controls
+GTK_SMTH_AGENT=/tmp/x.sock target/debug/gtk-smth-mcp --run-hidden --size 1280x800 target/debug/controls
+python3 demos/scripts/smth_agent.py hidden --scale 2 target/debug/controls   # prints the socket
+```
+
+and in a script, `launch([...], session='hidden', scale=2)` from
+`demos/scripts/smth_agent.py`. The tests, nested inside the test session:
+
+```sh
+demos/scripts/headless.sh cargo test -p gtk-smth-demos --test agent_hidden
+```
+
 [scripts/drive-long-list.py](scripts/drive-long-list.py) swipes back the page of a row
 of `long-list` (`SMTH_LIST_PROBE`): half way and back (the element returns to the
 page), then all the way: the row's number lands in its row, or, with `SMTH_OPEN_FAR=1`,

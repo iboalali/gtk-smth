@@ -21,8 +21,11 @@
 //! text) and `smth_act` (answered with the diff). It speaks MCP 2026-07-28 and, after
 //! `initialize`, 2025-11-25, 2025-06-18 and 2025-03-26. Being a plain client of the
 //! socket, it reaches only debug builds started with the switch. Its options and the
-//! protocol are in its own docs (`src/bin/gtk-smth-mcp/main.rs`); a client's
-//! configuration, as for Claude Code:
+//! protocol are in its own docs (`src/bin/gtk-smth-mcp/main.rs`). `smth_launch` with
+//! `session: "hidden"` starts the app in a private, invisible GNOME session of its own
+//! (its own bus, a headless GNOME Shell, the owner's look), where real input needs no
+//! dialog and never reaches the owner's pointer or keyboard; it ends with the app. A
+//! client's configuration, as for Claude Code:
 //!
 //! ```text
 //! claude mcp add gtk-smth -- /path/to/gtk-smth/target/debug/gtk-smth-mcp
@@ -51,8 +54,8 @@
 //!   tests; an agent should see the app as a user does.
 //! - `real=auto|mutter|portal|off`: how [real input](#real-input) reaches the app
 //!   (`GTK_SMTH_AGENT=1,real=off`). `auto`, the default: the remote desktop portal, or in
-//!   the test session (`demos/scripts/headless.sh`) the headless shell's own remote
-//!   desktop.
+//!   a private session of its own (the test session of `demos/scripts/headless.sh`, or a
+//!   hidden session of `gtk-smth-mcp`) that session's own remote desktop.
 //!
 //! On start it prints one line on stderr: `gtk-smth-agent: listening on <path>`. Only
 //! processes of the same user may connect (the peer's credentials are checked).

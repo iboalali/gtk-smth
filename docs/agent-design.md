@@ -364,8 +364,8 @@ client launches anyway.
   What the app prints goes to the server's stderr, never its stdout. A program that ends
   first, or never listens (a release build, an app without `start()`), is a tool error
   saying so. Launched apps are stopped when stdin closes, by `smth_apps` `stop`, and,
-  through `PR_SET_PDEATHSIG`, when the server is killed. Under `headless.sh` this gives
-  an agent its own invisible session.
+  through `PR_SET_PDEATHSIG`, when the server is killed. `session: "hidden"` starts it
+  in a hidden session of its own (see Hidden sessions).
 - **Tools (few, since every tool's schema costs tokens on every turn):** `smth_apps`,
   `smth_launch`, `smth_tree`, `smth_find`, `smth_node`, `smth_wait`, `smth_picture`,
   `smth_act`. The loop and the token tips are in the server's `instructions`, once,
@@ -696,6 +696,76 @@ program's.
 | `key` | `key`, `target` | each key with its modifiers held |
 | `type` | `text`, `target`, `replace` | each character's key; one the layout lacks by its code (Ctrl+Shift+U, hex, space), each waited for |
 
+### Hidden sessions
+
+Real input on the owner's desktop moves the owner's pointer and keyboard and needs their
+approval. Most of the time an agent only needs the app, not the owner's own window, so
+`smth_launch` can start the app in a **hidden session** of its own instead
+(`session: "hidden"`): a private, invisible GNOME session where real input goes through
+Mutter with no dialog and never reaches the owner's pointer, keyboard or focus.
+
+- **What it is:** `gtk-smth-agent/src/bin/gtk-smth-mcp/session.sh`, the core that
+  `demos/scripts/headless.sh` runs too, with a D-Bus session bus of its own, a headless
+  GNOME Shell (`--headless --unsafe-mode --virtual-monitor`) and the program, with the
+  switch on. The app sees `SMTH_TEST_SESSION` naming its Wayland display, so real input
+  takes the Mutter path (above) with no portal. `size` (logical pixels, default
+  1280×800) and `scale` (default 1; written as the virtual monitor's configuration in
+  the session's own `monitors.xml`) set the monitor.
+- **One session per app.** Each launch gets its own session (about 3 s to start). Two
+  apps in one session would share one pointer and one keyboard focus, and one could
+  cover the other; the session's lifetime is the app's. Processes the app starts run in
+  its session.
+- **Its own directories.** Everything lives in
+  `$XDG_RUNTIME_DIR/gtk-smth-agent/hidden-<server pid>-<n>/` (0700): the bus's socket,
+  the logs, and the session's own `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`,
+  `XDG_STATE_HOME` and `XDG_RUNTIME_DIR`. The services the bus starts (Evolution's data
+  server, the keyring, gvfs's metadata, the document portal's file system, the shell's
+  crash guard `gnome-shell-disable-extensions`) would otherwise work on the owner's own
+  files and places. Only PipeWire is the owner's (`PIPEWIRE_RUNTIME_DIR`): Mutter's
+  screen casts need it. The owner's fonts, icons and themes are linked in.
+- **The owner's look.** The owner's values of the settings GTK and libadwaita draw with
+  (`org.gnome.desktop.interface`: fonts, theme, icon theme, color scheme, accent color,
+  text scale; `org.gnome.desktop.a11y.interface`: high contrast;
+  `org.gnome.desktop.wm.preferences`: the title bar's buttons; `org.gtk.gtk4.settings`)
+  are read with `dconf dump`, which only reads, into a settings file of the session's
+  own (`GSETTINGS_BACKEND=keyfile` in its configuration directory). Every process of the
+  session reads it, the settings portal too, so GTK and libadwaita get the owner's
+  values; `~/.config/gtk-4.0/settings.ini`, `gtk.css` and the fontconfig directory are
+  copied. Nothing is written to the owner's settings: the session's writes go to its own
+  file, which goes with it. The memory backend the tests use can't carry the owner's
+  values to the portal.
+- **What may differ from the desktop:** the monitor (its size and scale are the
+  session's, not the owner's); settings outside those read (the keyboard layout and input
+  sources are the defaults, as are the mouse and touchpad settings, sounds, and the
+  shell's own); the app's own files in the configuration and data directories (it starts
+  with none, and what it writes goes with the session); no sound; services that need the
+  owner's accounts (online accounts, the keyring, calendars) have none.
+- **The end:** the session ends when the app ends (the core stops the shell and the bus
+  at once), with `smth_apps` `stop`, when the server's standard input closes, and when
+  the server is killed (`PR_SET_PDEATHSIG` sends the core SIGTERM; a process with many
+  threads can send it more than once, so the core ignores signals once it is ending).
+  The core stops the program, the shell and the bus, then every process of the user that
+  still has the session's mark (`SMTH_HEADLESS_NAME`) in its environment, unmounts what
+  is mounted inside its directory, and removes it and the app's socket. The server does
+  the same if the core itself was killed.
+- **Safety.** `--unsafe-mode` lets any client of the shell's own bus make its restricted
+  calls (`Introspect`, `Eval`, screenshots): that bus is the session's, its socket in a
+  0700 directory of the user's, so only the session's processes and the same user reach
+  it, and nothing on the owner's bus changes. The agent's socket keeps its checks (0700
+  directory, `SO_PEERCRED`). Like the rest of the agent it works only with debug builds:
+  a release build never opens the socket, and the launch fails at its timeout.
+- **A viewer, `view: true`:** the session shown in a window on the owner's desktop, with
+  `mutter-devkit` (GNOME's Mutter development kit; package `mutter-dev-bin`). The session
+  then starts with no virtual monitor; the viewer adds one (`RecordVirtual` with
+  `is-platform`), sized by its window and scaled as the owner's monitor, shows it, and
+  passes on input made in its own window through EIS virtual devices. The agent's real
+  input still goes to the session's own virtual devices; the owner's pointer moves only
+  when the owner uses the viewer. Closing the viewer leaves the app without a monitor.
+- **Outside MCP:** `gtk-smth-mcp --hidden --launch PROGRAM` for a server with its app in
+  a hidden session, `gtk-smth-mcp --run-hidden [--size] [--scale] [--view] PROGRAM`
+  (replaced by the session's core, so SIGTERM ends it) for scripts, and the Python
+  client's `launch(argv, session='hidden')`.
+
 ## Waiting
 
 - **Settled** means, for the window and its popovers:
@@ -883,6 +953,11 @@ with launch([sys.argv[1]], options='quiet') as app:
    through the portal (the owner approves once) or, in the test session, Mutter; drags
    out of containers and windows, touch and touchpad swipes; `real` and the MCP server's
    `real` options. (Reorder drags came in phase 3.)
+5½. **Hidden sessions.** Done (2026-12-18), before phase 6 and the portal path's last
+   fix. `smth_launch` `session: "hidden"`: the app in a private, invisible GNOME session
+   of its own with the owner's look, real input there with no dialog; the session's core
+   shared with `headless.sh`; a viewer where `mutter-devkit` is installed; the CLI and
+   the Python client.
 6. **Release-build guard.** The `release` feature, the token, the permission and peer
    checks, and tests that a missing or wrong token, a loose directory and a late
    connection are refused.
@@ -1168,6 +1243,30 @@ node AT-SPI doesn't have.
   how real input goes in each app and `real: "check"` (or `"start"`) asks the current
   one; a real act may wait four minutes for the owner's approval. The server's
   instructions say when real input is worth it.
+
+## What the hidden sessions changed (2026-12-18)
+
+- **`headless.sh`'s session moved into a core** (`session.sh`) that `gtk-smth-mcp` builds
+  in (`include_str!`) and runs with `sh -c`; `headless.sh` runs it inside
+  `dbus-run-session` as before. The hidden mode (a bus of its own, the command in the
+  background so a signal ends the session at once, the sweep by the session's mark, the
+  directory removed) is off for `headless.sh`: a command run in the background would
+  ignore SIGINT, so Ctrl+C would no longer reach a test run.
+- **`hello` has `session`,** the private session the app runs in, so `smth_apps` shows it
+  for apps another server started.
+- **`keyfile`, not `memory`, in hidden sessions:** the tests keep the memory backend;
+  the hidden session needs the owner's values in every process, the settings portal
+  included, which a per-process memory backend can't give.
+- **The session's own `XDG_*` directories** came from what a session started: its bus
+  activated Evolution's data server, gvfs's metadata daemon and the document portal,
+  which mounted its file system on the owner's `$XDG_RUNTIME_DIR/doc`, and the shell
+  created and removed the owner's crash guard. (`headless.sh` sessions still do; see
+  `TODO.md`.)
+- **The viewer:** the installed Mutter (50.1) has `--devkit`, which starts
+  `/usr/libexec/mutter-devkit`; that program is a separate package (`mutter-dev-bin`),
+  not installed here. Run from that package (extracted, not installed) in the test
+  session, it showed a hidden session's app, a real click there worked, and the test
+  session's pointer didn't move (`demos/tests/agent_hidden.rs`).
 
 ## Decisions (2026-12-17)
 
