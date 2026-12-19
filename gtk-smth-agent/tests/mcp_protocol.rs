@@ -391,6 +391,49 @@ fn launching_something_that_never_listens() {
 }
 
 #[test]
+fn a_hidden_session_keeps_its_isolation() {
+    let mut s = Server::start("isolation");
+    s.initialize("2025-11-25");
+    // Variables that would point the session at the owner's bus, displays, settings or
+    // directories (or name the directory removed at its end) are refused before anything
+    // starts.
+    for (id, k) in [
+        (2, "SMTH_HEADLESS_TMP"),
+        (3, "XDG_CONFIG_HOME"),
+        (4, "DBUS_SESSION_BUS_ADDRESS"),
+        (5, "GSETTINGS_BACKEND"),
+        (6, "HOME"),
+        (7, "WAYLAND_DISPLAY"),
+    ] {
+        let r = s.request(
+            id,
+            "tools/call",
+            json!({"name": "smth_launch", "arguments": {"command": ["true"], "session": "hidden",
+                "env": {"RUST_LOG": "debug", k: "/tmp"}}}),
+        );
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            r["result"]["isError"] == true
+                && text.contains(&format!(
+                    "`env.{k}` would undo the hidden session's isolation"
+                )),
+            "{text}"
+        );
+    }
+    // A name no variable can have.
+    let r = s.request(
+        8,
+        "tools/call",
+        json!({"name": "smth_launch", "arguments": {"command": ["true"], "env": {"A=B": "c"}}}),
+    );
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        r["result"]["isError"] == true && text.contains("can't be a variable's"),
+        "{text}"
+    );
+}
+
+#[test]
 fn answers_still_come_after_standard_input_closes() {
     let mut s = Server::start("eof");
     s.initialize("2025-11-25");

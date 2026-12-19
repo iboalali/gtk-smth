@@ -283,7 +283,9 @@ owner's pointer, keyboard and focus are never touched. Everything else works the
 usual, pictures too (the app draws its own window). `smth_apps` marks each app's
 session. The session ends with the app, with `smth_apps` `stop`, and when the server
 ends or is killed, leaving no process, file or socket behind. Right to left goes
-through `env` (`SMTH_RTL` for the demos, a locale for other apps). Each launch gets a
+through `env` (`SMTH_RTL` for the demos, a locale for other apps); the variables the
+session's isolation rests on (`SMTH_HEADLESS_*`, `XDG_*`, `DBUS_*`, `GSETTINGS_*`, `HOME`,
+the displays) are refused there. Each launch gets a
 session of its own (about 3 s to start). The server's instructions tell an agent to
 prefer this for real input when the app needn't be the owner's own window.
 

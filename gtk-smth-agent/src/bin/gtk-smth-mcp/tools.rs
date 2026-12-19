@@ -141,7 +141,7 @@ pub fn list() -> Vec<Value> {
                 "size": {"type": "string", "description": "hidden: the monitor in logical pixels, WIDTHxHEIGHT. Default 1280x800"},
                 "scale": {"type": "number", "minimum": 1, "maximum": 4, "description": "hidden: the monitor's scale (1, 1.25, 1.5, 2, …). Default 1"},
                 "view": {"type": "boolean", "description": "hidden: also show the session in a viewer window on the owner's desktop (needs mutter-devkit; the viewer's window sets the size and scale)"},
-                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra environment variables"},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Extra environment variables. hidden: those of the session's isolation (XDG_*, DBUS_*, HOME, displays, …) are refused"},
                 "quiet": {"type": "boolean", "description": "Stop the text caret blinking so windows settle sooner (for tests). Default false"},
                 "timeout_ms": {"type": "integer", "minimum": 1, "description": "How long to wait for the socket. Default 30000"},
             }),
@@ -513,6 +513,25 @@ fn launch(apps: &Arc<Mutex<Apps>>, args: Args) -> Result<Outcome, Outcome> {
             )));
         }
     };
+    if hidden.is_some()
+        && let Some((k, _)) = env.iter().find(|(k, _)| hidden::breaks_isolation(k))
+    {
+        return Err(Outcome::error(format!(
+            "`env.{k}` would undo the hidden session's isolation (its bus, displays, \
+             settings and directories are its own); leave it out. Refused in a hidden \
+             session: SMTH_HEADLESS_*, XDG_*, DBUS_*, GSETTINGS_*, HOME, DISPLAY, \
+             WAYLAND_DISPLAY, WAYLAND_SOCKET, XAUTHORITY, AT_SPI_BUS_ADDRESS, DCONF_PROFILE, \
+             PIPEWIRE_RUNTIME_DIR, GDK_BACKEND, SMTH_TEST_SESSION, GTK_SMTH_AGENT"
+        )));
+    }
+    if let Some((k, _)) = env
+        .iter()
+        .find(|(k, _)| k.is_empty() || k.contains(['=', '\0']))
+    {
+        return Err(Outcome::error(format!(
+            "`env` has a name that can't be a variable's: {k:?}"
+        )));
+    }
     if hidden.is_none() {
         for k in ["size", "scale", "view"] {
             if args.get(k).is_some_and(|v| !v.is_null()) {

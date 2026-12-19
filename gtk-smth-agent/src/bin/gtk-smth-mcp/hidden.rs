@@ -164,6 +164,30 @@ pub fn marked(name: &str) -> Vec<i32> {
         .collect()
 }
 
+/// Whether `key`, given in `smth_launch`'s `env`, would undo the session's isolation:
+/// its bus, its displays, its settings, its directories or the session core's own
+/// variables (`SMTH_HEADLESS_TMP` names the directory removed at the end). These are
+/// refused rather than applied first: the core and every process of the session inherit
+/// what the session doesn't set itself (`HOME`, `DBUS_SYSTEM_BUS_ADDRESS`), so applying
+/// them first would still let some through.
+pub fn breaks_isolation(key: &str) -> bool {
+    const PREFIXES: [&str; 4] = ["SMTH_HEADLESS_", "XDG_", "DBUS_", "GSETTINGS_"];
+    const NAMES: [&str; 11] = [
+        "HOME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "XAUTHORITY",
+        "AT_SPI_BUS_ADDRESS",
+        "DCONF_PROFILE",
+        "PIPEWIRE_RUNTIME_DIR",
+        "GDK_BACKEND",
+        "SMTH_TEST_SESSION",
+        "GTK_SMTH_AGENT",
+    ];
+    PREFIXES.iter().any(|p| key.starts_with(p)) || NAMES.contains(&key)
+}
+
 /// Makes the session's directory and the command that runs `command` in a new session.
 /// `tag` makes the name unique within this process.
 pub fn prepare(
@@ -499,6 +523,26 @@ mod tests {
             text,
             "\n[org/gnome/desktop/interface]\ncolor-scheme='prefer-dark'\nfont-name='Sans 12'\n"
         );
+    }
+
+    #[test]
+    fn isolating_variables() {
+        for k in [
+            "SMTH_HEADLESS_TMP",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "GSETTINGS_BACKEND",
+            "WAYLAND_DISPLAY",
+            "DISPLAY",
+            "HOME",
+        ] {
+            assert!(breaks_isolation(k), "{k}");
+        }
+        for k in ["RUST_LOG", "SMTH_MAIL", "GTK_DEBUG", "LANG", "G_MESSAGES_DEBUG"] {
+            assert!(!breaks_isolation(k), "{k}");
+        }
     }
 
     #[test]
