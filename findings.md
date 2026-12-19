@@ -6381,7 +6381,7 @@ GTK 4.22.4, libadwaita 1.9.1, GNOME Shell 50.1, the system's Pango (not the fork
   - **`gtk-smth-mcp`** (`0274d8b`): sending a request takes 5 s at most, however many writes it needs; then the call fails with `not-reading`, the connection is closed (part of the request may have gone) and the next call reconnects. Tested with a socket that accepts and never reads (`apps::tests::an_app_that_never_reads_holds_nothing_up`).
 - **Static performance findings,** expected gains rough:
   - `ListAnimator` renders each gone or cross-faded row with a synchronous `render_texture` inside layout; batching them, or a GSK node instead of a texture, saves 10-30 ms in the worst removal frames (measured above). Tried and dropped on 2026-12-19: [below](#listanimators-row-textures-dropped).
-  - The scaled cache's in-frame GPU budget is a fixed 4 ms (`scaled_cache.rs:924`), not tied to the refresh rate, and the first render of a batch isn't checked against it (1268-1297): one batch took 33.7 ms. At 120 Hz the budget would have to be about 2 ms and checked before the first render.
+  - The scaled cache's in-frame GPU budget is a fixed 4 ms (`scaled_cache.rs:924`), not tied to the refresh rate, and the first render of a batch isn't checked against it (1268-1297): one batch took 33.7 ms. At 120 Hz the budget would have to be about 2 ms and checked before the first render. Tried and dropped on 2026-12-19: [below](#the-scaled-caches-in-frame-budget-dropped).
   - Shared elements take their warm-up pictures inside the layer's snapshot (`shared.rs:3536`) whatever else is animating; doing it in an idle after the frame keeps them out of animation frames.
   - A shared transition held still in a seek or swipe queues a draw every frame.
   - `AnimatedContainer::fade_out` renders a `WidgetPaintable` to a texture per removed child (reduced motion, `remove_all`): the same cost as the list's.
@@ -6411,3 +6411,61 @@ Speed fix 1 of the sweep, investigated on `e8e011e` (2026-12-19) and dropped: no
   2. **Batching all rows into one render and cutting it into slices.** The slices are byte-identical, but the GPU renderer returns a `GdkDmabufTexture`, so cutting it means a readback and a new upload. No cheaper: 11–12 ms against 9 ms rendered one by one, at scale 2.
   3. **Rendering ahead into a cache keyed by the row's render nodes.** Right after a frame, each render waits for that frame's GPU work: 3–4 ms a row at scale 2. At the start of frames with spare time, the median frame rose from 2.3 to 3.0 ms and the misses stayed the same. Only while the window is still does it cost nothing, but then only 50–80% of rows came from the cache: GTK makes some nodes anew (a `BorderNode`, which comparing values fixed, and text nodes, cause unknown).
 - **Left open:** the ~8 ms render-phase waits in the frames after a change at scale 2 are the bigger target for 120 Hz (TODO).
+
+### The scaled cache's in-frame budget (dropped)
+
+Speed fix 2 of the sweep, investigated on `d61c7ee` (2026-12-19) and dropped: no code changed. The aim was the same: no frame over 8.33 ms at 120 Hz, frames byte-identical.
+
+- **What the cache does in a frame.** A child scaled while it moves is drawn from a texture of its drawing at a fixed zoom (steps of 4/3). With a GPU renderer the textures are rendered after the frame in one batch, as many as fit before the next frame. Inside a frame a texture is rendered only for new content (not in a layout change) or for a child that waited 8 frames (`WAIT_FRAMES`), with the others that want one as far as the budget allows. The budget was a fixed 4 ms. The first render of a frame wasn't checked against it, because a render guessed over it would otherwise never be made and the child would be drawn live for ever. With Cairo, a child that waited 8 late frames gets its render inside a frame under the same budget, the first one unchecked too.
+- **What a put-off render changes on screen.** A child whose render is put off is drawn from its texture at the zoom next to its own if there is one (a step too large or too small), or live. New content always shows in its own frame: the textures of the old drawing are dropped, so it is drawn live. That is what already happens today when the budget runs out or a frame has no time for a child. Settled children are drawn live, never from the cache, so settled frames don't depend on the budget. Only the frames in between would have differed: more of them drawn live or from the zoom next to the child's.
+- **Tried:**
+  - **Fix:** a budget of a quarter of the refresh interval (2.1 ms at 120 Hz, 4.2 ms at 60 Hz). The first render was checked too, by the guess from the renders timed so far (GPU: a line fitted to cost against pixels, with a margin; Cairo: the cost per pixel). A child that waited 16 frames (`2 × WAIT_FRAMES`) still got its render as the first of a frame, alone, so nothing starves.
+  - **2 ms only:** the same budget, the first render unchecked as before.
+- **Measured.** 10 s benches, 120 Hz virtual monitor (`-s 2560x1600@120`; scale 2 through DisplayConfig), release builds. The `tiles` bench in Scale mode (`SMTH_SIZE_MODE=scale SMTH_BENCH=10`, seed 7), `expensive` in Scale mode and `board`'s backlog bench in Scale mode (`SMTH_BACKLOG_MODE=scale`). The three builds alternated in one session for each scale, 3 rounds, both renderers. Load average 2.3–13.4 (an emulator and a build daemon). Each frame was timed with temporary instrumentation (reverted), which also counted the time of our renders inside each frame. "Less our in-frame renders" counts the frames still over 8.33 ms with that time taken off: an upper bound on what any in-frame budget can save, because a render put off leaves its child drawn live, which costs more. Ranges are over the 3 runs. About 250–550 frames were drawn per run (of 1200 refreshes), fewer with Cairo.
+
+| Scale, renderer, app | Build | p50 | p95 | p99 | max | > 8.33 | > 16.67 | > 8.33 less our in-frame renders | In-frame renders: ms per run, worst frame |
+|---|---|---|---|---|---|---|---|---|---|
+| 1, GPU, `board` | before | 2.7–4.7 | 5.3–9.1 | 8.3–12.8 | 10–16 | 4–34 | 0 | 4–33 | 3–30, 2.6–7.0 |
+| 1, GPU, `board` | 2 ms only | 2.5–4.6 | 4.7–9.1 | 5.8–13.2 | 8–21 | 0–34 | 0–2 | 0–32 | 3–22, 1.6–7.4 |
+| 1, GPU, `board` | fix | 2.6–4.3 | 5.2–8.1 | 6.8–11.0 | 8–18 | 1–22 | 0–1 | 1–21 | 4–15, 2.7–4.8 |
+| 1, GPU, `expensive` | before | 6.0–11.3 | 46.5–56.9 | 159.0–203.2 | 177–214 | 177–217 | 138–143 | 168–209 | 247–330, 44.8–83.1 |
+| 1, GPU, `expensive` | 2 ms only | 5.3–18.9 | 32.5–82.5 | 111.1–207.8 | 173–244 | 169–227 | 100–146 | 158–222 | 286–440, 72.8–88.5 |
+| 1, GPU, `expensive` | fix | 17.1–23.2 | 82.5–174.1 | 182.5–227.2 | 197–271 | 157–220 | 147–188 | 150–218 | 202–302, 42.7–75.0 |
+| 1, GPU, `tiles` Scale | before | 5.1–13.6 | 38.5–53.5 | 54.1–66.1 | 75–110 | 230–240 | 143–178 | 217–222 | 574–850, 58.1–65.4 |
+| 1, GPU, `tiles` Scale | 2 ms only | 9.5–19.3 | 39.7–63.1 | 55.9–94.6 | 72–160 | 203–258 | 161–172 | 189–246 | 502–789, 45.1–72.2 |
+| 1, GPU, `tiles` Scale | fix | 17.2–31.6 | 48.1–67.6 | 64.0–83.0 | 85–158 | 201–251 | 180–189 | 199–249 | 434–529, 67.5–113.5 |
+| 1, Cairo, `board` | before | 3.3–3.7 | 9.7–12.3 | 18.3–20.7 | 20–29 | 111–161 | 6–7 | 111–161 | 0–2, 0.2–1.0 |
+| 1, Cairo, `board` | 2 ms only | 2.9–3.2 | 9.5–10.5 | 13.8–18.6 | 20–21 | 85–129 | 4–6 | 85–129 | 0–1, 0.1–0.3 |
+| 1, Cairo, `board` | fix | 2.8–3.5 | 9.6–10.3 | 12.0–17.5 | 21–26 | 101–138 | 4–5 | 101–138 | 1–2, 0.3–1.0 |
+| 1, Cairo, `expensive` | before | 24.4–37.7 | 47.5–193.8 | 139.2–207.5 | 181–218 | 187–266 | 152–231 | 187–266 | 238–364, 30.9–39.5 |
+| 1, Cairo, `expensive` | 2 ms only | 24.1–29.9 | 53.8–66.4 | 164.5–185.6 | 175–198 | 237–256 | 175–226 | 237–255 | 264–331, 21.3–27.2 |
+| 1, Cairo, `expensive` | fix | 25.8–32.5 | 54.1–124.2 | 156.1–187.1 | 166–193 | 221–271 | 199–266 | 221–270 | 19–51, 10.2–25.4 |
+| 1, Cairo, `tiles` Scale | before | 12.7–26.7 | 36.7–66.9 | 56.5–103.0 | 100–123 | 267–361 | 201–215 | 265–351 | 367–387, 15.4–16.1 |
+| 1, Cairo, `tiles` Scale | 2 ms only | 11.9–18.7 | 40.5–55.5 | 58.0–87.6 | 72–109 | 329–371 | 191–221 | 326–364 | 295–348, 12.7–13.2 |
+| 1, Cairo, `tiles` Scale | fix | 15.0–21.6 | 39.7–54.1 | 56.9–91.8 | 92–110 | 324–389 | 224–228 | 323–386 | 256–303, 11.3–15.8 |
+| 2, GPU, `board` | before | 1.9–2.8 | 3.9–6.5 | 5.3–9.9 | 9–15 | 1–6 | 0 | 1–5 | 4–14, 1.9–8.5 |
+| 2, GPU, `board` | 2 ms only | 2.4–2.5 | 4.6–5.7 | 5.6–9.4 | 7–24 | 0–5 | 0–1 | 0–5 | 5–7, 1.2–2.5 |
+| 2, GPU, `board` | fix | 2.1–4.4 | 5.8–7.7 | 7.0–10.3 | 11–24 | 3–9 | 0–1 | 3–7 | 2–11, 1.4–3.5 |
+| 2, GPU, `expensive` | before | 8.3–9.9 | 26.7–36.1 | 97.8–149.3 | 145–171 | 207–272 | 78–110 | 191–249 | 406–517, 50.4–71.9 |
+| 2, GPU, `expensive` | 2 ms only | 9.4–10.7 | 27.5–33.6 | 99.5–136.1 | 119–169 | 239–269 | 75–96 | 222–239 | 399–456, 41.8–71.2 |
+| 2, GPU, `expensive` | fix | 10.5–15.0 | 29.3–48.0 | 96.2–152.3 | 179–206 | 270–299 | 74–127 | 265–286 | 276–349, 36.1–53.1 |
+| 2, GPU, `tiles` Scale | before | 7.1–10.3 | 28.0–39.9 | 44.7–55.9 | 51–76 | 232–250 | 110–140 | 202–220 | 675–840, 34.7–55.4 |
+| 2, GPU, `tiles` Scale | 2 ms only | 6.4–13.0 | 26.7–48.9 | 37.7–69.2 | 58–88 | 229–253 | 91–150 | 206–222 | 576–813, 26.9–64.2 |
+| 2, GPU, `tiles` Scale | fix | 9.5–14.8 | 32.0–43.6 | 41.7–65.3 | 55–88 | 239–276 | 134–164 | 230–261 | 364–497, 39.8–43.5 |
+| 2, Cairo, `board` | before | 3.9–8.0 | 20.9–25.7 | 36.7–42.4 | 47–67 | 137–162 | 49–97 | 137–162 | 2–3, 0.6–1.3 |
+| 2, Cairo, `board` | 2 ms only | 3.3–14.9 | 20.3–28.3 | 27.7–46.9 | 44–77 | 136–160 | 40–98 | 136–160 | 2–3, 0.6–1.0 |
+| 2, Cairo, `board` | fix | 5.7–13.9 | 17.4–28.4 | 26.4–49.9 | 53–59 | 141–176 | 20–102 | 141–176 | 2–3, 0.6–1.0 |
+| 2, Cairo, `expensive` | before | 26.7–40.0 | 94.4–141.4 | 175.3–229.2 | 244–905 | 152–239 | 152–221 | 152–239 | 910–1321, 212.0–857.8 |
+| 2, Cairo, `expensive` | 2 ms only | 27.0–41.9 | 96.4–165.3 | 222.1–526.9 | 252–938 | 135–242 | 135–220 | 135–242 | 958–1733, 219.3–892.3 |
+| 2, Cairo, `expensive` | fix | 28.6–43.8 | 84.5–177.0 | 128.4–532.1 | 141–641 | 145–239 | 145–239 | 145–239 | 40–1168, 20.2–589.2 |
+| 2, Cairo, `tiles` Scale | before | 20.7–30.7 | 61.7–81.8 | 98.0–127.5 | 119–161 | 235–302 | 202–232 | 234–294 | 342–401, 15.3–17.4 |
+| 2, Cairo, `tiles` Scale | 2 ms only | 19.2–34.3 | 52.9–102.2 | 76.8–152.1 | 128–179 | 205–340 | 184–225 | 203–333 | 340–416, 14.4–23.8 |
+| 2, Cairo, `tiles` Scale | fix | 19.4–25.6 | 50.8–59.9 | 81.0–87.9 | 98–134 | 279–341 | 226–240 | 279–341 | 145–201, 9.5–20.6 |
+
+- **Why it can't reach the bar:**
+  - **The misses aren't the cache's.** With our in-frame renders taken off, `tiles` in Scale mode still has 200–260 frames over 8.33 ms per run with the GPU, and `expensive` 150–285. That is GSK rendering the ~34 cards drawn live under a changing scale, their text rasterized again at each scale: GTK's. At most 10–30 frames a run are over only because of a render.
+  - **Fewer in-frame renders means more cards drawn live.** That costs more than the renders saved. With the fix, `tiles` on the GPU rendered half the textures (46–81 against 122–231 a run), its median frame went from 5–14 ms to 10–32 ms, and fewer frames were drawn. 2 ms only is the same as before within the noise: it only makes the batches smaller.
+  - **A render's cost isn't its size.** A GPU render inside a frame waits for the GPU to finish the work queued before it. A single texture, rendered alone when forced, took up to 113 ms in one frame. The guess learns from these waits, so a budget can't bound them: the worst frames are as long with the fix as without.
+  - **Cairo misses nearly every frame anyway** (`expensive` and `tiles` 85–100% over 8.33). Checking the first render did take out `expensive`'s worst in-frame renders at scale 2 (up to 858 ms in one frame, a whole document rendered at once). But a child forced after 16 frames still renders the same document: 589 ms in one run.
+- **Not run:** the byte checks of settled frames (no code was kept); `scaled_text.rs` sets a 100 ms budget for its checks, so it wouldn't have seen the change.
+- **Left open:** the ~34 cards drawn live under a changing scale in GSK's render phase (GTK's) are what misses at 120 Hz in Scale mode. On our side, a GPU render inside a frame should not wait for the GPU work queued before it: render without waiting, or after the frame only. A one-render cap for Cairo documents as large as `expensive`'s is a separate change, which only matters where every frame misses anyway (TODO).
