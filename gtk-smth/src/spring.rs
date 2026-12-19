@@ -227,13 +227,20 @@ impl Spring {
 
     /// Head for `new_target` from wherever the spring is at `now`, keeping its speed.
     /// The new segment uses `params`. Returns whether the target changed (the same target
-    /// again changes nothing, not even the parameters).
+    /// again changes nothing, not even the parameters). A target that isn't a finite
+    /// number (a 0/0 somewhere) is ignored; a spring whose state isn't finite (made
+    /// [`at_rest`](Self::at_rest) or [`moving`](Self::moving) with such a number) rests on
+    /// the new target.
     pub fn retarget(&mut self, params: SpringParams, now: f64, new_target: f64) -> bool {
-        if new_target == self.target {
+        if new_target == self.target || !new_target.is_finite() {
             return false;
         }
         let (d, v) = self.state(now);
         let current = self.target + d;
+        if !current.is_finite() || !v.is_finite() {
+            *self = Self { target: new_target, d0: 0.0, v0: 0.0, start: now, params };
+            return true;
+        }
         *self = Self { target: new_target, d0: current - new_target, v0: v, start: now, params };
         true
     }
@@ -245,8 +252,10 @@ impl Spring {
     }
 
     /// Whether the spring is within `precision` of its target and slower than 50 ×
-    /// `precision` per second at `now`.
+    /// `precision` per second at `now`. A precision that isn't above 0 (which no spring
+    /// would ever meet) is taken as [`DEFAULT_PRECISION`].
     pub fn is_settled_within(&self, now: f64, precision: f64) -> bool {
+        let precision = if precision > 0.0 { precision } else { DEFAULT_PRECISION };
         let (d, v) = self.state(now);
         d.abs() < precision && v.abs() < precision * VELOCITY_PER_PRECISION
     }
@@ -477,9 +486,9 @@ impl<T: Animatable> SpringValue<T> {
         self
     }
 
-    /// With this precision (see [`Animatable`]).
+    /// With this precision (see [`Animatable`] and [`set_precision`](Self::set_precision)).
     pub fn with_precision(mut self, precision: f64) -> Self {
-        self.precision = precision;
+        self.set_precision(precision);
         self
     }
 
@@ -494,9 +503,10 @@ impl<T: Animatable> SpringValue<T> {
     }
 
     /// The distance from the target, in channel units, below which the value counts as
-    /// settled.
+    /// settled. One that isn't above 0 (which the value would never meet, so it would
+    /// never settle) is taken as the type's default ([`Animatable::PRECISION`]).
     pub fn set_precision(&mut self, precision: f64) {
-        self.precision = precision;
+        self.precision = if precision > 0.0 { precision } else { T::PRECISION };
     }
 
     /// See [`set_precision`](Self::set_precision).

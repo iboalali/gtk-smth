@@ -305,7 +305,6 @@ fn spring_animation_settles_when_its_widget_leaves() {
 /// A spring sent to a NaN target (a 0/0 somewhere in an app's or a layout's arithmetic)
 /// stays NaN through every later retarget, and never settles.
 #[test]
-#[ignore = "bug: Spring::retarget takes a non-finite target, poisoning every later state (spring.rs:231)"]
 fn spring_recovers_from_a_nan_target() {
     use gtk_smth::spring::{Spring, SpringParams};
     let p = SpringParams::default();
@@ -313,17 +312,27 @@ fn spring_recovers_from_a_nan_target() {
     s.retarget(p, 0.0, f64::NAN);
     s.retarget(p, 0.1, 5.0);
     assert!(s.value(10.0).is_finite() && s.is_settled(10.0), "value {} settled {}", s.value(10.0), s.is_settled(10.0));
+    assert!((s.value(10.0) - 5.0).abs() < 0.1);
+    // Made at rest on a NaN: rests on the next target.
+    let mut s = Spring::at_rest(f64::NAN);
+    assert!(s.retarget(p, 0.0, 5.0));
+    assert_eq!(s.value(1.0), 5.0);
 }
 
 /// A precision of 0 (or less) is taken as given, and the spring never settles: its
 /// animation would tick at the display's rate for good.
 #[test]
-#[ignore = "bug: SpringValue::set_precision takes 0 or less, and is_settled never holds (spring.rs:249, 481)"]
 fn spring_with_precision_zero_settles() {
     use gtk_smth::spring::SpringValue;
     let mut v = SpringValue::new(0.0_f64).with_precision(0.0);
     v.animate_to(0.0, 1.0);
     assert!(v.is_settled(1000.0), "not settled after 1000 s");
+    // Taken as the type's own, so it settles as soon as a default one does.
+    assert_eq!(v.precision(), SpringValue::new(0.0_f64).precision());
+    v.set_precision(-1.0);
+    assert!(v.precision() > 0.0);
+    v.set_precision(f64::NAN);
+    assert!(v.precision() > 0.0);
 }
 
 /// `SharedTransition::progress` from the drawing of a widget inside a flight's target,

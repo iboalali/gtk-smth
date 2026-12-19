@@ -53,7 +53,7 @@ impl Channel {
             (Channel::Spring(s), Curve::Spring(p)) => s.retarget(p, now, target),
             (Channel::Timed(t), Curve::Timed(p)) => t.retarget(p, now, target),
             _ => {
-                if target == self.target() {
+                if target == self.target() || !target.is_finite() {
                     return false;
                 }
                 *self = Self::moving(curve, now, target, self.value(now), self.velocity(now));

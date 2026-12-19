@@ -416,10 +416,17 @@ impl Timed {
 
     /// Head for `new_target` from wherever it is at `now`: a new curve along `params`
     /// adds the difference (see [retargeting](self#retargeting-mid-flight)). Returns
-    /// whether the target changed (the same target again changes nothing).
+    /// whether the target changed (the same target again changes nothing). A target that
+    /// isn't a finite number (a 0/0 somewhere) is ignored; a value that isn't finite (made
+    /// [`at_rest`](Self::at_rest) or [`moving`](Self::moving) with such a number) rests on
+    /// the new target.
     pub fn retarget(&mut self, params: TimedParams, now: f64, new_target: f64) -> bool {
-        if new_target == self.target {
+        if new_target == self.target || !new_target.is_finite() {
             return false;
+        }
+        if !self.base.is_finite() || !self.target.is_finite() {
+            *self = Self::at_rest(new_target);
+            return true;
         }
         self.fold(now);
         if self.segments.len() >= MAX_SEGMENTS {
@@ -616,6 +623,20 @@ impl<T: Animatable> TimedAnimation<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A NaN target is ignored, and a value made with one rests on the next target.
+    #[test]
+    fn non_finite_targets_dont_poison_it() {
+        let p = TimedParams::default();
+        let mut t = Timed::at_rest(0.0);
+        assert!(!t.retarget(p, 0.0, f64::NAN));
+        assert!(!t.retarget(p, 0.0, f64::INFINITY));
+        assert!(t.retarget(p, 0.1, 5.0));
+        assert_eq!(t.value(10.0), 5.0);
+        let mut t = Timed::at_rest(f64::NAN);
+        assert!(t.retarget(p, 0.0, 5.0));
+        assert!(t.is_settled(10.0) && t.value(10.0) == 5.0);
+    }
 
     const ALL: [Easing; 14] = [
         Easing::LINEAR,
