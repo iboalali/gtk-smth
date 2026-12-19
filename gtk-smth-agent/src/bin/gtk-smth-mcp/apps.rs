@@ -40,6 +40,8 @@ pub fn default_dir() -> PathBuf {
 /// (a `wait` doesn't hold up a `tree`).
 pub struct Conn {
     writer: Mutex<UnixStream>,
+    /// How long sending one request may take.
+    write_timeout: Duration,
     pending: Pending,
     next: AtomicU64,
 }
@@ -55,11 +57,25 @@ pub enum CallError {
     Closed,
     /// No reply in time.
     Timeout(Duration),
+    /// The request couldn't be sent in time: the app doesn't read its socket (its main
+    /// loop hangs, or it is stopped) and the socket's buffer is full. The connection is
+    /// closed (part of the request may have gone out).
+    NotReading(Duration),
 }
+
+/// How long sending one request may take. A request is small and the socket's buffer
+/// holds many: a write waits only when the app has stopped reading.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Conn {
     pub fn open(path: &Path) -> std::io::Result<Arc<Conn>> {
+        Conn::open_with(path, WRITE_TIMEOUT)
+    }
+
+    /// `open`, with sending a request given up after `write_timeout`.
+    fn open_with(path: &Path, write_timeout: Duration) -> std::io::Result<Arc<Conn>> {
         let stream = connect(path, Duration::from_secs(1))?;
+        stream.set_write_timeout(Some(write_timeout))?;
         let reader = stream.try_clone()?;
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let p = pending.clone();
@@ -89,6 +105,7 @@ impl Conn {
         });
         Ok(Arc::new(Conn {
             writer: Mutex::new(stream),
+            write_timeout,
             pending,
             next: AtomicU64::new(1),
         }))
@@ -111,8 +128,18 @@ impl Conn {
         line.push(b'\n');
         {
             let mut w = self.writer.lock().unwrap();
-            if w.write_all(&line).and_then(|_| w.flush()).is_err() {
+            if let Err(e) = write_within(&mut w, &line, self.write_timeout) {
                 self.forget(id);
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) {
+                    // Part of the line may have gone out: nothing more can be sent on
+                    // this connection. The calls waiting on it learn it is closed.
+                    let _ = w.shutdown(std::net::Shutdown::Both);
+                    self.pending.lock().unwrap().take();
+                    return Err(CallError::NotReading(self.write_timeout));
+                }
                 return Err(CallError::Closed);
             }
         }
@@ -131,6 +158,39 @@ impl Conn {
             m.remove(&id);
         }
     }
+}
+
+/// Writes all of `buf` to `w` (whose write timeout is `within`) in `within` at most,
+/// however many writes that takes; `TimedOut` (or `WouldBlock`) when it doesn't fit.
+fn write_within(w: &mut UnixStream, mut buf: &[u8], within: Duration) -> std::io::Result<()> {
+    let deadline = Instant::now() + within;
+    let mut shortened = false;
+    let result = loop {
+        if buf.is_empty() {
+            break Ok(());
+        }
+        match w.write(buf) {
+            Ok(0) => break Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+        // (Part of it went: the rest gets what is left of the time.)
+        if !buf.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(std::io::ErrorKind::TimedOut.into());
+            }
+            if let Err(e) = w.set_write_timeout(Some(left)) {
+                break Err(e);
+            }
+            shortened = true;
+        }
+    };
+    if shortened {
+        let _ = w.set_write_timeout(Some(within));
+    }
+    result
 }
 
 impl Drop for Conn {
@@ -1112,6 +1172,41 @@ mod tests {
         let (hello, open, took) = result.expect("discovery hangs on a socket that never accepts");
         assert!(!hello && !open && took < Duration::from_secs(3), "{took:?}");
         drop((listener, waiting));
+    }
+
+    /// An app that accepts the connection but never reads it (its main loop hangs): a
+    /// call fills the socket's buffer, then gives up after the write timeout, and the
+    /// connection is closed. Before, the write waited for good, and so did every other
+    /// call to that app (they wait for the writer).
+    #[test]
+    fn an_app_that_never_reads_holds_nothing_up() {
+        let dir = std::env::temp_dir().join(format!("gtk-smth-mcp-reads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("stuck.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Accepted, then never read (kept open until the end).
+        let accepted = std::thread::spawn(move || listener.accept().map(|(s, _)| (s, listener)));
+        let conn = Conn::open_with(&path, Duration::from_millis(300)).unwrap();
+        let held = accepted.join().unwrap().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let c = conn.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            // Far more than the socket's buffer: the write fills it and waits.
+            let big = "x".repeat(16 << 20);
+            let first = c.call(json!({"cmd": "act", "text": big}), Duration::from_secs(30));
+            let second = c.call(json!({"cmd": "hello"}), Duration::from_secs(30));
+            let _ = tx.send((first, second, start.elapsed()));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (first, second, took) = result.expect("a call to an app that never reads hangs");
+        assert!(matches!(first, Err(CallError::NotReading(t)) if t == Duration::from_millis(300)), "{first:?}");
+        assert!(matches!(second, Err(CallError::Closed)), "{second:?}");
+        assert!(conn.is_closed());
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        drop(held);
     }
 
     #[test]

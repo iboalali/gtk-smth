@@ -644,6 +644,15 @@ fn relay(
                 t.as_secs()
             )));
         }
+        Err(CallError::NotReading(t)) => {
+            apps.lock().unwrap().closed(&conn);
+            return Err(Outcome::error(format!(
+                "not-reading: {label} didn't take `{cmd}` in {} s: it doesn't read its \
+                 socket (its main loop hangs, or it is stopped in a debugger?). `{cmd}` may not \
+                 have reached it whole, and the connection is closed; the next call reconnects",
+                t.as_secs_f64()
+            )));
+        }
     };
     let Value::Object(mut reply) = reply else {
         return Err(Outcome::error(
