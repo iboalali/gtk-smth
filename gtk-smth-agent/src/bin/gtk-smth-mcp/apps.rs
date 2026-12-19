@@ -59,7 +59,7 @@ pub enum CallError {
 
 impl Conn {
     pub fn open(path: &Path) -> std::io::Result<Arc<Conn>> {
-        let stream = UnixStream::connect(path)?;
+        let stream = connect(path, Duration::from_secs(1))?;
         let reader = stream.try_clone()?;
         let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let p = pending.clone();
@@ -196,16 +196,86 @@ pub fn discover(dir: &Path) -> Vec<Found> {
         .collect()
 }
 
-/// `hello` on a connection of its own, with a short timeout.
+/// `hello` on a connection of its own, with short timeouts.
 fn quick_hello(path: &Path) -> Option<Hello> {
-    let mut s = UnixStream::connect(path).ok()?;
+    let mut s = connect(path, Duration::from_millis(500)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    s.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
     s.write_all(b"{\"id\":1,\"cmd\":\"hello\"}\n").ok()?;
     let mut line = Vec::new();
     BufReader::new(&s).read_until(b'\n', &mut line).ok()?;
     let reply: Value = serde_json::from_slice(&line).ok()?;
     (reply["ok"] == json!(true)).then(|| Hello::from(&reply))
 }
+
+/// Connects to the socket at `path`, giving up after `within`. `UnixStream::connect`
+/// waits for good on a socket whose process listens but doesn't accept (its backlog
+/// full: a stopped or hung app); this connects without waiting and tries again until
+/// then.
+fn connect(path: &Path, within: Duration) -> std::io::Result<UnixStream> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let mut addr = SockaddrUn {
+        family: AF_UNIX as u16,
+        path: [0; 108],
+    };
+    if bytes.len() >= addr.path.len() || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a socket's path",
+        ));
+    }
+    addr.path[..bytes.len()].copy_from_slice(bytes);
+    let len = (std::mem::size_of::<u16>() + bytes.len() + 1) as u32;
+    // SAFETY: a plain system call; the descriptor is owned from here on.
+    let fd = unsafe { socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a new descriptor nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let end = Instant::now() + within;
+    loop {
+        // SAFETY: `addr` lives across the call and `len` is within it.
+        let done = unsafe { connect_c(std::os::fd::AsRawFd::as_raw_fd(&fd), &addr, len) } == 0;
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            _ if done => break,
+            // (Already connected: an earlier try went through.)
+            Some(EISCONN) => break,
+            // (The backlog is full; or a connection under way.)
+            Some(EAGAIN | EINPROGRESS | EALREADY) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Some(EAGAIN | EINPROGRESS | EALREADY) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "the socket's process doesn't accept connections",
+                ));
+            }
+            _ => return Err(e),
+        }
+    }
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+#[repr(C)]
+struct SockaddrUn {
+    family: u16,
+    path: [u8; 108],
+}
+
+const AF_UNIX: c_int = 1;
+const SOCK_STREAM: c_int = 1;
+const SOCK_NONBLOCK: c_int = 0o4000;
+const SOCK_CLOEXEC: c_int = 0o2000000;
+const EAGAIN: i32 = 11;
+const EINPROGRESS: i32 = 115;
+const EALREADY: i32 = 114;
+const EISCONN: i32 = 106;
 
 /// How an app was picked, so a reconnect finds it again: an app attached by its app id
 /// that was started again (a new pid, a new socket) is found by the id.
@@ -993,4 +1063,69 @@ const SIGTERM: c_int = 15;
 unsafe extern "C" {
     fn getuid() -> u32;
     fn prctl(option: c_int, ...) -> c_int;
+    fn socket(domain: c_int, kind: c_int, protocol: c_int) -> c_int;
+    #[link_name = "connect"]
+    fn connect_c(fd: c_int, addr: *const SockaddrUn, len: u32) -> c_int;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    unsafe extern "C" {
+        fn listen(fd: c_int, backlog: c_int) -> c_int;
+    }
+
+    #[test]
+    fn a_socket_that_never_accepts_holds_nothing_up() {
+        let dir = std::env::temp_dir().join(format!("gtk-smth-mcp-apps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("busy.sock");
+        // A process that listens and never accepts, its backlog full.
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // SAFETY: a plain system call on a descriptor the listener owns.
+        assert_eq!(unsafe { listen(listener.as_raw_fd(), 0) }, 0);
+        let mut waiting = Vec::new();
+        loop {
+            match connect(&path, Duration::ZERO) {
+                Ok(s) => waiting.push(s),
+                Err(e) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+                    break;
+                }
+            }
+            assert!(waiting.len() < 64, "the backlog never fills");
+        }
+        // Discovery and attaching give up soon (in a thread: before, they never ended).
+        let (tx, rx) = mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let hello = quick_hello(&p).is_some();
+            let open = Conn::open(&p).is_ok();
+            let _ = tx.send((hello, open, start.elapsed()));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (hello, open, took) = result.expect("discovery hangs on a socket that never accepts");
+        assert!(!hello && !open && took < Duration::from_secs(3), "{took:?}");
+        drop((listener, waiting));
+    }
+
+    #[test]
+    fn connecting_to_what_isnt_there() {
+        let e = connect(
+            Path::new("/nonexistent/gtk-smth.sock"),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        let long = PathBuf::from(format!("/{}", "x".repeat(200)));
+        assert_eq!(
+            connect(&long, Duration::ZERO).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
 }
