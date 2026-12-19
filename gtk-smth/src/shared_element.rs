@@ -1583,6 +1583,8 @@ pub(crate) struct StandIn {
 #[must_use = "dropping it takes the box away"]
 pub struct SharedBounds {
     element: SharedElement,
+    /// The key it was registered with.
+    key: SharedKey,
 }
 
 impl std::fmt::Debug for SharedBounds {
@@ -1602,13 +1604,14 @@ impl SharedBounds {
         #[cfg(feature = "introspect")]
         accessible.imp().element.set(Some(&element));
         element.imp().stand_in.replace(Some(StandIn { layer: layer.downgrade(), widget: widget.downgrade(), rect, drawing: drawing.cloned(), accessible }));
-        element.set_shared_key(Some(key));
-        SharedBounds { element }
+        element.set_shared_key(Some(key.clone()));
+        SharedBounds { element, key }
     }
 
-    /// Its key.
+    /// Its key: its element's, or the one it was registered with if the element's was
+    /// taken away (`element().set_shared_key(None)`).
     pub fn key(&self) -> SharedKey {
-        self.element.shared_key().expect("a box has a key")
+        self.element.shared_key().unwrap_or_else(|| self.key.clone())
     }
 
     /// Where it is now (in the widget's coordinates) and what it looks like: call it

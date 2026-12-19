@@ -370,7 +370,6 @@ fn progress_from_a_drawing_inside_the_target() {
 /// `SharedBounds::key` panics once its element's key was taken away through the public
 /// `element()`.
 #[test]
-#[ignore = "bug: SharedBounds::key expects a key that the public element() can take away (shared_element.rs:1611)"]
 fn bounds_key_without_a_key() {
     on_gtk(|| {
         let layer = TransitionLayer::new();
@@ -383,6 +382,7 @@ fn bounds_key_without_a_key() {
         bounds.element().set_shared_key(None::<&str>);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| bounds.key()));
         assert!(result.is_ok(), "key() panicked");
+        assert_eq!(result.unwrap(), gtk_smth::SharedKey::from("box"), "the key it was registered with");
         window.destroy();
     });
 }
