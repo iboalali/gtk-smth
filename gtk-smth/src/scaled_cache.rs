@@ -106,7 +106,21 @@ fn zoom_for(scale: f64) -> Option<f64> {
         return None;
     }
     let k = (scale.ln() / STEP.ln() - 1e-6).ceil();
-    Some(STEP.powf(k))
+    Some(zoom_at(k as i32))
+}
+
+/// The zoom of level `k`: [`STEP`] to the power `k`. Every zoom is made here from its
+/// level, so two zooms of the same level are equal to the last bit and `==` between them
+/// holds (`STEP.powf(k)` and a step by multiplying, `zoom * STEP`, differ in the last bit:
+/// 0.5625 against 0.5625000000000001).
+fn zoom_at(k: i32) -> f64 {
+    STEP.powf(k as f64)
+}
+
+/// The zoom one level above `zoom` (`up`) or below it.
+fn next_zoom(zoom: f64, up: bool) -> f64 {
+    let k = (zoom.ln() / STEP.ln()).round() as i32;
+    zoom_at(if up { k + 1 } else { k - 1 })
 }
 
 /// Whether a texture at `zoom` can be drawn `scale` times as large: within its step, with
@@ -392,7 +406,7 @@ impl ScaledCache {
             let zoom = st.kept[i].zoom;
             let image = st.kept[i].image.clone();
             // Only this one and the next zoom the way the scale goes.
-            let next = if step > 0.0 { zoom * STEP } else { zoom / STEP };
+            let next = next_zoom(zoom, step > 0.0);
             st.kept.retain(|k| k.zoom == zoom || k.zoom == next);
             if cairo
                 && step != 0.0
@@ -1212,7 +1226,7 @@ fn wanted(g: &Gpu, except: Option<&Rc<RefCell<State>>>, renderer: &gsk::Renderer
         let (soon, zoom) = match fitting {
             None => (false, zoom_for(s1)),
             Some(k) if o.last_step != 0.0 && !fits(k.zoom, s1 + o.last_step * AHEAD_FRAMES) => {
-                let next = if o.last_step > 0.0 { k.zoom * STEP } else { k.zoom / STEP };
+                let next = next_zoom(k.zoom, o.last_step > 0.0);
                 (true, (next <= MAX_ZOOM * 1.0001).then_some(next))
             }
             Some(_) => continue,
@@ -2720,6 +2734,22 @@ mod tests {
             let z = zoom_for(s).unwrap();
             assert!(s <= z * (1.0 + 1e-9) && s > z / STEP * (1.0 - 1e-9), "{s} at {z}");
             assert!(fits(z, s));
+        }
+    }
+
+    /// The zoom a step reaches is the zoom of its level, to the last bit: a texture
+    /// rendered for one is found by the other.
+    #[test]
+    fn zoom_steps_land_on_levels() {
+        for k in -12..=4 {
+            let z = zoom_at(k);
+            let s = z * (1.0 - 1e-9);
+            assert_eq!(zoom_for(s), Some(z), "level {k}");
+            assert_eq!(next_zoom(z, true), zoom_at(k + 1), "up from level {k}");
+            assert_eq!(next_zoom(z, false), zoom_at(k - 1), "down from level {k}");
+            if k < 4 {
+                assert_eq!(zoom_for(next_zoom(z, true) * (1.0 - 1e-9)), Some(next_zoom(z, true)));
+            }
         }
     }
 }
