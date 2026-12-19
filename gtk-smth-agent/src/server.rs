@@ -460,7 +460,7 @@ mod tests {
         // A file given as the path is left as it is.
         let file = dir.0.join("notes.txt");
         std::fs::write(&file, "mine").unwrap();
-        let e = listen(&file).err().expect("refused");
+        let e = listen(&file).expect_err("refused");
         assert!(e.contains("isn't a socket"), "{e}");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
         // So is a directory, and a link to the file.

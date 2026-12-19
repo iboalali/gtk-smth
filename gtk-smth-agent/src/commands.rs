@@ -915,9 +915,7 @@ mod tests {
             arg_timeout(&json!({"timeout_ms": MAX_TIMEOUT_MS}), 5).ok(),
             Some(MAX_TIMEOUT_MS)
         );
-        let e = arg_timeout(&json!({"timeout_ms": u64::MAX}), 5)
-            .err()
-            .expect("refused");
+        let e = arg_timeout(&json!({"timeout_ms": u64::MAX}), 5).expect_err("refused");
         assert!(e.message.contains("at most"), "{}", e.message);
     }
 
