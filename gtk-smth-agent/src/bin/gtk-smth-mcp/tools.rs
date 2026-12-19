@@ -189,7 +189,7 @@ pub fn list() -> Vec<Value> {
                 "until": {"type": "string", "enum": ["settled", "smth-idle", "present", "absent", "visible", "enabled", "focused", "selected", "checked", "text"], "description": "Default settled; the others need target"},
                 "target": target(),
                 "value": {"type": "string", "description": "The text, for until=text"},
-                "timeout_ms": {"type": "integer", "minimum": 0, "description": "Default 10000"},
+                "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Default 10000"},
                 "quiet_ms": {"type": "integer", "minimum": 0, "description": "Paint-free time that counts as settled. Default 64"},
             })),
             &[],
@@ -249,7 +249,7 @@ pub fn list() -> Vec<Value> {
                 "until": {"type": "string", "enum": ["present", "absent", "visible", "enabled", "focused", "selected", "checked", "text"], "description": "Wait for this (as smth_wait) before settling and the diff: a change that comes later"},
                 "until_target": {"type": ["integer", "string"], "description": "until's node, an id or query. Default: target"},
                 "until_value": {"type": "string", "description": "The text, for until=text"},
-                "timeout_ms": {"type": "integer", "minimum": 0, "description": "Longest wait, until and settle. Default 5000"},
+                "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 600000, "description": "Longest wait, until and settle. Default 5000"},
                 "quiet_ms": {"type": "integer", "minimum": 0, "description": "Paint-free time that counts as settled. Default 64"},
             })),
             &["action"],
@@ -607,7 +607,7 @@ fn relay(
     // How long the app may take: a wait's or a settle's own timeout and some.
     let own = args.get("timeout_ms").and_then(Value::as_u64);
     let timeout = Duration::from_millis(match cmd {
-        "wait" => own.unwrap_or(10_000) + 15_000,
+        "wait" => own.unwrap_or(10_000).saturating_add(15_000),
         // (A first real action may wait for the owner's approval in the portal's dialog.)
         "act"
             if args.get("real") == Some(&json!(true))
@@ -616,9 +616,9 @@ fn relay(
                     .and_then(Value::as_str)
                     .is_some_and(|a| ["long_press", "hover", "tap", "swipe"].contains(&a)) =>
         {
-            own.unwrap_or(5_000) + 240_000
+            own.unwrap_or(5_000).saturating_add(240_000)
         }
-        "act" => own.unwrap_or(5_000) + 30_000,
+        "act" => own.unwrap_or(5_000).saturating_add(30_000),
         "picture" => 60_000,
         _ => 30_000,
     });

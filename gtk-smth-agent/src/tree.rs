@@ -1300,12 +1300,10 @@ mod tests {
     /// A password's text is never read out, whatever holds it; other text is.
     #[test]
     fn passwords_are_never_read() {
-        // (Only this test uses GTK here; without a display it has nothing to check.)
-        // SAFETY: before GTK starts a thread that reads the environment.
-        unsafe { std::env::set_var("GSETTINGS_BACKEND", "memory") };
-        if gtk::init().is_err() {
-            return;
-        }
+        crate::on_gtk::on_gtk(passwords);
+    }
+
+    fn passwords() {
         let secret = "hunter2";
         let entry = |visible: bool, purpose: gtk::InputPurpose| -> gtk::Widget {
             let e = gtk::Entry::builder()

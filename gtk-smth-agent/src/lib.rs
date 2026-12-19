@@ -83,7 +83,7 @@
 //! | `node` | `target` | every fact of one node: type, `.ui` id, CSS classes, role, name and where it came from, description, states, values, box, gtk-smth facts |
 //! | `find` | `query` | `ids` and one `line` per match |
 //! | `motion` | – | `moving`: what moves, one line each; `blinking`: the text boxes whose caret blinks, and `caret_frame_ms`, how long ago a frame last blinked one |
-//! | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | `ms`, and the node's `line`; `gone` at once if the target is an id whose widget was destroyed or taken out of the window (rebuilt), except for `until: "absent"`, which that meets |
+//! | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | `ms`, and the node's `line`; `gone` at once if the target is an id whose widget was destroyed or taken out of the window (rebuilt), except for `until: "absent"`, which that meets; `timeout_ms` is at most 600000 (also `act`'s), and a wait stops when its client disconnects |
 //! | `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | `png` (base64) or `path`, `size`, `scale`, `marks`; see [The picture](#the-picture) |
 //! | `act` | `action`, `target`, the action's own arguments, `real`, `settle`, `until`, `until_target`, `until_value`, `result`, `picture`, `quiet_ms`, `timeout_ms` | `settled`, `ms`, the target's `line`, a `diff` of the tree; see [Actions](#actions) |
 //! | `real` | `start` | `available`, and `reason` if not; `backend` (`mutter` or `portal`), `state`, `approved_before` (the portal); see [Real input](#real-input) |
@@ -372,6 +372,45 @@ mod server;
 mod settle;
 #[cfg(debug_assertions)]
 mod tree;
+
+/// The unit tests that need GTK run on one thread of its own (GTK stays on the thread
+/// that started it; the test harness runs each test on a thread of its own).
+#[cfg(all(test, debug_assertions))]
+mod on_gtk {
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    type Job = Box<dyn FnOnce() + Send>;
+    type Done = mpsc::Sender<std::thread::Result<()>>;
+
+    /// Runs `f` on the GTK thread and passes its panic on; without a display, not at all.
+    pub fn on_gtk(f: impl FnOnce() + Send + 'static) {
+        static JOBS: OnceLock<Mutex<mpsc::Sender<(Job, Done)>>> = OnceLock::new();
+        let jobs = JOBS.get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<(Job, Done)>();
+            std::thread::spawn(move || {
+                // (No setting of the desktop is read or written.)
+                // SAFETY: before GTK or anything else starts a thread that reads the
+                // environment.
+                unsafe { std::env::set_var("GSETTINGS_BACKEND", "memory") };
+                let display = gtk::init().is_ok();
+                for (job, done) in rx {
+                    let result = if display {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = done.send(result);
+                }
+            });
+            Mutex::new(tx)
+        });
+        let (done, result) = mpsc::channel();
+        jobs.lock().unwrap().send((Box::new(f), done)).unwrap();
+        if let Err(panic) = result.recv().unwrap() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
 
 /// Starts the agent interface if the app was started with `GTK_SMTH_AGENT` set (see the
 /// [crate docs](crate)); otherwise it reads that one variable and returns. Call it once,

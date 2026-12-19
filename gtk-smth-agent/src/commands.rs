@@ -1,7 +1,7 @@
 //! The commands: `hello`, `windows`, `tree`, `node`, `find`, `motion`, `wait` (and
 //! `picture`, in `picture.rs`, and `act`, in `act.rs`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,38 @@ pub const PROTOCOL: u32 = 1;
 
 pub(crate) const QUIET_MS: u64 = 64;
 const WAIT_TIMEOUT_MS: u64 = 10_000;
+/// The longest `timeout_ms` a wait or an act takes: 10 minutes.
+pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
+
+thread_local! {
+    /// Whether the client whose request runs now is still connected (set around
+    /// `dispatch`): a wait it started stops polling once it has gone.
+    static CLIENT: RefCell<Option<Rc<Cell<bool>>>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with `connected` as the client of the requests it dispatches.
+pub(crate) fn for_client<R>(connected: Option<&Rc<Cell<bool>>>, f: impl FnOnce() -> R) -> R {
+    let before = CLIENT.with_borrow_mut(|c| std::mem::replace(c, connected.cloned()));
+    let r = f();
+    CLIENT.with_borrow_mut(|c| *c = before);
+    r
+}
+
+/// The client of the request being dispatched (see `for_client`).
+pub(crate) fn client() -> Option<Rc<Cell<bool>>> {
+    CLIENT.with_borrow(|c| c.clone())
+}
+
+/// A request's `timeout_ms`, `default` if it has none, at most `MAX_TIMEOUT_MS`.
+pub(crate) fn arg_timeout(r: &Value, default: u64) -> Result<u64, Error> {
+    match arg_u64(r, "timeout_ms")? {
+        None => Ok(default),
+        Some(t) if t <= MAX_TIMEOUT_MS => Ok(t),
+        Some(_) => Err(bad_request(format!(
+            "`timeout_ms` is at most {MAX_TIMEOUT_MS} (10 minutes)"
+        ))),
+    }
+}
 
 /// A failed request.
 pub struct Error {
@@ -689,7 +721,8 @@ pub(crate) enum WaitEnd {
 
 /// Waits until `until` holds in `window`, checking at once, then after every chance it
 /// can have changed (no fixed sleeps): right when the window can have been quiet long
-/// enough, every 16 ms while something moves, every 50 ms for a node's condition.
+/// enough, every 16 ms while something moves, every 50 ms for a node's condition. It
+/// stops (failed) once the client that asked for it is gone (`client`).
 pub(crate) fn wait_until(
     window: &gtk::Window,
     until: Until,
@@ -732,7 +765,14 @@ pub(crate) fn wait_until(
         timeout: u64,
         start: Instant,
         on_end: OnEnd,
+        client: Option<Rc<Cell<bool>>>,
     ) {
+        if client.as_ref().is_some_and(|c| !c.get()) {
+            return end(
+                &on_end,
+                WaitEnd::Failed(error("gone", "the client went away while waiting")),
+            );
+        }
         let Some(w) = window.upgrade() else {
             return end(
                 &on_end,
@@ -772,7 +812,7 @@ pub(crate) fn wait_until(
                     e.extra.insert("still".into(), json!(what));
                     end(&on_end, WaitEnd::Timeout(e));
                 }
-                Ok(None) => schedule(window, until, quiet, timeout, start, on_end),
+                Ok(None) => schedule(window, until, quiet, timeout, start, on_end, client),
             }
         });
     }
@@ -783,6 +823,7 @@ pub(crate) fn wait_until(
         timeout,
         start,
         Rc::new(RefCell::new(Some(on_end))),
+        client(),
     );
 }
 
@@ -829,7 +870,7 @@ fn wait(r: &Value, done: Done) {
     let parsed = (|| -> Result<(gtk::Window, Until, u64, u64), Error> {
         let window = window_of(r)?;
         let quiet = arg_u64(r, "quiet_ms")?.unwrap_or(QUIET_MS);
-        let timeout = arg_u64(r, "timeout_ms")?.unwrap_or(WAIT_TIMEOUT_MS);
+        let timeout = arg_timeout(r, WAIT_TIMEOUT_MS)?;
         let until = parse_until(
             arg_str(r, "until")?.unwrap_or("settled"),
             arg_target(r, "target")?,
@@ -861,4 +902,73 @@ fn wait(r: &Value, done: Done) {
             WaitEnd::Timeout(e) | WaitEnd::Failed(e) => done(Err(e)),
         }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_have_a_cap() {
+        assert_eq!(arg_timeout(&json!({}), 5).ok(), Some(5));
+        assert_eq!(
+            arg_timeout(&json!({"timeout_ms": MAX_TIMEOUT_MS}), 5).ok(),
+            Some(MAX_TIMEOUT_MS)
+        );
+        let e = arg_timeout(&json!({"timeout_ms": u64::MAX}), 5)
+            .err()
+            .expect("refused");
+        assert!(e.message.contains("at most"), "{}", e.message);
+    }
+
+    /// A wait whose client has gone stops at its next check instead of polling on until
+    /// its timeout.
+    #[test]
+    fn a_wait_stops_when_its_client_goes() {
+        crate::on_gtk::on_gtk(|| {
+            let window = gtk::Window::builder()
+                .default_width(200)
+                .default_height(100)
+                .build();
+            window.present();
+            let target = crate::query::parse(r#"button "never there""#).unwrap();
+            let until = parse_until("present", Some(target), None, "target", "value")
+                .ok()
+                .unwrap();
+            let connected = Rc::new(Cell::new(true));
+            let ended: Rc<RefCell<Option<String>>> = Rc::default();
+            let e = ended.clone();
+            for_client(Some(&connected), || {
+                wait_until(
+                    &window,
+                    until,
+                    QUIET_MS,
+                    MAX_TIMEOUT_MS,
+                    Box::new(move |end| {
+                        e.replace(Some(match end {
+                            WaitEnd::Met(_) => "met".into(),
+                            WaitEnd::Timeout(e) | WaitEnd::Failed(e) => e.code.into(),
+                        }));
+                    }),
+                )
+            });
+            let run = |ms: u64| {
+                let end = Instant::now() + Duration::from_millis(ms);
+                while Instant::now() < end && ended.borrow().is_none() {
+                    glib::MainContext::default().iteration(false);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            run(200);
+            assert_eq!(
+                *ended.borrow(),
+                None,
+                "still waiting while the client is there"
+            );
+            connected.set(false);
+            run(1000);
+            assert_eq!(ended.borrow().as_deref(), Some("gone"));
+            window.destroy();
+        });
+    }
 }

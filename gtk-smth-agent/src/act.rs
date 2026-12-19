@@ -12,8 +12,9 @@ use gtk_smth::{AnimatedContainer, AnimatedContainerItem};
 use serde_json::{Map, Value, json};
 
 use crate::commands::{
-    Done, Error, QUIET_MS, Until, WaitEnd, arg_bool, arg_str, arg_target, arg_u64, bad_request,
-    error, full, obj, parse_until, resolve, snapshot_for, wait_until, window_of,
+    Done, Error, QUIET_MS, Until, WaitEnd, arg_bool, arg_str, arg_target, arg_timeout, arg_u64,
+    bad_request, client, error, for_client, full, obj, parse_until, resolve, snapshot_for,
+    wait_until, window_of,
 };
 use crate::format;
 use crate::ids::{self, Lookup, id_of};
@@ -438,7 +439,7 @@ pub fn act(r: &Value, done: Done) {
                 action,
                 real,
                 settle,
-                timeout: arg_u64(r, "timeout_ms")?.unwrap_or(SETTLE_TIMEOUT_MS),
+                timeout: arg_timeout(r, SETTLE_TIMEOUT_MS)?,
                 quiet: arg_u64(r, "quiet_ms")?.unwrap_or(QUIET_MS),
                 result,
                 picture,
@@ -485,8 +486,13 @@ pub fn act(r: &Value, done: Done) {
     let action = req.action.clone();
     let real = req.real;
     let id = picked.as_ref().map(|p| p.id);
-    let then: Then =
-        Box::new(move |did| after(req, id, before, windows_before, started, did, done));
+    // (The waits after the action stop if the client goes.)
+    let client = client();
+    let then: Then = Box::new(move |did| {
+        for_client(client.as_ref(), || {
+            after(req, id, before, windows_before, started, did, done)
+        })
+    });
     if real {
         return crate::real::act(action, id, window, r.clone(), then);
     }
@@ -591,6 +597,7 @@ fn after(
     let window = req.window.downgrade();
     let (settle_on, timeout, quiet) = (req.settle, req.timeout, req.quiet);
     let until = req.until.take();
+    let client = client();
     let weak = window.clone();
     let finish = move |o: Map<String, Value>, settled: Option<(bool, Vec<String>)>| {
         answer(
@@ -621,6 +628,7 @@ fn after(
     }
     wait_pending(pending, started, timeout, move |pending_until| {
         // Then settled (unless `settle: false`), and the answer.
+        let settle_client = client.clone();
         let settle_then = move |o: Map<String, Value>, w: Option<gtk::Window>| {
             let Some(w) = w else {
                 return finish(o, Some((true, Vec::new())));
@@ -633,30 +641,32 @@ fn after(
                 return finish(o, None);
             }
             let left = timeout.saturating_sub(started.elapsed().as_millis() as u64);
-            wait_until(
-                &w,
-                Until::Settled,
-                quiet,
-                left,
-                Box::new(move |end| match end {
-                    WaitEnd::Met(_) => finish(o, Some((true, Vec::new()))),
-                    WaitEnd::Timeout(e) => {
-                        let still = e
-                            .extra
-                            .get("still")
-                            .and_then(Value::as_array)
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|v| v.as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        finish(o, Some((false, still)))
-                    }
-                    // (The window closed: answered below.)
-                    WaitEnd::Failed(_) => finish(o, Some((true, Vec::new()))),
-                }),
-            );
+            for_client(settle_client.as_ref(), || {
+                wait_until(
+                    &w,
+                    Until::Settled,
+                    quiet,
+                    left,
+                    Box::new(move |end| match end {
+                        WaitEnd::Met(_) => finish(o, Some((true, Vec::new()))),
+                        WaitEnd::Timeout(e) => {
+                            let still = e
+                                .extra
+                                .get("still")
+                                .and_then(Value::as_array)
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            finish(o, Some((false, still)))
+                        }
+                        // (The window closed: answered below.)
+                        WaitEnd::Failed(_) => finish(o, Some((true, Vec::new()))),
+                    }),
+                )
+            });
         };
         let w = window.upgrade();
         // `until`: first the condition (a change that comes later than the window
@@ -666,31 +676,33 @@ fn after(
         };
         let left = timeout.saturating_sub(started.elapsed().as_millis() as u64);
         let weak = w.downgrade();
-        wait_until(
-            &w,
-            until,
-            quiet,
-            left,
-            Box::new(move |end| {
-                let mut o = o;
-                match end {
-                    WaitEnd::Met(_) => {
-                        o.insert("until_met".into(), json!(true));
+        for_client(client.as_ref(), || {
+            wait_until(
+                &w,
+                until,
+                quiet,
+                left,
+                Box::new(move |end| {
+                    let mut o = o;
+                    match end {
+                        WaitEnd::Met(_) => {
+                            o.insert("until_met".into(), json!(true));
+                        }
+                        WaitEnd::Timeout(_) => {
+                            o.insert("until_met".into(), json!(false));
+                        }
+                        WaitEnd::Failed(e) => {
+                            o.insert("until_met".into(), json!(false));
+                            o.insert(
+                                "until_error".into(),
+                                json!(format!("{}: {}", e.code, e.message)),
+                            );
+                        }
                     }
-                    WaitEnd::Timeout(_) => {
-                        o.insert("until_met".into(), json!(false));
-                    }
-                    WaitEnd::Failed(e) => {
-                        o.insert("until_met".into(), json!(false));
-                        o.insert(
-                            "until_error".into(),
-                            json!(format!("{}: {}", e.code, e.message)),
-                        );
-                    }
-                }
-                settle_then(o, weak.upgrade())
-            }),
-        );
+                    settle_then(o, weak.upgrade())
+                }),
+            )
+        });
     });
 }
 

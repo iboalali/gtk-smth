@@ -343,6 +343,8 @@ fn serve(connection: &gio::SocketConnection) {
         busy: Cell::new(false),
     });
     let input = gio::DataInputStream::new(&connection.input_stream());
+    // (Cleared when the client goes: the waits it started stop.)
+    let connected = Rc::new(Cell::new(true));
     glib::MainContext::default().spawn_local_with_priority(REQUESTS, async move {
         loop {
             let line = match input.read_line_utf8_future(REQUESTS).await {
@@ -362,23 +364,26 @@ fn serve(connection: &gio::SocketConnection) {
             };
             let id = request.get("id").cloned().unwrap_or(Value::Null);
             let w = writer.clone();
-            commands::dispatch(
-                &request,
-                Box::new(move |result| {
-                    let mut reply = match result {
-                        Ok(mut o) => {
-                            o.insert("ok".into(), json!(true));
-                            Value::Object(o)
+            commands::for_client(Some(&connected), || {
+                commands::dispatch(
+                    &request,
+                    Box::new(move |result| {
+                        let mut reply = match result {
+                            Ok(mut o) => {
+                                o.insert("ok".into(), json!(true));
+                                Value::Object(o)
+                            }
+                            Err(e) => e.to_json(),
+                        };
+                        if let Value::Object(o) = &mut reply {
+                            o.insert("id".into(), id);
                         }
-                        Err(e) => e.to_json(),
-                    };
-                    if let Value::Object(o) = &mut reply {
-                        o.insert("id".into(), id);
-                    }
-                    w.send(reply);
-                }),
-            );
+                        w.send(reply);
+                    }),
+                )
+            });
         }
+        connected.set(false);
         let _ = writer.connection.close_future(REQUESTS).await;
     });
 }
