@@ -777,6 +777,23 @@ type CreateWidget = Rc<dyn Fn(&glib::Object) -> gtk::Widget>;
 type FilterFunc = Rc<dyn Fn(&AnimatedContainerItem) -> bool>;
 type SortFunc = Rc<dyn Fn(&AnimatedContainerItem, &AnimatedContainerItem) -> Ordering>;
 
+/// A change asked for while the container was busy (see `imp::AnimatedContainer::busy`),
+/// made right after.
+type Deferred = Box<dyn FnOnce(&AnimatedContainer)>;
+
+/// Where a child added while the container is busy goes, worked out when it is added (the
+/// changes asked for before it are made first).
+enum At {
+    /// At this index (at the end if there are fewer children).
+    Index(usize),
+    /// After the last child.
+    End,
+    /// `insert`'s position: at the end if negative.
+    Position(i32),
+    /// After this child; first if `None` or not a child.
+    After(Option<gtk::Widget>),
+}
+
 /// Where an item goes among `others` (in order) by `sort`: after every item it doesn't
 /// sort before, like `g_sequence_insert_sorted` (ties keep their order).
 fn sorted_position(sort: &dyn Fn(&AnimatedContainerItem, &AnimatedContainerItem) -> Ordering, item: &AnimatedContainerItem, others: &[AnimatedContainerItem]) -> usize {
@@ -1094,6 +1111,22 @@ fn fade(shown: f64) -> (f64, f64) {
     (p, EXIT_SCALE + (1.0 - EXIT_SCALE) * p)
 }
 
+/// A child to take a picture of as it is drawn now (`fade_out`): it draws itself for it,
+/// so it is taken with the slots let go.
+struct LivePicture {
+    item: AnimatedContainerItem,
+    size: (f64, f64),
+    scale: f64,
+}
+
+impl LivePicture {
+    fn picture(&self) -> gdk::Paintable {
+        let (w, h) = self.size;
+        let picture = gtk::WidgetPaintable::new(Some(&self.item)).current_image();
+        crate::list_animator::to_texture(&picture, w, h, self.scale, self.item.upcast_ref()).unwrap_or(picture)
+    }
+}
+
 /// What the children drawn in one frame share (the same for each of them): the visible
 /// part of the container, the scale of its coordinates on the surface and what a scaled
 /// child's texture needs of it (see [`scaled_cache::frame_of`]).
@@ -1323,6 +1356,12 @@ mod imp {
         /// What the children share while a frame is drawn (`snapshot_children`), each
         /// worked out when first needed; `None` outside it.
         pub(super) drawing_frame: RefCell<Option<DrawingFrame>>,
+        /// A layout pass (`size_allocate`) is measuring and placing the children; and the
+        /// children (with the overlays) are being drawn. See `busy`.
+        pub(super) placing: Cell<bool>,
+        pub(super) drawing: Cell<bool>,
+        /// Changes asked for while busy, made in order right after (see `later`).
+        pub(super) deferred: RefCell<Vec<Deferred>>,
         /// Moving children drawn from a cached image, and images rendered.
         pub(super) raster_counts: Cell<(u64, u64)>,
         /// Scaled children drawn from a texture kept, textures rendered for that, and
@@ -1421,6 +1460,9 @@ mod imp {
                 snapshot_us: Cell::new((0, 0)),
                 software: Cell::new(None),
                 drawing_frame: RefCell::default(),
+                placing: Cell::new(false),
+                drawing: Cell::new(false),
+                deferred: RefCell::default(),
                 raster_counts: Cell::new((0, 0)),
                 scaled_counts: Cell::new((0, 0, 0)),
                 arriving: RefCell::default(),
@@ -1770,13 +1812,17 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, _baseline: i32) {
             self.settle(true);
+            let was = self.placing.replace(true);
             self.layout_and_place(width, height);
+            self.placing.set(was);
             self.check_measure_extent();
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let started = std::time::Instant::now();
+            let was = self.drawing.replace(true);
             self.snapshot_children(snapshot);
+            self.drawing.set(was);
             if self.moving.get() {
                 let (us, n) = self.snapshot_us.get();
                 self.snapshot_us.set((us + started.elapsed().as_micros() as u64, n + 1));
@@ -1876,6 +1922,12 @@ mod imp {
     impl AnimatedContainer {
         fn set_layout(&self, layout: AnimatedLayoutManager) {
             if *self.layout.borrow() == layout {
+                return;
+            }
+            // From inside a layout pass or a drawing: right after (see `busy`), when
+            // `layout` is set and notified.
+            if self.must_wait() {
+                self.later(move |c| c.set_layout(&layout));
                 return;
             }
             if layout.container().is_some_and(|c| c != *self.obj()) {
@@ -2127,7 +2179,10 @@ mod imp {
 
         fn set_reorderable(&self, reorderable: bool) {
             if self.reorderable.replace(reorderable) != reorderable {
-                if !reorderable {
+                if !reorderable && self.must_wait() {
+                    // (A drag ends right after: see `busy`.)
+                    self.later(|c| c.imp().reorder_drag_end(false));
+                } else if !reorderable {
                     self.reorder_drag_end(false);
                 }
                 self.obj().notify_reorderable();
@@ -2454,6 +2509,13 @@ mod imp {
                 glib::g_critical!("AnimatedContainer", "Can't add a widget that already has a parent");
                 return None;
             }
+            let (item, wrapped) = Self::wrap(widget, layout);
+            self.insert_item(item.clone(), widget.clone(), wrapped, at, model_item);
+            Some(item)
+        }
+
+        /// `widget`'s item (made for it unless it is one: then `true`), with `layout`.
+        fn wrap(widget: &gtk::Widget, layout: Option<ChildLayout>) -> (AnimatedContainerItem, bool) {
             let (item, wrapped) = match widget.downcast_ref::<AnimatedContainerItem>() {
                 Some(item) => (item.clone(), false),
                 None => (AnimatedContainerItem::new(Some(widget)), true),
@@ -2461,6 +2523,11 @@ mod imp {
             if let Some(layout) = layout {
                 item.set_child_layout(layout);
             }
+            (item, wrapped)
+        }
+
+        /// `insert_full` for an item made already.
+        fn insert_item(&self, item: AnimatedContainerItem, widget: gtk::Widget, wrapped: bool, at: usize, model_item: Option<glib::Object>) {
             let at = match self.active_sort() {
                 Some(sort) => sorted_position(&*sort, &item, &self.items()),
                 None => at,
@@ -2468,14 +2535,13 @@ mod imp {
             if let Some(filter) = self.active_filter() {
                 item.set_filtered(!filter(&item));
             }
-            let mut slot = Slot::new(item.clone(), widget.clone(), wrapped);
+            let mut slot = Slot::new(item.clone(), widget, wrapped);
             slot.model_item = model_item;
             if self.adding_stand_in.get() {
                 slot.placeholder = true;
                 item.set_drop_stand_in(true);
             }
             self.insert_slot(slot, at);
-            Some(item)
         }
 
         /// Put a slot's item in at `at`, picking up a fading ghost of its widget.
@@ -2684,26 +2750,34 @@ mod imp {
         /// is now while it shrinks and fades out. Taken before it goes: once unmapped,
         /// there is nothing to draw.
         fn fade_out(&self, slot: &Slot) {
+            if let Some(live) = self.fade_out_begin(slot) {
+                let image = live.picture();
+                self.fade_out_picture(slot, image, live.size, None);
+            }
+        }
+
+        /// `fade_out` up to the picture of the child as it is drawn now, which is what
+        /// it gives back (to take with `LivePicture::picture` and hand to
+        /// `fade_out_picture`); `None` when that isn't needed (or done already).
+        fn fade_out_begin(&self, slot: &Slot) -> Option<LivePicture> {
             let item = &slot.item;
             if slot.placeholder {
-                return;
+                return None;
             }
             let level = self.level();
             if !(level != MotionLevel::Off && self.obj().is_mapped() && slot.placed && item.is_laid_out() && item.is_mapped()) {
-                return;
+                return None;
             }
             // Out of sight: nothing to fade.
             if !slot.drawn_bounds().intersects(&self.visible_rect()) {
-                return;
+                return None;
             }
             if self.fade_out_crossfading(slot) {
-                return;
+                return None;
             }
-            let (w, h) = (item.width() as f64, item.height() as f64);
-            let picture = gtk::WidgetPaintable::new(Some(item)).current_image();
+            let size = (item.width() as f64, item.height() as f64);
             let scale = slot.current_tf.scale_x.abs().max(slot.current_tf.scale_y.abs()).max(1.0);
-            let image = crate::list_animator::to_texture(&picture, w, h, scale, item.upcast_ref()).unwrap_or(picture);
-            self.fade_out_picture(slot, image, (w, h), None);
+            Some(LivePicture { item: item.clone(), size, scale })
         }
 
         /// A child that goes in the middle of its content crossfade: its picture is both
@@ -3744,8 +3818,9 @@ mod imp {
             let b = self.cover_bounds();
             let unbounded = b.iter().all(|v| v.is_infinite());
             let v = self.visible_rect();
-            let mut slots = self.slots.borrow_mut();
-            for slot in slots.iter_mut() {
+            // (Set with the slots let go: `can-target` is notified.)
+            let mut targets = Vec::new();
+            for slot in self.slots.borrow_mut().iter_mut() {
                 let d = slot.drawn_bounds();
                 let covered = !unbounded
                     && slot.placed
@@ -3755,14 +3830,17 @@ mod imp {
                 match (slot.covered, covered) {
                     (None, true) => {
                         slot.covered = Some(slot.item.can_target());
-                        slot.item.set_can_target(false);
+                        targets.push((slot.item.clone(), false));
                     }
                     (Some(before), false) => {
                         slot.covered = None;
-                        slot.item.set_can_target(before);
+                        targets.push((slot.item.clone(), before));
                     }
                     _ => {}
                 }
+            }
+            for (item, on) in targets {
+                item.set_can_target(on);
             }
         }
 
@@ -3940,7 +4018,14 @@ mod imp {
                 }
             }
 
-            for (index, (slot, target)) in slots.iter_mut().zip(targets).enumerate() {
+            drop(slots);
+
+            // The slots are let go whenever a child is called (its measure, allocation or
+            // a picture of its drawing): code of its own may ask the container about it
+            // then (see `busy`). Nothing changes them meanwhile: changes wait for the pass.
+            for (index, target) in targets.into_iter().enumerate() {
+                let mut slots = self.slots.borrow_mut();
+                let Some(slot) = slots.get_mut(index) else { break };
                 let Some(mut placement) = target else {
                     // Hidden: takes no space. Hidden by the app since the last pass, a
                     // picture of it fades out where it was (the filter and the layout's
@@ -4072,6 +4157,25 @@ mod imp {
                     self.adopt_ghost(slot, ghost);
                     started = true;
                 }
+                // Reduced motion, a child that changes place: the picture it leaves where
+                // it was (below), taken here.
+                let leaves_picture = !arrived
+                    && slot.placed
+                    && !animate
+                    && crossfade
+                    && (slot.target() != t || slot.tf_differs(&placement))
+                    && slot.pinned.is_none();
+                let mut slots = match leaves_picture.then(|| self.fade_out_begin(slot)).flatten() {
+                    Some(live) => {
+                        drop(slots);
+                        let image = live.picture();
+                        let slots = self.slots.borrow_mut();
+                        self.fade_out_picture(&slots[index], image, live.size, None);
+                        slots
+                    }
+                    None => slots,
+                };
+                let slot = &mut slots[index];
                 if arrived {
                 } else if !slot.placed {
                     slot.placed = true;
@@ -4116,7 +4220,7 @@ mod imp {
                         // earlier change starts over from nothing there: nothing was shown
                         // at the new place.
                         if slot.pinned.is_none() {
-                            self.fade_out(slot);
+                            // (Its picture: taken above.)
                             if t.intersects(&visible) {
                                 slot.shown = Channel::at_rest(0.0);
                                 slot.shown.retarget(fade_curve, now, SHOWN);
@@ -4191,7 +4295,11 @@ mod imp {
                 };
                 // Never below what the child can take (layouts may ask for less).
                 let aw = aw.max(min_widths[index] as f64).ceil();
-                let min_h = slot.item.measure(gtk::Orientation::Vertical, aw as i32).0 as f64;
+                let item = slot.item.clone();
+                drop(slots);
+                let min_h = item.measure(gtk::Orientation::Vertical, aw as i32).0 as f64;
+                let mut slots = self.slots.borrow_mut();
+                let slot = &mut slots[index];
                 let ah = ah.max(min_h).ceil();
                 // Scaled into the box drawn now: what sticks out is clipped to it.
                 let scaled = (mode == SizeMode::Scale && !slot.settled).then(|| {
@@ -4232,7 +4340,10 @@ mod imp {
                 slot.hit = (!plain).then(|| box_transform.clone());
                 slot.box_transform = Some(box_transform);
                 slot.alloc_transform = Some(transform.clone());
-                slot.item.allocate(aw as i32, ah as i32, -1, Some(transform));
+                drop(slots);
+                item.allocate(aw as i32, ah as i32, -1, Some(transform));
+                let mut slots = self.slots.borrow_mut();
+                let slot = &mut slots[index];
                 // The app asked for a crossfade (`crossfade_content`), maybe from the
                 // child's own allocation just now: from the look drawn in the last frame.
                 if slot.item.request_content_fade(false) && level != MotionLevel::Off {
@@ -4248,6 +4359,7 @@ mod imp {
 
             // A drop's stand-in isn't there for screen readers: it doesn't count in the
             // positions (the child that replaces it gets its own).
+            let slots = self.slots.borrow();
             let laid_out: Vec<AnimatedContainerItem> =
                 slots.iter().filter(|s| s.placed && !s.placeholder).map(|s| s.item.clone()).collect();
             if landed {
@@ -5016,6 +5128,140 @@ mod imp {
             }
         }
 
+        /// Whether a change to the children has to wait: a layout pass is measuring or
+        /// placing them, or they are being drawn, and the change comes from inside (a
+        /// child's own measure, allocation or drawing, or a handler of something these
+        /// do). Changing the children then would pull them out from under the pass (or
+        /// the slots it has borrowed); reads are answered all the same, as the pass lets
+        /// the slots go whenever it calls into a child.
+        pub(super) fn busy(&self) -> bool {
+            self.placing.get() || self.measuring.get() || self.drawing.get() || self.slots.try_borrow_mut().is_err()
+        }
+
+        /// Whether a change has to wait: busy, or changes asked for while busy are still
+        /// to be made (this one goes after them).
+        pub(super) fn must_wait(&self) -> bool {
+            self.busy() || !self.deferred.borrow().is_empty()
+        }
+
+        /// Make a change asked for while busy right after: in order with the others
+        /// asked for then, from an idle at high priority, so before anything else
+        /// happens and before the next frame (which shows it). As GTK does with a resize
+        /// queued from inside a size allocation, the change gets a layout pass of its
+        /// own; it isn't made inside the running one.
+        pub(super) fn later(&self, f: impl FnOnce(&super::AnimatedContainer) + 'static) {
+            let first = {
+                let mut deferred = self.deferred.borrow_mut();
+                deferred.push(Box::new(f));
+                deferred.len() == 1
+            };
+            if first {
+                glib::idle_add_local_full(
+                    glib::Priority::HIGH,
+                    glib::clone!(#[weak(rename_to = obj)] self.obj(), #[upgrade_or] glib::ControlFlow::Break, move || {
+                        obj.imp().run_deferred();
+                        glib::ControlFlow::Break
+                    }),
+                );
+            }
+        }
+
+        /// The changes asked for while busy, in order (with those they ask for).
+        fn run_deferred(&self) {
+            let obj = self.obj();
+            loop {
+                if self.busy() {
+                    // (Only from inside a pass or a drawing; but should an idle run there,
+                    // the changes wait for the next one.)
+                    glib::idle_add_local_full(
+                        glib::Priority::HIGH,
+                        glib::clone!(#[weak] obj, #[upgrade_or] glib::ControlFlow::Break, move || {
+                            obj.imp().run_deferred();
+                            glib::ControlFlow::Break
+                        }),
+                    );
+                    return;
+                }
+                let jobs = std::mem::take(&mut *self.deferred.borrow_mut());
+                if jobs.is_empty() {
+                    return;
+                }
+                for job in jobs {
+                    job(&obj);
+                }
+            }
+        }
+
+        /// The container `widget` is being taken out of, while that one is busy and has
+        /// changes waiting (`a.remove(&w)` from inside `a`'s layout pass, then
+        /// `b.append(&w)`): adding it elsewhere waits for those.
+        pub(super) fn leaving_busy(widget: &gtk::Widget) -> Option<super::AnimatedContainer> {
+            let item = match widget.downcast_ref::<AnimatedContainerItem>() {
+                Some(item) => item.clone(),
+                None => widget.parent().and_downcast::<AnimatedContainerItem>()?,
+            };
+            let container = item.parent().and_downcast::<super::AnimatedContainer>()?;
+            let waiting = !container.imp().deferred.borrow().is_empty();
+            waiting.then_some(container)
+        }
+
+        /// Where `at` is now.
+        fn resolve(&self, at: At) -> usize {
+            let len = self.slots.borrow().len();
+            match at {
+                At::Index(n) => n.min(len),
+                At::End => len,
+                At::Position(p) => usize::try_from(p).map_or(len, |p| p.min(len)),
+                At::After(sibling) => sibling.and_then(|s| self.index_of(&s)).map_or(0, |n| n + 1),
+            }
+        }
+
+        /// Add `widget` (wrapped in an item unless it is one) while busy: the item is
+        /// made now (and given back), and goes in right after (see `later`), where `at`
+        /// is then. An arrival set for it (`arrive_with`, `insert_from`) goes with it.
+        /// A widget still in a container that takes it out right after is added after
+        /// that, and `None` given back (there is no item for it yet).
+        pub(super) fn insert_later(&self, widget: &gtk::Widget, layout: Option<ChildLayout>, at: At) -> Option<AnimatedContainerItem> {
+            if let Some(owner) = Self::leaving_busy(widget) {
+                let (obj, widget, arriving) = (self.obj().clone(), widget.clone(), self.arriving.take());
+                owner.imp().later(move |_| {
+                    let imp = obj.imp();
+                    imp.arriving.replace(arriving);
+                    let at = imp.resolve(at);
+                    imp.insert(&widget, layout, at);
+                    imp.arriving.take();
+                    imp.arrived.take();
+                });
+                return None;
+            }
+            if widget.parent().is_some() {
+                glib::g_critical!("AnimatedContainer", "Can't add a widget that already has a parent");
+                return None;
+            }
+            let (item, wrapped) = Self::wrap(widget, layout);
+            let arriving = self.arriving.take();
+            if arriving.is_some() {
+                self.arrived.replace(Some(item.clone()));
+            }
+            let (i, w) = (item.clone(), widget.clone());
+            self.later(move |obj| {
+                let imp = obj.imp();
+                // (Put somewhere else in the meantime.)
+                if i.parent().is_some() || imp.bound() {
+                    if wrapped && i.parent().is_none() {
+                        i.set_child(None::<&gtk::Widget>);
+                    }
+                    return;
+                }
+                imp.arriving.replace(arriving);
+                let at = imp.resolve(at);
+                imp.insert_item(i, w, wrapped, at, None);
+                imp.arriving.take();
+                imp.arrived.take();
+            });
+            Some(item)
+        }
+
         pub(super) fn items(&self) -> Vec<AnimatedContainerItem> {
             match self.slots.try_borrow() {
                 Ok(slots) => slots.iter().map(|s| s.item.clone()).collect(),
@@ -5500,7 +5746,7 @@ mod imp {
             let (Some(model), Some(create)) = (model, create) else { return };
             let handler = model.connect_items_changed(glib::clone!(
                 #[weak(rename_to = obj)] self.obj(),
-                move |model, position, removed, added| obj.imp().model_changed(model, position, removed, added)
+                move |model, position, removed, added| obj.imp().model_changed_or_later(model, position, removed, added)
             ));
             self.binding.replace(Some(Binding { model: model.clone(), handler, create }));
             self.check_model_compat();
@@ -5511,7 +5757,31 @@ mod imp {
         /// (their widget stays); the rest fade out, new ones grow in. A child making room
         /// for a drop (`begin_drop`) isn't in the model: it steps out while the model's
         /// positions are followed, and comes back between the same neighbours.
+        /// `model_changed`, or while the container is busy (see `must_wait`) right after:
+        /// with the items added as they are now (the model may change again before).
+        fn model_changed_or_later(&self, model: &gio::ListModel, position: u32, removed: u32, added: u32) {
+            if !self.must_wait() {
+                self.model_changed(model, position, removed, added);
+                return;
+            }
+            let new: Vec<glib::Object> = (0..added).filter_map(|k| model.item(position + k)).collect();
+            let model = model.clone();
+            self.later(move |c| {
+                let imp = c.imp();
+                // (Still bound to it: the binding may have changed meanwhile.)
+                if imp.binding.borrow().as_ref().is_some_and(|b| b.model == model) {
+                    imp.model_changed_with(position, removed, new);
+                }
+            });
+        }
+
         fn model_changed(&self, model: &gio::ListModel, position: u32, removed: u32, added: u32) {
+            let new: Vec<glib::Object> = (0..added).filter_map(|k| model.item(position + k)).collect();
+            self.model_changed_with(position, removed, new);
+        }
+
+        /// `model_changed`, with the items added.
+        fn model_changed_with(&self, position: u32, removed: u32, new: Vec<glib::Object>) {
             // The model's positions are its own order's.
             self.back_to_owner_order();
             // (Several, for a drop of several children: they sit together.)
@@ -5525,7 +5795,7 @@ mod imp {
                     (taken.into_iter().rev().collect::<Vec<Slot>>(), p, before, after)
                 })
             };
-            self.follow_model(model, position, removed, added);
+            self.follow_model(position, removed, new);
             if let Some((taken, p, before, after)) = stand_ins {
                 let at = match (after.and_then(|a| self.index_of(a.upcast_ref())), before.and_then(|b| self.index_of(b.upcast_ref()))) {
                     (Some(n), _) => n,
@@ -5544,10 +5814,9 @@ mod imp {
             }
         }
 
-        fn follow_model(&self, model: &gio::ListModel, position: u32, removed: u32, added: u32) {
+        fn follow_model(&self, position: u32, removed: u32, new: Vec<glib::Object>) {
             let Some(create) = self.binding.borrow().as_ref().map(|b| b.create.clone()) else { return };
             let position = position as usize;
-            let new: Vec<glib::Object> = (0..added).filter_map(|k| model.item(position as u32 + k)).collect();
             self.batch.set(Some(false));
 
             // Pair each re-added model item with a removed child showing it (the first
@@ -6206,6 +6475,21 @@ mod imp {
         /// relm4 factory, ...) at the place the drop made; the children that join take
         /// over the stand-ins' places and motion, in order, so they settle from where the
         /// pointer let them go. The children that took over.
+        /// `finish_drop_with` while busy: the app adds the dropped children now (they
+        /// go in right after, where the drop's places are), and the places close then,
+        /// as if the drag had left (the children grow in where they were added, instead
+        /// of taking the places over).
+        pub(super) fn finish_drop_later(&self, insert: Box<dyn FnOnce(u32) + '_>) {
+            if !self.reorder_drag.borrow().as_ref().is_some_and(|d| d.external) {
+                return;
+            }
+            let Some(position) = self.drop_members().iter().filter_map(|i| self.index_of(i.upcast_ref())).min() else { return };
+            insert(position as u32);
+            self.later(|c| {
+                c.imp().end_drop(false);
+            });
+        }
+
         pub(super) fn finish_drop_with(&self, insert: Box<dyn FnOnce(u32) + '_>) -> Vec<AnimatedContainerItem> {
             let stand_ins = self.drop_members();
             let Some(lead) = self.reorder_drag.borrow().as_ref().filter(|d| d.external).map(|d| d.item.clone()) else { return Vec::new() };
@@ -6327,6 +6611,21 @@ glib::wrapper! {
     /// to reorder (`reorderable`) and accessibility (the layout's roles, positions in the
     /// set) are built in. A removed child is unparented at once; a picture of it fades out.
     ///
+    /// A child may call into its container from its own measure, allocation or drawing
+    /// (or a handler of something these do). Whatever reads (`item_for`,
+    /// `child_at_index`, [`AnimatedContainerItem::index`], `drawn_placement`, …) answers
+    /// with what is true at that point of the layout pass. What changes the children
+    /// (adding, removing, moving, filtering, sorting, a bound model's changes, the
+    /// layout and its settings, spans, drops and drags, overlays, scrolling to a child)
+    /// isn't made inside the pass or the drawing, which would have them change under it:
+    /// it is made right after, in the order asked, before the next frame, as GTK does a
+    /// resize queued from inside a size allocation (in a layout pass of its own). Until
+    /// then the reads give the order as it was. A child added then gets its item at once
+    /// (`append` and the like give it back); what can't be known yet gives nothing back:
+    /// `move_child_to` and `begin_drop` give `None`, `reorder_step`, `request_reorder` and
+    /// `finish_drop` give `false` or `None`, and `finish_drop_with` has the app add the
+    /// dropped children right away while the drop's places close as if the drag had left.
+    ///
     /// Properties: `layout`, `reorderable`, `can-drag-out`, `size-mode` ([`SizeMode`]), `spring-damping-ratio`,
     /// `spring-mass`, `spring-stiffness`, `reorder-spring-damping-ratio`,
     /// `reorder-spring-mass`, `reorder-spring-stiffness`, `time-scale`, `selection-mode`,
@@ -6375,11 +6674,20 @@ impl AnimatedContainer {
         Self::default()
     }
 
+    /// Whether adding `widget` has to wait (see `imp::AnimatedContainer::must_wait`): this
+    /// container is busy, or the one it is in takes it out right after.
+    fn waits(&self, widget: &gtk::Widget) -> bool {
+        self.imp().must_wait() || (widget.parent().is_some() && imp::AnimatedContainer::leaving_busy(widget).is_some())
+    }
+
     /// Add `widget` at the end. Like every method here that takes a child, `widget` can
     /// be the widget the app added or its `AnimatedContainerItem`.
     pub fn append(&self, widget: &impl IsA<gtk::Widget>, layout: ChildLayout) -> Option<AnimatedContainerItem> {
         if self.imp().bound() {
             return None;
+        }
+        if self.waits(widget.as_ref()) {
+            return self.imp().insert_later(widget.as_ref(), Some(layout), At::End);
         }
         let at = self.imp().slots.borrow().len();
         self.imp().insert(widget.as_ref(), Some(layout), at)
@@ -6391,6 +6699,9 @@ impl AnimatedContainer {
         if self.imp().bound() {
             return None;
         }
+        if self.waits(widget.as_ref()) {
+            return self.imp().insert_later(widget.as_ref(), Some(layout), At::Index(0));
+        }
         self.imp().insert(widget.as_ref(), Some(layout), 0)
     }
 
@@ -6398,6 +6709,9 @@ impl AnimatedContainer {
     pub fn insert(&self, widget: &impl IsA<gtk::Widget>, position: i32, layout: ChildLayout) -> Option<AnimatedContainerItem> {
         if self.imp().bound() {
             return None;
+        }
+        if self.waits(widget.as_ref()) {
+            return self.imp().insert_later(widget.as_ref(), Some(layout), At::Position(position));
         }
         let len = self.imp().slots.borrow().len();
         let at = usize::try_from(position).map_or(len, |p| p.min(len));
@@ -6454,6 +6768,14 @@ impl AnimatedContainer {
             return None;
         }
         let widget = widget.as_ref();
+        if self.imp().must_wait() || to.imp().must_wait() {
+            let owner = if self.imp().must_wait() { self.clone() } else { to.clone() };
+            let (from, to, widget) = (self.clone(), to.clone(), widget.clone());
+            owner.imp().later(move |_| {
+                from.move_child_to(&widget, &to, position);
+            });
+            return None;
+        }
         let Some(index) = self.imp().index_of(widget) else {
             glib::g_critical!("AnimatedContainer", "Tried to move a widget that isn't a child");
             return None;
@@ -6555,6 +6877,9 @@ impl AnimatedContainer {
         if self.imp().bound() {
             return None;
         }
+        if self.waits(widget.as_ref()) {
+            return self.imp().insert_later(widget.as_ref(), Some(layout), At::After(sibling.map(|s| s.as_ref().clone())));
+        }
         let at = sibling.and_then(|s| self.imp().index_of(s.as_ref())).map_or(0, |n| n + 1);
         self.imp().insert(widget.as_ref(), Some(layout), at)
     }
@@ -6563,6 +6888,11 @@ impl AnimatedContainer {
     /// Like every move, it does nothing while a sort function decides the order.
     pub fn move_after(&self, widget: &impl IsA<gtk::Widget>, sibling: Option<&impl IsA<gtk::Widget>>) {
         let imp = self.imp();
+        if imp.must_wait() {
+            let (widget, sibling) = (widget.as_ref().clone(), sibling.map(|s| s.as_ref().clone()));
+            imp.later(move |c| c.move_after(&widget, sibling.as_ref()));
+            return;
+        }
         if imp.bound() || imp.sort.borrow().is_some() {
             return;
         }
@@ -6577,6 +6907,11 @@ impl AnimatedContainer {
 
     /// Move `widget` to `position` in the order of children.
     pub fn move_to(&self, widget: &impl IsA<gtk::Widget>, position: usize) {
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| c.move_to(&widget, position));
+            return;
+        }
         if self.imp().bound() || self.imp().sort.borrow().is_some() {
             return;
         }
@@ -6587,6 +6922,11 @@ impl AnimatedContainer {
 
     /// Put the children in this order (all must be children already).
     pub fn set_order<'a>(&self, order: impl IntoIterator<Item = &'a gtk::Widget>) {
+        if self.imp().must_wait() {
+            let order: Vec<gtk::Widget> = order.into_iter().cloned().collect();
+            self.imp().later(move |c| c.set_order(&order));
+            return;
+        }
         if self.imp().bound() || self.imp().sort.borrow().is_some() {
             return;
         }
@@ -6679,6 +7019,11 @@ impl AnimatedContainer {
         if self.imp().bound() {
             return;
         }
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| c.remove(&widget));
+            return;
+        }
         match self.imp().index_of(widget.as_ref()) {
             Some(index) => self.imp().remove_index(index),
             None => glib::g_critical!("AnimatedContainer", "Tried to remove a widget that isn't a child"),
@@ -6687,6 +7032,10 @@ impl AnimatedContainer {
 
     /// Remove every child. Does nothing while bound to a model (as in GtkFlowBox).
     pub fn remove_all(&self) {
+        if self.imp().must_wait() {
+            self.imp().later(|c| c.remove_all());
+            return;
+        }
         self.imp().back_to_owner_order();
         if self.imp().binding.borrow().is_some() {
             return;
@@ -6778,6 +7127,11 @@ impl AnimatedContainer {
     /// Pin a child at a position (an app's own drag), or `None` to let it settle into its
     /// slot. With `reorderable` the container does this itself.
     pub fn set_pinned(&self, widget: &impl IsA<gtk::Widget>, position: Option<(f64, f64)>) {
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| c.set_pinned(&widget, position));
+            return;
+        }
         if let Some(item) = self.item_for(widget) {
             self.imp().set_pinned(&item, position);
         }
@@ -6807,12 +7161,20 @@ impl AnimatedContainer {
 
     /// The layout says something it depends on changed (`layout_changed`).
     pub(crate) fn layout_changed(&self) {
+        if self.imp().must_wait() {
+            self.imp().later(|c| c.layout_changed());
+            return;
+        }
         self.imp().apply_layout_hidden();
         self.imp().content_changed();
     }
 
     /// The layout's features or roles changed (`features_changed`).
     pub(crate) fn layout_features_changed(&self) {
+        if self.imp().must_wait() {
+            self.imp().later(|c| c.layout_features_changed());
+            return;
+        }
         self.imp().apply_layout_features();
     }
 
@@ -6885,20 +7247,38 @@ impl AnimatedContainer {
     pub fn set_filter_func<F: Fn(&AnimatedContainerItem) -> bool + 'static>(&self, filter_func: F) {
         self.imp().filter.replace(Some(Rc::new(filter_func)));
         self.imp().check_model_compat();
-        self.imp().apply_filter_all();
+        self.apply_filter_all();
     }
 
     /// Show every child again.
     pub fn unset_filter_func(&self) {
         self.imp().filter.take();
-        self.imp().apply_filter_all();
+        self.apply_filter_all();
     }
 
     /// The filter's outcome changed (say, the search text): filter every child again.
     pub fn invalidate_filter(&self) {
         if self.imp().filter.borrow().is_some() {
-            self.imp().apply_filter_all();
+            self.apply_filter_all();
         }
+    }
+
+    /// The filter again for every child; right after when busy (with the filter then).
+    fn apply_filter_all(&self) {
+        if self.imp().must_wait() {
+            self.imp().later(|c| c.apply_filter_all());
+            return;
+        }
+        self.imp().apply_filter_all();
+    }
+
+    /// The sort again for every child; right after when busy (with the sort then).
+    fn apply_sort_all(&self) {
+        if self.imp().must_wait() {
+            self.imp().later(|c| c.apply_sort_all());
+            return;
+        }
+        self.imp().apply_sort_all();
     }
 
     /// Order the children, like `GtkFlowBox::set_sort_func`. It sorts every child now, puts
@@ -6914,7 +7294,7 @@ impl AnimatedContainer {
     pub fn set_sort_func<F: Fn(&AnimatedContainerItem, &AnimatedContainerItem) -> Ordering + 'static>(&self, sort_func: F) {
         self.imp().sort.replace(Some(Rc::new(sort_func)));
         self.imp().check_model_compat();
-        self.imp().apply_sort_all();
+        self.apply_sort_all();
     }
 
     /// Stop sorting; the children stay in their current order.
@@ -6924,10 +7304,15 @@ impl AnimatedContainer {
 
     /// What the sort compares changed: sort every child again.
     pub fn invalidate_sort(&self) {
-        self.imp().apply_sort_all();
+        self.apply_sort_all();
     }
 
     pub(crate) fn child_changed(&self, item: &AnimatedContainerItem) {
+        if self.imp().must_wait() {
+            let item = item.clone();
+            self.imp().later(move |c| c.child_changed(&item));
+            return;
+        }
         if self.imp().index_of(item.upcast_ref()).is_some() {
             self.imp().child_changed(item);
         }
@@ -6998,6 +7383,13 @@ impl AnimatedContainer {
     /// same function, so it has the right size): it isn't in the model, and the model's
     /// positions don't count it. Returns the new item.
     pub fn begin_drop(&self, widget: &impl IsA<gtk::Widget>, x: f64, y: f64, hotspot: (f64, f64)) -> Option<AnimatedContainerItem> {
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| {
+                c.begin_drop(&widget, x, y, hotspot);
+            });
+            return None;
+        }
         self.imp().begin_drop_many(&[widget.as_ref().clone()], 0, x, y, hotspot).into_iter().next()
     }
 
@@ -7008,11 +7400,22 @@ impl AnimatedContainer {
     /// [`finish_drop_many_with`](Self::finish_drop_many_with) gets the position for all of
     /// them. Returns the new items, in order.
     pub fn begin_drop_many(&self, widgets: &[gtk::Widget], lead: usize, x: f64, y: f64, hotspot: (f64, f64)) -> Vec<AnimatedContainerItem> {
+        if self.imp().must_wait() {
+            let widgets = widgets.to_vec();
+            self.imp().later(move |c| {
+                c.begin_drop_many(&widgets, lead, x, y, hotspot);
+            });
+            return Vec::new();
+        }
         self.imp().begin_drop_many(widgets, lead, x, y, hotspot)
     }
 
     /// The drag from outside moved to `(x, y)` (container coordinates).
     pub fn drop_motion(&self, x: f64, y: f64) {
+        if self.imp().must_wait() {
+            self.imp().later(move |c| c.drop_motion(x, y));
+            return;
+        }
         let imp = self.imp();
         if imp.reorder_drag.borrow().as_ref().is_some_and(|d| d.external) {
             imp.reorder_drag_update(x, y);
@@ -7023,6 +7426,12 @@ impl AnimatedContainer {
     /// from where the pointer let it go. Returns its item. Not with a bound model (the
     /// child would not be in it): use [`finish_drop_with`](Self::finish_drop_with).
     pub fn finish_drop(&self) -> Option<AnimatedContainerItem> {
+        if self.imp().must_wait() {
+            self.imp().later(|c| {
+                c.finish_drop();
+            });
+            return None;
+        }
         if self.imp().binding.borrow().is_some() && self.drop_child().is_some() {
             glib::g_critical!("AnimatedContainer", "The container is bound to a model; end the drop with finish_drop_with and add the item to the model");
             self.cancel_drop();
@@ -7060,6 +7469,10 @@ impl AnimatedContainer {
     /// # }
     /// ```
     pub fn finish_drop_with<F: FnOnce(u32)>(&self, insert: F) -> Option<AnimatedContainerItem> {
+        if self.imp().must_wait() {
+            self.imp().finish_drop_later(Box::new(insert));
+            return None;
+        }
         self.imp().finish_drop_with(Box::new(insert)).into_iter().next()
     }
 
@@ -7068,12 +7481,20 @@ impl AnimatedContainer {
     /// (a `GListStore` splice, say), and the children that join take over the stand-ins'
     /// places in order. Returns them, in order.
     pub fn finish_drop_many_with<F: FnOnce(u32)>(&self, insert: F) -> Vec<AnimatedContainerItem> {
+        if self.imp().must_wait() {
+            self.imp().finish_drop_later(Box::new(insert));
+            return Vec::new();
+        }
         self.imp().finish_drop_with(Box::new(insert))
     }
 
     /// The drag from outside left (or was cancelled): its place closes and the widget
     /// leaves the container (no picture of it fades, there was nothing to see).
     pub fn cancel_drop(&self) {
+        if self.imp().must_wait() {
+            self.imp().later(|c| c.cancel_drop());
+            return;
+        }
         self.imp().end_drop(false);
     }
 
@@ -7131,6 +7552,11 @@ impl AnimatedContainer {
     /// child for the layout, the selection or keyboard navigation. Layouts add theirs in
     /// `attached` and take them away in `detached`.
     pub fn add_overlay(&self, widget: &impl IsA<gtk::Widget>) {
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| c.add_overlay(&widget));
+            return;
+        }
         let widget = widget.as_ref();
         if widget.parent().is_some() {
             glib::g_critical!("AnimatedContainer", "Can't add an overlay that already has a parent");
@@ -7143,6 +7569,11 @@ impl AnimatedContainer {
 
     /// Take away an overlay added with [`add_overlay`](Self::add_overlay).
     pub fn remove_overlay(&self, widget: &impl IsA<gtk::Widget>) {
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| c.remove_overlay(&widget));
+            return;
+        }
         let widget = widget.as_ref();
         let mut overlays = self.imp().overlays.borrow_mut();
         if let Some(n) = overlays.iter().position(|o| o == widget) {
@@ -7169,6 +7600,11 @@ impl AnimatedContainer {
 
     /// Scroll the nearest scrollable ancestor so that the child's final place is in view.
     pub fn scroll_to(&self, widget: &impl IsA<gtk::Widget>) {
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| c.scroll_to(&widget));
+            return;
+        }
         if let Some(item) = self.item_for(widget) {
             self.imp().scroll_to_item(&item);
         }
@@ -7294,6 +7730,13 @@ impl AnimatedContainer {
     /// moves the selected tab with Ctrl+Shift+Page Up). True if it moved (or will, through
     /// a handler).
     pub fn reorder_step(&self, widget: &impl IsA<gtk::Widget>, step: Navigation) -> bool {
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| {
+                c.reorder_step(&widget, step);
+            });
+            return false;
+        }
         let imp = self.imp();
         if !imp.features.get().contains(LayoutFeatures::REORDER) {
             return false;
@@ -7376,6 +7819,11 @@ impl AnimatedContainer {
     /// to set its span). The current children are removed; `None` unbinds. While bound,
     /// change the model rather than the container (the mutators refuse).
     pub fn bind_model<F: Fn(&glib::Object) -> gtk::Widget + 'static>(&self, model: Option<&impl IsA<gio::ListModel>>, create_widget_func: F) {
+        if self.imp().must_wait() {
+            let model = model.map(|m| m.as_ref().clone());
+            self.imp().later(move |c| c.bind_model(model.as_ref(), create_widget_func));
+            return;
+        }
         let model = model.map(|m| m.as_ref().clone());
         let create: CreateWidget = Rc::new(create_widget_func);
         self.imp().bind_model(model, Some(create));
@@ -7383,6 +7831,10 @@ impl AnimatedContainer {
 
     /// Unbind the model (the children are removed), like `bind_model(NULL, ...)`.
     pub fn unbind_model(&self) {
+        if self.imp().must_wait() {
+            self.imp().later(|c| c.unbind_model());
+            return;
+        }
         self.imp().bind_model(None, None);
     }
 
@@ -7395,6 +7847,13 @@ impl AnimatedContainer {
     /// reordering does: for an app's own drag to reorder, so a bound model (or a handler
     /// that keeps the order elsewhere) is updated the same way. True if someone moved it.
     pub fn request_reorder(&self, widget: &impl IsA<gtk::Widget>, position: u32) -> bool {
+        if self.imp().must_wait() {
+            let widget = widget.as_ref().clone();
+            self.imp().later(move |c| {
+                c.request_reorder(&widget, position);
+            });
+            return false;
+        }
         match self.item_for(widget) {
             Some(item) => self.emit_by_name::<bool>("reorder", &[&item, &position]),
             None => false,
@@ -7406,6 +7865,10 @@ impl AnimatedContainer {
     /// A click at a point (container coordinates), as the click gesture handles it.
     #[doc(hidden)]
     pub fn script_click(&self, x: f64, y: f64, n_press: i32, modifiers: gdk::ModifierType) {
+        if self.imp().must_wait() {
+            self.imp().later(move |c| c.script_click(x, y, n_press, modifiers));
+            return;
+        }
         let imp = self.imp();
         imp.press(n_press, x, y, modifiers);
         if let Some(item) = imp.release_target(x, y) {
@@ -7418,6 +7881,10 @@ impl AnimatedContainer {
     /// lets go (or cancels, like Escape).
     #[doc(hidden)]
     pub fn script_rubberband_begin(&self, from: (f64, f64), modifiers: gdk::ModifierType) {
+        if self.imp().must_wait() {
+            self.imp().later(move |c| c.script_rubberband_begin(from, modifiers));
+            return;
+        }
         if self.selection_mode() == gtk::SelectionMode::Multiple {
             self.imp().rubberband_begin(
                 from.0,
@@ -7430,11 +7897,19 @@ impl AnimatedContainer {
 
     #[doc(hidden)]
     pub fn script_rubberband_to(&self, to: (f64, f64)) {
+        if self.imp().must_wait() {
+            self.imp().later(move |c| c.script_rubberband_to(to));
+            return;
+        }
         self.imp().rubberband_update(to.0, to.1);
     }
 
     #[doc(hidden)]
     pub fn script_rubberband_end(&self, apply: bool) {
+        if self.imp().must_wait() {
+            self.imp().later(move |c| c.script_rubberband_end(apply));
+            return;
+        }
         self.imp().rubberband_end(apply);
     }
 
@@ -7443,16 +7918,30 @@ impl AnimatedContainer {
     /// `script_drag_end` lets go (`drop`) or cancels like Escape.
     #[doc(hidden)]
     pub fn script_drag_begin(&self, from: (f64, f64)) -> bool {
+        if self.imp().must_wait() {
+            self.imp().later(move |c| {
+                c.script_drag_begin(from);
+            });
+            return false;
+        }
         self.imp().reorder_drag_begin(from.0, from.1)
     }
 
     #[doc(hidden)]
     pub fn script_drag_to(&self, to: (f64, f64)) {
+        if self.imp().must_wait() {
+            self.imp().later(move |c| c.script_drag_to(to));
+            return;
+        }
         self.imp().reorder_drag_update(to.0, to.1);
     }
 
     #[doc(hidden)]
     pub fn script_drag_end(&self, drop: bool) {
+        if self.imp().must_wait() {
+            self.imp().later(move |c| c.script_drag_end(drop));
+            return;
+        }
         self.imp().reorder_drag_end(drop);
     }
 
