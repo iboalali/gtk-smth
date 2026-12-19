@@ -48,6 +48,9 @@ mod imp {
         pub(super) flights: RefCell<Vec<(glib::WeakRef<gtk::Widget>, gsk::RenderNode)>>,
         /// The shared elements below, and their transitions.
         pub(crate) shared: RefCell<shared::Shared>,
+        /// `shared`'s clock time as of its last tick, for what asks while a frame holds
+        /// `shared` (a target drawn as its flight takes off).
+        pub(crate) clock_now: Cell<f64>,
         /// How long a transition waits for a target that isn't ready (ms).
         pub(crate) postpone_timeout: Cell<u32>,
         /// What an element with nothing to fly to looks like as it fades out.
@@ -65,6 +68,7 @@ mod imp {
                 child: RefCell::default(),
                 flights: RefCell::default(),
                 shared: RefCell::default(),
+                clock_now: Cell::new(0.0),
                 postpone_timeout: Cell::new(DEFAULT_POSTPONE_TIMEOUT),
                 fallback: Cell::new(SharedFallback::default()),
                 software_effects: Cell::new(SharedEffects::default()),

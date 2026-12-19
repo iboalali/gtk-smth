@@ -358,7 +358,9 @@ impl SharedTransition {
     /// The progress as of the last frame: 0 at the sources, 1 at the targets.
     pub fn progress(&self) -> f64 {
         match self.imp().layer.upgrade() {
-            Some(layer) => self.progress_at(layer.imp().shared.borrow().clock.now()),
+            // (Also from a drawing the layer's frame records, a target's as its flight
+            // takes off: the clock's time is kept beside it.)
+            Some(layer) => self.progress_at(layer.imp().clock_now.get()),
             None => 1.0,
         }
     }
@@ -1748,7 +1750,7 @@ impl TransitionLayer {
         // From a snapshot: this frame is the first to show the change, so time starts
         // at its frame time (the next frame is one further, not a repeat of this one).
         if in_frame && let Some(frame_clock) = self.frame_clock() {
-            shared.clock.tick(&frame_clock);
+            self.imp().clock_now.set(shared.clock.tick(&frame_clock));
         }
     }
 
@@ -4335,13 +4337,14 @@ fn draw_container(
 fn tick(layer: &TransitionLayer, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
     let imp = layer.imp();
     // (The time of this frame, for what the answers start.)
-    imp.shared.borrow_mut().clock.tick(frame_clock);
+    imp.clock_now.set(imp.shared.borrow_mut().clock.tick(frame_clock));
     // Before this frame is laid out: a list that is scrolled now has its row in it.
     answer(layer);
     let idle = {
         let mut guard = imp.shared.borrow_mut();
         let shared = &mut *guard;
         let now = shared.clock.tick(frame_clock);
+        imp.clock_now.set(now);
         let pictures = &mut shared.pictures;
         let mut seen = Vec::new();
         shared.flights.retain(|f| {

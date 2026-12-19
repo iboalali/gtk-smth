@@ -325,7 +325,6 @@ fn spring_with_precision_zero_settles() {
 /// holds its state mutably borrowed, so this panics (inside a GTK callback: the process
 /// aborts).
 #[test]
-#[ignore = "bug: shared::frame holds shared.borrow_mut() while it records (snapshots) the target (shared.rs:2106, 3369); aborts the binary"]
 fn progress_from_a_drawing_inside_the_target() {
     on_gtk(|| {
         if !animations() {
