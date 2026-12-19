@@ -176,7 +176,6 @@ fn container_unmapped_in_a_stack_stops_ticking() {
 /// double borrow: `layout_and_place` keeps `slots` mutably borrowed while it allocates the
 /// children. (The panic is inside a GTK callback, so the process aborts.)
 #[test]
-#[ignore = "bug: slots stay mutably borrowed while children are allocated (animated_container.rs:3868-4214); aborts the binary"]
 fn child_allocation_may_ask_its_index() {
     on_gtk(|| {
         if !animations() {
@@ -191,10 +190,13 @@ fn child_allocation_may_ask_its_index() {
             layout.append(&block(80, 60), ChildLayout::default());
         }
         let asked = Rc::new(Cell::new(0));
-        let (a, i) = (asked.clone(), item.downgrade());
+        let wrong = Rc::new(Cell::new(None));
+        let (a, w, i) = (asked.clone(), wrong.clone(), item.downgrade());
         area.connect_resize(move |_, _, _| {
             if let Some(item) = i.upgrade() {
-                let _ = item.index();
+                if item.index() != 0 {
+                    w.set(Some(item.index()));
+                }
                 a.set(a.get() + 1);
             }
         });
@@ -205,6 +207,7 @@ fn child_allocation_may_ask_its_index() {
         tiles.set_columns(2);
         frames(&window, 10);
         assert!(asked.get() > 1);
+        assert_eq!(wrong.get(), None, "the first child's index");
         window.destroy();
     });
 }

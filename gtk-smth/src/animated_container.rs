@@ -2432,7 +2432,11 @@ mod imp {
         }
 
         pub(super) fn index_of(&self, widget: &gtk::Widget) -> Option<usize> {
-            self.slots.borrow().iter().position(|s| s.matches(widget))
+            match self.slots.try_borrow() {
+                Ok(slots) => slots.iter().position(|s| s.matches(widget)),
+                // (Asked by a child while a layout pass places it: see `items`.)
+                Err(_) => self.items().iter().position(|i| i.upcast_ref::<gtk::Widget>() == widget || i.child().as_ref() == Some(widget)),
+            }
         }
 
         /// Add `widget` at index `at` (wrapped in an item unless it is one). `layout`
@@ -4974,7 +4978,23 @@ mod imp {
         }
 
         pub(super) fn items(&self) -> Vec<AnimatedContainerItem> {
-            self.slots.borrow().iter().map(|s| s.item.clone()).collect()
+            match self.slots.try_borrow() {
+                Ok(slots) => slots.iter().map(|s| s.item.clone()).collect(),
+                // A child asks while a layout pass holds the slots (from its own measure,
+                // allocation or drawing): the children's order is the slots' order (kept
+                // so for focus), so it is read from them.
+                Err(_) => {
+                    let mut items = Vec::new();
+                    let mut child = self.obj().first_child();
+                    while let Some(c) = child {
+                        child = c.next_sibling();
+                        if let Ok(item) = c.downcast::<AnimatedContainerItem>() {
+                            items.push(item);
+                        }
+                    }
+                    items
+                }
+            }
         }
 
         pub(super) fn unselect_all_internal(&self) -> bool {
