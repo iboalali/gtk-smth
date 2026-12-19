@@ -38,24 +38,8 @@ found are in [findings.md](findings.md); numbers live there, not here.
       Next idea, if any: a `GskRenderNode` cache upstream, or the
       picture under the scrim (Needs the owner)
 
-- [ ] Bugs from the 2026-12-18 sweep, each with an `#[ignore]`d test in `gtk-smth/tests/sweep_bugs.rs` to turn on with its fix ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18)):
-      a narrow `PaneLayout` container leaks through `SnapState.held` (a cycle with its scrolled window);
-      a container unmapped mid-animation (a switched-away stack page) ticks for ever;
-      `item.index()` from a child's allocation panics (`slots` borrowed in `layout_and_place`);
-      a covered tab taken out and put back in the same turn can't be targeted;
-      `SpringAnimation` never settles when its widget is unrealized mid-flight;
-      a NaN target leaves a spring NaN for ever (`timed.rs` likely too);
-      `SpringValue` with precision 0 never settles;
-      `SharedTransition::progress()` panics from a draw inside the target;
-      `SharedBounds::key()` panics after its element's key is set to `None`;
-      with reduced motion, the leaving picture of a row arriving out of view never fades;
-      a tab group stays collapsed when its header is removed mid-drag
-- [ ] Agent bugs from the same sweep ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18)): `smth_launch`'s `env` is applied after the hidden session's own variables and can point it at the owner's directories (and get a directory of the caller's deleted); refuse or apply first `SMTH_HEADLESS_*`, `XDG_*`, `DBUS_*`, `GSETTINGS_BACKEND`.
-      The agent (and `session.sh`) delete a regular file at the `GTK_SMTH_AGENT` path; remove only sockets.
-      The stale-socket sweep and `quick_hello` connect without a timeout and can hang the app's startup for ever
-- [ ] The scaled cache's zoom levels: `zoom_for`'s `STEP.powf(k)` and the stepping's `zoom * STEP` differ in the last bit, so `==` between them fails and a level can render twice; compare level indices instead ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18))
 - [ ] At 120 Hz: the scaled cache's fixed 4 ms in-frame GPU budget is half the frame and the first render of a batch is unchecked (one batch took 33.7 ms); tie it to the refresh rate and check before the first render. `ListAnimator`'s per-row `render_texture` inside layout costs up to ~30 ms in the worst removal frames of `long-list`; batch them or keep a node. Shared warm-up pictures are taken inside the layer's snapshot during other animations ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18))
-- [ ] Suspected in the same sweep, to check: the rubber band starting in a non-multiple selection mode after a reorder drag; a shared element dropped from a flight while unmapped staying hidden; `finished` lost when the layer goes right after unmap; nested Scale-mode GPU batches; the agent's `wait` polling on after its client is gone; `GtkText` in password mode read in clear; no pixel cap on `smth_picture`; hidden sessions left behind by SIGKILL ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18))
+- [ ] Suspected in the same sweep, to check: the rubber band starting in a non-multiple selection mode after a reorder drag; a shared element dropped from a flight while unmapped staying hidden; `finished` lost when the layer goes right after unmap; nested Scale-mode GPU batches; hidden sessions left behind by SIGKILL. Seen while fixing the confirmed ones: other calls into an `AnimatedContainer` from a child's own allocation (`item_for`, `child_at_index`) and `SharedTransition::finish`/`skip` from a drawing inside the target still double-borrow; `gtk-smth-mcp`'s writes to an app have no timeout ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18))
 
 ## Needs the owner
 

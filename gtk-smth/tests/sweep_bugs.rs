@@ -1,13 +1,10 @@
 //! Bugs found in the sweep for bugs and frame times of 2026-12-18 (see findings.md,
-//! "Findings from a sweep for bugs and frame times (2026-12-18)"). Every test here fails
-//! on the code of that day and is `#[ignore]`d with the reason, so the suite stays green;
-//! a fix takes its test's `#[ignore]` away.
-//!
-//! Run them in the test session, one at a time (a panic inside a GTK callback aborts the
-//! whole binary, which is how some of these bugs show):
+//! "Findings from a sweep for bugs and frame times (2026-12-18)"). Every test here failed
+//! on the code of that day (some by aborting the whole binary: a panic inside a GTK
+//! callback); each passes since its fix.
 //!
 //! ```sh
-//! demos/scripts/headless.sh cargo test -p gtk-smth --test sweep_bugs -- --ignored --exact <name>
+//! demos/scripts/headless.sh cargo test -p gtk-smth --test sweep_bugs
 //! ```
 //!
 //! GTK runs on one thread of its own here (the default test harness runs each test on a

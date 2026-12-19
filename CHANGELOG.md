@@ -35,6 +35,65 @@ bumps the patch version.
   `gtk-smth-mcp` (`gtk-smth-agent/src/bin/gtk-smth-mcp/session.sh`); it works as before,
   and a second signal no longer stops its teardown half-way.
 
+### Fixed
+
+The bugs confirmed in the sweep of 2026-12-18 (`gtk-smth/tests/sweep_bugs.rs` tests each):
+
+- `AnimatedContainer`: a container whose panes snap (a narrow `PaneLayout`) is freed with
+  its window. It held its scrolled window strongly, which owns it, so the container, its
+  children and the scrolled window leaked.
+- `AnimatedContainer`: `AnimatedContainerItem::index` (and `layout_children_items`)
+  called from a child's own measure, allocation or drawing no longer panics with a double
+  borrow (which aborted the app).
+- `AnimatedContainer`: a container unmapped mid-animation while it stays realized (a
+  `GtkStack` page switched away) no longer ticks for ever: every motion ends where it is
+  going and the tick stops, as a `GtkRevealer`'s does; shown again, it is at rest.
+- `AnimatedContainer`: a child partly under a pinned tab that is taken out and put back in
+  the same main loop turn can be targeted again once nothing covers it.
+- `AnimatedContainer`, `TabStripLayout`: a group collapsed for its header's drag opens
+  again when the header is removed or hidden mid-drag (the layout's drag end now runs
+  then too).
+- `SharedTransition::progress` called from a drawing inside a flight's target as it takes
+  off no longer panics with a double borrow.
+- `SharedBounds::key` no longer panics when its element's key was taken away; it gives
+  the key the box was registered with.
+- `SpringAnimation`, `TimedAnimation`: an animation whose widget is unmapped mid-flight
+  (taken out of the window, hidden) ends at its target and emits `settled`, as
+  `AdwAnimation` does; it stayed animating for good.
+- `Spring`, `Timed`: a target that isn't a finite number is ignored; it left the value
+  NaN through every later retarget, never settled. One made with such a value rests on
+  the next finite target.
+- `SpringValue`: a precision of 0 or less (or NaN), which never settled, is taken as the
+  type's default.
+- `ListAnimator`: at reduced motion the picture of an item that arrives from elsewhere
+  into a row out of view fades out; it stayed on screen at full opacity.
+- The scaled cache's zoom levels are made from their index, so a step to the next level
+  finds a texture rendered for it (the two differed in the last bit, and a level could be
+  rendered twice).
+- `gtk-smth-mcp`: `smth_launch`'s `env` refuses, in a hidden session, the variables its
+  isolation rests on (`SMTH_HEADLESS_*`, `XDG_*`, `DBUS_*`, `GSETTINGS_*`, `HOME`, the
+  displays, `DCONF_PROFILE`, `AT_SPI_BUS_ADDRESS`, …). They were applied after the
+  session's own and could point it at the owner's directories, bus and settings (and a
+  directory of the caller's was deleted when the session ended). Names no variable can
+  have are refused everywhere.
+- `gtk-smth-agent`: only a socket nobody listens on is replaced at the `GTK_SMTH_AGENT`
+  path; a file, a directory or a link there is left alone and the agent stays off (a
+  regular file was deleted). The hidden session's clean-up removes only a socket too.
+- `gtk-smth-agent`, `gtk-smth-mcp`: a socket whose process listens but doesn't accept (its
+  backlog full) no longer hangs an app's start (the stale-socket sweep) or the server's
+  discovery and attaching: the app tries without waiting, the server gives up after a
+  short time.
+- `gtk-smth-agent`: a password is never read out. Only a `GtkPasswordEntry` and an entry
+  with `visibility` off were hidden; a bare `GtkText` in password mode, a password row (an
+  editable delegating to such a text) and a text box whose purpose is a password or a PIN
+  were read in clear in the tree, in names and in real typing's warning. They show
+  `text=•••` and the new state `password`.
+- `gtk-smth-agent`: a `wait` (and the waits after an `act`) stops when its client
+  disconnects, and `timeout_ms` is at most 600000; it polled on until its timeout, with no
+  limit. `gtk-smth-mcp`'s call timeouts no longer overflow on a huge `timeout_ms`.
+- `gtk-smth-agent`: a picture is at most 8192 pixels a side and 32 Mpx; a larger `scale`
+  is lowered to fit and the reply says `capped`.
+
 ## 0.5.12 — 2026-12-18
 
 `gtk-smth-agent` is complete up to real input: an AI agent or a script can picture a window with numbered marks, act on any widget by id and wait for the window to settle, through the `act` command, the new `gtk-smth-mcp` MCP server or the Python client. With `real: true` it uses the session's real pointer, keyboard and touchscreen (through the remote desktop portal, with the owner's one-time approval), so gestures, the app's own key handling and drags out of the window see real events. All of it is in debug builds only. In the library, a rubber band drawn with a mouse in an `AnimatedContainer` selects again. Nothing breaks code written for 0.5.11.
