@@ -4,7 +4,9 @@ Versions of the `gtk-smth` library (`gtk-smth/`). Releases are git tags `vX.Y.Z`
 the version is 0.x, a breaking change bumps the minor version (0.1 → 0.2); anything else
 bumps the patch version.
 
-## Unreleased
+## 0.5.13 — 2026-12-19
+
+A sweep for bugs and 120 Hz frame times. It fixes a leak in a snapping `PaneLayout`, panics when a child calls into its `AnimatedContainer` or a `SharedTransition` from its own allocation or drawing, animations that never settled (a container unmapped mid-motion, a spring whose widget goes away, a NaN target, a precision of 0), a leaving picture left on screen at reduced motion, and two tab strip cases. `gtk-smth-agent` gets hidden sessions: `smth_launch` with `session: "hidden"` starts an app in a private headless GNOME session where real input never touches the owner's pointer or keyboard. The agent never reads out a password, replaces only a stale socket, can't hang on one, and caps waits and pictures. Three frame-time fixes were measured and dropped: their misses are GTK's, Pango's or the GPU's (see findings.md). Nothing breaks code written for 0.5.12.
 
 ### Added
 
