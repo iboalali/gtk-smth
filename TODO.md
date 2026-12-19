@@ -39,7 +39,7 @@ found are in [findings.md](findings.md); numbers live there, not here.
       picture under the scrim (Needs the owner)
 
 - [ ] At 120 Hz: the scaled cache's fixed 4 ms in-frame GPU budget is half the frame and the first render of a batch is unchecked (one batch took 33.7 ms); tie it to the refresh rate and check before the first render. `ListAnimator`'s per-row `render_texture` inside layout costs up to ~30 ms in the worst removal frames of `long-list`; batch them or keep a node. Shared warm-up pictures are taken inside the layer's snapshot during other animations ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18))
-- [ ] Suspected in the same sweep, to check: the rubber band starting in a non-multiple selection mode after a reorder drag; a shared element dropped from a flight while unmapped staying hidden; `finished` lost when the layer goes right after unmap; nested Scale-mode GPU batches; hidden sessions left behind by SIGKILL. Seen while fixing the confirmed ones: other calls into an `AnimatedContainer` from a child's own allocation (`item_for`, `child_at_index`) and `SharedTransition::finish`/`skip` from a drawing inside the target still double-borrow; `gtk-smth-mcp`'s writes to an app have no timeout ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18))
+- [ ] Suspected in the same sweep, to check: the rubber band starting in a non-multiple selection mode after a reorder drag; a shared element dropped from a flight while unmapped staying hidden; `finished` lost when the layer goes right after unmap; nested Scale-mode GPU batches; hidden sessions left behind by SIGKILL ([findings](findings.md#findings-from-a-sweep-for-bugs-and-frame-times-2026-12-18))
 
 ## Needs the owner
 

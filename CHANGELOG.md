@@ -94,6 +94,33 @@ The bugs confirmed in the sweep of 2026-12-18 (`gtk-smth/tests/sweep_bugs.rs` te
 - `gtk-smth-agent`: a picture is at most 8192 pixels a side and 32 Mpx; a larger `scale`
   is lowered to fit and the reply says `capped`.
 
+Found while fixing those (`gtk-smth/tests/reentry.rs` tests each class of call):
+
+- `AnimatedContainer`: every call from a child's own measure, allocation or drawing (or
+  a handler of something these do) is safe. Reads (`item_for`, `child_at_index`,
+  `child_at_pos`, `drawn_placement`, `position_of`, `final_rects`, …) panicked with a
+  double borrow, which aborted the app; they answer with what is true at that point of
+  the layout pass. Changes to the children (adding, removing, moving, `set_order`, the
+  filter, the sort, a bound model's changes, spans, the layout and its settings, drops,
+  pinning, overlays, `scroll_to`, scripted input) panicked too, or would have moved the
+  children under the pass; they are made right after the pass or the drawing, in the
+  order asked, before the next frame (as GTK does a resize queued from inside a size
+  allocation). A child added then gets its item at once; `move_child_to` and
+  `begin_drop` give `None` then, `reorder_step` and `request_reorder` `false`. A
+  `can-target` change of a child covered by a sticky one is no longer made while the
+  container holds its children.
+- `SharedTransition::finish` and `skip` from a drawing inside a flight's target (or
+  source) as the layer records it no longer panic with a double borrow; with `seek`, they
+  take effect right after the drawing, and the transition ends where the same call made
+  right after the frame ends it. `TransitionLayer::begin_transition` from there gives a
+  transition that is over (as with animations off); `set_navigation_view`, `set_child`,
+  `navigation_view`, a `SharedElement`'s key changed there and a `SharedBounds`
+  registered or dropped there no longer panic (the changes are made right after).
+- `gtk-smth-mcp`: sending a request to an app has a timeout (5 s). An app that stopped
+  reading its socket (its main loop hangs) with the socket's buffer full blocked that
+  call for ever, and every other call to the app behind it; the call fails with
+  `not-reading`, and the connection is closed (the next call reconnects).
+
 ## 0.5.12 — 2026-12-18
 
 `gtk-smth-agent` is complete up to real input: an AI agent or a script can picture a window with numbered marks, act on any widget by id and wait for the window to settle, through the `act` command, the new `gtk-smth-mcp` MCP server or the Python client. With `real: true` it uses the session's real pointer, keyboard and touchscreen (through the remote desktop portal, with the owner's one-time approval), so gestures, the app's own key handling and drags out of the window see real events. All of it is in debug builds only. In the library, a rubber band drawn with a mouse in an `AnimatedContainer` selects again. Nothing breaks code written for 0.5.11.
