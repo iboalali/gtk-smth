@@ -737,7 +737,7 @@ fn picture(mut reply: Map<String, Value>) -> Outcome {
     if let Some(Value::String(png)) = reply.remove("png") {
         content.push(json!({"type": "image", "data": png, "mimeType": "image/png"}));
     }
-    content.push(json!({"type": "text", "text": fields(&reply, &["size", "scale", "origin", "marks", "tree"])}));
+    content.push(json!({"type": "text", "text": fields(&reply, &["size", "scale", "capped", "origin", "marks", "tree"])}));
     Outcome {
         content,
         is_error: false,
