@@ -2516,7 +2516,9 @@ mod imp {
             self.update_arrivals(&list, vertical, rtl, scroll);
             let _ = now;
             self.apply(&list);
-            if self.is_animating() || !self.ghosts.borrow().is_empty() {
+            // (Leaving arrivals too: at reduced motion a picture fades out where its item
+            // was, with nothing else moving.)
+            if self.is_animating() || !self.ghosts.borrow().is_empty() || !self.arrivals.borrow().is_empty() {
                 // This frame is the first to show the change: time starts at its frame
                 // time, so the next frame is one frame further, not a repeat.
                 let fresh = self.tick.borrow().is_none();

@@ -406,7 +406,6 @@ fn bounds_key_without_a_key() {
 /// picture (fading out where it was, drawn by the layer) at full opacity: nothing starts the
 /// animator's tick for a leaving arrival, and its clock doesn't move without one.
 #[test]
-#[ignore = "bug: a leaving arrival doesn't start the ListAnimator's tick (list_animator.rs:2519, 2728-2754, 3324)"]
 fn reduced_motion_picture_of_a_row_out_of_view_fades_out() {
     on_gtk(|| {
         let settings = gtk::Settings::default().unwrap();
