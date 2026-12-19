@@ -45,6 +45,12 @@ const WHITE: gdk::RGBA = gdk::RGBA::new(1.0, 1.0, 1.0, 1.0);
 /// A picture taken within this long of the window's last frame waits for the next one.
 const PAINTING_MS: f64 = 50.0;
 
+/// The largest picture, in image pixels: its longer side (a texture's size on most GPUs)
+/// and all of it (32 Mpx, 128 MB of pixels). A larger `scale` is lowered to fit, and the
+/// reply says `capped`.
+const MAX_SIDE_PX: f64 = 8192.0;
+const MAX_PIXELS: f64 = 32.0 * 1024.0 * 1024.0;
+
 enum Scale {
     Device,
     Fixed(f64),
@@ -647,6 +653,12 @@ fn run(req: Request, done: Done, painting: bool) {
     if let Some(m) = req.max_side {
         scale = scale.min(m as f64 / region[2].max(region[3]));
     }
+    let most =
+        (MAX_SIDE_PX / region[2].max(region[3])).min((MAX_PIXELS / (region[2] * region[3])).sqrt());
+    let capped = scale > most;
+    if capped {
+        scale = most;
+    }
     let (iw, ih) = (pixels(region[2], scale), pixels(region[3], scale));
     let image = [0.0, 0.0, iw as f64, ih as f64];
     let to_image = |r: [f64; 4]| {
@@ -696,6 +708,9 @@ fn run(req: Request, done: Done, painting: bool) {
     let mut reply = Map::new();
     reply.insert("size".into(), json!([iw, ih]));
     reply.insert("scale".into(), json!((scale * 10_000.0).round() / 10_000.0));
+    if capped {
+        reply.insert("capped".into(), json!(true));
+    }
     if region[0] != 0.0 || region[1] != 0.0 {
         reply.insert(
             "origin".into(),
@@ -912,4 +927,51 @@ fn render(p: Prepared, done: Done, painting: bool, gap: Option<f64>) {
         reply.insert("ms".into(), json!(ms(start.elapsed())));
         done(Ok(reply));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// However large a scale is asked for, the picture stays within its pixel cap.
+    #[test]
+    fn pictures_have_a_pixel_cap() {
+        crate::on_gtk::on_gtk(|| {
+            let window = gtk::Window::builder()
+                .default_width(1100)
+                .default_height(200)
+                .build();
+            window.present();
+            let run = |what: &str, done: &dyn Fn() -> bool| {
+                let end = Instant::now() + Duration::from_secs(10);
+                while !done() {
+                    assert!(Instant::now() < end, "timed out waiting for {what}");
+                    glib::MainContext::default().iteration(false);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            run("the window", &|| {
+                window.is_mapped() && window.width() >= 1100
+            });
+            let reply: Rc<RefCell<Option<Map<String, Value>>>> = Rc::default();
+            let r = reply.clone();
+            picture(
+                &json!({"window": crate::ids::id_of(&window), "scale": 8, "marks": false}),
+                Box::new(move |result| {
+                    r.replace(Some(result.map_err(|e| e.message).unwrap()));
+                }),
+            );
+            run("the picture", &|| reply.borrow().is_some());
+            let reply = reply.take().unwrap();
+            let size = reply["size"].as_array().unwrap();
+            let (w, h) = (size[0].as_f64().unwrap(), size[1].as_f64().unwrap());
+            assert!(
+                w <= MAX_SIDE_PX && h <= MAX_SIDE_PX && w * h <= MAX_PIXELS,
+                "{w}×{h}"
+            );
+            assert_eq!(reply["capped"], json!(true));
+            window.destroy();
+        });
+    }
 }

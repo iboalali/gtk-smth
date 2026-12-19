@@ -84,7 +84,7 @@
 //! | `find` | `query` | `ids` and one `line` per match |
 //! | `motion` | – | `moving`: what moves, one line each; `blinking`: the text boxes whose caret blinks, and `caret_frame_ms`, how long ago a frame last blinked one |
 //! | `wait` | `until`, `target`, `value`, `quiet_ms`, `timeout_ms` | `ms`, and the node's `line`; `gone` at once if the target is an id whose widget was destroyed or taken out of the window (rebuilt), except for `until: "absent"`, which that meets; `timeout_ms` is at most 600000 (also `act`'s), and a wait stops when its client disconnects |
-//! | `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | `png` (base64) or `path`, `size`, `scale`, `marks`; see [The picture](#the-picture) |
+//! | `picture` | `marks`, `ids`, `tree`, `clip`, `scale`, `max_side`, `path` | `png` (base64) or `path`, `size`, `scale`, `marks`; at most 8192 pixels a side and 32 Mpx (a larger `scale` is lowered: `capped`); see [The picture](#the-picture) |
 //! | `act` | `action`, `target`, the action's own arguments, `real`, `settle`, `until`, `until_target`, `until_value`, `result`, `picture`, `quiet_ms`, `timeout_ms` | `settled`, `ms`, the target's `line`, a `diff` of the tree; see [Actions](#actions) |
 //! | `real` | `start` | `available`, and `reason` if not; `backend` (`mutter` or `portal`), `state`, `approved_before` (the portal); see [Real input](#real-input) |
 //!
