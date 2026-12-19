@@ -136,7 +136,6 @@ fn snapping_panes_are_freed_with_their_window() {
 /// Unmapped mid-animation without being unrealized (a `GtkStack` page switched away), the
 /// container never settles: its tick asks for a frame at the display's rate for good.
 #[test]
-#[ignore = "bug: AnimatedContainer::unmap doesn't settle its children or stop its tick (animated_container.rs:1844, 4649)"]
 fn container_unmapped_in_a_stack_stops_ticking() {
     on_gtk(|| {
         if !animations() {
@@ -167,6 +166,13 @@ fn container_unmapped_in_a_stack_stops_ticking() {
         let ticked = clock.frame_counter() - before;
         assert!(!layout.is_animating(), "still animating while unmapped");
         assert!(ticked < 5, "{ticked} frames in 0.5 s with nothing shown changing");
+        // Shown again: at rest where the removal put them, nothing moves.
+        stack.set_visible_child_full("grid", gtk::StackTransitionType::None);
+        wait_for("mapped again", || layout.is_mapped());
+        frames(&window, 3);
+        assert!(!layout.is_animating() && layout.n_fading() == 0);
+        let first = layout.first_child().unwrap();
+        assert_eq!(layout.drawn_placement(&layout.item_for(&first).unwrap()).map(|p| (p.rect.x, p.rect.y)), Some((0.0, 0.0)), "the first child at the start");
         window.destroy();
     });
 }

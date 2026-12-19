@@ -1848,6 +1848,7 @@ mod imp {
             // Nothing scrolls a view that isn't shown; it may snap again once it is.
             self.stop_scroll_animation();
             self.stop_snapping();
+            self.finish_motion();
             self.parent_unmap();
         }
 
@@ -2889,6 +2890,32 @@ mod imp {
                 layer.set_flight(self.obj().upcast_ref(), None);
                 layer.queue_draw();
             }
+        }
+
+        /// Every motion ends where it is going, and the tick stops (unmapped while it
+        /// stays realized: a `GtkStack` page switched away, which isn't allocated again
+        /// until it shows, so its tick would run for good). Like a `GtkRevealer` or an
+        /// `AdwAnimation` that is unmapped; the next layout pass places the children at
+        /// rest.
+        fn finish_motion(&self) {
+            if !self.moving.get() {
+                return;
+            }
+            for slot in self.slots.borrow_mut().iter_mut() {
+                slot.crossfade.take();
+                slot.springs_mut().for_each(|s| s.snap());
+                if let Some(follow) = slot.follow.as_mut() {
+                    follow.iter_mut().for_each(|s| s.snap());
+                }
+            }
+            self.ghosts.borrow_mut().clear();
+            self.moving.set(false);
+            self.resize_animating.set(false);
+            if let Some(id) = self.tick.take() {
+                id.remove();
+            }
+            self.clock.borrow_mut().stopped();
+            self.obj().queue_allocate();
         }
 
         /// Take the fading picture of `widget`, if there is one (it comes back).
