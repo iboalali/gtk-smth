@@ -171,9 +171,7 @@ fn default_path() -> Result<PathBuf, String> {
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension().is_some_and(|e| e == "sock")
-                && std::os::unix::net::UnixStream::connect(&p).is_err()
-            {
+            if p.extension().is_some_and(|e| e == "sock") && probe(&p) == Probe::Stale {
                 let _ = std::fs::remove_file(&p);
             }
         }
@@ -196,13 +194,69 @@ fn default_path() -> Result<PathBuf, String> {
     Ok(dir.join(format!("{name}-{}.sock", std::process::id())))
 }
 
-fn listen(path: &PathBuf) -> Result<gio::SocketService, String> {
-    // A socket left by a process that is gone is taken over; a live one is not.
-    if std::fs::symlink_metadata(path).is_ok() {
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
-            return Err("another process is listening there".into());
+/// What is at a socket's path.
+#[derive(Debug, PartialEq)]
+enum Probe {
+    /// Nothing.
+    Free,
+    /// A socket nobody listens on any more: its process is gone.
+    Stale,
+    /// A socket a process listens on (it took the connection, or its backlog is full).
+    Live,
+    /// Something else (a file, a directory, a link), or a socket that can't be tried:
+    /// never removed.
+    Other(String),
+}
+
+/// What is at `path`, without blocking: the connection is tried without waiting, so a
+/// socket whose owner doesn't accept (its backlog full) can't hold up the app's start.
+fn probe(path: &std::path::Path) -> Probe {
+    use std::os::unix::fs::FileTypeExt;
+    let kind = match std::fs::symlink_metadata(path) {
+        Ok(m) => m.file_type(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Probe::Free,
+        Err(e) => return Probe::Other(e.to_string()),
+    };
+    if !kind.is_socket() {
+        return Probe::Other("it isn't a socket".into());
+    }
+    let socket = match gio::Socket::new(
+        gio::SocketFamily::Unix,
+        gio::SocketType::Stream,
+        gio::SocketProtocol::Default,
+    ) {
+        Ok(s) => s,
+        Err(e) => return Probe::Other(e.to_string()),
+    };
+    socket.set_blocking(false);
+    let result = SocketExt::connect(
+        &socket,
+        &gio::UnixSocketAddress::new(path),
+        gio::Cancellable::NONE,
+    );
+    let _ = socket.close();
+    match result {
+        Ok(()) => Probe::Live,
+        // (Connecting would wait: someone listens and hasn't accepted yet.)
+        Err(e)
+            if e.matches(gio::IOErrorEnum::Pending) || e.matches(gio::IOErrorEnum::WouldBlock) =>
+        {
+            Probe::Live
         }
-        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        Err(e) if e.matches(gio::IOErrorEnum::ConnectionRefused) => Probe::Stale,
+        Err(e) if e.matches(gio::IOErrorEnum::NotFound) => Probe::Free,
+        Err(e) => Probe::Other(e.to_string()),
+    }
+}
+
+fn listen(path: &PathBuf) -> Result<gio::SocketService, String> {
+    // A socket left by a process that is gone is taken over; a live one is not, and
+    // nothing that isn't a socket is ever replaced.
+    match probe(path) {
+        Probe::Free => {}
+        Probe::Stale => std::fs::remove_file(path).map_err(|e| e.to_string())?,
+        Probe::Live => return Err("another process is listening there".into()),
+        Probe::Other(why) => return Err(format!("something is there and {why}; not replacing it")),
     }
     let service = gio::SocketService::new();
     service
@@ -372,5 +426,105 @@ mod tests {
         assert!(Switch::parse("1,real=uinput").is_err());
         assert!(Switch::parse("yes").is_err());
         assert!(Switch::parse("1,loud").is_err());
+    }
+
+    /// A directory of its own under the temporary one, removed at the end.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(tag: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!(
+                "gtk-smth-agent-server-{}-{tag}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn only_a_stale_socket_is_replaced() {
+        let dir = Dir::new("replace");
+        // A file given as the path is left as it is.
+        let file = dir.0.join("notes.txt");
+        std::fs::write(&file, "mine").unwrap();
+        let e = listen(&file).err().expect("refused");
+        assert!(e.contains("isn't a socket"), "{e}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        // So is a directory, and a link to the file.
+        let sub = dir.0.join("sub.sock");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(listen(&sub).is_err() && sub.is_dir());
+        let link = dir.0.join("link.sock");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(listen(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+        // A socket nobody listens on is taken over; a live one is not.
+        let stale = dir.0.join("stale.sock");
+        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        assert_eq!(probe(&stale), Probe::Stale);
+        let service = listen(&stale).expect("taken over");
+        service.stop();
+        service.close();
+        let live = dir.0.join("live.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&live).unwrap();
+        assert_eq!(probe(&live), Probe::Live);
+        assert!(listen(&live).is_err());
+        assert_eq!(probe(&dir.0.join("none.sock")), Probe::Free);
+    }
+
+    #[test]
+    fn a_socket_that_never_accepts_holds_nothing_up() {
+        let dir = Dir::new("backlog");
+        let path = dir.0.join("busy.sock");
+        // A process that listens and never accepts, its backlog full.
+        let socket = gio::Socket::new(
+            gio::SocketFamily::Unix,
+            gio::SocketType::Stream,
+            gio::SocketProtocol::Default,
+        )
+        .unwrap();
+        socket.set_listen_backlog(1);
+        socket
+            .bind(&gio::UnixSocketAddress::new(&path), false)
+            .unwrap();
+        socket.listen().unwrap();
+        let mut waiting = Vec::new();
+        loop {
+            let c = gio::Socket::new(
+                gio::SocketFamily::Unix,
+                gio::SocketType::Stream,
+                gio::SocketProtocol::Default,
+            )
+            .unwrap();
+            c.set_blocking(false);
+            let full = SocketExt::connect(
+                &c,
+                &gio::UnixSocketAddress::new(&path),
+                gio::Cancellable::NONE,
+            )
+            .is_err();
+            waiting.push(c);
+            if full {
+                break;
+            }
+            assert!(waiting.len() < 64, "the backlog never fills");
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(probe(&path), Probe::Live);
+        assert!(listen(&path).is_err());
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(path.exists());
     }
 }

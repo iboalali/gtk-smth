@@ -18,7 +18,7 @@
 #   SMTH_HEADLESS_CLEAN  non-empty: a signal ends the session at once, and at the end
 #                        every process still marked with the session's name is stopped,
 #                        and SMTH_HEADLESS_TMP and the agent's socket (GTK_SMTH_AGENT, a
-#                        path) are removed
+#                        path; only if it is a socket) are removed
 #   SMTH_HEADLESS_VIEW   a viewer to start (mutter-devkit): it shows the session in a
 #                        window on the Wayland display SMTH_HEADLESS_VIEW_DISPLAY, and its
 #                        window gives the session its monitor
@@ -116,9 +116,10 @@ stop() {
                 fusermount3 -u -z "$point" 2>/dev/null || fusermount -u -z "$point" 2>/dev/null
             done
         rm -rf "$SMTH_HEADLESS_TMP"
-        # (The agent's socket, which a stopped app leaves.)
+        # (The agent's socket, which a stopped app leaves: only a socket, never a file
+        # that happens to be at that path.)
         case $GTK_SMTH_AGENT in
-            /*) rm -f "${GTK_SMTH_AGENT%%,*}" ;;
+            /*) if [ -S "${GTK_SMTH_AGENT%%,*}" ]; then rm -f "${GTK_SMTH_AGENT%%,*}"; fi ;;
         esac
     fi
 }
