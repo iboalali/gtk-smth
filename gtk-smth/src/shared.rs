@@ -274,6 +274,13 @@ glib::wrapper! {
     /// sources. It ends when every element has landed; the `finished` signal says where
     /// (`committed`: at the targets).
     ///
+    /// Called from inside the layer's drawing (a widget's draw function, in a target or
+    /// a source the layer records), [`seek`](Self::seek), [`finish`](Self::finish) and
+    /// [`skip`](Self::skip) take effect right after that drawing, before the next frame
+    /// and at the same clock time: the frame being drawn is drawn as it began, and the
+    /// transition ends where the same call made right after the frame would end it. The
+    /// reads ([`progress`](Self::progress), [`keys`](Self::keys), …) answer at once.
+    ///
     /// GObject type: `SmthSharedTransition`.
     pub struct SharedTransition(ObjectSubclass<imp::SharedTransition>);
 }
@@ -316,6 +323,11 @@ impl SharedTransition {
         if imp.phase.get() == Phase::Finished || imp.followed.get() {
             return;
         }
+        if let Some(layer) = self.busy_layer() {
+            let this = self.clone();
+            layer.imp().later(move |_| this.seek(progress));
+            return;
+        }
         imp.sought.set(true);
         imp.driver.replace(Driver::Seek(progress));
         if let Some(layer) = imp.layer.upgrade() {
@@ -332,6 +344,11 @@ impl SharedTransition {
             return;
         }
         let Some(layer) = imp.layer.upgrade() else { return };
+        if layer.imp().busy() {
+            let this = self.clone();
+            layer.imp().later(move |_| this.finish(commit, velocity));
+            return;
+        }
         let now = layer.imp().shared.borrow().clock.now();
         let value = self.progress_at(now);
         let target = if commit { UNITS } else { 0.0 };
@@ -345,6 +362,11 @@ impl SharedTransition {
     pub fn skip(&self) {
         let imp = self.imp();
         if imp.phase.get() == Phase::Finished || imp.followed.get() {
+            return;
+        }
+        if let Some(layer) = self.busy_layer() {
+            let this = self.clone();
+            layer.imp().later(move |_| this.skip());
             return;
         }
         let target = if imp.committed.get() { UNITS } else { 0.0 };
@@ -401,6 +423,12 @@ impl SharedTransition {
             f(&this, args[1].get::<bool>().expect("committed"));
             None
         })
+    }
+
+    /// Its layer, if that is busy (see `TransitionLayer::busy`): from inside the
+    /// layer's drawing, a change is made right after it.
+    fn busy_layer(&self) -> Option<TransitionLayer> {
+        self.imp().layer.upgrade().filter(|l| l.imp().busy())
     }
 
     fn progress_at(&self, now: f64) -> f64 {
@@ -1453,10 +1481,6 @@ impl Nav {
         self.prepare_seen = None;
     }
 
-    pub(crate) fn widget(&self) -> Option<gtk::Widget> {
-        self.widget.upgrade()
-    }
-
     /// The navigation view to follow: the widget itself, or one just under it (a
     /// collapsed `AdwNavigationSplitView` keeps its pages in a navigation view of its
     /// own).
@@ -1797,6 +1821,18 @@ pub(crate) fn begin(layer: &TransitionLayer, keys: Option<Vec<SharedKey>>) -> Sh
     let level = motion::level(layer);
     let transition = SharedTransition::new(layer, level);
     let imp = transition.imp();
+    if layer.imp().shared.try_borrow_mut().is_err() {
+        // From inside the layer's frame (a widget's drawing it records): what is shown
+        // can't be captured now, and the change is made in this frame. As with
+        // animations off, it is over: right after the drawing.
+        imp.keys.replace(Vec::new());
+        let t = transition.clone();
+        layer.imp().later(move |layer| {
+            layer.imp().shared.borrow_mut().finished(&t, Some(true));
+            layer.schedule_flush();
+        });
+        return transition;
+    }
     if level == MotionLevel::Off || !layer.is_mapped() {
         // Nothing animates: the change is instant, and the transition is over.
         imp.keys.replace(Vec::new());

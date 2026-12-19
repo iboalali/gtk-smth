@@ -38,6 +38,10 @@ thread_local! {
     static LAYERS: RefCell<Vec<glib::WeakRef<TransitionLayer>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// A change asked for while the layer was busy (see `imp::TransitionLayer::busy`), made
+/// right after.
+type Deferred = Box<dyn FnOnce(&TransitionLayer)>;
+
 mod imp {
     use super::*;
 
@@ -60,6 +64,13 @@ mod imp {
         /// The curve flights into and out of dialogs run on (`None`: the sheet's own
         /// progress).
         pub(crate) dialog_curve: Cell<Option<Curve>>,
+        /// The navigation view followed (`shared`'s), for what asks while a frame holds
+        /// `shared`.
+        pub(super) nav_view: glib::WeakRef<gtk::Widget>,
+        /// The layer is drawing (its `snapshot`). See `busy`.
+        pub(crate) drawing: Cell<bool>,
+        /// Changes asked for while busy, made in order right after (see `later`).
+        pub(crate) deferred: RefCell<Vec<Deferred>>,
     }
 
     impl Default for TransitionLayer {
@@ -73,6 +84,9 @@ mod imp {
                 fallback: Cell::new(SharedFallback::default()),
                 software_effects: Cell::new(SharedEffects::default()),
                 dialog_curve: Cell::new(None),
+                nav_view: glib::WeakRef::new(),
+                drawing: Cell::new(false),
+                deferred: RefCell::default(),
             }
         }
     }
@@ -163,7 +177,7 @@ mod imp {
         fn property(&self, _id: usize, pspec: &glib::ParamSpec) -> glib::Value {
             match pspec.name() {
                 "child" => self.child.borrow().to_value(),
-                "navigation-view" => self.shared.borrow().nav.widget().to_value(),
+                "navigation-view" => self.nav_view.upgrade().to_value(),
                 "postpone-timeout" => self.postpone_timeout.get().to_value(),
                 "fallback" => self.fallback.get().to_value(),
                 "software-effects" => self.software_effects.get().to_value(),
@@ -199,6 +213,14 @@ mod imp {
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
+            let was = self.drawing.replace(true);
+            self.draw(snapshot);
+            self.drawing.set(was);
+        }
+    }
+
+    impl TransitionLayer {
+        fn draw(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
             // Layout is done: shared element transitions measure their ends, and
             // elements that start or stop flying are told before they draw.
@@ -232,6 +254,58 @@ mod imp {
     }
 
     impl TransitionLayer {
+        /// Whether a change to the transitions has to wait: the layer is drawing (from
+        /// a widget's drawing in it: a target recorded as its flight takes off, or the
+        /// content), or its shared state is borrowed (a frame records an element).
+        /// What it would change is in use by the drawing, which would be left half done.
+        pub(crate) fn busy(&self) -> bool {
+            self.drawing.get() || self.shared.try_borrow_mut().is_err() || !self.deferred.borrow().is_empty()
+        }
+
+        /// Make a change asked for while busy right after the drawing: in order with
+        /// the others asked for then, from an idle at high priority (so before the next
+        /// frame, at the same clock time: its outcome is the same as the call's right
+        /// after the frame would have been).
+        pub(crate) fn later(&self, f: impl FnOnce(&super::TransitionLayer) + 'static) {
+            let first = {
+                let mut deferred = self.deferred.borrow_mut();
+                deferred.push(Box::new(f));
+                deferred.len() == 1
+            };
+            if first {
+                self.run_deferred_later();
+            }
+        }
+
+        fn run_deferred_later(&self) {
+            glib::idle_add_local_full(
+                glib::Priority::HIGH,
+                glib::clone!(#[weak(rename_to = obj)] self.obj(), #[upgrade_or] glib::ControlFlow::Break, move || {
+                    obj.imp().run_deferred();
+                    glib::ControlFlow::Break
+                }),
+            );
+        }
+
+        fn run_deferred(&self) {
+            let obj = self.obj();
+            loop {
+                if self.drawing.get() || self.shared.try_borrow_mut().is_err() {
+                    // (Only from inside a drawing; but should an idle run there, the
+                    // changes wait for the next one.)
+                    self.run_deferred_later();
+                    return;
+                }
+                let jobs = std::mem::take(&mut *self.deferred.borrow_mut());
+                if jobs.is_empty() {
+                    return;
+                }
+                for job in jobs {
+                    job(&obj);
+                }
+            }
+        }
+
         pub(super) fn set_child(&self, child: Option<gtk::Widget>) {
             if *self.child.borrow() == child {
                 return;
@@ -283,6 +357,12 @@ impl TransitionLayer {
     /// Put `child` in (the content: usually all of a window's content), instead of the
     /// one before.
     pub fn set_child(&self, child: Option<&impl IsA<gtk::Widget>>) {
+        if self.imp().busy() {
+            // (From inside its drawing: right after, see `busy`.)
+            let child = child.map(|c| c.as_ref().clone());
+            self.imp().later(move |layer| layer.set_child(child.as_ref()));
+            return;
+        }
         self.imp().set_child(child.map(|c| c.as_ref().clone()));
     }
 
@@ -331,7 +411,10 @@ impl TransitionLayer {
     /// from where it is drawn, with its speed.
     ///
     /// With animations off (`gtk-enable-animations`) the returned transition is already
-    /// over; with reduced motion the elements crossfade in place instead of moving.
+    /// over; with reduced motion the elements crossfade in place instead of moving. Begun
+    /// from inside the layer's frame (a widget's drawing the layer records as a flight
+    /// takes off), what is shown can't be captured: the transition is over right after
+    /// that drawing, as with animations off.
     ///
     /// ```no_run
     /// # use gtk::prelude::*;
@@ -382,9 +465,14 @@ impl TransitionLayer {
     /// nothing slides and fly on their own curve instead.
     pub fn set_navigation_view(&self, view: Option<&impl IsA<gtk::Widget>>) {
         let view = view.map(|v| v.as_ref().clone());
-        if self.imp().shared.borrow().nav.widget() == view {
+        if self.imp().nav_view.upgrade() == view {
             return;
         }
+        if self.imp().busy() {
+            self.imp().later(move |layer| layer.set_navigation_view(view.as_ref()));
+            return;
+        }
+        self.imp().nav_view.set(view.as_ref());
         self.imp().shared.borrow_mut().nav.set_widget(view.as_ref());
         self.queue_draw();
         self.notify("navigation-view");
@@ -399,7 +487,7 @@ impl TransitionLayer {
 
     /// See [`set_navigation_view`](Self::set_navigation_view).
     pub fn navigation_view(&self) -> Option<gtk::Widget> {
-        self.imp().shared.borrow().nav.widget()
+        self.imp().nav_view.upgrade()
     }
 
     /// How long a transition waits for a target that isn't ready, in ms (default 300):
@@ -634,26 +722,30 @@ impl TransitionLayer {
     /// checks).
     #[doc(hidden)]
     pub fn shared_flights(&self) -> Vec<shared::FlightInfo> {
-        self.imp().shared.borrow().flight_info()
+        // (From inside the layer's frame: nothing.)
+        self.imp().shared.try_borrow().map_or(Vec::new(), |s| s.flight_info())
     }
 
     /// Whether the layer's shared element tick runs now (for tests).
     #[doc(hidden)]
     pub fn shared_ticking(&self) -> bool {
-        self.imp().shared.borrow().is_ticking()
+        // (From inside the layer's frame: nothing.)
+        self.imp().shared.try_borrow().is_ok_and(|s| s.is_ticking())
     }
 
     /// Pictures of shared elements taken so far, and frames drawn from one that was
     /// already there (for tests and the demos' checks).
     #[doc(hidden)]
     pub fn shared_picture_counts(&self) -> (u64, u64) {
-        self.imp().shared.borrow().picture_counts()
+        // (From inside the layer's frame: nothing.)
+        self.imp().shared.try_borrow().map_or((0, 0), |s| s.picture_counts())
     }
 
     /// How many mapped shared elements have `key` (for tests and the demos' checks).
     #[doc(hidden)]
     pub fn n_shared_elements(&self, key: impl Into<SharedKey>) -> usize {
-        self.imp().shared.borrow().n_registered(&key.into())
+        // (From inside the layer's frame: none.)
+        self.imp().shared.try_borrow().map_or(0, |s| s.n_registered(&key.into()))
     }
 
     /// The nearest layer above `widget`; for a widget in an `AdwDialog` with none above

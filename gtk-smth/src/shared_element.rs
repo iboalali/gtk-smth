@@ -708,6 +708,11 @@ mod imp {
                 None => TransitionLayer::above(obj.upcast_ref()),
             };
             let Some(layer) = layer else { return };
+            if layer.imp().shared.try_borrow_mut().is_err() {
+                // From inside the layer's frame (a drawing it records): right after.
+                self.sync_later(&layer);
+                return;
+            }
             let Some(key) = self.shared_key() else {
                 // (Without a key, in the widget tree: listed for what it shows before it
                 // takes one.)
@@ -728,6 +733,11 @@ mod imp {
         }
 
         pub(super) fn unregister(&self) {
+            // From inside the layer's frame (a drawing it records): right after.
+            if let Some(layer) = [self.unkeyed_in.upgrade(), self.layer.upgrade()].into_iter().flatten().find(|l| l.imp().shared.try_borrow_mut().is_err()) {
+                self.sync_later(&layer);
+                return;
+            }
             if let Some(layer) = self.unkeyed_in.upgrade() {
                 layer.imp().shared.borrow_mut().list_unkeyed(&self.obj(), false);
             }
@@ -741,6 +751,20 @@ mod imp {
                 layer.imp().shared.borrow_mut().unregister(&key, &self.obj());
                 crate::shared::refresh_gaps(&layer, &key);
             }
+        }
+
+        /// Register or unregister right after `layer`'s frame, as the element is then
+        /// (mapped, or a box's stand-in: registered; else not), in order with the
+        /// layer's other changes asked for meanwhile.
+        fn sync_later(&self, layer: &TransitionLayer) {
+            let obj = self.obj().clone();
+            layer.imp().later(move |_| {
+                let imp = obj.imp();
+                imp.unregister();
+                if obj.is_mapped() || imp.stand_in.borrow().is_some() {
+                    imp.register();
+                }
+            });
         }
 
         /// A recycled row shows another item: it is another element now. A flight to or
