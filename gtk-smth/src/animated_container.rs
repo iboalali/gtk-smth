@@ -926,8 +926,9 @@ pub(super) struct SnapState {
     /// The value the animation last set (its own value changes don't restart the wait).
     setting: Option<f64>,
     /// Watches presses on the scrolled window (its scrollbars too): no snapping while a
-    /// button or finger is down, even when the view stands still under it.
-    held: Option<(gtk::Widget, gtk::EventController)>,
+    /// button or finger is down, even when the view stands still under it. (The scrolled
+    /// window weakly: it owns this container, which would then never be freed.)
+    held: Option<(glib::WeakRef<gtk::Widget>, gtk::EventController)>,
     /// Buttons and touches down now.
     pressed: u32,
 }
@@ -4416,7 +4417,9 @@ mod imp {
             if let Some((old, handler)) = snap.watched.take() {
                 old.disconnect(handler);
             }
-            if let Some((widget, controller)) = snap.held.take() {
+            if let Some((widget, controller)) = snap.held.take()
+                && let Some(widget) = widget.upgrade()
+            {
                 widget.remove_controller(&controller);
             }
             snap.pressed = 0;
@@ -4456,7 +4459,7 @@ mod imp {
                         }
                     ));
                     target.add_controller(legacy.clone());
-                    snap.held = Some((target, legacy.upcast()));
+                    snap.held = Some((target.downgrade(), legacy.upcast()));
                 }
             }
         }

@@ -115,7 +115,6 @@ fn panes(width: i32) -> (gtk::Window, AnimatedContainer, PaneLayout, gtk::Scroll
 /// (`SnapState::held`, a strong reference), and the scrolled window keeps the container:
 /// closing the window frees neither, nor any child.
 #[test]
-#[ignore = "bug: SnapState::held is a strong reference to the scrolled window, a cycle (animated_container.rs:930, 4459)"]
 fn snapping_panes_are_freed_with_their_window() {
     on_gtk(|| {
         for narrow in [false, true] {
