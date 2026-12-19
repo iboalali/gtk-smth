@@ -465,7 +465,6 @@ fn reduced_motion_picture_of_a_row_out_of_view_fades_out() {
 /// (removed or hidden) during the drag: `leave_drag` ends the drag without the tab strip's
 /// drag end, which opens the group again.
 #[test]
-#[ignore = "bug: AnimatedContainer::leave_drag skips drag_end_hook, so TabStripLayout::expand_after_drag never runs (tab_strip.rs:1539, animated_container.rs:2632)"]
 fn group_opens_again_when_its_header_goes_mid_drag() {
     on_gtk(|| {
         let container = AnimatedContainer::new();

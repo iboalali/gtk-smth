@@ -2642,15 +2642,22 @@ mod imp {
         /// its run settles where it is; one of a run goes, the others move on without it.
         fn leave_drag(&self, item: &AnimatedContainerItem) {
             if self.reorder_drag.borrow().as_ref().is_some_and(|d| &d.item == item) {
-                let drag = self.reorder_drag.take();
+                let Some(drag) = self.reorder_drag.take() else { return };
                 self.update_escape_watch();
                 self.stop_autoscroll();
                 item.remove_css_class("dragging");
-                for other in drag.into_iter().flat_map(|d| d.run) {
-                    if &other != item {
+                // The layout's drag end, not dropped (a tab strip opens a group it closed
+                // for the drag of its header).
+                let ended = (drag.active && !drag.external).then(|| Self::drag_members(&drag));
+                for other in &drag.run {
+                    if other != item {
                         other.remove_css_class("dragging");
-                        self.unpin_run_member(&other);
+                        self.unpin_run_member(other);
                     }
+                }
+                let hook = self.drag_end_hook.borrow().clone();
+                if let (Some(hook), Some(members)) = (hook, ended) {
+                    hook(item, &members, false);
                 }
             } else if let Some(drag) = self.reorder_drag.borrow_mut().as_mut()
                 && drag.run.contains(item)
