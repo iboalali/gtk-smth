@@ -6380,7 +6380,7 @@ GTK 4.22.4, libadwaita 1.9.1, GNOME Shell 50.1, the system's Pango (not the fork
   - **`SharedTransition`** (`6a091f9`). Audited: every public method of `SharedTransition`, `TransitionLayer` and `SharedBounds` (and `SharedElement`'s key, which registers it), from a drawing inside a target or a source while the layer records it (its frame holds the state mutably) or draws its content. Unsafe: `finish`, `skip` (the bug), `begin_transition(_for)`, `set_navigation_view`, `navigation_view` (and the property), the test helpers `shared_flights`, `shared_ticking`, `shared_picture_counts`, `n_shared_elements`, `SharedElement::set_shared_key` (and `clear_shared_key`), `register_bounds` and dropping a `SharedBounds`. Safe already: `progress` (fixed before), `seek` (a `Driver` of its own, but it changed the frame being drawn), `keys`, `is_finished`, `curve`, `layer`, `follows_*`, the layer's settings, `n_flights`, `flight_*`, and `SharedBounds`' `update`, `rect`, `is_hidden`, `accessible*`, `set_current`. Now `seek`, `finish` and `skip` from inside the layer's drawing are made right after it, from an idle at high priority: before the next frame and at the same clock time, so the transition ends where the same call right after the frame ends it (tested: back at the sources, like the call outside). A transition begun inside the frame can't capture what is shown and is over at once, as with animations off; `set_navigation_view` and `set_child` wait the same way; an element registers or unregisters right after; the navigation view is kept beside the state for reading; the test helpers give nothing from inside the frame. This also makes safe a handler of `element-hidden` (emitted inside the frame) that calls these.
   - **`gtk-smth-mcp`** (`0274d8b`): sending a request takes 5 s at most, however many writes it needs; then the call fails with `not-reading`, the connection is closed (part of the request may have gone) and the next call reconnects. Tested with a socket that accepts and never reads (`apps::tests::an_app_that_never_reads_holds_nothing_up`).
 - **Static performance findings,** expected gains rough:
-  - `ListAnimator` renders each gone or cross-faded row with a synchronous `render_texture` inside layout; batching them, or a GSK node instead of a texture, saves 10-30 ms in the worst removal frames (measured above).
+  - `ListAnimator` renders each gone or cross-faded row with a synchronous `render_texture` inside layout; batching them, or a GSK node instead of a texture, saves 10-30 ms in the worst removal frames (measured above). Tried and dropped on 2026-12-19: [below](#listanimators-row-textures-dropped).
   - The scaled cache's in-frame GPU budget is a fixed 4 ms (`scaled_cache.rs:924`), not tied to the refresh rate, and the first render of a batch isn't checked against it (1268-1297): one batch took 33.7 ms. At 120 Hz the budget would have to be about 2 ms and checked before the first render.
   - Shared elements take their warm-up pictures inside the layer's snapshot (`shared.rs:3536`) whatever else is animating; doing it in an idle after the frame keeps them out of animation frames.
   - A shared transition held still in a seek or swipe queues a draw every frame.
@@ -6388,3 +6388,26 @@ GTK 4.22.4, libadwaita 1.9.1, GNOME Shell 50.1, the system's Pango (not the fork
   - `TabStripLayout`'s `info()`/`kind()` scan linearly, O(n²) per pass; scroll frames run a whole allocate (`ScrollFollow::Place`).
   - `reorder_drag_update` calls `final_rects` at every pointer motion; `layout_and_place` and the driver's `emit` allocate `Vec`s every frame; `FastLabel::lines_for` has a one-entry cache that two widths thrash. Small (well under 0.1 ms a frame), but every frame.
 - **Not measured.** No profiler (phases only). Fractional scales; the NGL renderer; a real touchpad, touchscreen or portal; the tabs' drag out to a real compositor drag; the rubber band other than through the selection tour; the Pango fork. The full matrix ran once on both versions; the second round was the alternating repeats of the candidates only.
+
+### ListAnimator's row textures (dropped)
+
+Speed fix 1 of the sweep, investigated on `e8e011e` (2026-12-19) and dropped: no code changed. The aim was no frame over 8.33 ms at 120 Hz with byte-identical frames. `ListAnimator` renders each gone or cross-faded row to a texture with a synchronous `render_texture` inside layout (above).
+
+- **Measured,** 10 s `long-list` bench runs at 120 Hz, release builds, timed per frame with temporary instrumentation (reverted). "Under 8.33 without the renders" counts the frames that had renders in them and would have been under 8.33 ms without the renders' time.
+
+  | Configuration | Frames over 8.33 | With texture renders | Under 8.33 without the renders | Render time in frames |
+  |---|---|---|---|---|
+  | list, scale 2, GPU (3 runs) | 39–85 | 24–30 | 3 | 340–390 ms |
+  | list, scale 1, GPU | 140 | 28 | 1 | 422 ms |
+  | list, scale 1, Cairo | 317 | 27 | 0 | 152 ms |
+  | list, scale 2, Cairo | 155 | 26 | 0 | 396 ms |
+  | grid, scale 2, GPU | 121 | 20 | 0 | 852 ms |
+  | grid, scale 1, GPU | 189 | 28 | 0 | 540 ms |
+
+  The scale 1, Cairo and grid rows ran once each, at a load average of 12–16.
+- **Why the renders aren't the cause.** The frames with renders are the frames of a change. They take 20–130 ms because of GTK's own update and layout: the stock list (`SMTH_ANIMATE=0`) has 26–35 frames over 16.67 ms per run at scale 2 with the GPU. Taking the renders out would bring at most 3 of 39–85 misses under the budget. The other misses come in the ~10 frames after a change: 8.5–14 ms, with a snapshot of ~0.1 ms and ~8 ms of CPU in GSK's render phase. That looks like waiting on the GPU at 2560×1600; unconfirmed, as `perf` is closed to users here.
+- **Tried:**
+  1. **Drawing the row's render node instead of a texture.** Not byte-identical. With the GPU, rows at whole-pixel positions differ by 1 per channel and rows at fractional positions by up to 142; with Cairo they match only at whole-pixel positions.
+  2. **Batching all rows into one render and cutting it into slices.** The slices are byte-identical, but the GPU renderer returns a `GdkDmabufTexture`, so cutting it means a readback and a new upload. No cheaper: 11–12 ms against 9 ms rendered one by one, at scale 2.
+  3. **Rendering ahead into a cache keyed by the row's render nodes.** Right after a frame, each render waits for that frame's GPU work: 3–4 ms a row at scale 2. At the start of frames with spare time, the median frame rose from 2.3 to 3.0 ms and the misses stayed the same. Only while the window is still does it cost nothing, but then only 50–80% of rows came from the cache: GTK makes some nodes anew (a `BorderNode`, which comparing values fixed, and text nodes, cause unknown).
+- **Left open:** the ~8 ms render-phase waits in the frames after a change at scale 2 are the bigger target for 120 Hz (TODO).
