@@ -591,7 +591,8 @@ crate::driver::animation_type! {
     /// [`MotionKind::Movement`](crate::motion::MotionKind::Movement) (the default) jumps
     /// unless the level is `Full`, a [`MotionKind::Effect`](crate::motion::MotionKind::Effect)
     /// (a fade, a colour) still runs at `Reduced`; both jump with animations off and
-    /// while the widget isn't mapped. Time starts with the first frame that shows the
+    /// while the widget isn't mapped; one running when its widget is unmapped ends at its
+    /// target there. Time starts with the first frame that shows the
     /// change: a slow first frame (building widgets, decoding a picture) doesn't make it
     /// jump.
     ///

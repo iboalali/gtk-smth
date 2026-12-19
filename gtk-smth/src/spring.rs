@@ -589,7 +589,9 @@ crate::driver::animation_type! {
     /// [`MotionLevel::Full`](crate::motion::MotionLevel::Full), a
     /// [`MotionKind::Effect`](crate::motion::MotionKind::Effect) (a fade, a colour) still
     /// runs at reduced motion; both jump with animations off and while the widget isn't
-    /// mapped (its frame clock doesn't run), still calling both callbacks.
+    /// mapped (its frame clock doesn't run), still calling both callbacks. One running
+    /// when its widget is unmapped ends at its target there, and says it settled (as
+    /// `AdwAnimation` skips to its end).
     /// [`set_follow_motion`](Self::set_follow_motion) turns that off for animations that
     /// are not motion, such as a progress value. Time starts with the first frame that
     /// shows the change: a slow first frame (building widgets, decoding a picture) doesn't

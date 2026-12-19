@@ -65,6 +65,8 @@ pub(crate) struct Inner<T: Animatable, S: Stepper<T>> {
     stepper: RefCell<S>,
     clock: RefCell<AnimationClock>,
     tick: RefCell<Option<gtk::TickCallbackId>>,
+    /// While it ticks: the widget's `unmap`, which ends it where it is going.
+    unmap: RefCell<Option<glib::SignalHandlerId>>,
     follow_motion: Cell<bool>,
     kind: Cell<MotionKind>,
     current: RefCell<T>,
@@ -77,8 +79,11 @@ impl<T: Animatable, S: Stepper<T>> Drop for Inner<T, S> {
     fn drop(&mut self) {
         if let Some(tick) = self.tick.take() {
             note_ticking(self as *const Self as usize, None);
-            if self.widget.upgrade().is_some() {
+            if let Some(widget) = self.widget.upgrade() {
                 tick.remove();
+                if let Some(unmap) = self.unmap.take() {
+                    widget.disconnect(unmap);
+                }
             }
         }
     }
@@ -100,6 +105,7 @@ impl<T: Animatable, S: Stepper<T>> Driver<T, S> {
             stepper: RefCell::new(stepper),
             clock: RefCell::new(AnimationClock::new()),
             tick: RefCell::new(None),
+            unmap: RefCell::new(None),
             follow_motion: Cell::new(true),
             kind: Cell::new(MotionKind::Movement),
             current: RefCell::new(value),
@@ -177,11 +183,23 @@ impl<T: Animatable, S: Stepper<T>> Driver<T, S> {
         if inner.tick.borrow().is_none() {
             inner.clock.borrow_mut().stopped();
             let weak: Weak<Inner<T, S>> = Rc::downgrade(inner);
-            let id = widget.expect("checked above").add_tick_callback(move |_, clock| match weak.upgrade() {
+            let widget = widget.expect("checked above");
+            let id = widget.add_tick_callback(move |_, clock| match weak.upgrade() {
                 Some(inner) => Driver(inner).on_tick(clock),
                 None => glib::ControlFlow::Break,
             });
             inner.tick.replace(Some(id));
+            // Unmapped (taken out of the window, hidden), it ends where it is going and
+            // says it settled, as `AdwAnimation` skips to its end: its tick would never
+            // run again.
+            let weak: Weak<Inner<T, S>> = Rc::downgrade(inner);
+            let unmap = widget.connect_unmap(move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    let driver = Driver(inner);
+                    driver.jump_to(driver.target());
+                }
+            });
+            inner.unmap.replace(Some(unmap));
             #[cfg(feature = "introspect")]
             note_ticking(Rc::as_ptr(inner) as usize, inner.widget.upgrade().as_ref());
         }
@@ -191,6 +209,7 @@ impl<T: Animatable, S: Stepper<T>> Driver<T, S> {
         if let Some(tick) = self.0.tick.take() {
             note_ticking(Rc::as_ptr(&self.0) as usize, None);
             tick.remove();
+            self.stop_watching();
         }
         self.0.clock.borrow_mut().stopped();
         self.0.stepper.borrow_mut().jump_to(value.clone());
@@ -227,6 +246,15 @@ impl<T: Animatable, S: Stepper<T>> Driver<T, S> {
         }
     }
 
+    /// No more watching the widget's `unmap` (the tick ended).
+    fn stop_watching(&self) {
+        if let Some(unmap) = self.0.unmap.take()
+            && let Some(widget) = self.0.widget.upgrade()
+        {
+            widget.disconnect(unmap);
+        }
+    }
+
     fn on_tick(&self, frame_clock: &gdk::FrameClock) -> glib::ControlFlow {
         let inner = &self.0;
         let now = inner.clock.borrow_mut().tick(frame_clock);
@@ -240,6 +268,7 @@ impl<T: Animatable, S: Stepper<T>> Driver<T, S> {
             inner.tick.take();
             note_ticking(Rc::as_ptr(inner) as usize, None);
             inner.clock.borrow_mut().stopped();
+            self.stop_watching();
         }
         self.emit(&inner.changed, &value);
         if settled {

@@ -276,7 +276,6 @@ fn covered_tab_put_back_can_be_targeted_again() {
 /// but no longer runs its tick callback) stays "animating" and never says it settled.
 /// libadwaita's `AdwAnimation` skips to its end then.
 #[test]
-#[ignore = "bug: the driver has no unrealize/unmap handling, so the animation never settles (driver.rs:177)"]
 fn spring_animation_settles_when_its_widget_leaves() {
     on_gtk(|| {
         use gtk_smth::spring::SpringAnimation;
@@ -298,6 +297,7 @@ fn spring_animation_settles_when_its_widget_leaves() {
         column.remove(&area);
         idle_for(1500);
         assert!(!anim.is_animating() && settled.get(), "animating {} settled {}", anim.is_animating(), settled.get());
+        assert_eq!(anim.value(), 100.0, "at its target");
         window.destroy();
     });
 }
