@@ -1242,12 +1242,13 @@ impl Cx {
             pause(30).await;
             let got = e.text().to_string();
             if got != want && !text.contains(['\n', '\t']) {
-                o.insert(
-                    "warning".into(),
-                    json!(format!(
-                        "typed {text:?}, and the text is {got:?} (expected {want:?})"
-                    )),
-                );
+                // (A password's text is never read out.)
+                let warning = if crate::tree::hides_text(&editable) {
+                    "typed into a password field, and its text isn't what was expected".to_string()
+                } else {
+                    format!("typed {text:?}, and the text is {got:?} (expected {want:?})")
+                };
+                o.insert("warning".into(), json!(warning));
             }
         }
         if let Some(s) = editable

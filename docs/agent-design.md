@@ -423,8 +423,10 @@ One line per node:
   or their scrolled window's viewport, and nodes of no size with nothing of size inside
   (a closed search bar), are left out, or marked `offscreen` with `offscreen`.
 - States only when not the default: `focused disabled checked mixed pressed selected
-  expanded collapsed busy invalid default modal recycled inert role-none`. Values: `text="…"` (40 characters at most;
-  `text=•••` for a hidden password), `placeholder=`, `value=0.4/0..1`, `scroll=y
+  expanded collapsed busy invalid password default modal recycled inert role-none`. Values: `text="…"` (40 characters at most;
+  `text=•••` for a password, whose text is never read out: a password entry or row, or
+  any text box whose text is hidden or whose purpose is a password or a PIN, marked
+  `password`), `placeholder=`, `value=0.4/0..1`, `scroll=y
   0/219956 page 724`, `icon=` for an icon-only control. `unlabeled` marks an interactive
   node with no name (a free accessibility check).
 - Moving nodes end with `~kind progress → @x,y w×h`; flights, pictures of removed

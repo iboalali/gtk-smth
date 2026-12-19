@@ -359,6 +359,46 @@ fn drawn(w: &gtk::Widget) -> bool {
     w.is_mapped() && w.opacity() > 0.0 && w.width() > 0 && w.height() > 0
 }
 
+/// Whether `w` holds a password (or any text it doesn't show): a `GtkPasswordEntry`, or
+/// an editable whose text is invisible (`visibility` off on it or on the `GtkText` it
+/// delegates to: `AdwPasswordEntryRow`, a bare `GtkText`) or whose purpose is a password
+/// or a PIN. Its text is never read out, only that there is some.
+pub fn hides_text(w: &gtk::Widget) -> bool {
+    if w.is::<gtk::PasswordEntry>() {
+        return true;
+    }
+    let hidden = |o: &gtk::Editable| {
+        if let Some(t) = o.downcast_ref::<gtk::Text>() {
+            !gtk::Text::is_visible(t)
+                || matches!(
+                    t.input_purpose(),
+                    gtk::InputPurpose::Password | gtk::InputPurpose::Pin
+                )
+        } else if let Some(e) = o.downcast_ref::<gtk::Entry>() {
+            !EntryExt::is_visible(e)
+                || matches!(
+                    e.input_purpose(),
+                    gtk::InputPurpose::Password | gtk::InputPurpose::Pin
+                )
+        } else {
+            o.is::<gtk::PasswordEntry>()
+        }
+    };
+    let mut e = w.dynamic_cast_ref::<gtk::Editable>().cloned();
+    let mut steps = 0;
+    while let Some(x) = e {
+        if hidden(&x) {
+            return true;
+        }
+        steps += 1;
+        if steps > 8 {
+            break;
+        }
+        e = x.delegate();
+    }
+    false
+}
+
 /// A bare `GtkText` that no editable around it stands for (GtkEntry, GtkSpinButton,
 /// GtkSearchEntry, `AdwEntryRow` and the other editables delegate to their own
 /// `GtkText`, and are the text box themselves): GTK gives it no role (`none`), so it is
@@ -524,8 +564,10 @@ impl Ctx {
         // 2.E: an embedded control adds its value.
         if is_ref || is_child {
             if role == gtk::AccessibleRole::TextBox {
+                // (A password's text never goes into a name.)
                 if let Some(text) = a
                     .downcast_ref::<gtk::Editable>()
+                    .filter(|e| !hides_text(e.upcast_ref()))
                     .map(|e| e.text())
                     .filter(|t| !t.trim().is_empty())
                 {
@@ -883,6 +925,9 @@ fn states(
     if a11y::state(w, gtk::AccessibleState::Invalid).is_some_and(|v| v != "false") {
         s.push("invalid");
     }
+    if hides_text(w) {
+        s.push("password");
+    }
     if w.has_default() {
         s.push("default");
     }
@@ -908,9 +953,7 @@ fn values(w: &gtk::Widget, role: &str, name: &str) -> Vec<(&'static str, String)
             "text-box" | "search-box" | "spin-button" | "combo-box"
         )
     {
-        let hidden = w.is::<gtk::PasswordEntry>()
-            || w.downcast_ref::<gtk::Entry>()
-                .is_some_and(|e| !EntryExt::is_visible(e));
+        let hidden = hides_text(w);
         v.push((
             "text",
             if hidden && !e.text().is_empty() {
@@ -1247,5 +1290,65 @@ impl Snapshot {
             .into_iter()
             .map(|(n, _, _)| n)
             .find(|n| n.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A password's text is never read out, whatever holds it; other text is.
+    #[test]
+    fn passwords_are_never_read() {
+        // (Only this test uses GTK here; without a display it has nothing to check.)
+        // SAFETY: before GTK starts a thread that reads the environment.
+        unsafe { std::env::set_var("GSETTINGS_BACKEND", "memory") };
+        if gtk::init().is_err() {
+            return;
+        }
+        let secret = "hunter2";
+        let entry = |visible: bool, purpose: gtk::InputPurpose| -> gtk::Widget {
+            let e = gtk::Entry::builder()
+                .visibility(visible)
+                .input_purpose(purpose)
+                .build();
+            e.set_text(secret);
+            e.upcast()
+        };
+        let text = |visible: bool, purpose: gtk::InputPurpose| -> gtk::Widget {
+            let t = gtk::Text::builder()
+                .visibility(visible)
+                .input_purpose(purpose)
+                .build();
+            t.set_text(secret);
+            t.upcast()
+        };
+        let password = gtk::PasswordEntry::new();
+        password.set_show_peek_icon(true);
+        password.set_text(secret);
+        let hidden: [gtk::Widget; 5] = [
+            password.upcast(),
+            entry(false, gtk::InputPurpose::FreeForm),
+            entry(true, gtk::InputPurpose::Password),
+            text(false, gtk::InputPurpose::FreeForm),
+            text(true, gtk::InputPurpose::Pin),
+        ];
+        for w in &hidden {
+            assert!(hides_text(w), "{}", w.type_().name());
+            let v = values(w, "text-box", "");
+            assert!(
+                v.iter().all(|(_, s)| !s.contains(secret)) && v.contains(&("text", "•••".into())),
+                "{}: {v:?}",
+                w.type_().name()
+            );
+            assert!(states(w, "text-box", "x", None).contains(&"password"));
+        }
+        for w in [
+            entry(true, gtk::InputPurpose::FreeForm),
+            text(true, gtk::InputPurpose::Email),
+        ] {
+            assert!(!hides_text(&w));
+            assert!(values(&w, "text-box", "").contains(&("text", secret.into())));
+        }
     }
 }
