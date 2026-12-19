@@ -222,7 +222,6 @@ fn child_allocation_may_ask_its_index() {
 /// partly under a pinned tab (covered: `can_target` false) is put back as an item that
 /// can't be targeted, and stays so once nothing covers it.
 #[test]
-#[ignore = "bug: remove_index drops a covered slot without giving back can_target (animated_container.rs:2553, 3711)"]
 fn covered_tab_put_back_can_be_targeted_again() {
     on_gtk(|| {
         let store = gio::ListStore::new::<gtk::StringObject>();

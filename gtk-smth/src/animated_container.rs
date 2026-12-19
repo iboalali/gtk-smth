@@ -2556,8 +2556,13 @@ mod imp {
         /// kept until the end of the main loop turn, in case the model puts it back.
         pub(super) fn remove_index(&self, index: usize) {
             let obj = self.obj();
-            let slot = self.slots.borrow_mut().remove(index);
+            let mut slot = self.slots.borrow_mut().remove(index);
             let item = slot.item.clone();
+            // Partly under a sticky child: it can be targeted as before (put back in this
+            // turn, it is covered again by the next layout pass if it still is).
+            if let Some(before) = slot.covered.take() {
+                item.set_can_target(before);
+            }
 
             // It leaves the selection, the cursor and a rubber band; as in GtkFlowBox the
             // selection change is signalled.
